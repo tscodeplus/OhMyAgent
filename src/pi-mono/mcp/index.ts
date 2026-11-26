@@ -11,6 +11,7 @@ export {
 	validateMcpServerConfig,
 } from "./config.js";
 export { normalizeMcpInputSchema } from "./input-schema.js";
+export { type McpModelContentOptions, toMcpModelContent } from "./model-content.js";
 export { createMcpToolName, mcpNamespace, mcpServerSummary } from "./naming.js";
 export {
 	type LimitedMcpContent,
@@ -73,6 +74,7 @@ export {
 	type ToolAnnotations,
 	type ToolExecution,
 } from "./protocol/types.js";
+export { createMcpResultSchema } from "./result-schema.js";
 export {
 	type McpPipe,
 	type McpPipeHandlers,
