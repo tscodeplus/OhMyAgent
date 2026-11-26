@@ -45,7 +45,7 @@ before relying on it.
 ```bash
 pkg update && pkg upgrade -y
 pkg install git nodejs-lts python clang make termux-api termux-services -y
-node -v        # must be >= 20
+node -v        # must be >= 22
 ```
 
 - `python`, `clang`, `make` are needed to build the native dependencies
@@ -626,7 +626,7 @@ one deploy that cannot be rolled back from `data/backups/`.
 Everything below was written from the repository and general Android/Termux
 knowledge, not from a working phone:
 
-- Package availability and versions in Termux (`nodejs-lts` ≥ 20, `cloudflared`,
+- Package availability and versions in Termux (`nodejs-lts` ≥ 22, `cloudflared`,
   `sqlite`, `cronie`) and whether all native dependencies have `android-arm64`
   prebuilds or must compile on-device.
 - Whether `tailscale serve --bg --https=443` is available on the Android

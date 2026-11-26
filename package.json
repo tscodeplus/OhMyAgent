@@ -43,7 +43,7 @@
     "format:check": "prettier --check src tests extensions ui/src scripts"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "packageManager": "pnpm@10.30.3",
   "dependencies": {

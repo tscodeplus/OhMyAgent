@@ -23,7 +23,9 @@ Every patch is marked in-source with the string `OhMyAgent`. To regenerate this 
 grep -rn "OhMyAgent" src/pi-mono --include="*.ts"
 ```
 
-As of the last audit, exactly **5 files** carry load-bearing edits.
+As of the last audit, exactly **5 files** carry `OhMyAgent`-marked edits, plus one unmarked
+type-cast patch in `ai/api/bedrock-converse-stream.ts` (kept off the marker grep because it must
+stay a pure two-line diff against upstream).
 
 ### `src/pi-mono/agent/agent-loop.ts` — highest risk
 
@@ -111,6 +113,15 @@ upstream in v1.0.0 and is no longer local):
   custom model (nvidia's multi-vendor catalog overlaps user-added ids). It also re-exports
   `getBuiltinProviders` (the app imports it from `@earendil-works/pi-ai`, which maps to this file).
 
+### `src/pi-mono/ai/api/bedrock-converse-stream.ts`
+
+- Two `middlewareStack.add(middleware as any, …)` casts (custom headers at `build`, response
+  headers at `deserialize`). The Smithy middleware generics do not line up with the concrete
+  `BuildMiddleware` / `DeserializeMiddleware` types, so `tsc` rejects the uncast call
+  (TS2769, verified against `@aws-sdk/client-bedrock-runtime` 3.1127.0). This file carries no
+  `OhMyAgent` marker; if an upstream sync drops the casts, `tsc` fails loudly, so it is safe to
+  restore from the previous checkout.
+
 ### App-side adaptations that must survive upgrades
 
 Not inside `src/pi-mono/`, but they exist because of the vendored contract and are easy to
@@ -168,6 +179,9 @@ leaves the handful of files with real local edits.
 
 ## Version-specific notes
 
+- **v1.6.1** — `@google/genai` and `openai` now require **Node >= 22**; the repo `engines`,
+  `README.md` and `docs/DEPLOY_TERMUX.md` were raised accordingly. Bedrock's SSO credential chain
+  imports `@aws-sdk/credential-provider-node`, which is now a direct dependency.
 - **v1.0.0** — `agent/node.ts` was deleted (upstream dropped the `./node` subpath and the whole
   `harness/` + `search/` trees). Nothing in the repo imports them; do not restore the file.
   `openai` was bumped to `7.19.0` to match upstream `pi-ai@1.0.0`. Generated `providers/data/*.json`

@@ -50,7 +50,7 @@ The script checks prerequisites, installs dependencies, and walks you through co
 
 ### Prerequisites
 
-- **Node.js** >= 20
+- **Node.js** >= 22
 - **pnpm** (recommended)
 - **C++ build toolchain** (gcc/clang + make) — required for compiling native addons (`better-sqlite3` and `sqlite-vec`). Prebuilds are available for most common platforms; if installation fails with a compilation error, install `build-essential` (Linux), Xcode Command Line Tools (macOS), or Visual Studio Build Tools (Windows).
 
