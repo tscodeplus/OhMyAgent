@@ -179,6 +179,11 @@ leaves the handful of files with real local edits.
 
 ## Version-specific notes
 
+- **v1.7.0** — `ai` gained the `pi-image` API, image token pricing and
+  `supportsReasoningReplay`; the classifier request layer moved into `api/json-request.ts`.
+  `openai-completions.ts` uses `Array.prototype.findLast`, so `tsconfig.json` now targets ES2023
+  (covered by `engines.node >= 22`). npm dependencies are unchanged.
+
 - **v1.6.1** — `@google/genai` and `openai` now require **Node >= 22**; the repo `engines`,
   `README.md` and `docs/DEPLOY_TERMUX.md` were raised accordingly. Bedrock's SSO credential chain
   imports `@aws-sdk/credential-provider-node`, which is now a direct dependency.

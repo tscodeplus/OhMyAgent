@@ -15,6 +15,7 @@ export type { OpenAICodexResponsesOptions, OpenAICodexWebSocketDebugStats } from
 export type { OpenAICompletionsOptions } from "./api/openai-completions.js";
 export type { OpenAIResponsesOptions } from "./api/openai-responses.js";
 export type { PiDecisionOptions, PiDecisionRequest, PiDecisionResponse } from "./api/pi-decision.js";
+export type { PiImageOptions, PiImageRequest, PiImageResponse } from "./api/pi-image.js";
 export type { PiMessagesEvent, PiMessagesOptions, PiMessagesRewriteImpact } from "./api/pi-messages.js";
 export * from "./auth/context.js";
 export * from "./auth/credential-store.js";
