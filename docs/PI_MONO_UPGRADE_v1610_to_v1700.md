@@ -55,8 +55,8 @@
    - `agent/agent-loop.ts` 上游未改，保持 HEAD 不动（无 aisync 覆盖风险）。
 4. **import 归一化**：对 `ai` 全树执行 `.ts` → `.js`（含动态 `import()`）；复核剩余 `.ts` 说明符 0、
    `.js.js` 0。
-5. **`providers/data` 从 npm `@earendil-works/pi-ai@1.7.0` 重同步**：43 个文件（19 个 JSON + manifest
-   变更），manifest `generatedAt: 2026-11-27T16:40:10Z`，文件总数与 v1.6.1 相同。
+5. **`providers/data` 从 npm `@earendil-works/pi-ai@1.7.0` 重同步**：43 个文件（18 个 provider JSON + manifest
+   共 19 个文件变更），manifest `generatedAt: 2026-11-27T16:40:10Z`，文件总数与 v1.6.1 相同。
 6. **`tsconfig.json`：`target` ES2022 → ES2023**。新版 `openai-completions.ts` 使用
    `Array.prototype.findLast`，否则报 TS2550；Node >= 22 完整支持 ES2023，与上一版提升的
    `engines.node` 一致。
