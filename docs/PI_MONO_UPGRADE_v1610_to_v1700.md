@@ -77,8 +77,7 @@
 ## 验证
 
 - **归一化 diff**（vendored vs 上游 v1.7.0）：仅 `api/bedrock-converse-stream.ts`、`compat.ts`、
-  `types.ts` 三个补丁文件 + 本地独有 `providers/data`、`utils/oauth`、遗留
-  `image-models.generated.ts`（v1.0.0 起未被引用）。
+  `types.ts` 三个补丁文件 + 本地独有 `providers/data`、`utils/oauth`。
 - 标记：**5 文件 / 37 标记**（agent-loop 23、agent 6、agent/types 5、ai/types 2、ai/compat 1）。
 - `pnpm typecheck`（src / scripts / ui）：**0 错误**（改 target 前为 2 条 `findLast` 错误）。
 - `pnpm test` 全量：**353 文件 / 5063 测试通过**（5072 含 skip）。
