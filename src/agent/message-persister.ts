@@ -90,8 +90,15 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     // duplicate row (two identical user bubbles after every refetch — see the
     // "first message duplicated" bug). Filter first, then apply the counter.
     const persistable = messages.filter((msg) => msg.role === 'user' || msg.role === 'assistant');
-    const startIndex =
-      runtime.persistedMessageCount > persistable.length ? 0 : runtime.persistedMessageCount;
+    // A transcript that shrank since the last write must persist NOTHING. The
+    // counter pointed past the end after context compaction replaced
+    // `state.messages` with `[summary, ...recent]`; wrapping to 0 there re-wrote
+    // the whole surviving transcript as fresh rows, so every earlier tool call
+    // and answer reappeared a second time at the end of the turn. The compaction
+    // path now resets the counter explicitly (AgentService._recoverFromOverflow);
+    // for any other shrink, dropping a write is recoverable, duplicating the
+    // transcript is not.
+    const startIndex = Math.max(0, Math.min(runtime.persistedMessageCount, persistable.length));
     const batchMessages = persistable.slice(startIndex);
     const newMessages = batchMessages;
     // Raw transcript slice covering this batch, used for the toolResult
@@ -100,6 +107,27 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     // after the raw index of the batch's first message.
     const batchRawStart = batchMessages.length > 0 ? messages.indexOf(batchMessages[0]) : -1;
     const batchRawMessages = batchRawStart >= 0 ? messages.slice(batchRawStart) : [];
+
+    // ── Row timestamps ──
+    // Every row is stamped with the time ITS content was produced, not the time
+    // the batch is flushed. A turn is persisted in one pass at `agent_end`, so
+    // `Date.now()` at insert collapsed a whole turn — possibly minutes of tool
+    // rounds with user messages steered in mid-turn — onto the moment it
+    // finished. The transcript then rendered as "all of my messages first, then
+    // the entire answer": mid-turn user rows kept their real timestamps and
+    // sorted ABOVE assistant rows that were generated before them.
+    //
+    // `msg.timestamp` is the agent message's own creation time (pi-mono stamps
+    // every user/assistant message). Same-millisecond siblings are pushed apart
+    // by 1 ms so the write order — which IS the logical order — survives the
+    // `(created_at, id)` tie-break, whose id half is a random string.
+    let lastRowTs = 0;
+    const nextCreatedAt = (timestamp: unknown): number => {
+      const own =
+        typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : Date.now();
+      lastRowTs = Math.max(own, lastRowTs + 1);
+      return lastRowTs;
+    };
 
     // Whether the turn's FINAL assistant message delivered text. A turn that
     // only emitted tool calls but never a final answer did NOT recover, so its
@@ -186,6 +214,9 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       model?: string;
       provider?: string;
       errorMessage?: string;
+      /** Creation time of the last message folded into this group — the row is
+       *  stamped with it so it sorts after what it actually followed. */
+      lastTimestamp?: number;
     }
 
     let pendingAssistant: PendingAssistant | null = null;
@@ -334,6 +365,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         role: 'assistant',
         content,
         metadata,
+        created_at: nextCreatedAt(pending.lastTimestamp),
       });
     };
 
@@ -379,12 +411,16 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           }
           const userMeta = userFiles.length > 0 ? JSON.stringify({ files: userFiles }) : null;
           messageRepository.create({
-            id: generateId(),
+            // A message sent mid-turn (steer) carries the WebUI's own message id
+            // when the caller supplied one (OhMyAgent), so the client echo it
+            // already rendered dedupes against this row by exact id instead of
+            // lingering as a second copy of the same bubble.
+            id: (msg as { ohmyagentMessageId?: string }).ohmyagentMessageId || generateId(),
             session_id: sessionKey,
             role: 'user',
             content,
             metadata: userMeta,
-            created_at: msg.timestamp,
+            created_at: nextCreatedAt(msg.timestamp),
           });
         }
         continue;
@@ -492,6 +528,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
               role: 'assistant',
               content,
               metadata,
+              created_at: nextCreatedAt(msg.timestamp),
             });
           }
           continue;
@@ -514,6 +551,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
 
         if (msg.usage) pendingAssistant.usage = msg.usage;
         if (msg.model) pendingAssistant.model = msg.model;
+        if (typeof msg.timestamp === 'number') pendingAssistant.lastTimestamp = msg.timestamp;
         const pendingErr = (msg as { errorMessage?: string }).errorMessage;
         if (pendingErr) pendingAssistant.errorMessage = pendingErr;
         if ((msg as unknown as StreamMessageMeta).provider)

@@ -117,3 +117,100 @@ describe('chat stream store — thinking indicator', () => {
     expect(snapshot.sending).toBe(false);
   });
 });
+
+describe('chat stream store — pruning streamed bubbles against the snapshot', () => {
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    chatStreamStore.reset();
+  });
+
+  it('drops a tool-only bubble whose tool call the snapshot already holds', () => {
+    // A turn that only ran tools streams a bubble with NO text, so the
+    // content-overlap test can never match it. When the `done` event never made
+    // it back (dropped transport, woken phone), the bubble survived every
+    // refetch and re-rendered its tool cards at the end of the conversation —
+    // right after the persisted copy of the very same turn.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'shell', toolCallId: 'call-1', data: '{}' });
+    send.onEvent({ type: 'tool_call_end', toolName: 'shell', toolCallId: 'call-1', data: 'ok' });
+
+    expect(chatStreamStore.snapshot('session-1').messages).toHaveLength(2); // echo + bubble
+
+    chatStreamStore.pruneAfterRefetch('session-1', [
+      {
+        id: 'persisted-1',
+        session_id: 'session-1',
+        role: 'assistant',
+        content: '',
+        created_at: '1793928579009.0',
+        tool_calls: [{ id: 'call-1', name: 'shell', arguments: {}, status: 'success' }],
+      },
+    ]);
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.role)).toEqual(['user']);
+  });
+
+  it('keeps a bubble whose tool calls are not in the snapshot yet', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'shell', toolCallId: 'call-2', data: '{}' });
+
+    chatStreamStore.pruneAfterRefetch('session-1', [
+      {
+        id: 'persisted-0',
+        session_id: 'session-1',
+        role: 'assistant',
+        content: 'an older answer',
+        created_at: '1793928500000.0',
+        tool_calls: [{ id: 'call-old', name: 'shell', arguments: {}, status: 'success' }],
+      },
+    ]);
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+    ]);
+  });
+});
+
+describe('chat stream store — epoch-ms created_at ordering', () => {
+  afterEach(() => {
+    chatStreamStore.reset();
+  });
+
+  it('orders bubbles by the digit-string timestamps the API returns', () => {
+    // `messages.created_at` comes back as TEXT epoch millis ("1793928579009.0").
+    // `new Date()` returns Invalid Date for it, so the old comparator produced
+    // NaN, which sort() treats as "equal" — the merge kept whatever order it was
+    // handed instead of interleaving the live bubble with the history.
+    chatStreamStore.echo('session-1', 'project-1', [
+      {
+        id: 'late',
+        session_id: 'session-1',
+        role: 'assistant',
+        content: 'late bubble',
+        created_at: '1793928600000.0',
+      },
+      {
+        id: 'early',
+        session_id: 'session-1',
+        role: 'assistant',
+        content: 'early bubble',
+        created_at: '1793928500000.0',
+      },
+    ]);
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.id)).toEqual([
+      'early',
+      'late',
+    ]);
+  });
+});

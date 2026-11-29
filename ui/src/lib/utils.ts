@@ -90,6 +90,33 @@ export function truncate(str: string, maxLen: number): string {
   return str.slice(0, maxLen) + '...';
 }
 
+/**
+ * Parse a message timestamp into epoch milliseconds.
+ *
+ * `messages.created_at` is a TEXT column holding epoch millis, and application
+ * writes land as the bare digit string the SQLite binding produces — including
+ * the REAL-rendered shape ("1793618776783.0") when the value was bound as a
+ * number. `new Date(<digit string>)` yields Invalid Date, so `getTime()` returns
+ * NaN and any `sort()` comparator built on it silently degrades to "keep the
+ * input order": streaming bubbles stayed pinned after the fetched history and a
+ * row that was out of order could never be reordered. Mirrors
+ * `src/shared/timestamp.ts` on the server.
+ *
+ * Legacy rows may also be ISO-8601 or SQLite `datetime()` strings. Returns 0
+ * when the value cannot be interpreted, which sorts an unknown row first rather
+ * than poisoning every comparison with NaN.
+ */
+export function toEpochMs(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value !== 'string' || value.length === 0) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    const n = Math.trunc(Number(value));
+    return Number.isFinite(n) ? n : 0;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 export function generateId(): string {
   return crypto.randomUUID();
 }

@@ -1641,5 +1641,61 @@ describe('AgentService', () => {
       const laterSeeded = (later.factory.create as any).mock.calls[0][0].historyMessages as any[];
       expect(laterSeeded[1].content[0].text).toBe('[tool] web_search({"query":"beijing"})');
     });
+
+    it('pairs every run of a tool group with the group row, not with the answer that follows', async () => {
+      // Rows are stamped with the time their content was produced, so a call
+      // issued by the group's LAST message executes after that stamp. Bounding
+      // a row's runs by its own timestamp would hand that run (and its result
+      // digest) to the answer row, which carries no tool calls and drops it.
+      const base = Date.now() - 60_000;
+      const rows = [
+        { role: 'user', content: '查两个城市', created_at: String(base) },
+        {
+          role: 'assistant',
+          content: '',
+          created_at: String(base + 2_000),
+          metadata: JSON.stringify({
+            segments: [
+              { type: 'tool_call', id: 'call-1' },
+              { type: 'tool_call', id: 'call-2' },
+            ],
+            tool_calls: [
+              { id: 'call-1', name: 'web_search', arguments: { query: 'beijing' } },
+              { id: 'call-2', name: 'web_search', arguments: { query: 'shanghai' } },
+            ],
+          }),
+        },
+        { role: 'assistant', content: '都多云。', created_at: String(base + 9_000) },
+      ];
+      const runs = [
+        {
+          id: 'r1',
+          session_id: 'session-1',
+          tool_name: 'web_search',
+          input: '{}',
+          output: 'Beijing: cloudy',
+          status: 'success',
+          created_at: String(base + 3_000),
+        },
+        {
+          id: 'r2',
+          session_id: 'session-1',
+          tool_name: 'web_search',
+          input: '{}',
+          output: 'Shanghai: cloudy',
+          status: 'success',
+          created_at: String(base + 8_000),
+        },
+      ];
+
+      const { svc, factory } = buildService({ rows, runs });
+      await svc.execute('hello', { sessionId: 'session-1' });
+      const seeded = (factory.create as any).mock.calls[0][0].historyMessages as any[];
+      const texts = seeded[1].content.map((b: any) => b.text);
+      expect(texts[0]).toContain('→ Beijing: cloudy');
+      expect(texts[1]).toContain('→ Shanghai: cloudy');
+      // The answer row keeps its plain text.
+      expect(seeded[2].content).toEqual([{ type: 'text', text: '都多云。' }]);
+    });
   });
 });

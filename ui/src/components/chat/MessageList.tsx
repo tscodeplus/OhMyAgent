@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDown } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
+import { toEpochMs } from '../../lib/utils';
 import MessageBubble from './MessageBubble';
 import type { Message } from '../../types/session';
 import Spinner from '../ui/Spinner';
@@ -502,9 +503,7 @@ export default function MessageList({
         seen.add(em.id);
       }
     }
-    const sorted = merged.sort(
-      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
-    );
+    const sorted = merged.sort((a, b) => toEpochMs(a.created_at) - toEpochMs(b.created_at));
     devLog('[MessageList] displayMessages merge', {
       apiCount: messages.length,
       extCount: externalMessages.length,

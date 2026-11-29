@@ -56,9 +56,21 @@ function toolResult(text: string) {
 }
 
 function setup() {
-  const rows: Array<{ id: string; role: string; content: string; metadata?: unknown }> = [];
+  const rows: Array<{
+    id: string;
+    role: string;
+    content: string;
+    metadata?: unknown;
+    created_at?: number;
+  }> = [];
   const repo = {
-    create: (input: { id: string; role: string; content: string; metadata?: unknown }) => {
+    create: (input: {
+      id: string;
+      role: string;
+      content: string;
+      metadata?: unknown;
+      created_at?: number;
+    }) => {
       rows.push({ ...input });
     },
   } as never;
@@ -229,5 +241,115 @@ describe('persistMessages counter semantics', () => {
       { type: 'text', content: '已经查过了' },
     ]);
     expect(assistant.content).toBe('已经查过了');
+  });
+});
+
+describe('persistMessages row timestamps', () => {
+  it('stamps assistant rows with their own generation time, not the flush time', async () => {
+    // One turn: prompt at t0, a tool round at t1, a mid-turn steer at t2, the
+    // rest of the answer at t3. The batch is written in ONE pass at agent_end,
+    // so stamping rows with Date.now() collapsed the whole turn onto its end and
+    // every user row (which keeps its own timestamp) sorted above assistant
+    // content that was generated before it: the chat rendered as "all of my
+    // messages first, then the entire answer" after a reload.
+    const t0 = 1_700_000_000_000;
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('装一下 Termux:Boot', t0),
+        assistantToolCall('tc1', t0 + 5_000),
+        userMsg('不要安装 Termux:Boot，我会手动启动 Termux', t0 + 9_000),
+        assistantMsg('好，那我跳过这一步', t0 + 12_000),
+      ]),
+      sessionKey: 's-ts',
+      // The eager user message for turn 1 is already persisted.
+      runtime: { persistedMessageCount: 1 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    expect(rows.map((r) => r.role)).toEqual(['assistant', 'user', 'assistant']);
+    expect(rows.map((r) => r.created_at)).toEqual([t0 + 5_000, t0 + 9_000, t0 + 12_000]);
+    // The steer sorts after the tool round it interrupted and before the answer
+    // that followed it — the whole point of the change.
+    expect(rows[0]!.created_at!).toBeLessThan(rows[1]!.created_at!);
+    expect(rows[1]!.created_at!).toBeLessThan(rows[2]!.created_at!);
+  });
+
+  it('separates same-millisecond siblings so the write order survives the (created_at, id) tie-break', async () => {
+    // The id half of the ordering key is a random string, so rows sharing one
+    // millisecond come back in whatever order the index yields — which scrambled
+    // tool cards against the text around them.
+    const same = 1_700_000_500_000;
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('q1', same),
+        assistantMsg('a1', same),
+        userMsg('q2', same),
+        assistantMsg('a2', same),
+      ]),
+      sessionKey: 's-ts-tie',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const stamps = rows.map((r) => r.created_at!);
+    expect(stamps).toHaveLength(4);
+    expect([...stamps].sort((a, b) => a - b)).toEqual(stamps);
+    expect(new Set(stamps).size).toBe(4);
+  });
+
+  it('does not re-persist a transcript that shrank since the last write', async () => {
+    // Context compaction replaces state.messages with [summary, ...recent], so
+    // the counter legitimately exceeds the transcript. Wrapping it back to 0
+    // re-wrote the entire surviving conversation — every earlier tool call and
+    // answer reappeared a second time at the end of the turn.
+    const { rows, repo } = setup();
+    const runtime = { persistedMessageCount: 40 };
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('[Context Compression — Earlier Conversation Summary]'),
+        userMsg('latest question'),
+        assistantMsg('latest answer'),
+      ]),
+      sessionKey: 's-shrunk',
+      runtime,
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    expect(rows).toEqual([]);
+    // The counter re-syncs to the transcript that actually exists, so the next
+    // turn's persist starts from its end.
+    expect(runtime.persistedMessageCount).toBe(3);
+  });
+
+  it('persists the steer row under the WebUI message id so the echo dedupes', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('start', 1_700_001_000_000),
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'actually, skip that' }],
+          timestamp: 1_700_001_001_000,
+          ohmyagentMessageId: 'client-msg-42',
+        },
+        assistantMsg('ok', 1_700_001_002_000),
+      ]),
+      sessionKey: 's-steer-id',
+      runtime: { persistedMessageCount: 1 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const steer = rows.find((r) => r.content === 'actually, skip that')!;
+    expect(steer.id).toBe('client-msg-42');
   });
 });

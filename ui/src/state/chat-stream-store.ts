@@ -21,6 +21,7 @@ import { createSSEClient, type SSEEvent } from '../utils/sse-client';
 import i18n from '../i18n/config';
 import { devLog } from '../utils/logger';
 import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../utils/chatMedia';
+import { toEpochMs } from '../lib/utils';
 import { AssistantTimeline } from './assistant-timeline';
 import type {
   Message,
@@ -129,10 +130,10 @@ function fuzzyDuplicate(m: Message, fetched: Message[]): boolean {
   // Fuzzy-matching users is risky — two identical short messages sent in
   // quick succession (e.g. "继续") would falsely prune the live copy.
   if (m.role !== 'assistant') return false;
-  const t = new Date(m.created_at).getTime();
+  const t = toEpochMs(m.created_at);
   return fetched.some((f) => {
     if (f.role !== 'assistant' || !f.content) return false;
-    const ft = new Date(f.created_at).getTime();
+    const ft = toEpochMs(f.created_at);
     if (Math.abs(ft - t) > 30_000) return false;
     if (ft < t - 2_000) return false;
     if (f.content === m.content) return true;
@@ -140,6 +141,23 @@ function fuzzyDuplicate(m: Message, fetched: Message[]): boolean {
     if (shorter < 16) return false;
     return f.content.startsWith(m.content) || m.content.startsWith(f.content);
   });
+}
+
+/**
+ * True when a persisted row already carries one of this bubble's tool calls.
+ *
+ * Tool-call ids are minted once by the model and stored verbatim on both sides,
+ * so a shared id is proof that the fetched row IS this bubble's persisted copy —
+ * no content heuristics involved. That matters for a bubble whose own text is
+ * empty (a turn that only ran tools): the content-overlap test can never match
+ * it, so it used to survive every refetch and re-render its tool cards at the
+ * end of the conversation, right after the persisted copy.
+ */
+function sharesToolCalls(m: Message, fetched: Message[]): boolean {
+  if (!m.tool_calls?.length) return false;
+  const ids = new Set(m.tool_calls.map((tc) => tc.id).filter(Boolean));
+  if (ids.size === 0) return false;
+  return fetched.some((f) => f.tool_calls?.some((tc) => tc.id && ids.has(tc.id)));
 }
 
 /** True for cards that exist only while streaming and must survive pruning. */
@@ -417,6 +435,7 @@ class SessionStream {
       if (isStreamOnlyCard(m)) return true;
       if (fetchedIds.has(m.id)) return false;
       if (this.completedBubbles.has(m.id)) return false;
+      if (fetched.length > 0 && sharesToolCalls(m, fetched)) return false;
       if (fetched.length > 0 && fuzzyDuplicate(m, fetched)) return false;
       return true;
     });
@@ -620,7 +639,7 @@ class SessionStream {
       existing.set(msg.id, msg);
     }
     const merged = Array.from(existing.values()).sort(
-      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
+      (a, b) => toEpochMs(a.created_at) - toEpochMs(b.created_at),
     );
     // Pin pending approval / user-question cards to the END of the list: they
     // are a pause point waiting for input, so text streamed afterwards must

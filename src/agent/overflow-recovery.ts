@@ -25,8 +25,33 @@ export interface OverflowRecoveryOptions {
     baseUrl?: string;
   };
   logger: Logger;
+  /**
+   * Run before `state.messages` is replaced by the compacted transcript.
+   *
+   * Everything generated before the overflow is about to be dropped from the
+   * live state, so whatever has not reached the database yet has to land first
+   * — after the replacement the persist counter describes a DIFFERENT transcript
+   * and can no longer walk it.
+   */
+  onBeforeCompact?: () => Promise<void>;
+  /**
+   * Called right after the compacted transcript replaced `state.messages`, with
+   * the number of persistable (user/assistant) messages it holds.
+   *
+   * Every one of them is already in the database (this turn's rows were just
+   * written by `onBeforeCompact`, older ones by earlier turns), so the
+   * turn-end persist must continue from that index. Without it the counter
+   * pointed past the shrunken end and the persist re-wrote the whole surviving
+   * transcript — every earlier tool call shown a second time.
+   */
+  onStateRebuilt?: (persistableCount: number) => void;
   /** Called after successful retry to re-persist messages. */
   onRetryPersist: () => Promise<void>;
+}
+
+/** Count of rows `persistMessages` would write for this transcript. */
+function countPersistable(messages: readonly { role?: string }[]): number {
+  return messages.filter((m) => m.role === 'user' || m.role === 'assistant').length;
 }
 
 /**
@@ -34,7 +59,8 @@ export interface OverflowRecoveryOptions {
  * Returns true if a recovery retry was attempted.
  */
 export async function recoverFromOverflow(opts: OverflowRecoveryOptions): Promise<boolean> {
-  const { agent, sessionId, compressCfg, logger, onRetryPersist } = opts;
+  const { agent, sessionId, compressCfg, logger, onRetryPersist, onBeforeCompact, onStateRebuilt } =
+    opts;
 
   const messages = agent.state.messages;
   const lastMsg = messages[messages.length - 1];
@@ -45,8 +71,17 @@ export async function recoverFromOverflow(opts: OverflowRecoveryOptions): Promis
 
   logger.info({ sessionId }, 'Context overflow detected, compacting and retrying');
 
-  // Remove the overflow error message from state
+  // Remove the overflow error message from state first: it is being discarded,
+  // so it must not reach the database either.
   agent.state.messages = messages.slice(0, -1);
+
+  // Keep the database in step with the transcript BEFORE it is rewritten — a
+  // compaction that throws later still leaves a shortened state behind.
+  try {
+    await onBeforeCompact?.();
+  } catch (err) {
+    logger.info({ sessionId, err }, 'Pre-compaction persist failed — continuing');
+  }
 
   // Compress context
   try {
@@ -77,6 +112,10 @@ export async function recoverFromOverflow(opts: OverflowRecoveryOptions): Promis
 
     const recentMessages = agent.state.messages.slice(result.compressedIndex);
     agent.state.messages = [result.summaryMessage, ...recentMessages];
+    // The summary is a prompt artifact, not a chat row: counting it as already
+    // persisted keeps it out of the transcript while letting the retry's own
+    // messages continue from the end of the kept tail.
+    onStateRebuilt?.(countPersistable(agent.state.messages));
     logger.info(
       {
         sessionId,

@@ -683,14 +683,25 @@ export class AgentService {
             this.persistence.toolRunRepository?.findBySessionId(sessionId, TOOL_RUN_RELOAD_LIMIT) ??
             [];
           let runCursor = 0;
-          const parsed: HistoryItem[] = rows.map((m) => {
-            const rowTs = parseEpochMs(m.created_at);
+          const rowTimestamps = rows.map((m) => parseEpochMs(m.created_at));
+          const parsed: HistoryItem[] = rows.map((m, i) => {
             const turnRuns: typeof runs = [];
-            while (
-              runCursor < runs.length &&
-              parseEpochMs((runs[runCursor] as { created_at?: string }).created_at) <= rowTs
-            ) {
-              turnRuns.push(runs[runCursor++]!);
+            if (m.role === 'assistant') {
+              // A tool executes AFTER the message that requested it, so this
+              // row's runs are the ones that started before the NEXT row's
+              // content. Rows are stamped with the time their content was
+              // produced, which makes that window the only correct pairing.
+              // The last row of the session has no next row to bound it, so it
+              // keeps the old "not after me" rule — that is what keeps a run
+              // from a later turn (no row yet) out of this one.
+              const isLast = i + 1 >= rowTimestamps.length;
+              const ownTs = rowTimestamps[i]!;
+              const nextTs = isLast ? Number.POSITIVE_INFINITY : rowTimestamps[i + 1]!;
+              while (runCursor < runs.length) {
+                const runTs = parseEpochMs((runs[runCursor] as { created_at?: string }).created_at);
+                if (isLast ? runTs > ownTs : runTs >= nextTs) break;
+                turnRuns.push(runs[runCursor++]!);
+              }
             }
             return historyRowToItem(m, turnRuns);
           });
@@ -1391,18 +1402,26 @@ export class AgentService {
    * Clears any previously queued steering messages and auto-rejects pending
    * approvals. Order matters: the steer message MUST be queued BEFORE
    * resolving approvals, so the agent loop finds it when it resumes.
+   *
+   * `clientMsgId` is the WebUI's own bubble id for this message. The turn-end
+   * persist writes the row under it, so the local echo the client rendered
+   * dedupes by exact id against the persisted copy instead of lingering as a
+   * second bubble of the same message.
    */
-  steer(sessionId: string, message: string): boolean {
+  steer(sessionId: string, message: string, clientMsgId?: string): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
     // 1. Clear any previous steering message
     runtime.agent.clearSteeringQueue();
     // 2. Queue the new message BEFORE unblocking the agent via reject
+    // `ohmyagentMessageId` rides along on the message object (like the tool-cycle
+    // guard's marker) so the persist can reuse the WebUI's id for this row.
     runtime.agent.steer({
       role: 'user',
       content: [{ type: 'text', text: message }],
       timestamp: Date.now(),
-    });
+      ...(clientMsgId ? { ohmyagentMessageId: clientMsgId } : {}),
+    } as AgentMessage);
     // 3. Now resolve pending approvals — the message is already in the
     //    steering queue, so the agent loop will find it when it resumes
     this.rejectPendingApprovals(sessionId, 'steered');
@@ -1991,6 +2010,15 @@ export class AgentService {
       sessionId,
       compressCfg,
       logger,
+      // Flush what this turn already produced so the compaction cannot orphan it,
+      // then restart the counter at the compacted transcript's end: the kept tail
+      // is exactly what the database already holds.
+      onBeforeCompact: async () => {
+        if (this.persistence) await this.persistMessages(agent, sessionId, runtime);
+      },
+      onStateRebuilt: (persistableCount) => {
+        runtime.persistedMessageCount = persistableCount;
+      },
       onRetryPersist: async () => {
         if (this.persistence && sessionId) {
           await this.persistMessages(agent, sessionId, runtime);

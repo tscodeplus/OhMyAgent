@@ -1051,9 +1051,16 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
   // all channels. The response streams through the existing SSE connection.
   app.post('/api/projects/:projectId/chat/steer', async (request, reply) => {
     const { projectId } = request.params as { projectId: string };
-    const { sessionId, message: rawMessage } = request.body as {
+    const {
+      sessionId,
+      message: rawMessage,
+      clientMsgId,
+    } = request.body as {
       sessionId?: string;
       message?: string;
+      /** The WebUI's own bubble id — the persisted steer row reuses it so the
+       *  client echo dedupes by exact id once the turn-end refetch lands. */
+      clientMsgId?: string;
     };
 
     if (!sessionId || !rawMessage?.trim()) {
@@ -1061,6 +1068,10 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
         .status(400)
         .send({ error: 'Bad Request', message: 'sessionId and message are required' });
     }
+    const safeClientMsgId =
+      typeof clientMsgId === 'string' && clientMsgId.length >= 8 && clientMsgId.length <= 64
+        ? clientMsgId
+        : undefined;
 
     const project = cfg.projectStore.getById(projectId);
     if (!project) {
@@ -1106,7 +1117,7 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
     // sends approval_resolved events before the new turn starts.
     cfg.agentService.rejectPendingApprovals(sessionId, 'steered');
     debugLog('/chat/steer — steering agent', { sessionId, msg: rawMessage.trim().slice(0, 40) });
-    const ok = cfg.agentService.steer(sessionId, rawMessage.trim());
+    const ok = cfg.agentService.steer(sessionId, rawMessage.trim(), safeClientMsgId);
     return reply.send({ ok });
   });
 

@@ -774,7 +774,10 @@ export default function ChatInput({
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
-          body: JSON.stringify({ sessionId, message: fullContent }),
+          // Same id as the local echo: the steer message is persisted at turn end
+          // under it, so the post-turn refetch dedupes this bubble exactly
+          // instead of leaving a second copy of the message in the transcript.
+          body: JSON.stringify({ sessionId, message: fullContent, clientMsgId: userMessage.id }),
         });
       } catch {
         // Steer is best-effort; the existing stream continues regardless
