@@ -150,10 +150,12 @@ const SOURCE_ENTRY = path.join(PROJECT, 'src', 'index.ts');
 const BACKUP_DIR = path.join(PROJECT, 'data', 'backups');
 const isCheck = MODE === 'check';
 
-// Objects that only migrations v4–v16 can add. `CREATE TABLE IF NOT EXISTS`
-// cannot add a column to an existing table, so a process that died inside
-// openDatabase() leaves exactly one of these missing — that is the symptom the
-// HTTP-only health check used to hide.
+// Schema objects that ONLY a migration can create — the bootstrap in
+// `schema.ts` declares tables with `IF NOT EXISTS` and therefore cannot add a
+// COLUMN to a table that already exists. A process that died inside
+// openDatabase() leaves exactly one of these missing, which is the symptom the
+// HTTP-only health check used to hide. The list is an assertion, not an action:
+// it is checked on every deploy, whether or not that deploy changes the schema.
 const REQUIRED_TABLES = [
   'memory_sources', // v13 provenance
   'mcp_oauth_credentials', // v8
@@ -725,10 +727,18 @@ async function runReport() {
         if (!present.has(column)) missingColumns.push(table + '.' + column);
       }
     }
+    // No version range in the text: the list has grown with migrations past
+    // v16 (notes/note_sources are v31) and a hard-coded range went stale, which
+    // read as "a migration ran in this deploy". Nothing here applies schema
+    // changes — the app does that itself in openDatabase() at startup.
     judge(
       missingTables.length === 0 && missingColumns.length === 0,
       'migrations',
-      REQUIRED_TABLES.length + ' tables + ' + columnTotal + ' migrated columns present (v4–v16)',
+      'schema objects only a migration can create are all present (' +
+        REQUIRED_TABLES.length +
+        ' tables + ' +
+        columnTotal +
+        ' columns, nothing applied by this check)',
       'missing ' +
         [...missingTables, ...missingColumns].join(', ') +
         (isCheck
