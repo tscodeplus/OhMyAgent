@@ -40,20 +40,17 @@ export type JudgeMode = 'active' | 'shadow' | 'off';
 export const DEFAULT_JUDGE_MODE: JudgeMode = 'off';
 
 /**
- * The points that keep their historical default (`shadow`) when the operator
- * enables the kernel without writing a mode for them.
+ * Effective default for one point when `judge.modes` says nothing about it.
  *
- * Both are cheap and concrete: `tool.admission` asks about a real chunk/tool
- * pair, and `testlog.fold` is pure-rule today (no judge call unless
- * `judge.features.testLogFold: jev`). Every other registered point is opt-in:
- * the operator names it in `judge.modes` once its ledger rows show it beating
- * the rule floor.
+ * Every point defaults to `off` — no exception list. Shadow costs exactly what
+ * active costs (same call, same latency budget) and, since the promotion loop
+ * is retired, produces nothing but statistics a human must read; a fresh
+ * install therefore spends nothing until the operator names a point. Points
+ * that were historically shadow-by-default (`tool.admission`, `testlog.fold`)
+ * are ordinary opt-ins now.
  */
-export const DEFAULT_SHADOW_POINTS: readonly string[] = ['tool.admission', 'testlog.fold'];
-
-/** Effective default for one point when `judge.modes` says nothing about it. */
-export function defaultJudgeModeFor(pointId: string): JudgeMode {
-  return DEFAULT_SHADOW_POINTS.includes(pointId) ? 'shadow' : DEFAULT_JUDGE_MODE;
+export function defaultJudgeModeFor(_pointId: string): JudgeMode {
+  return DEFAULT_JUDGE_MODE;
 }
 
 export type JudgmentSource = 'judge' | 'fallback';
@@ -316,8 +313,7 @@ export interface JudgeSectionConfig {
   /** Per-point override: replaces the whole chain for that point. */
   routes?: Record<string, string[]>;
   /**
-   * modes[pointId] ?? modes.default; unset → defaultJudgeModeFor(pointId)
-   * (`off`, except DEFAULT_SHADOW_POINTS).
+   * modes[pointId] ?? modes.default; unset → defaultJudgeModeFor(pointId) = off.
    */
   modes: Record<string, JudgeMode>;
   /** Per-point knobs (measured gray bands). */

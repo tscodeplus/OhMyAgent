@@ -242,7 +242,7 @@ export const judgeSectionSchema = z.object({
   routes: z.record(z.string(), z.array(z.string())).optional(),
   /**
    * Per-point modes. No implicit `default: shadow`: an absent entry means the
-   * point's own default (`off`, except the two DEFAULT_SHADOW_POINTS).
+   * point's own default (`off` for every registered point).
    */
   modes: z.record(z.string(), z.enum(['active', 'shadow', 'off'])).default({}),
   /**

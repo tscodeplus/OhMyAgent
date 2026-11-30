@@ -20,7 +20,6 @@ import {
 } from '../../src/judge/decisions/registry.js';
 import {
   DEFAULT_JUDGE_MODE,
-  DEFAULT_SHADOW_POINTS,
   defaultJudgeModeFor,
 } from '../../src/judge/types.js';
 
@@ -103,11 +102,13 @@ describe('pruned decision points', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('default to off, while the two surviving cheap points keep shadow', () => {
+  it('default every point to off — no shadow exception list', () => {
     expect(DEFAULT_JUDGE_MODE).toBe('off');
-    expect(DEFAULT_SHADOW_POINTS).toEqual(['tool.admission', 'testlog.fold']);
-    expect(defaultJudgeModeFor('tool.admission')).toBe('shadow');
-    expect(defaultJudgeModeFor('testlog.fold')).toBe('shadow');
+    // Shadow costs what active costs and no longer feeds an automatic decision,
+    // so a fresh install must not spend on points the operator never named.
+    for (const pointId of DECISION_POINT_IDS) {
+      expect(defaultJudgeModeFor(pointId), pointId).toBe('off');
+    }
     for (const pointId of [
       'memory.capture',
       'memory.worth',
