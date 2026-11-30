@@ -162,6 +162,20 @@ describe('loadConfig', () => {
     ).toThrow('Configuration validation failed');
   });
 
+  it('accepts auto as the default thinking policy', () => {
+    expect(loadConfig({ ...validEnv, DEFAULT_REASONING_LEVEL: 'auto' }).defaultReasoningLevel).toBe(
+      'auto',
+    );
+  });
+
+  it('rejects an unknown default thinking policy instead of clamping it', () => {
+    // A silent clamp is what turned a typo into "off" with no error. The key
+    // must be named in the aggregate validation error.
+    expect(() => loadConfig({ ...validEnv, DEFAULT_REASONING_LEVEL: 'ultra' })).toThrow(
+      /Configuration validation failed[\s\S]*defaultReasoningLevel/,
+    );
+  });
+
   it('yaml → loadConfig → settings normalize:computer_use.node token/adb 链路生效', () => {
     const dir = mkdtempSync(join(tmpdir(), 'oma-cu-'));
     const yamlPath = join(dir, 'config.yaml');

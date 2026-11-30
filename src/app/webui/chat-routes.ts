@@ -36,10 +36,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppVersion } from '../version.js';
-
-/** Valid per-turn reasoning (thinking) levels accepted from the WebUI chat
- *  input — mirrors pi-mono's ThinkingLevel plus 'off'. */
-const REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+import { isReasoningLevel } from '../../agent/reasoning-levels.js';
 
 import { dataPath } from '../../shared/agent-home.js';
 
@@ -555,7 +552,7 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
     }
     if (reasoningLevel === null) {
       cfg.agentService.clearSessionReasoningLevel(sessionId);
-    } else if (reasoningLevel && REASONING_LEVELS.includes(reasoningLevel)) {
+    } else if (reasoningLevel && isReasoningLevel(reasoningLevel)) {
       cfg.agentService.setSessionReasoningLevel(sessionId, reasoningLevel);
     }
     return reply.send({ ok: true });
@@ -657,7 +654,7 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
     let reasoningLevel: string | undefined;
     if (requestedReasoningLevel === null) {
       cfg.agentService.clearSessionReasoningLevel(sessionId);
-    } else if (requestedReasoningLevel && REASONING_LEVELS.includes(requestedReasoningLevel)) {
+    } else if (requestedReasoningLevel && isReasoningLevel(requestedReasoningLevel)) {
       reasoningLevel = requestedReasoningLevel;
       cfg.agentService.setSessionReasoningLevel(sessionId, reasoningLevel);
     } else {

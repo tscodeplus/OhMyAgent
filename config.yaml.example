@@ -47,7 +47,10 @@ provider:
 
 # --- Default Reasoning Level ---
 # Applied to all models unless overridden per-model in custom_providers.
-# Accepts provider-specific values: low, medium, high, max, xhigh.
+# A concrete level (off, minimal, low, medium, high, xhigh, max) or `auto`:
+# auto picks a concrete level per turn from the message and the model, and
+# never resolves to off on a reasoning-capable model. An unknown value fails
+# startup instead of being clamped.
 # default_reasoning_level: medium
 
 # --- Memory Auxiliary Models (optional) ---

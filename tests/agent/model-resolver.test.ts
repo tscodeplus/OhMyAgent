@@ -13,9 +13,16 @@ import type { Api, Model } from '@earendil-works/pi-ai';
 const mockGetModel = vi.fn();
 const mockGetModels = vi.fn();
 
-vi.mock('@earendil-works/pi-ai', () => ({
-  getModel: (...args: any[]) => mockGetModel(...args),
-}));
+// The resolver itself only needs getModel stubbed; the capability helpers
+// (thinking-level support + clamp) must stay real for reasoning-policy.
+vi.mock('@earendil-works/pi-ai', async () => {
+  const models = await import('../../src/pi-mono/ai/models.js');
+  return {
+    getModel: (...args: any[]) => mockGetModel(...args),
+    getSupportedThinkingLevels: (model: any) => models.getSupportedThinkingLevels(model),
+    clampThinkingLevel: (model: any, level: any) => models.clampThinkingLevel(model, level),
+  };
+});
 
 vi.mock('../../src/provider/pi-ai-setup.js', () => ({
   getDefaultModel: vi.fn(),
@@ -270,7 +277,7 @@ describe('resolveModel', () => {
         { provider: 'nvidia', models: [{ id: 'meta/llama-3.1-70b', reasoningLevel: 'high' }] },
       ],
     };
-    const model = makeModel({ provider: 'nvidia', id: 'meta/llama-3.1-70b' });
+    const model = makeModel({ provider: 'nvidia', id: 'meta/llama-3.1-70b', reasoning: true });
     const result = resolveModel({ explicitModel: model, config });
 
     expect(result.thinkingLevel).toBe('high');
@@ -278,10 +285,23 @@ describe('resolveModel', () => {
 
   it('falls back to defaultReasoningLevel', () => {
     const config = { ...baseConfig, defaultReasoningLevel: 'low' };
-    const model = makeModel();
+    const model = makeModel({ reasoning: true });
     const result = resolveModel({ explicitModel: model, config });
 
     expect(result.thinkingLevel).toBe('low');
+  });
+
+  it('resolves an auto default policy to a concrete level', () => {
+    const config = { ...baseConfig, defaultReasoningLevel: 'auto' };
+    const model = makeModel({ reasoning: true });
+    const result = resolveModel({
+      explicitModel: model,
+      config,
+      userText: '首先读取配置，然后重构解析器，最后运行测试。',
+    });
+
+    expect(result.thinkingLevel).not.toBe('off');
+    expect(result.thinkingLevel).not.toBe('auto');
   });
 
   it('per-turn reasoningLevelOverride wins over config-derived levels', () => {
@@ -292,7 +312,13 @@ describe('resolveModel', () => {
         { provider: 'nvidia', models: [{ id: 'meta/llama-3.1-70b', reasoningLevel: 'medium' }] },
       ],
     };
-    const model = makeModel({ provider: 'nvidia', id: 'meta/llama-3.1-70b', reasoning: true });
+    // Custom providers get an identity thinkingLevelMap, so xhigh is supported.
+    const model = makeModel({
+      provider: 'nvidia',
+      id: 'meta/llama-3.1-70b',
+      reasoning: true,
+      thinkingLevelMap: { xhigh: 'xhigh', max: 'max' },
+    });
     const result = resolveModel({
       explicitModel: model,
       config,
@@ -313,14 +339,15 @@ describe('resolveModel', () => {
     expect(result.thinkingLevel).toBe('off');
   });
 
-  it('does not clamp config-derived levels for non-reasoning models', () => {
-    // Config-derived levels keep their existing behavior — only the per-turn
-    // override is clamped (the WebUI hides its selector for these models).
+  it('clamps config-derived levels to what the model supports', () => {
+    // Capability clamping is not override-only: the resolver reports the level
+    // the model can actually honor, so a configured "high" on a non-reasoning
+    // model is "off" here instead of looking like a working escalation.
     const config = { ...baseConfig, defaultReasoningLevel: 'high' };
     const model = makeModel({ reasoning: false });
     const result = resolveModel({ explicitModel: model, config });
 
-    expect(result.thinkingLevel).toBe('high');
+    expect(result.thinkingLevel).toBe('off');
   });
 
   it('uses deepseek cache profile for deepseek models', () => {
