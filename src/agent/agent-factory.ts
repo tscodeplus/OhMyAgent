@@ -42,12 +42,6 @@ import type { PromptManager } from '../prompt/prompt-manager.js';
 import type { PromptAssemblyOptions } from '../prompt/types.js';
 import { teamModeStore } from './team-mode-store.js';
 import { turnCounter, planOnlyReflection, hasSpawnCapability } from './turn-counter.js';
-import {
-  TURN_DRIFT_POINT_ID,
-  judgeTurnDrift,
-  noteToolCallForDrift,
-} from '../judge/decisions/turn-drift.js';
-import { getTurnTaskHint } from './agent-context.js';
 import { isDeferrable } from '../tools/tool-search/classifier.js';
 import { estimateTokens, shouldActivate } from '../tools/tool-search/threshold.js';
 import { loadConfig as loadToolSearchConfig } from '../tools/tool-search/index.js';
@@ -79,7 +73,7 @@ import path from 'node:path';
 import { SkillComplianceTracker } from '../skills/skill-compliance.js';
 import { resolveModel } from './model-resolver.js';
 import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
-import { detectIntentDomain, type IntentDomain, type JudgedIntentDomain } from './intent.js';
+import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
 import type { CreateChildAgent } from './tool-pipeline.js';
 
@@ -284,10 +278,7 @@ export interface AgentTurnContext {
    * construction would stay frozen at the first turn's value forever.
    */
   turnStartedAt?: number;
-  // ── Jev judgment kernel (phase-1 M1) turn-start overrides ──
-  /** Judged intent override (intent.classify, active+judged only): a domain
-   *  narrows, 'none' disables narrowing, undefined = regex floor applies. */
-  judgedIntentDomain?: JudgedIntentDomain;
+  // ── Jev judgment kernel turn-start overrides ──
   /** Judged skills.disclosure allow-set: surviving candidate manifest ids.
    *  Applied by activateSkill only when present (active+judged). */
   judgedSkillIds?: string[];
@@ -732,18 +723,11 @@ export function createAgentFactory(
       // (strict mode replaces it entirely; skill-activated turns are already
       // domain-scoped by the skill itself).
       const intentNarrowingEnabled = (configRef.current.tools.intentNarrowing ?? 'auto') !== 'off';
-      // P4 regex floor + phase-1 judged override: when the turn-start judged
-      // intent produced an override (judgedIntentDomain, set in AgentService
-      // execute's async flow), it replaces the regex scan; undefined keeps the
-      // pre-judge behavior byte-equal.
-      const judgedIntentDomain = options?.turnContext?.judgedIntentDomain;
+      // P4: regex floor only — the narrowing domain comes from the
+      // deterministic rule scan (no judge is consulted on this path).
       const intentDomain: IntentDomain | undefined =
         !compiled && intentNarrowingEnabled
-          ? judgedIntentDomain !== undefined
-            ? judgedIntentDomain === 'none'
-              ? undefined
-              : judgedIntentDomain
-            : detectIntentDomain(options?.message ?? '')?.domain
+          ? detectIntentDomain(options?.message ?? '')?.domain
           : undefined;
 
       let promptAssembly: ReturnType<PromptManager['assemble']> | undefined;
@@ -1504,62 +1488,8 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
           : undefined,
 
         // ── P3: prepareNextTurnWithContext hook (turn counter + reflection injection) ──
-        // Kernel M3 `turn.drift`: piggybacks on the same hook — this is the
-        // per-tool-cycle boundary inside the FIRST-PARTY turn lifecycle, so the
-        // judged drift check runs without touching pi-mono agent-loop.ts.
         prepareNextTurnWithContext: async (ctx, _signal) => {
           if (!sessionId) return undefined;
-
-          // ── turn.drift: periodic goal re-check with one steering injection ──
-          // A failing tool call grows the failure streak (impl doc §4.7
-          // trigger); a judged drift verdict injects at most ONE steering
-          // prompt per turn. Shadow/gray/fallback → undefined (no change).
-          const judgeEngineForDrift = getServices?.()?.judge;
-          if (judgeEngineForDrift && judgeEngineForDrift.modeFor(TURN_DRIFT_POINT_ID) !== 'off') {
-            try {
-              let driftDue: ReturnType<typeof noteToolCallForDrift> = {
-                due: false,
-                reason: 'interval',
-              };
-              for (const toolResult of ctx.toolResults ?? []) {
-                const request = noteToolCallForDrift(sessionId, {
-                  tool: toolResult.toolName ?? 'tool',
-                  isFailure: toolResult.isError === true,
-                  digest: firstToolResultDigest(toolResult),
-                });
-                if (request.due) driftDue = request;
-              }
-              if (driftDue.due) {
-                const judgedDrift = await judgeTurnDrift({
-                  engine: judgeEngineForDrift,
-                  sessionId,
-                  taskHint: getTurnTaskHint(sessionId),
-                });
-                if (judgedDrift.steerMessage) {
-                  logger?.info(
-                    { sessionId, reason: driftDue.reason },
-                    'turn.drift judged — injecting steering prompt',
-                  );
-                  return {
-                    context: {
-                      ...ctx.context,
-                      messages: [
-                        ...ctx.context.messages,
-                        {
-                          role: 'user',
-                          content: [{ type: 'text', text: judgedDrift.steerMessage }],
-                          timestamp: Date.now(),
-                        } as any,
-                      ],
-                    },
-                  };
-                }
-              }
-            } catch (err) {
-              // Judgment must never break the turn lifecycle (fail-closed).
-              logger?.debug({ err, sessionId }, 'turn.drift check failed — skipping');
-            }
-          }
 
           try {
             // Count tool calls and spawn activity from this turn
@@ -1734,21 +1664,4 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
   };
 
   return factory;
-}
-
-/**
- * One-line digest of a completed tool result for the turn.drift recent-steps window.
- */
-function firstToolResultDigest(toolResult: { content?: unknown }): string {
-  const content = toolResult.content;
-  let text = '';
-  if (typeof content === 'string') text = content;
-  else if (Array.isArray(content)) {
-    text = (content as { type?: string; text?: string }[])
-      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text!)
-      .join(' ');
-  }
-  text = text.trim().split('\n')[0] ?? '';
-  return text.length > 120 ? `${text.slice(0, 120)}…` : text;
 }

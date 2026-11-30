@@ -919,7 +919,6 @@ async function runBootstrap(): Promise<BootstrapResult> {
         ledgerDir: './data/judge-ledger',
         judge: newConfig.judge,
         getConfig: () => loadConfig(),
-        onConfigSaved: (newerConfig) => onConfigSavedRef.current?.(newerConfig),
         logger,
       });
     }
@@ -1016,14 +1015,13 @@ async function runBootstrap(): Promise<BootstrapResult> {
   // Wire up the onConfigReload callback so PUT /api/config can trigger hot-reload
   onConfigSavedRef.current = onConfigReload;
 
-  // Judge autopilot: statistical-gate promotion/demotion, no human confirmation
-  // (impl doc §7 automation). Inert when the kernel is disabled; restarted on
-  // judge-relevant hot reload so enable/disable flips stay in sync.
+  // Judge ledger audit: diagnostic only (promotion/demotion is retired), and
+  // inert unless `judge.autopilot.enabled`. Restarted on judge-relevant hot
+  // reload so the enable flag stays in sync.
   let stopJudgeAutopilot = startJudgeAutopilot({
     ledgerDir: './data/judge-ledger',
     judge: config.judge,
     getConfig: () => loadConfig(),
-    onConfigSaved: (newConfig) => onConfigSavedRef.current?.(newConfig),
     logger,
   });
 

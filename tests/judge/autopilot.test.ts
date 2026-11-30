@@ -1,7 +1,11 @@
 /**
- * Judge autopilot (impl doc §7 automation): structural gate math, ledger
- * statistics (real-session filtering) and the automatic promotion/demotion
- * audit — the entire path is statistical, no human labeling anywhere.
+ * Judge ledger statistics and shadow-agreement gate MATH only.
+ *
+ * The automatic promotion loop is retired (action #8): these functions are a
+ * diagnostic over the ledger now, and src/app/judge-autopilot.ts never applies
+ * their verdicts. What is still worth testing is the math itself — the Wilson
+ * bound, the per-regime failures, the recent-window demotion view — because it
+ * answers "how would this point have looked if it were on?".
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -157,7 +161,7 @@ describe('per-key gray tracking', () => {
 describe('promotion gates', () => {
   it('high-risk points get the stricter gate', () => {
     expect(gateFor('tool.admission')).not.toEqual(LOW_RISK_GATE);
-    expect(HIGH_RISK_POINTS.has('channel.triage')).toBe(true);
+    expect(HIGH_RISK_POINTS.has('tool.risk')).toBe(true);
     expect(HIGH_RISK_POINTS.has('memory.capture')).toBe(false);
   });
 
@@ -383,12 +387,13 @@ describe('runAudit decisions', () => {
     }));
   }
 
-  it('promotes a shadow point through the gate', () => {
+  it('verdicts a gate-passing shadow point as promote-worthy', () => {
     const entries = passingEntries('memory.capture');
     const d = runAudit({
       stats: statsFrom(entries),
       entries,
-      currentModes: {},
+      // The audit is told the effective modes; nothing promotes on its own.
+      currentModes: { 'memory.capture': 'shadow' },
       managed: {},
     });
     expect(d.promote).toContain('memory.capture');
@@ -398,7 +403,7 @@ describe('runAudit decisions', () => {
     const d = runAudit({
       stats: statsFrom([passingEntries('memory.capture', 5)[0]!]),
       entries: [passingEntries('memory.capture', 5)[0]!],
-      currentModes: {},
+      currentModes: { 'memory.capture': 'shadow' },
       managed: {},
     });
     const rep = d.report.find((r) => r.pointId === 'memory.capture')!;
@@ -408,9 +413,9 @@ describe('runAudit decisions', () => {
 
   it('demotes a MANAGED active point whose recent window degraded', () => {
     const entries = [
-      ...passingEntries('channel.triage', 60),
+      ...passingEntries('tool.risk', 60),
       ...Array.from({ length: 12 }, () => ({
-        pointId: 'channel.triage',
+        pointId: 'tool.risk',
         sessionId: REAL,
         source: 'fallback' as const,
         fallbackReason: 'unavailable',
@@ -419,17 +424,17 @@ describe('runAudit decisions', () => {
     const d = runAudit({
       stats: statsFrom(entries),
       entries,
-      currentModes: { 'channel.triage': 'active' },
-      managed: { 'channel.triage': { promotedAt: '2026-02-01T00:00:00Z' } },
+      currentModes: { 'tool.risk': 'active' },
+      managed: { 'tool.risk': { promotedAt: '2026-02-01T00:00:00Z' } },
     });
-    expect(d.demote).toContain('channel.triage');
+    expect(d.demote).toContain('tool.risk');
   });
 
   it('never manages an explicitly active-but-unmanaged (user-pinned) point', () => {
     const entries = [
-      ...passingEntries('channel.triage', 60),
+      ...passingEntries('tool.risk', 60),
       ...Array.from({ length: 20 }, () => ({
-        pointId: 'channel.triage',
+        pointId: 'tool.risk',
         sessionId: REAL,
         source: 'fallback' as const,
         fallbackReason: 'unavailable',
@@ -438,11 +443,11 @@ describe('runAudit decisions', () => {
     const d = runAudit({
       stats: statsFrom(entries),
       entries,
-      currentModes: { 'channel.triage': 'active' },
+      currentModes: { 'tool.risk': 'active' },
       managed: {},
     });
-    expect(d.promote).not.toContain('channel.triage');
-    expect(d.demote).not.toContain('channel.triage');
+    expect(d.promote).not.toContain('tool.risk');
+    expect(d.demote).not.toContain('tool.risk');
   });
 
   it('quietly skips off points', () => {

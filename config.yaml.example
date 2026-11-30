@@ -578,6 +578,67 @@ channels:
 #         client_name: "OhMyAgent"  # Displayed on the provider's consent page
 #         auth_server_metadata_url: ""  # Skip discovery when the server has no metadata doc
 
+# --- Judge (optional, off by default) ---
+# A small classifier model ("judge") answers bounded questions about a turn.
+# Only points that compare a CONCRETE pair of objects are wired: a tool-output
+# chunk against its caller, a memory candidate against the user's message, a
+# memory against a similar existing one, a paragraph against the prompt, a
+# command against the request. Abstract "does this conversation drift / is this
+# notification worth it" points were removed — on real traffic they changed
+# behavior in 8.6% of calls while paying 2.2 s mean / 10.6 s p95 latency.
+#
+# Modes: active (apply the verdict), shadow (ask, record in the ledger, change
+# nothing), off (never ask).
+#
+#   absent mode  → off, EXCEPT tool.admission and testlog.fold, which keep
+#                  their historical shadow default (testlog.fold is pure-rule
+#                  unless judge.features.test_log_fold is set to `jev`).
+#
+# Shadow promotion is NOT automatic any more. The statistical gates in
+# src/judge/autopilot.ts remain as a diagnostic over the ledger, but nothing
+# writes judge.modes on its own: pin a point `active` when its ledger rows show
+# it beating the rule floor.
+#
+# judge:
+#   enabled: false
+#   provider: opencode            # explicit primary judge — no env-detection chain
+#   model_ref: jev-1.13
+#   fallback_tiers: ["opencode/jev-1.13-free"]
+#   timeout_ms: 5000
+#   record_state: false           # ledger rows carry the judged state (user content)
+#   features:
+#     test_log_fold: "off"        # off | rules | jev
+#     admission:
+#       chunk_size_chars: 2000
+#       keep_threshold: 0.75
+#   modes:
+#     # default: shadow           # blanket override; an explicit default also
+#                                 # re-enables the points that are off by default
+#     tool.admission: shadow
+#     testlog.fold: shadow
+#     # memory.capture: active
+#     # skills.disclosure: active
+#     # tool.risk: active
+#   points:
+#     # Gray band [low, high] in 0..1: an answer inside it is too uncertain to
+#     # act on, so the point falls back to its rule floor. These are MEASURED
+#     # numbers from each point's own answer distribution, not one global guess —
+#     # the defaults below are only what an unmeasured point inherits.
+#     tool.admission:
+#       gray_band: [0.25, 0.75]
+#     # memory.capture:
+#     #   gray_band: [0.3, 0.7]
+#   autopilot:
+#     enabled: false              # periodic ledger audit, diagnostic only
+#   judges:                       # custom API-compatible relay judges
+#     relay:
+#       type: typesafe            # typesafe | http
+#       base_url: https://relay.example/v1
+#       api_key_env: RELAY_KEY
+#       model: jev-latest
+#   # routes:                     # per-point chain override
+#   #   tool.admission: [opencode/jev-1.13]
+
 # --- Reply Footer (optional) ---
 # footer:
 #   show_agent_name: true

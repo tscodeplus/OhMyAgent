@@ -1,11 +1,20 @@
 /**
- * Decision-point registry (MyDocs plan §6 — the full 15-point catalog).
+ * Decision-point registry — the points that can actually change behavior.
  *
- * `DECISION_POINTS` declares every planned point so the mode matrix and hook
- * points can agree on ids. `DECISION_SPECS` registers the implemented
- * DecisionSpecs — M1 (tool token economy), M2/M3 (memory, context stock and
- * safety) and M4 (the two phase-4 channel points `channel.triage` and
- * `notify.routing`).
+ * Six points were removed from the wired set (`intent.classify`,
+ * `turn.completion`, `turn.drift`, `channel.triage`, `notify.routing`,
+ * `context.forget`). Each of them asks an abstract-existence question about the
+ * conversation ("is this drifting?", "is this notification worth now?") with
+ * no concrete pair of objects to compare, and four of the six sit on the reply
+ * path or gate an irreversible action (a dropped group message, a withheld
+ * notification, a pruned tool result). Measurement agreed: over 29 days of
+ * ledger on a Termux instance (163 calls, 0.7 per point per day, 2219 ms mean /
+ * 10.6 s p95, 10% timeouts) only 8.6% of calls changed any behavior — the
+ * shadow cost bought nothing.
+ *
+ * The surviving points ask about a concrete pair the caller already holds
+ * (chunk + tool output, memory + candidate, answer + prior memory), which is
+ * where a judge can beat the rule floor.
  *
  * Note on variable-arity specs (`tool.admission`, `skills.disclosure` and the
  * judged `testlog.fold` pass): their question sets depend on the caller's data
@@ -17,19 +26,13 @@
 import type { DecisionSpec } from '../types.js';
 import { toolAdmissionSpec } from './tool-admission.js';
 import { testLogFoldSpec } from '../testlog-fold.js';
-import { intentClassifySpec } from './intent-classify.js';
 import { skillsDisclosureSpec } from './skills-disclosure.js';
 import { memoryCaptureSpec } from './memory-capture.js';
 import { memoryWorthSpec } from './memory-worth.js';
 import { memoryMergeSpec } from './memory-merge.js';
-import { contextForgetSpec } from './context-forget.js';
 import { contextCompactSpec } from './context-compact.js';
-import { turnDriftSpec } from './turn-drift.js';
-import { turnCompletionSpec } from './turn-completion.js';
 import { toolRiskSpec } from './tool-risk.js';
 import { injectionScreenSpec } from './injection-screen.js';
-import { channelTriageSpec } from './channel-triage.js';
-import { notifyRoutingSpec } from './notify-routing.js';
 
 export interface DecisionPointInfo {
   id: string;
@@ -56,14 +59,6 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
     label: 'Test log exact repetition folding',
     description:
       'Pure-rule folding of byte-identical repeated test-log blocks; the judged goal-aware pass runs only in features.testLogFold: jev.',
-    implemented: true,
-  },
-  {
-    id: 'intent.classify',
-    kind: 'choice',
-    label: 'Message intent domain',
-    description:
-      'Judge upgrade of the regex intent floor: choice over domains (+ other) and a thinkingNeed score, reconciled against the regex result.',
     implemented: true,
   },
   {
@@ -99,35 +94,11 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
     implemented: true,
   },
   {
-    id: 'context.forget',
-    kind: 'noul',
-    label: 'Stale tool result eviction',
-    description:
-      'Outbound-context pruning of stale large tool results at the compaction watermark (M2, src/agent/context-transform.ts).',
-    implemented: true,
-  },
-  {
     id: 'context.compact',
     kind: 'noul',
     label: 'Pre-compaction pruning',
     description:
       'Judged pruning before the LLM summary compression path; may skip the LLM summary entirely (M2, features.compact: judged).',
-    implemented: true,
-  },
-  {
-    id: 'turn.drift',
-    kind: 'noul',
-    label: 'Turn drift detection',
-    description:
-      'Is the work still serving the original goal? Injected via the first-party prepareNextTurn hook (M3).',
-    implemented: true,
-  },
-  {
-    id: 'turn.completion',
-    kind: 'noul',
-    label: 'Turn completion verification',
-    description:
-      'Did the completion statement cite any verification? One follow-up nudge at most per turn (M3).',
     implemented: true,
   },
   {
@@ -146,22 +117,6 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
       'Per-paragraph screening of web/MCP results for AI-directed instructions (M3, tool-result ingestion).',
     implemented: true,
   },
-  {
-    id: 'channel.triage',
-    kind: 'choice',
-    label: 'Group message triage',
-    description:
-      'respond / ignore / defer at the group-chat entrance, gated on an addressed noul; hook: channel extension group gates, budget-capped at 1s (M4).',
-    implemented: true,
-  },
-  {
-    id: 'notify.routing',
-    kind: 'choice',
-    label: 'Notification routing',
-    description:
-      'now / later / never routing of proactive notifications before CronDeliveryRegistry delivery; fallback = immediate delivery (M4).',
-    implemented: true,
-  },
 ];
 
 export const DECISION_POINT_IDS: readonly string[] = DECISION_POINTS.map((p) => p.id);
@@ -170,19 +125,13 @@ export const DECISION_POINT_IDS: readonly string[] = DECISION_POINTS.map((p) => 
 export const DECISION_SPECS: Readonly<Record<string, DecisionSpec>> = {
   'tool.admission': toolAdmissionSpec,
   'testlog.fold': testLogFoldSpec,
-  'intent.classify': intentClassifySpec,
   'skills.disclosure': skillsDisclosureSpec,
   'memory.capture': memoryCaptureSpec,
   'memory.worth': memoryWorthSpec,
   'memory.merge': memoryMergeSpec,
-  'context.forget': contextForgetSpec,
   'context.compact': contextCompactSpec,
-  'turn.drift': turnDriftSpec,
-  'turn.completion': turnCompletionSpec,
   'tool.risk': toolRiskSpec,
   'injection.screen': injectionScreenSpec,
-  'channel.triage': channelTriageSpec,
-  'notify.routing': notifyRoutingSpec,
 };
 
 /** Spec for one point, when one is registered. */

@@ -52,11 +52,6 @@ export {
   type ToolAdmissionState,
 } from './decisions/tool-admission.js';
 export {
-  INTENT_CLASSIFY_POINT_ID,
-  judgeIntentAtTurnStart,
-  type JudgeIntentAtTurnStartResult,
-} from './decisions/intent-classify.js';
-export {
   SKILLS_DISCLOSURE_POINT_ID,
   judgeSkillsDisclosure,
   type JudgeSkillsDisclosureResult,
@@ -88,16 +83,6 @@ export {
   type JudgeMemoryMergeResult,
 } from './decisions/memory-merge.js';
 export {
-  CONTEXT_FORGET_POINT_ID,
-  forgetTombstoneLine,
-  createContextForgetSpec,
-  contextForgetSpec,
-  MIN_CANDIDATE_TOKENS,
-  MAX_CANDIDATES_PER_CALL,
-  type ForgetCandidate,
-} from './decisions/context-forget.js';
-export { judgeContextForget, type JudgeContextForgetResult } from './hooks/context-forget.js';
-export {
   CONTEXT_COMPACT_POINT_ID,
   segmentCompressibleMessages,
   createContextCompactSpec,
@@ -109,24 +94,6 @@ export {
   judgeContextCompactPrune,
   type JudgeContextCompactResult,
 } from './hooks/context-compact.js';
-export {
-  TURN_DRIFT_POINT_ID,
-  judgeTurnDrift,
-  resetTurnDrift,
-  clearTurnDrift,
-  noteToolCallForDrift,
-  turnDriftSpec,
-  DRIFT_CHECK_EVERY_TOOL_CALLS,
-  DRIFT_PROBABILITY,
-  type DriftStep,
-} from './decisions/turn-drift.js';
-export {
-  TURN_COMPLETION_POINT_ID,
-  judgeTurnCompletion,
-  turnCompletionSpec,
-  lastAssistantTextOf,
-  NO_VERIFICATION_PROBABILITY,
-} from './decisions/turn-completion.js';
 export {
   TOOL_RISK_POINT_ID,
   judgeToolRisk,
@@ -146,35 +113,6 @@ export {
   SCREEN_PARAGRAPH_MAX,
   type ScreenParagraph,
 } from './decisions/injection-screen.js';
-export {
-  CHANNEL_TRIAGE_POINT_ID,
-  judgeChannelGroupTriage,
-  channelTriageSpec,
-  TRIAGE_ADDRESSED_PROBABILITY,
-  TRIAGE_NOT_ADDRESSED_PROBABILITY,
-  TRIAGE_LATENCY_BUDGET_MS,
-  TRIAGE_TEXT_MAX,
-  type ChannelTriageState,
-  type TriageDecision,
-} from './decisions/channel-triage.js';
-export {
-  NOTIFY_ROUTING_POINT_ID,
-  judgeNotifyRoute,
-  notifyRoutingSpec,
-  NOTIFY_LATER_DELAY_MS,
-  NOTIFY_PREVIEW_MAX,
-  type NotifyRoute,
-  type NotifyRoutingState,
-} from './decisions/notify-routing.js';
-export {
-  triageGroupGateway,
-  type GroupGateDecision,
-  type GroupGateTriageInput,
-} from './hooks/channel-triage.js';
-export {
-  judgeProactiveNotifyRoute,
-  type ProactiveNotifyRouteInput,
-} from './hooks/notify-routing.js';
 export { maybeTightenShellApproval, type TightenToolRiskInput } from './hooks/safety-tool-risk.js';
 export {
   screenExternalToolResult,
@@ -187,7 +125,17 @@ export {
   isGrayAnswer,
   validateAnswers,
 } from './protocol-map.js';
-export { JudgeError, choice, noul, score, defineDecision, DEFAULT_JUDGE_MODE } from './types.js';
+export {
+  JudgeError,
+  choice,
+  noul,
+  score,
+  defineDecision,
+  DEFAULT_JUDGE_MODE,
+  DEFAULT_SHADOW_POINTS,
+  defaultJudgeModeFor,
+  DEFAULT_GRAY_BAND,
+} from './types.js';
 export type {
   JudgeMode,
   JudgmentSource,
@@ -207,5 +155,7 @@ export type {
   ResolvedJudgeChain,
   JudgeModelResolver,
   JudgeEntryConfig,
+  JudgePointConfig,
   JudgeSectionConfig,
+  GrayBand,
 } from './types.js';

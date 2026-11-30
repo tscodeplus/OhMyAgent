@@ -28,7 +28,6 @@ import { createQQApprovalSender } from './send-message.js';
 import { handleApprovalInteraction } from './qq-approval-handler.js';
 import { parseQuestionCallback } from './qq-keyboard.js';
 import { i18n } from '../../src/i18n/index.js';
-import { triageGroupGateway } from '../../src/judge/hooks/channel-triage.js';
 import { isSenderAllowed } from '../../src/shared/access-control.js';
 import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -130,16 +129,6 @@ export function setupMessageHandlers(
           );
           return;
         }
-        // QQ Bot API v2 only delivers GROUP_AT_MESSAGE_CREATE when the bot
-        // is @-mentioned — consult judged channel.triage (active mode may
-        // mute the message; shadow/off/fallback keeps delivery).
-        const gate = await triageGroupGateway({
-          sessionId: sessionKey,
-          text,
-          mentionedBot: true,
-          logger,
-        });
-        if (gate === 'silent') return;
       }
       // Prefixed chatId so cron delivery knows whether to use user or group endpoint
       const chatId = isGroupMessage(payload)

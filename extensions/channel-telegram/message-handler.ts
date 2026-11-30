@@ -29,7 +29,6 @@ import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { i18n } from '../../src/i18n/index.js';
-import { triageGroupGateway } from '../../src/judge/hooks/channel-triage.js';
 import { ChatQueue } from '../channel-feishu/chat-queue.js';
 
 export function setupMessageHandlers(
@@ -88,17 +87,10 @@ export function setupMessageHandlers(
     const sessionKey = resolveSessionKey(`telegram:${(ctx as any).chat.id}`);
     const chatId = String((ctx as any).chat.id);
 
-    // Group gate (@mention baseline overridable by judged channel.triage)
+    // Group gate: @mention (or reply-to-bot) baseline
     if (isGroup(channelCtx)) {
       const mentioned = isMentioningBot(ctx, botUsername) || isReplyToBot(ctx as any, botUsername);
-      const gate = await triageGroupGateway({
-        sessionId: sessionKey,
-        text,
-        mentionedBot: mentioned,
-        logger,
-      });
-      if (gate === 'silent') return;
-      if (!mentioned && gate !== 'respond') return;
+      if (!mentioned) return;
     }
 
     // ── /start — Telegram-specific welcome ──
@@ -233,18 +225,11 @@ export function setupMessageHandlers(
 
       if (!isAllowed(channelCtx, config)) return;
 
-      // Group gate (@mention baseline overridable by judged channel.triage)
+      // Group gate: @mention (or reply-to-bot) baseline
       if (isGroup(channelCtx)) {
         const mentioned =
           isMentioningBot(ctx, botUsername) || isReplyToBot(ctx as any, botUsername);
-        const gate = await triageGroupGateway({
-          sessionId: resolveSessionKey(`telegram:${(ctx as any).chat?.id ?? ''}`),
-          text: channelCtx.message.text,
-          mentionedBot: mentioned,
-          logger,
-        });
-        if (gate === 'silent') return;
-        if (!mentioned && gate !== 'respond') return;
+        if (!mentioned) return;
       }
 
       const chatIdNum = (ctx as any).chat?.id;

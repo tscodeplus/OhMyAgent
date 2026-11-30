@@ -20,13 +20,15 @@ import {
   type SystemOneTransport,
 } from '../pi-mono/ai/api/system-one-shared.js';
 import { isRecord } from '../pi-mono/ai/api/classifier-shared.js';
-import type {
-  ChoiceQ,
-  JudgeAnswer,
-  JudgeEntryConfig,
-  JudgeQuestion,
-  NoulQ,
-  ScoreQ,
+import {
+  DEFAULT_GRAY_BAND,
+  type ChoiceQ,
+  type GrayBand,
+  type JudgeAnswer,
+  type JudgeEntryConfig,
+  type JudgeQuestion,
+  type NoulQ,
+  type ScoreQ,
 } from './types.js';
 
 // ─── Custom relay judges (plan §8.1 `judge.judges`, milestone M5) ──────────
@@ -241,20 +243,30 @@ export function toJudgeAnswer(
 
 /**
  * Gray-zone detection (cascade escalation trigger, impl doc §3.1 step 6):
- * - noul: probability in the open interval (0.25, 0.75);
- * - choice: confidence < 0.5 (choice is a relative judgment — its confidence is the margin);
- * - score: gray unless confidence >= 0.5.
+ * - noul: probability inside the point's open gray band (default 0.25..0.75);
+ * - choice: confidence below the band midpoint (choice is a relative judgment —
+ *   its confidence is the margin);
+ * - score: same as choice.
+ *
+ * `band` is the POINT's band (`judge.points.<id>.grayBand`); the 0.25/0.75
+ * pair is only what an unmeasured point inherits. The midpoint rule keeps the
+ * default band identical to the historical fixed 0.5 confidence threshold.
  */
-export function isGrayAnswer(question: JudgeQuestion, answer: JudgeAnswer): boolean {
+export function isGrayAnswer(
+  question: JudgeQuestion,
+  answer: JudgeAnswer,
+  band: GrayBand = DEFAULT_GRAY_BAND,
+): boolean {
+  const [low, high] = band;
   // Answer and question types are validated together in validateAnswers(),
   // so the answer discriminant is authoritative here.
   switch (answer.type) {
     case 'noul':
-      return answer.probability > 0.25 && answer.probability < 0.75;
+      return answer.probability > low && answer.probability < high;
     case 'choice':
-      return answer.confidence < 0.5;
+      return answer.confidence < (low + high) / 2;
     case 'score':
-      return answer.confidence < 0.5;
+      return answer.confidence < (low + high) / 2;
   }
 }
 
@@ -266,6 +278,7 @@ export function isGrayAnswer(question: JudgeQuestion, answer: JudgeAnswer): bool
 export function validateAnswers(
   questions: Record<string, JudgeQuestion>,
   answers: Record<string, ClassifierAnswer | undefined>,
+  band: GrayBand = DEFAULT_GRAY_BAND,
 ): { valid: Record<string, JudgeAnswer>; anyGray: boolean; grayKeys: string[] } {
   const valid: Record<string, JudgeAnswer> = {};
   const grayKeys: string[] = [];
@@ -273,7 +286,7 @@ export function validateAnswers(
     const answer = toJudgeAnswer(question, answers[id]);
     if (answer === undefined) continue;
     valid[id] = answer;
-    if (isGrayAnswer(question, answer)) grayKeys.push(id);
+    if (isGrayAnswer(question, answer, band)) grayKeys.push(id);
   }
   return { valid, anyGray: grayKeys.length > 0, grayKeys };
 }

@@ -24,6 +24,7 @@ import { getModelType } from '@earendil-works/pi-ai';
 import { judgeSectionSchema, loadConfig } from '../config.js';
 import type { AppConfig, AppServices } from '../types.js';
 import { DECISION_POINT_IDS } from '../../judge/decisions/registry.js';
+import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor } from '../../judge/types.js';
 import { goldenSampleSpec, GOLDEN_SAMPLE_STATE } from '../../judge/golden-sample.js';
 import { auditOnce, recordAuditFailure } from '../judge-autopilot.js';
 import { JUDGE_PROVIDER_ENV_KEYS } from '../../judge/judge-resolver.js';
@@ -142,12 +143,18 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
   app.get('/api/judge/status', async (_request, reply) => {
     const judge = cfg.getJudge();
     const config = judgeSectionSchema.parse(cfg.getConfig().judge ?? {});
-    const def = config.modes.default ?? 'shadow';
+    const def = config.modes.default;
     return reply.send({
       enabled: judge !== undefined,
       modes: {
-        default: def,
-        points: DECISION_POINT_IDS.map((id) => ({ id, mode: config.modes[id] ?? def })),
+        default: def ?? DEFAULT_JUDGE_MODE,
+        // Same precedence the engine applies: per-point entry, then an explicit
+        // modes.default, then the point's own default (off, except the two
+        // points that keep shadow).
+        points: DECISION_POINT_IDS.map((id) => ({
+          id,
+          mode: config.modes[id] ?? def ?? defaultJudgeModeFor(id),
+        })),
       },
       recent: judge?.ledger.recent(20) ?? [],
       breaker: judge?.breaker.states() ?? [],
@@ -201,16 +208,12 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
   // per-point stats and pending gate decisions, config untouched).
   app.get('/api/judge/autopilot', async (_request, reply) => {
     try {
-      const report = await auditOnce(
-        {
-          ledgerDir: './data/judge-ledger',
-          judge: cfg.getConfig().judge,
-          getConfig: cfg.getConfig,
-          onConfigSaved: (newConfig) => cfg.onConfigSaved?.(newConfig),
-          logger: app.log,
-        },
-        { apply: false },
-      );
+      const report = await auditOnce({
+        ledgerDir: './data/judge-ledger',
+        judge: cfg.getConfig().judge,
+        getConfig: cfg.getConfig,
+        logger: app.log,
+      });
       return reply.send({ ok: true, ...report });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -218,22 +221,20 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
     }
   });
 
-  // Manual autopilot audit trigger — same statistical gates the interval uses.
-  // Idempotent and non-destructive: points failing the gate simply hold.
+  // Manual audit trigger — the same diagnostic pass the interval timer runs.
+  // Report-only: it never writes judge.modes and never reloads config.
   app.post('/api/judge/autopilot', async (_request, reply) => {
     const deps = {
       ledgerDir: './data/judge-ledger',
       judge: cfg.getConfig().judge,
       getConfig: cfg.getConfig,
-      onConfigSaved: (newConfig: AppConfig) => cfg.onConfigSaved?.(newConfig),
       logger: app.log,
     };
     try {
       const report = await auditOnce(deps);
       return reply.send({ ok: true, ...report });
     } catch (err) {
-      // Mirror the interval: a manual trigger that cannot write config.yaml
-      // must leave a trace the panel can show, not just a 500 response.
+      // A failed audit must leave a trace the panel can show, not just a 500.
       recordAuditFailure(deps, err);
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(500).send({ ok: false, error: 'Internal Server Error', message });
@@ -435,6 +436,17 @@ function judgeConfigToYaml(j: NonNullable<AppConfig['judge']>): Record<string, u
     ...(j.chain !== undefined ? { chain: j.chain } : {}),
     ...(j.routes !== undefined ? { routes: j.routes } : {}),
     ...(j.modes !== undefined ? { modes: j.modes } : {}),
+    ...(j.points !== undefined
+      ? {
+          points: Object.fromEntries(
+            Object.entries(j.points).map(([pointId, point]) => [
+              pointId,
+              { ...(point.grayBand !== undefined ? { gray_band: [...point.grayBand] } : {}) },
+            ]),
+          ),
+        }
+      : {}),
+    ...(j.autopilot !== undefined ? { autopilot: { enabled: j.autopilot.enabled } } : {}),
     ...(j.judges !== undefined
       ? {
           judges: Object.fromEntries(

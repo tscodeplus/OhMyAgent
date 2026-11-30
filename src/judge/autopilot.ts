@@ -1,13 +1,20 @@
 /**
- * Judge autopilot (impl doc §7 automation) — pure statistics and gate logic.
+ * Judge ledger statistics and shadow-agreement gates.
  *
- * Design: NO human labeling, ever. Shadow entries double-run — the ledger
- * records both what active mode WOULD decide (`outcome`, from `spec.policy`)
- * and the pre-judge rule floor (`floor`, `spec.fallback`). The agreement rate
- * between them is a machine-computable accuracy proxy, which — together with
- * gray-zone / parse-rejection / availability rates — forms the statistical
- * gate for automatic promotion (shadow → active) and automatic demotion
- * (active → shadow). The runtime wiring lives in src/app/judge-autopilot.ts.
+ * DIAGNOSTIC, NOT A CONTROL LOOP. These functions still compute the per-point
+ * statistics and gate verdicts, but nothing promotes a point any more: the
+ * automatic shadow → active path was retired (action #8) because the gates are
+ * unreachable on real traffic — promotion requires comparable samples that also
+ * diverged from the rule floor, and a point that never diverges never produces
+ * them, so every point sat in shadow forever while still paying for judge
+ * calls. `src/app/judge-autopilot.ts` now only reads the ledger and reports.
+ *
+ * The math is kept because it is the cheapest way to answer "how would this
+ * point have looked if it were on?" from the ledger: shadow entries record both
+ * what active mode WOULD decide (`outcome`, from `spec.policy`) and the
+ * pre-judge rule floor (`floor`, `spec.fallback`), and the agreement rate is a
+ * machine-computable accuracy proxy alongside the gray-zone, parse-rejection
+ * and availability rates.
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
@@ -284,7 +291,7 @@ export const LOW_RISK_GATE: PromotionGate = {
   minInformative: 1,
 };
 
-/** Stricter gate for high-risk points (tool/notify/channel gating). */
+/** Stricter gate for high-risk points (tool admission / security screening). */
 export const HIGH_RISK_GATE: PromotionGate = {
   minSamples: 60,
   minAgreement: 0.95,
@@ -294,15 +301,8 @@ export const HIGH_RISK_GATE: PromotionGate = {
   minInformative: 1,
 };
 
-/** Points whose wrong decisions affect message routing, tool admission,
- * notification delivery or security screening. */
-export const HIGH_RISK_POINTS = new Set([
-  'tool.admission',
-  'tool.risk',
-  'injection.screen',
-  'channel.triage',
-  'notify.routing',
-]);
+/** Points whose wrong decisions affect tool admission or security screening. */
+export const HIGH_RISK_POINTS = new Set(['tool.admission', 'tool.risk', 'injection.screen']);
 
 export function gateFor(pointId: string): PromotionGate {
   return HIGH_RISK_POINTS.has(pointId) ? HIGH_RISK_GATE : LOW_RISK_GATE;
@@ -510,9 +510,12 @@ export interface AuditInput {
   stats: Map<string, PointStats>;
   /** ALL real-session entries in ledger order (for windowed demotion checks). */
   entries: LedgerLike[];
-  /** Effective mode per point (modes[id] ?? modes.default ?? 'shadow'). */
+  /** Effective mode per point (resolved by the caller's modeFor/default chain). */
   currentModes: Record<string, JudgeMode>;
-  /** Points the autopilot promoted itself — demotion only applies to these. */
+  /**
+   * Points an automatic loop promoted itself (demotion only applies to these).
+   * Always empty now: the promotion loop is retired, so nothing is managed.
+   */
   managed: Record<string, { promotedAt: string }>;
 }
 
@@ -538,7 +541,7 @@ export function runAudit(input: AuditInput): AuditDecision {
 
   const pointIds = new Set<string>([...input.stats.keys(), ...Object.keys(input.currentModes)]);
   for (const pointId of pointIds) {
-    const mode = input.currentModes[pointId] ?? 'shadow';
+    const mode = input.currentModes[pointId] ?? 'off';
     const stats = input.stats.get(pointId) ?? emptyStats(pointId);
     let decision: PointReport['decision'] = 'hold';
     let reasons: GateReason[] = [];

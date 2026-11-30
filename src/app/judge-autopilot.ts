@@ -1,17 +1,27 @@
 /**
- * Judge autopilot runtime (impl doc §7 automation) — wires the pure gates in
- * `src/judge/autopilot.ts` to the ledger files, config.yaml and the hot-reload
- * path. Fully automatic: promotion and demotion rely exclusively on the
- * shadow-agreement statistical gates — no human confirmation anywhere.
+ * Judge ledger audit runtime — DIAGNOSTIC, not a control loop.
  *
- * Managed-set invariant: only points the autopilot promoted itself may be
- * auto-demoted; points the user pinned active in config.yaml are never touched.
+ * This module used to be the automatic promotion path: it ran the gates in
+ * `src/judge/autopilot.ts` over the ledger and wrote `judge.modes` in
+ * config.yaml on its own. That loop was retired (action #8): on a real device
+ * the gates are unreachable — promotion needs comparable samples AND at least
+ * one divergence from the rule floor, and a point that never diverges never
+ * accumulates them — so every point sat in shadow forever while still paying
+ * for judge calls (163 calls / 29 days, 0.7 per point per day, 10% timeouts,
+ * 8.6% of calls changing anything).
+ *
+ * What remains is the read path: collect the ledger, compute the per-point
+ * statistics and gate verdicts, and report them. Nothing here writes
+ * config.yaml, flips a point to active, or triggers a config reload. The
+ * periodic pass only runs when `judge.autopilot.enabled` is true (default
+ * false).
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from './types.js';
 import type { JudgeSectionConfig, JudgeMode } from '../judge/types.js';
+import { defaultJudgeModeFor } from '../judge/types.js';
 import {
   collectLedger,
   PROMOTION_WINDOW_DAYS,
@@ -21,22 +31,20 @@ import {
   type PointStats,
 } from '../judge/autopilot.js';
 import { judgeIdsForChain } from '../judge/judge-resolver.js';
-import { loadConfig } from './config.js';
-import { mutateConfigYaml, readConfigObject, applyConfigObject } from './webui/yaml-mutation.js';
+import { DECISION_POINT_IDS } from '../judge/decisions/registry.js';
 
-/** Durable record of what the autopilot manages (survives restarts). */
+/** Durable trace of the last audit (survives restarts). */
 interface AutopilotState {
-  managed: Record<string, { promotedAt: string; demotedAt?: string }>;
   /**
-   * Last completed audit — written on EVERY applied pass, including an
-   * all-hold one. Without it, "why is this point still shadow" was only
-   * answerable from the process log.
+   * Last completed audit — written on every pass so "why is this point still
+   * shadow" is answerable from disk instead of only from the process log.
    */
   lastRun?: {
     ranAt: string;
+    /** Gate verdicts (what the retired loop WOULD have done) — diagnostic only. */
     promote?: string[];
     demote?: string[];
-    /** Set when the audit itself failed (e.g. config.yaml not writable). */
+    /** Set when the audit itself failed (e.g. the ledger is unreadable). */
     error?: string;
   };
 }
@@ -55,11 +63,8 @@ interface AutopilotDeps {
    * always re-read the LIVE config via getConfig()). */
   judge: JudgeSectionConfig | undefined;
   /** LIVE config snapshot at audit time (never a wiring-time copy — the user
-   * may pin points active/shadow in the UI while the autopilot is running).
-   * NOTE: must not be the same import as a boot-critical loadConfig call
-   * count assertion (bootstrap test) — audits are infrequent by design. */
+   * may pin points active/shadow in the UI while the audit is running). */
   getConfig: () => AppConfig;
-  onConfigSaved: (newConfig: AppConfig) => void;
   logger: AutopilotLogger;
   /** Interval between audits. Default 6h. */
   intervalMs?: number;
@@ -72,15 +77,12 @@ const STATE_FILE = 'autopilot.json';
 function readState(dir: string): AutopilotState {
   try {
     const raw = JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')) as AutopilotState;
-    if (raw && typeof raw.managed === 'object' && raw.managed !== null)
-      return {
-        managed: raw.managed,
-        ...(raw.lastRun && typeof raw.lastRun.ranAt === 'string' ? { lastRun: raw.lastRun } : {}),
-      };
+    if (raw && typeof raw === 'object' && raw.lastRun && typeof raw.lastRun.ranAt === 'string')
+      return { lastRun: raw.lastRun };
   } catch {
     /* first run / corrupt file → start empty */
   }
-  return { managed: {} };
+  return {};
 }
 
 function writeState(dir: string, state: AutopilotState, logger?: AutopilotLogger): void {
@@ -92,117 +94,82 @@ function writeState(dir: string, state: AutopilotState, logger?: AutopilotLogger
   }
 }
 
-/** Effective mode per point (`modes[pointId] ?? modes.default ?? 'shadow'`). */
+/**
+ * Effective mode for every registered point
+ * (`modes[pointId] ?? modes.default ?? defaultJudgeModeFor(pointId)`), so the
+ * report can name the mode a point is actually in rather than a blanket
+ * default.
+ */
 export function effectiveModes(judge: JudgeSectionConfig | undefined): Record<string, JudgeMode> {
-  const modes: Record<string, JudgeMode> = { default: judge?.modes?.default ?? 'shadow' };
+  const modes: Record<string, JudgeMode> = {};
+  const fallback = judge?.modes?.default;
   for (const [point, mode] of Object.entries(judge?.modes ?? {})) {
     if (point !== 'default') modes[point] = mode;
+  }
+  for (const point of DECISION_POINT_IDS) {
+    modes[point] ??= fallback ?? defaultJudgeModeFor(point);
   }
   return modes;
 }
 
 export interface AutopilotReport {
   ranAt: string;
+  /** Gate verdicts — what the retired promotion loop would have decided. */
   promote: string[];
   demote: string[];
+  /**
+   * Always empty: no point is managed by an automatic loop any more. Kept in
+   * the payload so the WebUI telemetry panel keeps its "pinned vs managed"
+   * distinction (everything is pinned now).
+   */
   managed: Record<string, { promotedAt: string; demotedAt?: string }>;
-  report: Awaited<ReturnType<typeof runAudit>>['report'];
-  /** Last APPLIED audit (dry runs report it, never update it). */
+  report: AuditDecision['report'];
   lastRun?: AutopilotState['lastRun'];
 }
 
-/** One audit pass — used by the interval timer, the manual trigger route and
- * the WebUI telemetry panel (apply:false → dry run, config untouched). */
-export async function auditOnce(
-  deps: AutopilotDeps,
-  opts?: { apply?: boolean },
-): Promise<AutopilotReport> {
-  const apply = opts?.apply ?? true;
+/**
+ * One diagnostic audit pass — used by the interval timer, the manual trigger
+ * route and the WebUI telemetry panel. Reads the ledger and reports; the
+ * config is never touched.
+ */
+export async function auditOnce(deps: AutopilotDeps): Promise<AutopilotReport> {
   const now = deps.now ?? (() => Date.now());
   // One snapshot per pass: modes, chain identity and the ledger filter must all
   // come from the same config, or a hot reload mid-audit mixes two policies.
   const appConfig = deps.getConfig();
   if (!appConfig.judge?.enabled) {
-    // Kernel disabled (hot-reload race or user off-switch): complete no-op —
-    // never touch modes behind a globally disabled kernel.
+    // Kernel disabled (hot-reload race or user off-switch): complete no-op.
     const state = readState(deps.ledgerDir);
     return {
       ranAt: new Date(now()).toISOString(),
       promote: [],
       demote: [],
-      managed: state.managed,
+      managed: {},
       report: [],
       ...(state.lastRun ? { lastRun: state.lastRun } : {}),
     };
   }
-  const { stats, entries } = collectLedger(deps.ledgerDir, promotionFilter(appConfig, now()));
+  const collected = collectLedger(deps.ledgerDir, promotionFilter(appConfig, now()));
+  // Retired points keep their historical ledger lines; the report only covers
+  // the points that are still wired.
+  const stats = new Map(
+    [...collected.stats].filter(([pointId]) => DECISION_POINT_IDS.includes(pointId)),
+  );
+  const entries = collected.entries.filter((e) => DECISION_POINT_IDS.includes(e.pointId));
   const current = effectiveModes(appConfig.judge);
-  const state = readState(deps.ledgerDir);
   const decision: AuditDecision = runAudit({
     stats,
     entries,
     currentModes: current,
-    managed: state.managed,
+    managed: {},
   });
 
-  // Dry run (WebUI telemetry panel): report only, never touch config.
-  if (!apply) {
-    return {
-      ranAt: new Date(now()).toISOString(),
-      promote: decision.promote,
-      demote: decision.demote,
-      managed: state.managed,
-      report: decision.report,
-      ...(state.lastRun ? { lastRun: state.lastRun } : {}),
-    };
-  }
-
-  let configChanged = false;
-  let nextManaged = { ...state.managed };
-
-  if (decision.promote.length > 0 || decision.demote.length > 0) {
-    await mutateConfigYaml((doc) => {
-      const existing = readConfigObject(doc);
-      const judgeYaml = (existing.judge ?? {}) as Record<string, unknown>;
-      const modesYaml = (judgeYaml.modes ?? {}) as Record<string, unknown>;
-      for (const pointId of decision.promote) {
-        modesYaml[pointId] = 'active';
-        nextManaged = {
-          ...nextManaged,
-          [pointId]: { promotedAt: new Date(now()).toISOString() },
-        };
-      }
-      for (const pointId of decision.demote) {
-        modesYaml[pointId] = 'shadow';
-        const prev = nextManaged[pointId];
-        nextManaged = {
-          ...nextManaged,
-          [pointId]: {
-            promotedAt: prev?.promotedAt ?? '',
-            demotedAt: new Date(now()).toISOString(),
-          },
-        };
-      }
-      existing.judge = { ...judgeYaml, modes: modesYaml };
-      applyConfigObject(doc, existing);
-      configChanged = true;
-    });
-  }
-
-  // Written on every applied pass, changed or not: the WebUI's "last audit"
-  // line and the per-point reasons are the whole point of this file. Written
-  // BEFORE the hot reload on purpose — once config.yaml says "active", the
-  // managed map that earns a future demotion must already be on disk.
   const lastRun = {
     ranAt: new Date(now()).toISOString(),
     promote: decision.promote,
     demote: decision.demote,
   };
-  writeState(deps.ledgerDir, { managed: nextManaged, lastRun }, deps.logger);
-
-  if (configChanged) {
-    deps.onConfigSaved(loadConfig());
-  }
+  writeState(deps.ledgerDir, { lastRun }, deps.logger);
 
   for (const point of decision.report) {
     if (point.decision !== 'hold') {
@@ -216,23 +183,23 @@ export async function auditOnce(
           // the structured reasons the WebUI localizes.
           reasons: point.reasons.map((r) => r.message),
         },
-        `Judge autopilot ${point.decision}d decision point`,
+        `Judge gate would ${point.decision} decision point (diagnostic only)`,
       );
     }
   }
 
   return {
-    ranAt: new Date(now()).toISOString(),
+    ranAt: lastRun.ranAt,
     promote: decision.promote,
     demote: decision.demote,
-    managed: nextManaged,
+    managed: {},
     report: decision.report,
     lastRun,
   };
 }
 
 /**
- * Which ledger entries the promotion audit may count: only the last
+ * Which ledger entries the audit may count: only the last
  * {@link PROMOTION_WINDOW_DAYS} days and only judges the CURRENT chain can
  * produce. A provider/model swap therefore retires the old history instead of
  * letting it vouch for the new model; fallback lines (no judgeId) always stay.
@@ -254,11 +221,9 @@ export function recordAuditFailure(
   err: unknown,
   at = deps.now?.() ?? Date.now(),
 ): void {
-  const state = readState(deps.ledgerDir);
   writeState(
     deps.ledgerDir,
     {
-      managed: state.managed,
       lastRun: {
         ranAt: new Date(at).toISOString(),
         error: err instanceof Error ? err.message : String(err),
@@ -269,30 +234,26 @@ export function recordAuditFailure(
 }
 
 /**
- * Start the autopilot loop. Returns a stop function. Inert (no timer) when the
- * judge section is absent or disabled — the whole kernel stays off with it.
+ * Start the diagnostic audit loop. Returns a stop function. Inert (no timer)
+ * unless the kernel is enabled AND `judge.autopilot.enabled` is true — the
+ * audit changes nothing, so running it by default would be pure I/O.
  */
 export function startJudgeAutopilot(deps: AutopilotDeps): () => void {
-  if (!deps.judge?.enabled) {
-    deps.logger.debug('Judge autopilot not started (kernel disabled)');
+  if (!deps.judge?.enabled || deps.judge.autopilot?.enabled !== true) {
+    deps.logger.debug('Judge ledger audit not started (judge.enabled/autopilot.enabled off)');
     return () => {};
   }
   const intervalMs = deps.intervalMs ?? 6 * 60 * 60 * 1000;
   const runAuditPass = () =>
     void auditOnce(deps).catch((err: unknown) => {
       recordAuditFailure(deps, err);
-      deps.logger.warn({ err }, 'Judge autopilot audit failed');
+      deps.logger.warn({ err }, 'Judge ledger audit failed');
     });
-  // First pass shortly after boot: existing shadow history may already satisfy
-  // the gates (e.g. after an offline evaluation period).
   const initial = setTimeout(runAuditPass, 30_000);
   const timer = setInterval(runAuditPass, intervalMs);
   timer.unref?.();
   initial.unref?.();
-  deps.logger.info(
-    { intervalMs },
-    'Judge autopilot started (statistical gates only, no human confirmation)',
-  );
+  deps.logger.info({ intervalMs }, 'Judge ledger audit started (diagnostic only)');
   return () => {
     clearTimeout(initial);
     clearInterval(timer);

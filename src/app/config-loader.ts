@@ -581,6 +581,36 @@ function buildJudgeSection(jgCfg: YamlNode): Record<string, unknown> | undefined
   const fallbackTiersNode = jgCfg.fallback_tiers ?? jgCfg.fallbackTiers;
   const chainNode = jgCfg.chain;
 
+  /**
+   * `judge.points.<id>.grayBand: [low, high]` — per-point calibrated gray band.
+   * A malformed band is a config issue (fatal at load, like a bad mode value):
+   * a wrong band changes which answers escalate, so it must not load silently.
+   */
+  const pointsNode = jgCfg.points as YamlNode | undefined;
+  const points: Record<string, { grayBand?: [number, number] }> = {};
+  if (pointsNode) {
+    for (const [pointId, pointNode] of Object.entries(
+      pointsNode as unknown as Record<string, YamlNode>,
+    )) {
+      const bandNode = pointNode?.grayBand ?? pointNode?.gray_band;
+      if (bandNode === undefined || bandNode === null) continue;
+      const key = `jgCfg?.points?.${pointId}?.grayBand`;
+      if (!Array.isArray(bandNode) || bandNode.length !== 2) {
+        recordIssue(key, '[low, high]', bandNode);
+        continue;
+      }
+      const low = num(bandNode[0], Number.NaN, key);
+      const high = num(bandNode[1], Number.NaN, key);
+      if (!(low >= 0 && low <= 1 && high >= 0 && high <= 1) || !(low < high)) {
+        recordIssue(key, 'two numbers in 0..1 with low < high', bandNode);
+        continue;
+      }
+      points[pointId] = { grayBand: [low, high] };
+    }
+  }
+
+  const autopilotNode = jgCfg.autopilot as YamlNode | undefined;
+
   return {
     enabled: yamlBool(jgCfg.enabled, false, 'jgCfg?.enabled'),
     ...(jgCfg.provider ? { provider: str(jgCfg.provider, '', 'jgCfg?.provider') } : {}),
@@ -595,6 +625,14 @@ function buildJudgeSection(jgCfg: YamlNode): Record<string, unknown> | undefined
     ...(chainNode ? { chain: strList(chainNode, '', 'jgCfg?.chain') } : {}),
     ...(routesNode ? { routes } : {}),
     ...(jgCfg.modes ? { modes } : {}),
+    ...(pointsNode ? { points } : {}),
+    ...(autopilotNode
+      ? {
+          autopilot: {
+            enabled: yamlBool(autopilotNode.enabled, false, 'jgCfg?.autopilot?.enabled'),
+          },
+        }
+      : {}),
     ...(judgesNode ? { judges } : {}),
     ...(featuresNode
       ? {
