@@ -15,6 +15,7 @@ import {
 import { DEFAULT_MCP_SECTION, MCP_SERVER_NAME_PATTERN } from '../mcp/config.js';
 import { envBool } from '../shared/env.js';
 import { ConfigError } from '../shared/errors.js';
+import { THINKING_POLICIES } from '../agent/reasoning-levels.js';
 
 /** Accepts comma-separated string or string array, normalizes to string array. */
 function strListSchema(defaultVal: string) {
@@ -800,7 +801,9 @@ const configSchema = z.object({
       }),
     )
     .default({}),
-  defaultReasoningLevel: z.string().default('high'),
+  // A policy: a concrete thinking level or `auto` (resolved per turn). An
+  // unknown value fails validation instead of being clamped to "off" later.
+  defaultReasoningLevel: z.enum(THINKING_POLICIES).default('high'),
   memoryAuxModels: z
     .object({
       primary: z.string().optional(),

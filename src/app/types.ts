@@ -31,6 +31,7 @@ import type { VisionBridgeConfig } from '../vision-bridge/vision-bridge-types.js
 import type { AgentConfig } from '../agent/config-types.js';
 import type { OpenAICompletionsCompat, OpenAIResponsesCompat } from '../pi-mono/ai/types.js';
 import type { McpSectionConfig } from '../mcp/types.js';
+import type { ThinkingPolicy } from '../agent/reasoning-levels.js';
 
 // ---------------------------------------------------------------------------
 // 1. AppConfig
@@ -143,8 +144,9 @@ export interface AppConfig {
   providerKeys: Record<string, { apiKey?: string; baseUrl?: string; accountId?: string }>;
   /** Fallback models tried in order when the primary model fails. Format: "provider/model-id" */
   fallbackModels: string[];
-  /** Default reasoning level applied when not specified per-model. Any string accepted. */
-  defaultReasoningLevel?: string;
+  /** Default thinking policy applied when not specified per-model: a concrete
+   *  level, or `auto` (resolved per turn by reasoning-policy.ts). */
+  defaultReasoningLevel?: ThinkingPolicy;
   /** Vision bridge: analyze images via a vision-capable model before sending to text-only models. */
   /** @deprecated — moved to multimodal.image.bridge */
   visionBridge?: VisionBridgeConfig;

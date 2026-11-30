@@ -13,6 +13,7 @@ import { getDefaultModel, ensureModelRegistered } from '../provider/pi-ai-setup.
 import { ensureV1BaseUrl } from '../utils/base-url.js';
 import type { AppConfig } from '../app/types.js';
 import type { ResolvedAgentConfig } from './config-types.js';
+import { resolveThoughtLevel } from './reasoning-policy.js';
 import { createLogger } from '../app/logger.js';
 
 const logger = createLogger();
@@ -111,6 +112,11 @@ export function resolveModel(options: {
   /** Per-turn thinking-level override (WebUI chat input's reasoning selector).
    *  Wins over the per-model config and the global defaultReasoningLevel. */
   reasoningLevelOverride?: string;
+  /** The user's message for this turn — the content the `auto` policy scores. */
+  userText?: string;
+  /** Last turn's concrete thinking level. `auto` keeps it when the message
+   *  carries no signal that would justify a change. */
+  previousLevel?: string;
 }): ResolvedModel {
   const { explicitModel, agentConfig, servicesDefaultModel, config } = options;
 
@@ -143,14 +149,38 @@ export function resolveModel(options: {
   //    Precedence: per-turn override (WebUI chat input's reasoning selector)
   //    > per-model config (customProviders models[].reasoningLevel) > the
   //    global defaultReasoningLevel (Model Router tab) > 'off'.
+  //    That chain yields a *policy*; reasoning-policy.ts turns it into the
+  //    concrete level handed down to the agent. `auto` never leaves this
+  //    resolver as "auto" — pi-mono would silently treat it as "off".
   const customModelCfg = config.customProviders
     ?.find((p) => p.provider === modelProvider)
     ?.models.find((m) => m.id === modelId);
-  let thinkingLevel =
+  const reasoningPolicy =
     options.reasoningLevelOverride ??
     customModelCfg?.reasoningLevel ??
     config.defaultReasoningLevel ??
     'off';
+  const thought = resolveThoughtLevel({
+    policy: reasoningPolicy,
+    model,
+    userText: options.userText,
+    previousLevel: options.previousLevel,
+  });
+  const thinkingLevel = thought.level;
+  // One line per resolved turn: the level, where it came from, and the policy
+  // that produced it. This is the record that used to be missing entirely when
+  // a configured `auto` degraded to `off`.
+  logger.debug(
+    {
+      provider: modelProvider,
+      model: modelId,
+      policy: reasoningPolicy,
+      level: thought.level,
+      source: thought.source,
+      reason: thought.reason,
+    },
+    'Resolved thinking level for turn',
+  );
 
   // 5. Resolve fallback model chain.
   // A fallback ref that fails to resolve (e.g. a model listed in fallback_models
@@ -245,21 +275,25 @@ export function resolveModel(options: {
     }
   }
 
-  // 8. Capability clamp for the per-turn override. The WebUI hides its level
-  //    selector for models flagged reasoning:false, but a session-pinned level
-  //    can still pair with a non-reasoning model (e.g. after an agent switch).
-  //    Clamping ONLY the override keeps config-derived levels (custom model
-  //    config / defaultReasoningLevel) on their existing behavior.
+  // 8. Warn when a per-turn override cannot be honored at all. The capability
+  //    clamp itself already happened in resolveThoughtLevel (rule: an explicit
+  //    level is narrowed to what the model supports), so a session-pinned level
+  //    paired with a non-reasoning model (e.g. after an agent switch) surfaces
+  //    here instead of disappearing.
   if (
     options.reasoningLevelOverride !== undefined &&
-    thinkingLevel !== 'off' &&
+    options.reasoningLevelOverride !== 'off' &&
     modelProp<boolean>(model, 'reasoning') === false
   ) {
     logger.warn(
-      { provider: modelProvider, model: modelId, requestedLevel: thinkingLevel },
+      {
+        provider: modelProvider,
+        model: modelId,
+        requestedLevel: options.reasoningLevelOverride,
+        resolvedLevel: thinkingLevel,
+      },
       'Reasoning level override clamped to off — model does not support reasoning',
     );
-    thinkingLevel = 'off';
   }
 
   return {

@@ -191,6 +191,9 @@ export interface AgentCreateOptions {
    *  selector). Valid values: off|minimal|low|medium|high|xhigh|max. Wins over
    *  the per-model config and the global defaultReasoningLevel. */
   reasoningLevel?: string;
+  /** Concrete thinking level the previous turn ran with. The `auto` policy
+   *  keeps it when the new message carries no signal for a different level. */
+  previousThinkingLevel?: string;
   tools?: any[];
   /** Extra tools to append to the agent's tool list (used by channels for send_media). */
   extraTools?: any[];
@@ -622,6 +625,8 @@ export function createAgentFactory(
         servicesDefaultModel: defaultModel,
         config: configRef.current,
         reasoningLevelOverride: options?.reasoningLevel,
+        userText: options?.message,
+        previousLevel: options?.previousThinkingLevel,
       });
       const {
         model,

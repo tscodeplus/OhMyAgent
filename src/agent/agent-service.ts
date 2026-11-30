@@ -770,6 +770,10 @@ export class AgentService {
         agentId: agentIdFromSession ?? options?.agentId,
         turnContext: runtime.turnContext,
         maxRetries: this.maxRetries,
+        // `auto` keeps the previous turn's concrete level when the new message
+        // carries no signal; the rebuilt agent is the only place that value
+        // survives between turns.
+        previousThinkingLevel: previousAgent.state.thinkingLevel,
       });
       nextAgent.state.messages = preservedMessages;
       runtime.agent = nextAgent;
