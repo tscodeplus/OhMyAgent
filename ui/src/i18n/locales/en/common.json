@@ -316,6 +316,9 @@
       "globalDefaultsDesc": "These defaults apply to all Agents unless overridden by per-agent settings.",
       "defaultReasoningLevel": "Default Reasoning Level",
       "reasoningLevels": {
+        "auto": "Auto",
+        "autoHint": "The gateway picks the level for each turn.",
+        "max": "Max",
         "xhigh": "Very High",
         "high": "High",
         "medium": "Medium",

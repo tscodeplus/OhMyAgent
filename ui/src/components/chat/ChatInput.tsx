@@ -305,6 +305,8 @@ export default function ChatInput({
   /** "默认强度" switch: on = the selection still matches the model's default
    *  (no user override). Turning it on restores that default in one click. */
   const followingDefault = selectedReasoningLevel === null;
+  /** Localized label for a thinking level (`settings.models.reasoningLevels`). */
+  const reasoningLevelLabel = (level: string) => t(`settings.models.reasoningLevels.${level}`);
   const NEUTRAL_LEVEL = 'high'; // used when deep-thinking is switched on with an 'off' default
   const handleToggleDepth = useCallback(
     (on: boolean) => {
@@ -321,7 +323,7 @@ export default function ChatInput({
   );
   const handleToggleDefault = useCallback((on: boolean) => {
     // OFF→ON: one-click restore to the model's default. ON→OFF is a no-op —
-    // deviating happens through the 深度思考 switch or the level chips.
+    // deviating happens through the 深度思考 switch or the level selector.
     if (on) setSelectedReasoningLevel(null);
   }, []);
 
@@ -1492,7 +1494,7 @@ export default function ChatInput({
                   duplicate the model name otherwise). */}
                 {selectedReasoningLevel && reasoningAvailable && (
                   <span className="shrink-0 rounded-full bg-blue-100 px-1.5 py-px text-[10px] font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
-                    {selectedReasoningLevel}
+                    {reasoningLevelLabel(selectedReasoningLevel)}
                   </span>
                 )}
                 <ChevronDown size={11} className="shrink-0 opacity-60" />
@@ -1577,11 +1579,14 @@ export default function ChatInput({
                   {/* Deep thinking — inline at the bottom of the same menu
                     instead of a separate selector/bottom-bar button (the mobile
                     input bar has no room for one). The 深度思考 switch off =
-                    'off' level; on = pick one of the 6 level chips (3 per row).
-                    The 默认强度 switch is ON while the selection equals the
-                    model's effective default (per-model config > Model Router
-                    tab's defaultReasoningLevel > 'off') and restores it in one
-                    click. Hidden for models the catalog marks non-reasoning. */}
+                    'off' level; on = pick a level in the native select below
+                    (a <select>, not a chip grid, so it stays one row tall on a
+                    phone). Auto in that select = no override (null): the turn
+                    inherits the policy. The 默认强度 switch is ON while the
+                    selection equals the model's effective default (per-model
+                    config > Model Router tab's defaultReasoningLevel > 'off')
+                    and restores it in one click. Hidden for models the catalog
+                    marks non-reasoning. */}
                   {reasoningAvailable && (
                     <div className="shrink-0 border-t border-neutral-200 dark:border-neutral-700">
                       <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
@@ -1611,25 +1616,32 @@ export default function ChatInput({
                         </div>
                       </div>
                       {depthEnabled && (
-                        <div className="grid grid-cols-3 gap-1 px-2.5 pb-1.5">
-                          {REASONING_LEVELS.filter((level) => level !== 'off').map((level) => (
-                            <button
-                              key={level}
-                              type="button"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handleSelectReasoningLevel(level)}
-                              className={`flex items-center justify-center gap-1 rounded-md border px-1 py-1 text-[11px] transition-colors ${
-                                level === effectiveReasoningLevel
-                                  ? 'border-blue-500 bg-blue-50 font-semibold text-blue-700 dark:border-blue-400 dark:bg-blue-500/15 dark:text-blue-300'
-                                  : 'border-neutral-200 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800'
-                              }`}
-                            >
-                              <span className="min-w-0 truncate">{level}</span>
-                              {level === effectiveReasoningLevel && (
-                                <Check size={11} className="shrink-0" />
-                              )}
-                            </button>
-                          ))}
+                        <div className="px-2.5 pb-1.5">
+                          <select
+                            aria-label={t('chat.input.reasoningLevel')}
+                            value={
+                              selectedReasoningLevel && selectedReasoningLevel !== 'auto'
+                                ? selectedReasoningLevel
+                                : 'auto'
+                            }
+                            onChange={(e) => {
+                              // 'auto' clears the override (null = inherit the
+                              // policy); a level goes through the same
+                              // "equals the model default" normalization.
+                              if (e.target.value === 'auto') setSelectedReasoningLevel(null);
+                              else handleSelectReasoningLevel(e.target.value);
+                            }}
+                            className="w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-[11px] text-neutral-900 focus:border-neutral-400 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100 dark:focus:border-neutral-600"
+                          >
+                            <option value="auto">
+                              {t('settings.models.reasoningLevels.auto')}
+                            </option>
+                            {REASONING_LEVELS.filter((level) => level !== 'off').map((level) => (
+                              <option key={level} value={level}>
+                                {reasoningLevelLabel(level)}
+                              </option>
+                            ))}
+                          </select>
                         </div>
                       )}
                     </div>

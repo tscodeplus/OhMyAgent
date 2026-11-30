@@ -1038,13 +1038,34 @@ export default function ModelSettings({
                                           updateModel(pIdx, mIdx, 'reasoningLevel', e.target.value)
                                         }
                                         options={[
-                                          { value: 'off', label: 'off' },
-                                          { value: 'minimal', label: 'minimal' },
-                                          { value: 'low', label: 'low' },
-                                          { value: 'medium', label: 'medium' },
-                                          { value: 'high', label: 'high' },
-                                          { value: 'xhigh', label: 'xhigh' },
-                                          { value: 'max', label: 'max' },
+                                          {
+                                            value: 'off',
+                                            label: t('settings.models.reasoningLevels.off'),
+                                          },
+                                          {
+                                            value: 'minimal',
+                                            label: t('settings.models.reasoningLevels.minimal'),
+                                          },
+                                          {
+                                            value: 'low',
+                                            label: t('settings.models.reasoningLevels.low'),
+                                          },
+                                          {
+                                            value: 'medium',
+                                            label: t('settings.models.reasoningLevels.medium'),
+                                          },
+                                          {
+                                            value: 'high',
+                                            label: t('settings.models.reasoningLevels.high'),
+                                          },
+                                          {
+                                            value: 'xhigh',
+                                            label: t('settings.models.reasoningLevels.xhigh'),
+                                          },
+                                          {
+                                            value: 'max',
+                                            label: t('settings.models.reasoningLevels.max'),
+                                          },
                                         ]}
                                       />
                                     </div>
@@ -1211,15 +1232,19 @@ export default function ModelSettings({
               value={getField('defaultReasoningLevel', defReasoningLevel || 'off') as string}
               onChange={(e) => setField('defaultReasoningLevel', e.target.value)}
               options={[
-                { value: 'off', label: 'off' },
-                { value: 'minimal', label: 'minimal' },
-                { value: 'low', label: 'low' },
-                { value: 'medium', label: 'medium' },
-                { value: 'high', label: 'high' },
-                { value: 'xhigh', label: 'xhigh' },
-                { value: 'max', label: 'max' },
+                { value: 'auto', label: t('settings.models.reasoningLevels.auto') },
+                { value: 'max', label: t('settings.models.reasoningLevels.max') },
+                { value: 'xhigh', label: t('settings.models.reasoningLevels.xhigh') },
+                { value: 'high', label: t('settings.models.reasoningLevels.high') },
+                { value: 'medium', label: t('settings.models.reasoningLevels.medium') },
+                { value: 'low', label: t('settings.models.reasoningLevels.low') },
+                { value: 'minimal', label: t('settings.models.reasoningLevels.minimal') },
+                { value: 'off', label: t('settings.models.reasoningLevels.off') },
               ]}
             />
+            <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+              {t('settings.models.reasoningLevels.autoHint')}
+            </p>
           </SettingsCard>
         </SettingsSection>
       </div>
@@ -1639,13 +1664,13 @@ export default function ModelSettings({
                       setModalModel({ ...modalModel, reasoningLevel: e.target.value })
                     }
                     options={[
-                      { value: 'off', label: 'off' },
-                      { value: 'minimal', label: 'minimal' },
-                      { value: 'low', label: 'low' },
-                      { value: 'medium', label: 'medium' },
-                      { value: 'high', label: 'high' },
-                      { value: 'xhigh', label: 'xhigh' },
-                      { value: 'max', label: 'max' },
+                      { value: 'off', label: t('settings.models.reasoningLevels.off') },
+                      { value: 'minimal', label: t('settings.models.reasoningLevels.minimal') },
+                      { value: 'low', label: t('settings.models.reasoningLevels.low') },
+                      { value: 'medium', label: t('settings.models.reasoningLevels.medium') },
+                      { value: 'high', label: t('settings.models.reasoningLevels.high') },
+                      { value: 'xhigh', label: t('settings.models.reasoningLevels.xhigh') },
+                      { value: 'max', label: t('settings.models.reasoningLevels.max') },
                     ]}
                   />
                 </div>
