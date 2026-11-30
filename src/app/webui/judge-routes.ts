@@ -136,7 +136,18 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
       models[provider] = list;
     }
 
-    return reply.send({ config, models, keyStatus });
+    // Effective per-point default, so the settings panel can render a point the
+    // operator never pinned as the mode it actually runs in (`active`, except
+    // SHADOW_BY_DEFAULT) instead of guessing client-side.
+    const pointDefaults: Record<string, 'active' | 'shadow' | 'off'> = {};
+    for (const point of DECISION_POINTS) pointDefaults[point.id] = defaultJudgeModeFor(point.id);
+    return reply.send({
+      config,
+      models,
+      keyStatus,
+      pointDefaults,
+      defaultMode: DEFAULT_JUDGE_MODE,
+    });
   });
 
   // Decision-point mode matrix + recent ledger + breaker states.

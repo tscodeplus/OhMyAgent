@@ -1,7 +1,7 @@
 /**
  * Per-decision-point circuit breaker (plan §9, impl doc §1 circuit-breaker.ts).
  *
- * 5 consecutive failed judge calls (service error/timeout/unreachable — NOT
+ * 3 consecutive failed judge calls (service error/timeout/unreachable — NOT
  * parse-rejections of a healthy response, NOT gray-zone exhaustion) open the
  * circuit for 5 minutes; after the cooldown a probe is allowed through.
  * A healthy service that simply produces no verdict must never trip it.
@@ -18,7 +18,7 @@ export interface JudgeBreakerState {
 }
 
 export interface JudgeCircuitBreakerConfig {
-  /** Consecutive service failures before opening. Default 5. */
+  /** Consecutive service failures before opening. Default 3. */
   failureThreshold?: number;
   /** Open cooldown before the half-open probe. Default 300_000 (5 min). */
   cooldownMs?: number;
@@ -39,7 +39,7 @@ export class JudgeCircuitBreaker {
   private readonly points = new Map<string, PointEntry>();
 
   constructor(config: JudgeCircuitBreakerConfig = {}) {
-    this.failureThreshold = config.failureThreshold ?? 5;
+    this.failureThreshold = config.failureThreshold ?? 3;
     this.cooldownMs = config.cooldownMs ?? 5 * 60_000;
     this.nowFn = config.nowFn ?? (() => Date.now());
   }

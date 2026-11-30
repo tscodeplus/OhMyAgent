@@ -24,7 +24,7 @@ import { isRealSessionId } from './outcome.js';
 import { decisionSpecFor } from './decisions/registry.js';
 
 /** A judged call slower than this counts as `slow` (mu's "came late"). */
-export const SLOW_JUDGE_MS = 2000;
+export const SLOW_JUDGE_MS = 5000;
 
 /** Safety points answer for the rare call; "never differed" is not a defect. */
 export const NEVER_DIFFERED_EXEMPT: ReadonlySet<string> = new Set([

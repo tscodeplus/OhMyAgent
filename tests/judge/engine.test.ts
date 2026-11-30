@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { JudgeEngine } from '../../src/judge/index.js';
+import { GLOBAL_FAILURE_COOLDOWN_MS, JudgeEngine } from '../../src/judge/index.js';
 import { JudgeCircuitBreaker } from '../../src/judge/circuit-breaker.js';
 import { JudgeLedger } from '../../src/judge/ledger.js';
 import { FreeJevMonitor } from '../../src/judge/free-jev.js';
@@ -45,6 +45,17 @@ function makeSpec(overrides: Partial<DecisionSpec> = {}): DecisionSpec {
     policy: () => ({ action: 'keep', ids: ['c1'] }),
     fallback: { action: 'keep-all' },
     ...overrides,
+  });
+}
+
+/** Second point id, used to prove the endpoint gate counts across points. */
+function otherSpec(): DecisionSpec {
+  return defineDecision({
+    id: 'memory.inject',
+    version: 1,
+    questions: { q_keep: noul('Keep this memory?', { true: 'useful', false: 'noise' }) },
+    policy: () => ({ action: 'keep', ids: ['m1'] }),
+    fallback: { action: 'keep-all' },
   });
 }
 
@@ -326,7 +337,7 @@ describe('JudgeEngine — service failures + circuit breaker', () => {
     expect(breaker.state('tool.admission').consecutiveFailures).toBe(1);
   });
 
-  it('opens after 5 consecutive service failures, then verdicts say circuit-open', async () => {
+  it('opens after 3 consecutive service failures, then verdicts say circuit-open', async () => {
     const breaker = new JudgeCircuitBreaker({ cooldownMs: 60_000 });
     const calls: unknown[] = [];
     const tierSpec: MockTierSpec = {
@@ -340,7 +351,7 @@ describe('JudgeEngine — service failures + circuit breaker', () => {
       breaker,
       ledger: makeLedger(),
     });
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       const v = await engine.decide(makeSpec());
       expect(v.fallbackReason).toBe('unavailable');
     }
@@ -348,7 +359,7 @@ describe('JudgeEngine — service failures + circuit breaker', () => {
     // While open: fallback without calling the service.
     const blocked = await engine.decide(makeSpec());
     expect(blocked.fallbackReason).toBe('circuit-open');
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(3);
   });
 
   it('half-open: probe allowed after cooldown; failure re-opens, success closes', async () => {
@@ -369,10 +380,12 @@ describe('JudgeEngine — service failures + circuit breaker', () => {
         breaker,
         ledger: makeLedger(),
       });
-      for (let i = 0; i < 5; i++) await engine.decide(makeSpec());
+      for (let i = 0; i < 3; i++) await engine.decide(makeSpec());
       expect(breaker.isOpen('tool.admission')).toBe(true);
 
-      vi.advanceTimersByTime(1100);
+      // The shared endpoint gate also tripped (5 misses), so the probe waits
+      // for its cooldown, not just the per-point one.
+      vi.advanceTimersByTime(GLOBAL_FAILURE_COOLDOWN_MS + 1100);
       expect(breaker.isOpen('tool.admission')).toBe(false); // probe allowed
 
       // A failing probe re-opens (engine still uses the failing resolver).
@@ -380,7 +393,7 @@ describe('JudgeEngine — service failures + circuit breaker', () => {
       expect(breaker.isOpen('tool.admission')).toBe(true);
 
       // After another cooldown a succeeding probe closes the circuit.
-      vi.advanceTimersByTime(1100);
+      vi.advanceTimersByTime(GLOBAL_FAILURE_COOLDOWN_MS + 1100);
       healthy = true;
       await engine.decide(makeSpec());
       expect(breaker.state('tool.admission').state).toBe('closed');
@@ -514,5 +527,113 @@ describe('JudgeEngine — ledger line format', () => {
     const verdict = await engine.decide(makeSpec());
     // Free tier skipped → paid tier answers.
     expect(verdict.judgeId).toBe('mock/paid');
+  });
+});
+
+describe('JudgeEngine — permanent failures and the shared endpoint gate', () => {
+  it('latches a tier whose failure cannot heal (401) and stops asking it', async () => {
+    const calls: unknown[] = [];
+    const resolver = (_pointId: string) => ({
+      tiers: [
+        createMockTier({
+          judgeId: 'mock/dead',
+          calls: calls as never,
+          failWith: { stopReason: 'error', errorMessage: 'HTTP 401 Unauthorized: invalid api key' },
+        }),
+      ],
+      noKeyRefs: [],
+      unresolvableRefs: [],
+    });
+    const engine = new JudgeEngine({
+      config: mockJudgeConfig(),
+      resolver,
+      ledger: makeLedger(),
+    });
+
+    const first = await engine.decide(makeSpec());
+    expect(first.fallbackReason).toBe('no-key');
+    expect(calls).toHaveLength(1);
+
+    // Second call: the tier is latched, so no new classify attempt is made.
+    const second = await engine.decide(makeSpec());
+    expect(second.fallbackReason).toBe('no-key');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a model the provider no longer serves is latched as unknown-model', async () => {
+    const calls: unknown[] = [];
+    const engine = new JudgeEngine({
+      config: mockJudgeConfig(),
+      resolver: (_pointId: string) => ({
+        tiers: [
+          createMockTier({
+            judgeId: 'mock/gone',
+            calls: calls as never,
+            failWith: { stopReason: 'error', errorMessage: '404 model not found: jev-1.13' },
+          }),
+        ],
+        noKeyRefs: [],
+        unresolvableRefs: [],
+      }),
+      ledger: makeLedger(),
+    });
+
+    expect((await engine.decide(makeSpec())).fallbackReason).toBe('unknown-model');
+    expect((await engine.decide(makeSpec())).fallbackReason).toBe('unknown-model');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('transient failures count across points before the shared gate closes', async () => {
+    const calls: unknown[] = [];
+    const engine = new JudgeEngine({
+      config: mockJudgeConfig(),
+      resolver: (_pointId: string) => ({
+        tiers: [
+          createMockTier({
+            judgeId: 'mock/slow',
+            calls: calls as never,
+            failWith: { stopReason: 'error', errorMessage: 'socket hang up' },
+          }),
+        ],
+        noKeyRefs: [],
+        unresolvableRefs: [],
+      }),
+      ledger: makeLedger(),
+    });
+
+    // Three misses spread over two points — the endpoint is shared, so the gate
+    // closes for every point, not just the ones that observed the failures.
+    for (let i = 0; i < 2; i++) await engine.decide(makeSpec());
+    await engine.decide(otherSpec());
+    expect(calls).toHaveLength(3);
+
+    const gated = await engine.decide(makeSpec());
+    expect(gated.fallbackReason).toBe('circuit-open');
+    expect(calls).toHaveLength(3); // short-circuited locally
+  });
+
+  it('a latched tier does not trip the shared gate', async () => {
+    const calls: unknown[] = [];
+    const engine = new JudgeEngine({
+      config: mockJudgeConfig(),
+      resolver: (_pointId: string) => ({
+        tiers: [
+          createMockTier({
+            judgeId: 'mock/dead',
+            calls: calls as never,
+            failWith: { stopReason: 'error', errorMessage: 'Unauthorized' },
+          }),
+        ],
+        noKeyRefs: [],
+        unresolvableRefs: [],
+      }),
+      ledger: makeLedger(),
+    });
+    // Six calls with a permanent failure: the tier answers no HTTP the second
+    // time, and the shared gate must stay open (nothing was attempted).
+    for (let i = 0; i < 6; i++) await engine.decide(makeSpec());
+    expect(calls).toHaveLength(1);
+    const verdict = await engine.decide(makeSpec());
+    expect(verdict.fallbackReason).toBe('no-key'); // not 'circuit-open'
   });
 });

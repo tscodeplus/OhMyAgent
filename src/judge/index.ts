@@ -6,7 +6,13 @@
  * `AppServices.judge`; WebUI routes read the ledger/breaker surfaces.
  */
 
-export { JudgeEngine, type JudgeEngineOptions } from './engine.js';
+export {
+  GLOBAL_FAILURE_COOLDOWN_MS,
+  GLOBAL_FAILURE_THRESHOLD,
+  JudgeEngine,
+  permanentFailureReason,
+  type JudgeEngineOptions,
+} from './engine.js';
 export {
   JudgeCircuitBreaker,
   type JudgeBreakerState,

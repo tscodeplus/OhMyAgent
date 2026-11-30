@@ -20,7 +20,7 @@
  *   one-candidate lane is never emptied, and a judge that fires on everything
  *   still leaves half the material the retriever ranked.
  * - **One hard budget for the whole judgement** (default
- *   {@link INJECTION_JUDGE_BUDGET_MS}). A judge call is worth at most 800 ms of
+ *   {@link INJECTION_JUDGE_BUDGET_MS}). A judge call is worth at most 3 s of
  *   a turn: past that the block is the pre-judge block.
  *
  * The classifier is injected (`InjectionJudgeClassifier`), so this module has
@@ -39,7 +39,7 @@ import type { Logger } from 'pino';
 import { MEMORY_INJECT_MAX_CANDIDATES } from '../judge/decisions/memory-inject.js';
 
 /** Hard budget for one build's judgement, in milliseconds. */
-export const INJECTION_JUDGE_BUDGET_MS = 800;
+export const INJECTION_JUDGE_BUDGET_MS = 3000;
 
 /**
  * The pool whose memories are never judged (session-current, by design — see

@@ -122,6 +122,10 @@ interface JudgeConfigPayload {
   timeoutMs?: unknown;
   /** judge.judges: custom relay judges keyed by entry name. */
   judges?: Record<string, unknown>;
+  /** Effective per-point default when `modes` has no entry (server truth). */
+  pointDefaults?: Record<string, unknown>;
+  /** Code default for `modes.default` (server truth). */
+  defaultMode?: unknown;
   /** Server envelope: GET /api/judge/config returns { config, models, keyStatus }. */
   config?: Partial<JudgeConfigPayload>;
   /** Either an array of { id, keyConfigured } or a map providerId → configured. */
@@ -163,6 +167,8 @@ function normalizeJudgeConfigPayload(data: JudgeConfigPayload): JudgeConfigPaylo
 /** GET /api/judge/status point rows (the server reads them from the registry). */
 interface JudgePointStatus {
   id: string;
+  /** Effective mode the server runs this point in right now. */
+  mode?: 'active' | 'shadow' | 'off';
   whenToEnable?: string;
 }
 
@@ -323,12 +329,22 @@ function parseCustomJudges(raw: unknown): CustomJudgeEntry[] {
 
 function draftFromPayload(payload: JudgeConfigPayload): JudgeDraft {
   const modes = payload.modes && typeof payload.modes === 'object' ? payload.modes : {};
-  // `off` matches the kernel's DEFAULT_JUDGE_MODE. Falling back to `shadow`
-  // used to resurrect shadow for points the operator had left unset.
-  const defaultMode = isJudgeMode(modes.default) ? modes.default : 'off';
+  // Server truth: an unset entry runs the point's own default (`active`, except
+  // SHADOW_BY_DEFAULT). The fallback chain exists only for an old server.
+  const pointDefaults =
+    payload.pointDefaults && typeof payload.pointDefaults === 'object' ? payload.pointDefaults : {};
+  const defaultMode = isJudgeMode(modes.default)
+    ? modes.default
+    : isJudgeMode(payload.defaultMode)
+      ? payload.defaultMode
+      : 'active';
   const judgeModes: Record<string, JudgeMode> = { default: defaultMode };
-  for (const id of JUDGE_POINT_IDS)
-    judgeModes[id] = isJudgeMode(modes[id]) ? modes[id]! : defaultMode;
+  // Only explicit overrides live in the draft; an unset point resolves at
+  // render time from /api/judge/status (the mode it actually runs in), so this
+  // panel can never disagree with the statistics panel.
+  for (const id of JUDGE_POINT_IDS) {
+    if (isJudgeMode(modes[id])) judgeModes[id] = modes[id]!;
+  }
   const fallbackTiers = Array.isArray(payload.fallbackTiers)
     ? payload.fallbackTiers.filter((s): s is string => typeof s === 'string')
     : [];
@@ -1267,6 +1283,9 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
           if (typeof r.id !== 'string') continue;
           next[r.id] = {
             id: r.id,
+            // The effective mode the kernel runs right now — the single source
+            // for a point the operator has not pinned explicitly.
+            mode: isJudgeMode(r.mode) ? r.mode : undefined,
             whenToEnable: typeof r.whenToEnable === 'string' ? r.whenToEnable : undefined,
           };
         }
@@ -1396,6 +1415,21 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
         judges[j.name.trim()] = out;
       }
       const timeoutMs = Number(cur.timeoutMs);
+      // Persist only real overrides: a point that matches its own default is
+      // left absent so it keeps following the kernel default instead of being
+      // pinned by a settings save.
+      const modes: Record<string, JudgeMode> = { ...cur.modes };
+      const serverDefaults =
+        payload?.pointDefaults && typeof payload.pointDefaults === 'object'
+          ? payload.pointDefaults
+          : {};
+      for (const id of JUDGE_POINT_IDS) {
+        const own = serverDefaults[id];
+        if (isJudgeMode(own) && modes[id] === own) delete modes[id];
+      }
+      if (isJudgeMode(payload?.defaultMode) && modes.default === payload.defaultMode) {
+        delete modes.default;
+      }
       if (!Number.isFinite(timeoutMs) || !Number.isInteger(timeoutMs) || timeoutMs <= 0) {
         showToast(t('settings.judge.timeoutInvalid'), 'error');
         return;
@@ -1409,7 +1443,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
             modelRef: cur.modelRef,
             fallbackTiers: cur.fallbackTiers,
             chain: cur.chain,
-            modes: cur.modes,
+            modes,
             judges,
             timeoutMs,
           }),
@@ -1904,7 +1938,10 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
             </p>
             <div className="space-y-1.5">
               {JUDGE_POINT_IDS.map((id) => {
-                const mode: JudgeMode = draft.modes[id] ?? 'off';
+                const mode: JudgeMode =
+                  draft.modes[id] ??
+                  pointStatus[id]?.mode ??
+                  (isJudgeMode(draft.modes.default) ? draft.modes.default : 'active');
                 const enableHint = mode === 'off' ? pointStatus[id]?.whenToEnable : undefined;
                 return (
                   <div

@@ -610,7 +610,7 @@ describe('worthALook (mu 0.3.13 ledger rules)', () => {
       sessionId: REAL,
       source: 'judge',
       agree: false,
-      latencyMs: 3000,
+      latencyMs: 6000,
     });
     aggregateStats(acc, {
       pointId: 'p',

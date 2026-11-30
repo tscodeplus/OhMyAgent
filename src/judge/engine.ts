@@ -58,6 +58,33 @@ export interface JudgeEngineOptions {
   now?: () => number;
 }
 
+/** Consecutive cross-point service failures before every point short-circuits. */
+export const GLOBAL_FAILURE_THRESHOLD = 3;
+/** How long the shared gate stays closed after the threshold is hit. */
+export const GLOBAL_FAILURE_COOLDOWN_MS = 5 * 60_000;
+
+/**
+ * Failures that cannot heal without a config change: a bad/absent key, an
+ * unresolvable ref, a model the provider no longer serves. Returns the ledger
+ * reason to latch the tier with, or undefined for transient failures.
+ */
+export function permanentFailureReason(message: string | undefined): FallbackReason | undefined {
+  const text = (message ?? '').toLowerCase();
+  if (text === '') return undefined;
+  if (
+    /(401|403)|unauthorized|invalid[ _-]?api[ _-]?key|authentication|permission denied/.test(text)
+  ) {
+    return 'no-key';
+  }
+  if (
+    /404|not found|does not exist|no such model|unknown model|has been deprecated/.test(text) &&
+    /model|deploy|endpoint/.test(text)
+  ) {
+    return 'unknown-model';
+  }
+  return undefined;
+}
+
 export class JudgeEngine {
   readonly ledger: JudgeLedger;
   readonly breaker: JudgeCircuitBreaker;
@@ -67,6 +94,20 @@ export class JudgeEngine {
   private readonly resolver: JudgeModelResolver;
   private readonly logger?: Logger;
   private readonly now: () => number;
+  /**
+   * Tiers whose failure cannot heal without a config change (bad key, bad ref,
+   * model gone). Asking them again only costs latency: the engine rebuilds on a
+   * judge-relevant config reload, which is also when this map is dropped.
+   */
+  private readonly deadTiers = new Map<string, FallbackReason>();
+  /**
+   * Consecutive service failures across ALL points. The judge endpoint is
+   * shared, so a dead network must not be re-discovered once per point (and
+   * once per 5 failures per point): after {@link GLOBAL_FAILURE_THRESHOLD}
+   * misses every point short-circuits locally for the cooldown.
+   */
+  private globalFailures = 0;
+  private globalOpenUntil = 0;
 
   constructor(options: JudgeEngineOptions) {
     this.config = options.config;
@@ -138,6 +179,13 @@ export class JudgeEngine {
         });
       }
 
+      if (this.now() < this.globalOpenUntil) {
+        return this.finish(spec, call, started, mode, {
+          source: 'fallback',
+          fallbackReason: 'circuit-open',
+        });
+      }
+
       const chain = this.safeChain(spec.id);
       if (chain.tiers.length === 0) {
         const reason: FallbackReason = chain.noKeyRefs.length > 0 ? 'no-key' : 'unavailable';
@@ -148,9 +196,28 @@ export class JudgeEngine {
       }
 
       const run = await this.runCascade(spec, call, started, mode, chain, signal);
-      if (run.verdict) return run.verdict;
+      if (run.verdict) {
+        // A judged answer proves the endpoint is alive → reopen the shared gate.
+        if (run.verdict.source === 'judge') this.globalFailures = 0;
+        return run.verdict;
+      }
 
-      if (run.serviceFailure) {
+      // Permanent failures never reach the shared counter: they are not the
+      // endpoint being down, they are this tier being unusable, and the next
+      // attempt would fail identically.
+      if (run.serviceFailure && !run.permanentReason) {
+        this.globalFailures += 1;
+        if (this.globalFailures >= GLOBAL_FAILURE_THRESHOLD && this.now() >= this.globalOpenUntil) {
+          this.globalOpenUntil = this.now() + GLOBAL_FAILURE_COOLDOWN_MS;
+          this.globalFailures = 0;
+          this.logger?.warn(
+            { cooldownMs: GLOBAL_FAILURE_COOLDOWN_MS },
+            'Judge endpoint looks down — every decision point short-circuits until the cooldown',
+          );
+        }
+      }
+
+      if (run.serviceFailure && !run.permanentReason) {
         // Consecutive-service-failure accounting for the circuit breaker.
         const before = this.breaker.state(spec.id);
         this.breaker.recordFailure(spec.id);
@@ -164,13 +231,15 @@ export class JudgeEngine {
       }
       const reason: FallbackReason = run.aborted
         ? 'aborted'
-        : run.serviceFailure
-          ? 'unavailable'
-          : run.parseRejected
-            ? 'parse-rejected'
-            : run.suspensionSkipped
-              ? 'unavailable' // only free-Jev sunset suspension remained
-              : 'gray-zone';
+        : run.permanentReason
+          ? run.permanentReason
+          : run.serviceFailure
+            ? 'unavailable'
+            : run.parseRejected
+              ? 'parse-rejected'
+              : run.suspensionSkipped
+                ? 'unavailable' // only free-Jev sunset suspension remained
+                : 'gray-zone';
       const verdict = this.finish(spec, call, started, mode, {
         source: 'fallback',
         fallbackReason: reason,
@@ -234,6 +303,8 @@ export class JudgeEngine {
     suspensionSkipped: boolean;
     aborted: boolean;
     tierFailures: VerdictTierFailure[];
+    /** Set when every usable tier failed permanently (latched, no retry). */
+    permanentReason?: FallbackReason;
   }> {
     const questionIds = (call.questionIds ?? Object.keys(spec.questions)).filter(
       (id): id is string => Boolean(id) && id in spec.questions,
@@ -266,7 +337,18 @@ export class JudgeEngine {
     /** Per-tier failure details, surfaced on the verdict for the caller (WebUI test). */
     const tierFailures: VerdictTierFailure[] = [];
 
+    let permanentReason: FallbackReason | undefined;
+    let attemptedTiers = 0;
     for (const tier of chain.tiers) {
+      const latched = this.deadTiers.get(tier.judgeId);
+      if (latched) {
+        // A latched tier is not retried: the failure cannot heal without a
+        // config reload, which rebuilds the engine (and this map).
+        permanentReason ??= latched;
+        tierFailures.push({ judgeId: tier.judgeId, error: `latched (${latched})` });
+        continue;
+      }
+      attemptedTiers += 1;
       if (this.freeJev && isFreeJevJudgeId(tier.judgeId) && this.freeJev.isSuspendedToday()) {
         // Free-Jev sunset detected earlier today: skip to the next tier.
         suspensionSkipped = true;
@@ -277,10 +359,13 @@ export class JudgeEngine {
         result = await this.classifyWithTimeout(tier, classifierQuestions, state, callerSignal);
       } catch (err) {
         this.logger?.warn({ err, judgeId: tier.judgeId, pointId: spec.id }, 'Judge classify threw');
-        tierFailures.push({
-          judgeId: tier.judgeId,
-          error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
-        });
+        const thrownText = err instanceof Error ? err.message : String(err);
+        const permanent = permanentFailureReason(thrownText);
+        if (permanent) {
+          this.deadTiers.set(tier.judgeId, permanent);
+          permanentReason ??= permanent;
+        }
+        tierFailures.push({ judgeId: tier.judgeId, error: thrownText.slice(0, 300) });
         serviceFailure = true;
         continue;
       }
@@ -311,12 +396,18 @@ export class JudgeEngine {
           'Judge classify returned an error result',
         );
         serviceFailure = true;
-        tierFailures.push({
-          judgeId: tier.judgeId,
-          error: (
-            result?.errorMessage ?? `no result (stopReason: ${result?.stopReason ?? 'none'})`
-          ).slice(0, 300),
-        });
+        const errorText =
+          result?.errorMessage ?? `no result (stopReason: ${result?.stopReason ?? 'none'})`;
+        const permanent = permanentFailureReason(errorText);
+        if (permanent) {
+          this.deadTiers.set(tier.judgeId, permanent);
+          permanentReason ??= permanent;
+          this.logger?.warn(
+            { judgeId: tier.judgeId, reason: permanent, error: errorText.slice(0, 200) },
+            'Judge tier disabled until the next config reload (permanent failure)',
+          );
+        }
+        tierFailures.push({ judgeId: tier.judgeId, error: errorText.slice(0, 300) });
         continue;
       }
 
@@ -366,8 +457,12 @@ export class JudgeEngine {
         suspensionSkipped,
         aborted: false,
         tierFailures,
+        ...(permanentReason ? { permanentReason } : {}),
       };
     }
+    // Every tier was latched (or the chain only held dead tiers): this is a
+    // configuration problem, not the endpoint being down.
+    if (attemptedTiers === 0 && permanentReason) serviceFailure = true;
     return {
       serviceFailure,
       parseRejected,
@@ -376,6 +471,7 @@ export class JudgeEngine {
       suspensionSkipped,
       aborted: false,
       tierFailures,
+      ...(permanentReason ? { permanentReason } : {}),
     };
   }
 

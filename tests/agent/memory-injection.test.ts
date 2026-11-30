@@ -353,7 +353,7 @@ describe('memory.inject through the context transform', () => {
     expect(block).toContain(STYLE_MEMORY);
   });
 
-  it('keeps every memory when the judge hangs past the 800 ms budget', async () => {
+  it('keeps every memory when the judge hangs past the 3 s budget', async () => {
     const memories = [
       retrievedMemory('mem-old', OLD_TASK_MEMORY, 'shared'),
       retrievedMemory('mem-style', STYLE_MEMORY, 'shared'),
@@ -376,7 +376,9 @@ describe('memory.inject through the context transform', () => {
     expect(block).toContain(OLD_TASK_MEMORY);
     expect(block).toContain(STYLE_MEMORY);
     expect(calls).toHaveLength(1);
-    expect(Date.now() - started).toBeLessThan(3000);
+    // The gate budget (3 s, measured median ~0.9 s) ends the wait well before
+    // the engine's own 4 s timeout.
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
   it('keeps every memory when the judge accessor throws, and still completes the turn', async () => {
