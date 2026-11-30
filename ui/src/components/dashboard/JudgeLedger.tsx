@@ -39,23 +39,18 @@ const OUTCOME_ACTIONS = [
   'route',
 ] as const;
 
-/** All 15 decision points (impl doc §4) — filter options before data arrives. */
+/** The nine surviving decision points (src/judge/decisions/registry.ts).
+ *  Six points were pruned; a stale id here would offer a filter that can never match. */
 const JUDGE_POINT_IDS = [
   'tool.admission',
   'testlog.fold',
-  'intent.classify',
   'skills.disclosure',
   'memory.capture',
   'memory.worth',
   'memory.merge',
-  'context.forget',
   'context.compact',
-  'turn.drift',
-  'turn.completion',
   'tool.risk',
   'injection.screen',
-  'channel.triage',
-  'notify.routing',
 ] as const;
 
 interface JudgeLedgerEntry {

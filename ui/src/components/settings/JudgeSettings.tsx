@@ -55,23 +55,19 @@ const JUDGE_MODES = ['off', 'shadow', 'active'] as const;
 const isJudgeMode = (v: unknown): v is JudgeMode =>
   typeof v === 'string' && (JUDGE_MODES as readonly string[]).includes(v);
 
-/** All 15 decision points (impl doc §4); each row gets a tri-state control. */
+/** The nine surviving decision points (src/judge/decisions/registry.ts).
+ *  Keep this list in sync: six points were pruned, and a stale id here would
+ *  round-trip a mode for a point that no longer exists. */
 const JUDGE_POINT_IDS = [
   'tool.admission',
   'testlog.fold',
-  'intent.classify',
   'skills.disclosure',
   'memory.capture',
   'memory.worth',
   'memory.merge',
-  'context.forget',
   'context.compact',
-  'turn.drift',
-  'turn.completion',
   'tool.risk',
   'injection.screen',
-  'channel.triage',
-  'notify.routing',
 ] as const;
 
 /** The 5 builtin judge provider rows of the drag-sortable chain. */
@@ -178,27 +174,9 @@ interface AutopilotPointReport {
     partialGray?: number;
   };
   decision: 'promote' | 'demote' | 'hold';
-  /** Structured gate verdicts — localized client-side by `code` + `params`. */
-  reasons: AutopilotGateReason[];
-}
-
-/** One failed gate condition (mirrors GateReason in src/judge/autopilot.ts). */
-interface AutopilotGateReason {
-  code: string;
-  /** English one-liner, used as the i18n defaultValue. */
-  message: string;
-  params?: Record<string, number | string>;
-}
-
-/** Localized gate verdict text; unknown codes fall back to the server message. */
-function gateReasonText(
-  t: (key: string, params?: Record<string, unknown>) => string,
-  reason: AutopilotGateReason,
-): string {
-  return t(`settings.judge.gateReason.${reason.code}`, {
-    ...(reason.params ?? {}),
-    defaultValue: reason.message,
-  });
+  /** Structured gate verdicts. No longer rendered: every code is a promotion
+   *  gate, and promotion is inert. Kept in the type because the server sends it. */
+  reasons: Array<{ code: string; message: string; params?: Record<string, number | string> }>;
 }
 
 /** `k2 12/12 · k1 3/12` — the keys that actually tripped the gray band. */
@@ -212,12 +190,14 @@ function grayKeyDetail(stats: AutopilotPointReport['stats']): string | undefined
     .join(' · ');
 }
 
-/** GET /api/judge/autopilot — read-only telemetry behind the judges tab's
- * advanced collapse (statistically managed; never editable from the UI). */
+/** GET /api/judge/autopilot — read-only statistics behind the judges tab's
+ * advanced collapse. Nothing is applied: the report exists to measure
+ * per-point thresholds offline. */
 interface AutopilotTelemetry {
   ranAt: string;
   promote: string[];
   demote: string[];
+  /** Historical managed set (empty now that promotion is inert). */
   managed: Record<string, { promotedAt: string; demotedAt?: string }>;
   report: AutopilotPointReport[];
   /** Last APPLIED audit (this response is a dry run, so `ranAt` above is not it). */
@@ -330,7 +310,9 @@ function parseCustomJudges(raw: unknown): CustomJudgeEntry[] {
 
 function draftFromPayload(payload: JudgeConfigPayload): JudgeDraft {
   const modes = payload.modes && typeof payload.modes === 'object' ? payload.modes : {};
-  const defaultMode = isJudgeMode(modes.default) ? modes.default : 'shadow';
+  // `off` matches the kernel's DEFAULT_JUDGE_MODE. Falling back to `shadow`
+  // used to resurrect shadow for points the operator had left unset.
+  const defaultMode = isJudgeMode(modes.default) ? modes.default : 'off';
   const judgeModes: Record<string, JudgeMode> = { default: defaultMode };
   for (const id of JUDGE_POINT_IDS)
     judgeModes[id] = isJudgeMode(modes[id]) ? modes[id]! : defaultMode;
@@ -1964,12 +1946,11 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
           </SettingsCard>
         </SettingsSection>
 
-        {/* ── Autopilot telemetry (advanced, collapsible; READ-ONLY) ──
-            The autopilot promotes/demotes decision points purely on the
-            shadow-agreement statistical gates in src/judge/autopilot.ts — a
-            manual mode matrix here would fight it, so modes are not editable
-            in the UI; hand YAML edits remain an escape hatch (pinned points
-            are never auto-demoted). This panel shows where each point stands. */}
+        {/* ── Judge statistics (advanced, collapsible; READ-ONLY) ──
+            Promotion is no longer automatic: the kernel defaults every point to
+            off, modes are set by hand in config.yaml `judge.modes`, and this
+            panel only reports samples, agreement and gray-band share so the
+            per-point thresholds can be measured offline. */}
         <SettingsSection title={t('settings.judge.autopilotSection')}>
           <SettingsCard>
             <button
@@ -2044,15 +2025,6 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                             {/* Why the gate still holds the point — localized
                                 by reason code, so "100% agreement but still
                                 shadow" is self-explaining. */}
-                            {point && point.reasons.length > 0 && (
-                              <p className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400">
-                                {t('settings.judge.autopilotBlockers', {
-                                  reasons: point.reasons
-                                    .map((r) => gateReasonText(t, r))
-                                    .join(' · '),
-                                })}
-                              </p>
-                            )}
                             {grayDetail && (
                               <p className="mt-0.5 text-[11px] text-neutral-400 dark:text-neutral-500">
                                 {stats?.partialGray
@@ -2095,9 +2067,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                               }`}
                             >
                               {point?.mode === 'active'
-                                ? autopilotReport.managed[id]
-                                  ? t('settings.judge.autopilotManagedActive')
-                                  : t('settings.judge.autopilotPinnedActive')
+                                ? t('settings.judge.modeActive')
                                 : point?.mode === 'off'
                                   ? t('settings.judge.modeOff')
                                   : t('settings.judge.modeShadow')}

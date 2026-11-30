@@ -127,6 +127,22 @@ describe('resolveThoughtLevel', () => {
     expect(result.reason).toContain('keep-previous');
   });
 
+  it('does not downgrade a session on a single weak signal', () => {
+    // "fix this bug" hits exactly one signal (tool intent). Before this guard
+    // it scored 1 -> 'low', so a follow-up after a long refactor silently
+    // dropped the session from high to low - pi-jev's failure mode.
+    const result = resolveThoughtLevel({
+      policy: 'auto',
+      model: makeModel(),
+      userText: '帮我修一下这个 bug',
+      previousLevel: 'high',
+    });
+
+    expect(result.level).toBe('high');
+    expect(result.source).toBe('default');
+    expect(result.reason).toContain('keep-previous');
+  });
+
   it('ignores a previous level the model no longer supports', () => {
     const result = resolveThoughtLevel({
       policy: 'auto',

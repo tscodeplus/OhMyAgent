@@ -15,7 +15,10 @@
  *   (c) `auto` scores the message with language-independent structural signals
  *       first; the zh-CN and en keyword tables below only reinforce that score;
  *   (d) on a reasoning-capable model `auto` never resolves to `off`;
- *   (e) escalation is capped at `maxLevel` (default `high`).
+ *   (e) escalation is capped at `maxLevel` (default `high`);
+ *   (f) a single weak signal does not de-escalate: `auto` drops a level only
+ *       on positive evidence of a simpler task (score 2), otherwise it keeps
+ *       the previous turn's level.
  *
  * Nothing here reads a locale setting: the policy is about the *user's message*
  * and the *model*, not about the UI language.
@@ -138,10 +141,17 @@ function scoreUserText(input: ThoughtLevelInput): SignalScore {
   return { score, hits };
 }
 
+/**
+ * Map a signal score to a level. A score of 1 is deliberately NOT mapped:
+ * one weak signal (a bare "fix"/"edit" verb) is not evidence that the turn is
+ * simple, it is the absence of evidence for escalation. Mapping it down would
+ * reproduce pi-jev's failure mode, where a two-word follow-up mid-refactor
+ * dropped the session's level. 0 and 1 both fall through to the low-confidence
+ * branch, which keeps the previous level.
+ */
 function levelForScore(score: number): ReasoningLevel | undefined {
   if (score >= 3) return 'high';
   if (score === 2) return 'medium';
-  if (score === 1) return 'low';
   return undefined;
 }
 
