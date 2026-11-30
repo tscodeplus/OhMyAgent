@@ -279,6 +279,7 @@
         "subscription": "Subscription Logins",
         "providers": "Providers",
         "router": "Model Routing",
+        "primary": "Primary Model",
         "auxiliary": "Auxiliary Models",
         "judge": "Judge"
       },
@@ -532,7 +533,7 @@
       "thinkingInherit": "Follow aux models",
       "thinkingAuto": "Model default",
       "thinkingOff": "Off",
-      "thinkingHint": "\"Follow aux models\" uses Models & Routing → Memory Aux Models. Turning thinking off keeps reasoning from crowding the JSON out of the output budget.",
+      "thinkingHint": "\"Follow aux models\" uses Models & Routing → Model Routing → Auxiliary Models → Memory Aux Models. Turning thinking off keeps reasoning from crowding the JSON out of the output budget.",
       "temperature": "Temperature",
       "temperatureHint": "Default 0.2; the repair retry halves it. Lower values keep the same material extracting to the same structure.",
       "maxNotes": "Max notes per capture",

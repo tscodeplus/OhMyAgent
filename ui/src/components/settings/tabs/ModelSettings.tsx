@@ -9,6 +9,7 @@ import {
   CreditCard,
   Plug,
   Route,
+  Cpu,
   BrainCircuit,
   Gavel,
   Copy,
@@ -42,15 +43,30 @@ import type { TFunction } from 'i18next';
 
 /* ───────── Sub-tabs for the Models tab ───────── */
 
-type ModelSubTab = 'subscription' | 'providers' | 'router' | 'auxiliary' | 'judge';
-
+type ModelSubTab = 'subscription' | 'providers' | 'router' | 'judge';
 const MODEL_SUB_TABS: Array<{ id: ModelSubTab; labelKey: string; icon: LucideIcon }> = [
   { id: 'subscription', labelKey: 'settings.models.subtabs.subscription', icon: CreditCard },
   { id: 'providers', labelKey: 'settings.models.subtabs.providers', icon: Plug },
   { id: 'router', labelKey: 'settings.models.subtabs.router', icon: Route },
-  { id: 'auxiliary', labelKey: 'settings.models.subtabs.auxiliary', icon: BrainCircuit },
   { id: 'judge', labelKey: 'settings.models.subtabs.judge', icon: Gavel },
 ];
+
+/** Second level: the two panes that share the router sub-tab. Auxiliary models
+    used to be a sibling sub-tab; it reads better next to the primary model it
+    is a fallback for, and the outer bar stays short enough to wrap on phones. */
+type RouterSubTab = 'primary' | 'auxiliary';
+const ROUTER_SUB_TABS: Array<{ id: RouterSubTab; labelKey: string; icon: LucideIcon }> = [
+  { id: 'primary', labelKey: 'settings.models.subtabs.primary', icon: Cpu },
+  { id: 'auxiliary', labelKey: 'settings.models.subtabs.auxiliary', icon: BrainCircuit },
+];
+
+/** Deep links (settings search, chat model pickers) may still name 'auxiliary'
+    directly — it now addresses the router sub-tab's second pane. */
+function resolveSubTab(requested?: string): { tab: ModelSubTab; router: RouterSubTab } {
+  if (requested === 'auxiliary') return { tab: 'router', router: 'auxiliary' };
+  const tab = MODEL_SUB_TABS.find((s) => s.id === requested)?.id ?? 'providers';
+  return { tab, router: 'primary' };
+}
 
 interface ProviderModel {
   id: string;
@@ -143,11 +159,17 @@ export default function ModelSettings({
 
   /* ─── Sub-tab state ─── */
   const [activeSubTab, setActiveSubTab] = useState<ModelSubTab>(
-    (initialSubTab as ModelSubTab) || 'providers',
+    () => resolveSubTab(initialSubTab).tab,
+  );
+  const [routerSubTab, setRouterSubTab] = useState<RouterSubTab>(
+    () => resolveSubTab(initialSubTab).router,
   );
 
   useEffect(() => {
-    if (initialSubTab) setActiveSubTab(initialSubTab as ModelSubTab);
+    if (!initialSubTab) return;
+    const resolved = resolveSubTab(initialSubTab);
+    setActiveSubTab(resolved.tab);
+    setRouterSubTab(resolved.router);
   }, [initialSubTab]);
 
   /* ─── Built-in providers fetched from pi-mono (avoids drift) ─── */
@@ -589,18 +611,24 @@ export default function ModelSettings({
 
   /* ─── Sub-tab dirty state (for badges) ───
      providers: providerKeys/customProviders are deferred-save (own flags);
-     router: piAi.* / fallbackModels / defaultReasoningLevel;
-     auxiliary: memoryAuxModels.* / embedding.*. */
+     router: primary pane = piAi.* / fallbackModels / defaultReasoningLevel,
+     auxiliary pane = memoryAuxModels.* / embedding.* — the outer badge
+     aggregates both panes so neither can be forgotten one level up. */
+  const primaryDirty = dirtyPaths.some(
+    (p) => p === 'fallbackModels' || p === 'defaultReasoningLevel' || p.startsWith('piAi.'),
+  );
+  const auxiliaryDirty = dirtyPaths.some(
+    (p) => p.startsWith('memoryAuxModels.') || p.startsWith('embedding.'),
+  );
   const subTabDirty: Record<ModelSubTab, boolean> = {
     subscription: false,
     providers: providerKeysDirty || customProvidersDirty,
-    router: dirtyPaths.some(
-      (p) => p === 'fallbackModels' || p === 'defaultReasoningLevel' || p.startsWith('piAi.'),
-    ),
-    auxiliary: dirtyPaths.some(
-      (p) => p.startsWith('memoryAuxModels.') || p.startsWith('embedding.'),
-    ),
+    router: primaryDirty || auxiliaryDirty,
     judge: judgeDirty,
+  };
+  const routerSubTabDirty: Record<RouterSubTab, boolean> = {
+    primary: primaryDirty,
+    auxiliary: auxiliaryDirty,
   };
 
   return (
@@ -624,9 +652,12 @@ export default function ModelSettings({
         />
       </div>
 
-      {/* ── Sub-tab bar (segmented control) ── */}
+      {/* ── Sub-tab bar (segmented control) ──
+          Phones get a 2-column grid instead of a scrolling strip: with the
+          auxiliary pane folded into the router, four items wrap into two
+          visible rows, so nothing hides off-screen. */}
       <div
-        className="flex gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800 max-sm:overflow-x-auto"
+        className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800 sm:flex"
         role="tablist"
       >
         {MODEL_SUB_TABS.map((st) => {
@@ -639,14 +670,14 @@ export default function ModelSettings({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveSubTab(st.id)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-[13px] rounded-md transition-all whitespace-nowrap shrink-0 ${
+              className={`flex min-w-0 items-center justify-center gap-1.5 px-2 py-1.5 text-[13px] sm:px-3 rounded-md transition-all sm:shrink-0 sm:justify-start ${
                 active
                   ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-sm font-medium'
                   : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
               }`}
             >
-              <Icon size={14} strokeWidth={1.75} />
-              <span>{t(st.labelKey)}</span>
+              <Icon size={14} strokeWidth={1.75} className="shrink-0" />
+              <span className="truncate">{t(st.labelKey)}</span>
               {subTabDirty[st.id] && !active && (
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
               )}
@@ -1099,234 +1130,273 @@ export default function ModelSettings({
         </div>
       </div>
 
-      {/* ── Sub-tab: Router — primary model / fallback / default reasoning ── */}
+      {/* ── Sub-tab: Router — primary model chain + auxiliary models ── */}
       <div
         style={{ display: activeSubTab === 'router' ? undefined : 'none' }}
-        className="space-y-6"
+        className="space-y-4"
       >
-        {/* Primary Model */}
-        <SettingsSection title={t('settings.models.title')}>
-          <SettingsCard>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-3">
-                <ModelPicker
-                  provider={selectedProvider}
-                  model={getField('piAi.model', piAi.model || '') as string}
-                  extraProviders={extraProviderOptions}
-                  onChangeProvider={(v) => setField('piAi.provider', v)}
-                  onChangeModel={(v) => setField('piAi.model', v)}
-                  providerLabel={t('settings.models.provider')}
-                  modelLabel={t('settings.models.model')}
-                  showMetaBadges={false}
-                  configuredProviders={configuredProviders}
-                  required
-                />
-              </div>
-              <div className="space-y-3">
+        {/* Second level: 主模型 / 辅助模型. Phones get a full-width 2-column
+            grid (both labels fit), desktop an inline segmented control. */}
+        <div
+          className="grid grid-cols-2 gap-1 rounded-lg border border-neutral-200 p-1 dark:border-neutral-800 sm:inline-flex"
+          role="tablist"
+        >
+          {ROUTER_SUB_TABS.map((st) => {
+            const Icon = st.icon;
+            const active = routerSubTab === st.id;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setRouterSubTab(st.id)}
+                className={`flex min-w-0 items-center justify-center gap-1.5 px-2 py-1.5 text-[13px] sm:px-3 rounded-md transition-all sm:shrink-0 ${
+                  active
+                    ? 'bg-neutral-200/70 dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 font-medium'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                }`}
+              >
+                <Icon size={14} strokeWidth={1.75} className="shrink-0" />
+                <span className="truncate">{t(st.labelKey)}</span>
+                {routerSubTabDirty[st.id] && !active && (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Router pane 1/2: primary model / fallback chain / reasoning level */}
+        <div
+          style={{ display: routerSubTab === 'primary' ? undefined : 'none' }}
+          className="space-y-6"
+        >
+          {/* Primary Model */}
+          <SettingsSection title={t('settings.models.title')}>
+            <SettingsCard>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-3">
+                  <ModelPicker
+                    provider={selectedProvider}
+                    model={getField('piAi.model', piAi.model || '') as string}
+                    extraProviders={extraProviderOptions}
+                    onChangeProvider={(v) => setField('piAi.provider', v)}
+                    onChangeModel={(v) => setField('piAi.model', v)}
+                    providerLabel={t('settings.models.provider')}
+                    modelLabel={t('settings.models.model')}
+                    showMetaBadges={false}
+                    configuredProviders={configuredProviders}
+                    required
+                  />
+                </div>
+                <div className="space-y-3">
+                  <Input
+                    label={t('settings.models.apiKey')}
+                    type="password"
+                    value={getField('piAi.apiKey', piAi.apiKey || '') as string}
+                    onChange={(e) => setField('piAi.apiKey', e.target.value)}
+                    placeholder={
+                      selectedPkEntry?.apiKey
+                        ? t('settings.models.apiKeyFromBuiltin')
+                        : selectedCustom?.apiKey
+                          ? t('settings.models.apiKeyFromCustom2')
+                          : undefined
+                    }
+                  />
+                  {hasProviderKey ? (
+                    <p className="text-[11px] text-green-600 dark:text-green-400">
+                      {t('settings.models.apiKeyInherited')}
+                    </p>
+                  ) : (
+                    !piAi.apiKey && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                        {t('settings.models.apiKeyNotConfigured')}
+                      </p>
+                    )
+                  )}
+                </div>
                 <Input
-                  label={t('settings.models.apiKey')}
-                  type="password"
-                  value={getField('piAi.apiKey', piAi.apiKey || '') as string}
-                  onChange={(e) => setField('piAi.apiKey', e.target.value)}
+                  label={t('settings.models.reasoningModel')}
+                  value={getField('piAi.reasoningModel', piAi.reasoningModel || '') as string}
+                  onChange={(e) => setField('piAi.reasoningModel', e.target.value)}
+                  placeholder={t('settings.models.reasoningModelPlaceholder')}
+                />
+                <Input
+                  label={t('settings.models.baseUrl')}
+                  value={getField('piAi.baseUrl', piAi.baseUrl || '') as string}
+                  onChange={(e) => setField('piAi.baseUrl', e.target.value)}
                   placeholder={
-                    selectedPkEntry?.apiKey
-                      ? t('settings.models.apiKeyFromBuiltin')
-                      : selectedCustom?.apiKey
-                        ? t('settings.models.apiKeyFromCustom2')
+                    selectedPkEntry?.baseUrl
+                      ? t('settings.models.baseUrlFromBuiltin')
+                      : selectedCustom?.baseUrl
+                        ? t('settings.models.baseUrlFromCustom2')
                         : undefined
                   }
                 />
-                {hasProviderKey ? (
-                  <p className="text-[11px] text-green-600 dark:text-green-400">
-                    {t('settings.models.apiKeyInherited')}
-                  </p>
-                ) : (
-                  !piAi.apiKey && (
-                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                      {t('settings.models.apiKeyNotConfigured')}
-                    </p>
-                  )
-                )}
               </div>
-              <Input
-                label={t('settings.models.reasoningModel')}
-                value={getField('piAi.reasoningModel', piAi.reasoningModel || '') as string}
-                onChange={(e) => setField('piAi.reasoningModel', e.target.value)}
-                placeholder={t('settings.models.reasoningModelPlaceholder')}
+            </SettingsCard>
+          </SettingsSection>
+
+          {/* Fallback Models */}
+          <SettingsSection title={t('settings.models.fallbackModels')}>
+            <SettingsCard>
+              <FallbackModelsEditor
+                value={getField('fallbackModels', fallbackModels) as string[]}
+                onChange={(v) => setField('fallbackModels', v)}
+                configuredProviders={configuredProviders}
+                extraProviders={extraProviderOptions}
               />
-              <Input
-                label={t('settings.models.baseUrl')}
-                value={getField('piAi.baseUrl', piAi.baseUrl || '') as string}
-                onChange={(e) => setField('piAi.baseUrl', e.target.value)}
-                placeholder={
-                  selectedPkEntry?.baseUrl
-                    ? t('settings.models.baseUrlFromBuiltin')
-                    : selectedCustom?.baseUrl
-                      ? t('settings.models.baseUrlFromCustom2')
-                      : undefined
+            </SettingsCard>
+          </SettingsSection>
+
+          {/* Default Reasoning Level */}
+          <SettingsSection title={t('settings.models.defaultReasoningLevel')}>
+            <SettingsCard>
+              <Select
+                label={t('settings.models.defaultReasoningLevel')}
+                value={getField('defaultReasoningLevel', defReasoningLevel || 'off') as string}
+                onChange={(e) => setField('defaultReasoningLevel', e.target.value)}
+                options={[
+                  { value: 'auto', label: t('settings.models.reasoningLevels.auto') },
+                  { value: 'max', label: t('settings.models.reasoningLevels.max') },
+                  { value: 'xhigh', label: t('settings.models.reasoningLevels.xhigh') },
+                  { value: 'high', label: t('settings.models.reasoningLevels.high') },
+                  { value: 'medium', label: t('settings.models.reasoningLevels.medium') },
+                  { value: 'low', label: t('settings.models.reasoningLevels.low') },
+                  { value: 'minimal', label: t('settings.models.reasoningLevels.minimal') },
+                  { value: 'off', label: t('settings.models.reasoningLevels.off') },
+                ]}
+              />
+              {getField('defaultReasoningLevel', defReasoningLevel || 'off') === 'auto' && (
+                <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                  {t('settings.models.reasoningLevels.autoHint')}
+                </p>
+              )}
+            </SettingsCard>
+          </SettingsSection>
+        </div>
+
+        {/* Router pane 2/2: auxiliary models + embedding — used to be its own
+            sub-tab, now the sibling of the primary model it backs up. */}
+        <div
+          style={{ display: routerSubTab === 'auxiliary' ? undefined : 'none' }}
+          className="space-y-6"
+        >
+          <SettingsSection title={t('settings.models.memoryAuxModels')}>
+            <SettingsCard>
+              <ModelRefInput
+                label={t('settings.models.memoryAuxPrimary')}
+                value={
+                  getField('memoryAuxModels.primary', (memoryAux.primary as string) || '') as string
                 }
+                onChange={(v) => setField('memoryAuxModels.primary', v)}
+                placeholder="e.g. deepseek-chat"
+                configuredProviders={configuredProviders}
+                extraProviders={extraProviderOptions}
               />
-            </div>
-          </SettingsCard>
-        </SettingsSection>
-
-        {/* Fallback Models */}
-        <SettingsSection title={t('settings.models.fallbackModels')}>
-          <SettingsCard>
-            <FallbackModelsEditor
-              value={getField('fallbackModels', fallbackModels) as string[]}
-              onChange={(v) => setField('fallbackModels', v)}
-              configuredProviders={configuredProviders}
-              extraProviders={extraProviderOptions}
-            />
-          </SettingsCard>
-        </SettingsSection>
-
-        {/* Default Reasoning Level */}
-        <SettingsSection title={t('settings.models.defaultReasoningLevel')}>
-          <SettingsCard>
-            <Select
-              label={t('settings.models.defaultReasoningLevel')}
-              value={getField('defaultReasoningLevel', defReasoningLevel || 'off') as string}
-              onChange={(e) => setField('defaultReasoningLevel', e.target.value)}
-              options={[
-                { value: 'auto', label: t('settings.models.reasoningLevels.auto') },
-                { value: 'max', label: t('settings.models.reasoningLevels.max') },
-                { value: 'xhigh', label: t('settings.models.reasoningLevels.xhigh') },
-                { value: 'high', label: t('settings.models.reasoningLevels.high') },
-                { value: 'medium', label: t('settings.models.reasoningLevels.medium') },
-                { value: 'low', label: t('settings.models.reasoningLevels.low') },
-                { value: 'minimal', label: t('settings.models.reasoningLevels.minimal') },
-                { value: 'off', label: t('settings.models.reasoningLevels.off') },
-              ]}
-            />
-            {getField('defaultReasoningLevel', defReasoningLevel || 'off') === 'auto' && (
-              <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-                {t('settings.models.reasoningLevels.autoHint')}
-              </p>
-            )}
-          </SettingsCard>
-        </SettingsSection>
-      </div>
-
-      {/* ── Sub-tab: Auxiliary — memory aux models + embedding ── */}
-      <div
-        style={{ display: activeSubTab === 'auxiliary' ? undefined : 'none' }}
-        className="space-y-6"
-      >
-        <SettingsSection title={t('settings.models.memoryAuxModels')}>
-          <SettingsCard>
-            <ModelRefInput
-              label={t('settings.models.memoryAuxPrimary')}
-              value={
-                getField('memoryAuxModels.primary', (memoryAux.primary as string) || '') as string
-              }
-              onChange={(v) => setField('memoryAuxModels.primary', v)}
-              placeholder="e.g. deepseek-chat"
-              configuredProviders={configuredProviders}
-              extraProviders={extraProviderOptions}
-            />
-            {/* Request shape for every aux task (query expansion, merge, summary,
+              {/* Request shape for every aux task (query expansion, merge, summary,
                 notes distillation). Kept next to the model because the right value
                 depends on what that model does by default: a thinking model spends
                 the extraction budget on deliberation, and `max_tokens` is shared
                 between the two. */}
-            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <Select
-                  label={t('settings.models.auxThinking')}
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <Select
+                    label={t('settings.models.auxThinking')}
+                    value={
+                      getField(
+                        'memoryAuxModels.thinking',
+                        (memoryAux.thinking as string) || 'auto',
+                      ) as string
+                    }
+                    onChange={(e) => setField('memoryAuxModels.thinking', e.target.value)}
+                    options={[
+                      { value: 'auto', label: t('settings.models.auxThinkingAuto') },
+                      { value: 'off', label: t('settings.models.auxThinkingOff') },
+                    ]}
+                  />
+                  <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    {t('settings.models.auxThinkingHint')}
+                  </p>
+                </div>
+                <div>
+                  <Input
+                    label={t('settings.models.auxTemperature')}
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    max={2}
+                    value={
+                      getField(
+                        'memoryAuxModels.temperature',
+                        String(memoryAux.temperature ?? 0.3),
+                      ) as string
+                    }
+                    onChange={(e) => setField('memoryAuxModels.temperature', e.target.value)}
+                  />
+                  <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                    {t('settings.models.auxTemperatureHint')}
+                  </p>
+                </div>
+              </div>
+              <div className="pt-2">
+                <label className="block text-[13px] font-medium text-neutral-700 dark:text-neutral-300 mb-2">
+                  {t('settings.models.fallbackModels')}
+                </label>
+                <FallbackModelsEditor
                   value={
                     getField(
-                      'memoryAuxModels.thinking',
-                      (memoryAux.thinking as string) || 'auto',
-                    ) as string
+                      'memoryAuxModels.fallback_models',
+                      (memoryAux.fallback_models as string[]) || [],
+                    ) as string[]
                   }
-                  onChange={(e) => setField('memoryAuxModels.thinking', e.target.value)}
-                  options={[
-                    { value: 'auto', label: t('settings.models.auxThinkingAuto') },
-                    { value: 'off', label: t('settings.models.auxThinkingOff') },
-                  ]}
+                  onChange={(v) => setField('memoryAuxModels.fallback_models', v)}
+                  configuredProviders={configuredProviders}
+                  extraProviders={extraProviderOptions}
                 />
-                <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-                  {t('settings.models.auxThinkingHint')}
-                </p>
               </div>
-              <div>
-                <Input
-                  label={t('settings.models.auxTemperature')}
-                  type="number"
-                  step="0.1"
-                  min={0}
-                  max={2}
-                  value={
-                    getField(
-                      'memoryAuxModels.temperature',
-                      String(memoryAux.temperature ?? 0.3),
-                    ) as string
-                  }
-                  onChange={(e) => setField('memoryAuxModels.temperature', e.target.value)}
-                />
-                <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-                  {t('settings.models.auxTemperatureHint')}
-                </p>
-              </div>
-            </div>
-            <div className="pt-2">
-              <label className="block text-[13px] font-medium text-neutral-700 dark:text-neutral-300 mb-2">
-                {t('settings.models.fallbackModels')}
-              </label>
-              <FallbackModelsEditor
+            </SettingsCard>
+          </SettingsSection>
+
+          <SettingsSection title={t('settings.models.embeddingTitle')}>
+            <SettingsCard>
+              <Input
+                label="Base URL"
+                required={embeddingSetUsed}
+                error={requiredError('embedding.baseUrl')}
+                value={getField('embedding.baseUrl', (embedding.baseUrl as string) || '') as string}
+                onChange={(e) => setField('embedding.baseUrl', e.target.value)}
+              />
+              <Input
+                label="API Key"
+                type="password"
+                required={embeddingSetUsed}
+                error={requiredError('embedding.apiKey')}
+                value={getField('embedding.apiKey', (embedding.apiKey as string) || '') as string}
+                onChange={(e) => setField('embedding.apiKey', e.target.value)}
+              />
+              <Input
+                label={t('settings.models.embeddingModel')}
+                required={embeddingSetUsed}
+                error={requiredError('embedding.model')}
+                value={getField('embedding.model', (embedding.model as string) || '') as string}
+                onChange={(e) => setField('embedding.model', e.target.value)}
+              />
+              <Input
+                label={t('settings.models.embeddingDimension')}
+                type="number"
                 value={
                   getField(
-                    'memoryAuxModels.fallback_models',
-                    (memoryAux.fallback_models as string[]) || [],
-                  ) as string[]
+                    'embedding.dimension',
+                    embedding.dimension ? String(embedding.dimension) : '',
+                  ) as string
                 }
-                onChange={(v) => setField('memoryAuxModels.fallback_models', v)}
-                configuredProviders={configuredProviders}
-                extraProviders={extraProviderOptions}
+                onChange={(e) => setField('embedding.dimension', e.target.value)}
               />
-            </div>
-          </SettingsCard>
-        </SettingsSection>
-
-        <SettingsSection title={t('settings.models.embeddingTitle')}>
-          <SettingsCard>
-            <Input
-              label="Base URL"
-              required={embeddingSetUsed}
-              error={requiredError('embedding.baseUrl')}
-              value={getField('embedding.baseUrl', (embedding.baseUrl as string) || '') as string}
-              onChange={(e) => setField('embedding.baseUrl', e.target.value)}
-            />
-            <Input
-              label="API Key"
-              type="password"
-              required={embeddingSetUsed}
-              error={requiredError('embedding.apiKey')}
-              value={getField('embedding.apiKey', (embedding.apiKey as string) || '') as string}
-              onChange={(e) => setField('embedding.apiKey', e.target.value)}
-            />
-            <Input
-              label={t('settings.models.embeddingModel')}
-              required={embeddingSetUsed}
-              error={requiredError('embedding.model')}
-              value={getField('embedding.model', (embedding.model as string) || '') as string}
-              onChange={(e) => setField('embedding.model', e.target.value)}
-            />
-            <Input
-              label={t('settings.models.embeddingDimension')}
-              type="number"
-              value={
-                getField(
-                  'embedding.dimension',
-                  embedding.dimension ? String(embedding.dimension) : '',
-                ) as string
-              }
-              onChange={(e) => setField('embedding.dimension', e.target.value)}
-            />
-          </SettingsCard>
-        </SettingsSection>
+            </SettingsCard>
+          </SettingsSection>
+        </div>
       </div>
 
       {/* ── Sub-tab: Judge kernel (jev judgment engine, M0.5) ── */}

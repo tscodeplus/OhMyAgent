@@ -61,7 +61,8 @@ export const SEARCH_INDEX: SearchEntry[] = [
     contextKey: 'settings.models.subtabs.router',
   },
 
-  // Models - Auxiliary sub-tab
+  // Models - Router sub-tab → auxiliary pane. 'auxiliary' is still a valid
+  // deep link: ModelSettings maps it to router + its second pane.
   {
     tabId: 'models',
     subTabId: 'auxiliary',

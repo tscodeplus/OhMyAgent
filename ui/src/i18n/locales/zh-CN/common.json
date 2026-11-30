@@ -279,6 +279,7 @@
         "subscription": "订阅登录",
         "providers": "供应商",
         "router": "模型路由",
+        "primary": "主模型",
         "auxiliary": "辅助模型",
         "judge": "判断内核"
       },
@@ -532,7 +533,7 @@
       "thinkingInherit": "跟随辅助模型",
       "thinkingAuto": "跟随模型默认",
       "thinkingOff": "关闭",
-      "thinkingHint": "「跟随辅助模型」沿用「模型和路由 → 记忆辅助模型」的设置。关闭可避免推理挤占输出、把 JSON 截断。",
+      "thinkingHint": "「跟随辅助模型」沿用「模型和路由 → 模型路由 → 辅助模型」中「记忆辅助模型」的设置。关闭可避免推理挤占输出、把 JSON 截断。",
       "temperature": "温度",
       "temperatureHint": "默认 0.2，补正重试取一半。温度越低，同一段材料抽出的结构越稳定。",
       "maxNotes": "单次最多几条",
