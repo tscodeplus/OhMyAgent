@@ -17,6 +17,13 @@ export interface ToolSearchConfig {
   searchDefaultLimit: number;
   /** Hard upper bound on results the model can request. */
   maxSearchLimit: number;
+  /**
+   * Judge-assisted preselection of deferred tools: rank the catalog against
+   * the current message and hint the model in the tool_search description.
+   * `off` (default) is the pre-feature behavior, byte-identical;
+   * `auto` runs only when the deferred catalog is big enough to activate.
+   */
+  preselect: 'off' | 'on' | 'auto';
 }
 
 // ---------------------------------------------------------------------------
@@ -28,6 +35,7 @@ const DEFAULTS: ToolSearchConfig = {
   thresholdPct: 10,
   searchDefaultLimit: 5,
   maxSearchLimit: 20,
+  preselect: 'off',
 };
 
 // ---------------------------------------------------------------------------
@@ -80,11 +88,21 @@ export function loadConfig(appConfig?: AppConfig): ToolSearchConfig {
   );
   searchDefaultLimit = Math.max(1, Math.min(maxSearchLimit, searchDefaultLimit));
 
+  // preselect
+  let preselect: ToolSearchConfig['preselect'] = DEFAULTS.preselect;
+  const rawPreselect = String((raw as Record<string, unknown>).preselect ?? DEFAULTS.preselect)
+    .trim()
+    .toLowerCase();
+  if (rawPreselect === 'auto' || rawPreselect === 'on' || rawPreselect === 'off') {
+    preselect = rawPreselect;
+  }
+
   return {
     enabled,
     thresholdPct,
     searchDefaultLimit,
     maxSearchLimit,
+    preselect,
   };
 }
 

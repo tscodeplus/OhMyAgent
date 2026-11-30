@@ -223,6 +223,28 @@ channels:
 #     #   - .env
 #     #   - "*.pem"
 
+# --- Tool Search (progressive disclosure, on by default) ---
+# Long-tail tools (MCP, media, tasks, …) leave the tool list and are reachable
+# through `tool_search` once their schemas would cost more than `thresholdPct`
+# of the model's context window. `auto` keeps that threshold; `on` always
+# defers; `off` keeps every tool directly visible.
+# toolSearch:
+#   enabled: auto                  # auto | on | off
+#   thresholdPct: 10
+#   searchDefaultLimit: 5
+#   maxSearchLimit: 20
+#   # Judge-assisted preselection: rank the deferred catalog against the current
+#   # message and hint the best matches inside the tool_search description, so
+#   # the model does not spend a turn searching blind. Nothing is unlocked —
+#   # calling tool_describe/tool_call stays the model's own decision.
+#   #   off  (default) — today's behavior, byte-identical
+#   #   on             — preselect on every turn
+#   #   auto           — only when the deferred catalog activates
+#   # The judge is precision only and is opt-in: without
+#   # `judge.modes: { tool.preselect: active }` (or `modes.default: active`) the
+#   # hint is the plain BM25 order.
+#   preselect: off
+
 # --- Computer Use (optional) ---
 # Desktop/phone automation. `provider: auto` picks local Windows UIA, an SSH
 # X11 host, or a remote node. Only section with nested transport config.

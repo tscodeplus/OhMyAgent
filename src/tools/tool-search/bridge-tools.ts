@@ -43,6 +43,12 @@ export interface BridgeToolDeps {
   config: ToolSearchConfig;
   /** Whether Tool Search assembly is active for this session. */
   activated: boolean;
+  /**
+   * Judge-assisted shortlist hint for THIS turn's message, already intersected
+   * with the deferred catalog by assembleTools. Undefined (the default) keeps
+   * the description byte-identical to the un-preselected text.
+   */
+  suggestion?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,42 +180,49 @@ function alreadyUnlockedMessage(name: string): string {
 // ---------------------------------------------------------------------------
 
 function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>): AgentTool {
+  // 基础描述:解锁前保持原字符串逐字节不变(不破坏 prompt 缓存);
+  // 一旦有工具被 tool_search/tool_call 解锁,提示模型直接按名调用。
+  // 每次被读(每轮请求序列化 tools 时)实时求值,见 createBridgeTools 中
+  // 共享的 unlockedNames 闭包。
+  const baseDescription = (): string => {
+    if (!deps.activated) {
+      return 'Search available tools by name using exact match, substring, or regex pattern.';
+    }
+    if (unlockedNames.size > 0) {
+      const unlocked = Array.from(unlockedNames).join(', ');
+      const remaining = Array.from(deps.deferredCatalog.keys()).filter(
+        (n) => !unlockedNames.has(n),
+      );
+      const remainingList =
+        remaining.length > 0 ? remaining.join(', ') : '(none — all on-demand tools are unlocked)';
+      return (
+        `**Unlocked — call directly, do not search**: ${unlocked}. ` +
+        `These tools are already in your tools list with full schemas; ` +
+        `call them by name instead of tool_search. ` +
+        `Remaining on-demand tools: ${remainingList}. ` +
+        `Search them with query=keywords, or invoke=true + arguments={...} ` +
+        `to call the best match in one step.`
+      );
+    }
+    return (
+      `**Search BEFORE using generic tools** — a specialized tool may already exist ` +
+      `for tasks like creating skills, generating images, etc. ` +
+      `${deps.deferredCatalog.size} on-demand tools available: ` +
+      `${Array.from(deps.deferredCatalog.keys()).join(', ')}. ` +
+      `Use query=keywords to search, or invoke=true + arguments={...} ` +
+      `to call the best match in one step. You can also call these tools ` +
+      `directly by name once you know them.`
+    );
+  };
+
   return {
     name: TOOL_SEARCH_NAME,
     label: 'Tool Search',
-    // 动态描述:解锁前保持原字符串逐字节不变(不破坏 prompt 缓存);
-    // 一旦有工具被 tool_search/tool_call 解锁,提示模型直接按名调用。
-    // getter 每次被读(每轮请求序列化 tools 时)实时求值,见
-    // createBridgeTools 中共享的 unlockedNames 闭包。
     get description(): string {
-      if (!deps.activated) {
-        return 'Search available tools by name using exact match, substring, or regex pattern.';
-      }
-      if (unlockedNames.size > 0) {
-        const unlocked = Array.from(unlockedNames).join(', ');
-        const remaining = Array.from(deps.deferredCatalog.keys()).filter(
-          (n) => !unlockedNames.has(n),
-        );
-        const remainingList =
-          remaining.length > 0 ? remaining.join(', ') : '(none — all on-demand tools are unlocked)';
-        return (
-          `**Unlocked — call directly, do not search**: ${unlocked}. ` +
-          `These tools are already in your tools list with full schemas; ` +
-          `call them by name instead of tool_search. ` +
-          `Remaining on-demand tools: ${remainingList}. ` +
-          `Search them with query=keywords, or invoke=true + arguments={...} ` +
-          `to call the best match in one step.`
-        );
-      }
-      return (
-        `**Search BEFORE using generic tools** — a specialized tool may already exist ` +
-        `for tasks like creating skills, generating images, etc. ` +
-        `${deps.deferredCatalog.size} on-demand tools available: ` +
-        `${Array.from(deps.deferredCatalog.keys()).join(', ')}. ` +
-        `Use query=keywords to search, or invoke=true + arguments={...} ` +
-        `to call the best match in one step. You can also call these tools ` +
-        `directly by name once you know them.`
-      );
+      const base = baseDescription();
+      // 预选提示(judge 辅助的短名单)只加在这一层:不改变目录内容,
+      // 也不把任何工具变成已解锁——解锁仍是模型的显式动作。
+      return deps.suggestion ? `${deps.suggestion}\n${base}` : base;
     },
     parameters: ToolSearchParams,
     execute: async (toolCallId, rawParams, signal?, onUpdate?) => {

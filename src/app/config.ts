@@ -1074,6 +1074,11 @@ const configSchema = z.object({
       searchDefaultLimit: z.number().min(1).max(20).default(5),
       /** Maximum results the model can request via limit parameter */
       maxSearchLimit: z.number().min(1).max(50).default(20),
+      /**
+       * Judge-assisted preselection of deferred tools: off (default, current
+       * behavior) | on | auto (only when the deferred catalog activates).
+       */
+      preselect: z.enum(['off', 'on', 'auto']).default('off'),
     })
     .default({}),
   // -----------------------------------------------------------------------
