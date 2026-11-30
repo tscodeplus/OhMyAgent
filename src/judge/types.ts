@@ -327,7 +327,7 @@ export interface JudgeSectionConfig {
   /** Custom judges (phase-M5); keys may be inline (apiKey) or via apiKeyEnv. */
   judges?: Record<string, JudgeEntryConfig>;
   features: {
-    testLogFold: 'off' | 'rules' | 'jev';
+    testLogFold: 'off' | 'rules';
     admission: {
       chunkSizeChars: number;
       keepThreshold: number;

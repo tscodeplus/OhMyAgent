@@ -43,7 +43,7 @@ export {
   foldMarkerLine,
   type FoldResult,
   type FoldStats,
-} from './testlog-fold.js';
+} from './admission/testlog-fold-rules.js';
 export {
   TOOL_ADMISSION_POINT_ID,
   DEFAULT_ADMISSION_KEEP_THRESHOLD,

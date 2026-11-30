@@ -612,9 +612,7 @@ channels:
 # Modes: active (apply the verdict), shadow (ask, record in the ledger, change
 # nothing), off (never ask).
 #
-#   absent mode  → off, EXCEPT tool.admission and testlog.fold, which keep
-#                  their historical shadow default (testlog.fold is pure-rule
-#                  unless judge.features.test_log_fold is set to `jev`).
+#   absent mode  → off (the point never asks the judge).
 #
 # Shadow promotion is NOT automatic any more. The statistical gates in
 # src/judge/autopilot.ts remain as a diagnostic over the ledger, but nothing
@@ -629,7 +627,7 @@ channels:
 #   timeout_ms: 5000
 #   record_state: false           # ledger rows carry the judged state (user content)
 #   features:
-#     test_log_fold: "off"        # off | rules | jev
+#     test_log_fold: "off"        # off | rules (pure-rule folding; judged pass removed)
 #     admission:
 #       chunk_size_chars: 2000
 #       keep_threshold: 0.5        # annotation floor (v2: ranks, never drops)
@@ -637,7 +635,6 @@ channels:
 #     # default: shadow           # blanket override; an explicit default also
 #                                 # re-enables the points that are off by default
 #     tool.admission: shadow
-#     testlog.fold: shadow
 #     # memory.capture: active
 #     # skills.disclosure: active
 #     # tool.risk: active

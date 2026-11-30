@@ -36,6 +36,7 @@ vi.mock('../../../src/pi-mono/ai/compat.js', async (importOriginal) => {
 // ─── Import routes after mocks ───
 
 import { registerJudgeRoutes } from '../../../src/app/webui/judge-routes.js';
+import { DECISION_POINTS } from '../../../src/judge/decisions/registry.js';
 
 // ─── Harness ───
 
@@ -94,6 +95,32 @@ describe('judge routes', () => {
       expect(body.keyStatus).toBeTypeOf('object');
       // Envelope — not a flat judge section at the top level (UI unwraps).
       expect(body.modelsByProvider).toBeUndefined();
+    });
+  });
+
+  describe('GET /api/judge/status', () => {
+    it('lists the registered points with enablement metadata taken from the registry', async () => {
+      const res = await app.inject({ method: 'GET', url: '/api/judge/status' });
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      const points = body.modes.points as Array<{
+        id: string;
+        mode: string;
+        whenToEnable: string;
+      }>;
+
+      expect(points).toHaveLength(DECISION_POINTS.length);
+      expect(points.some((p) => p.id === 'testlog.fold')).toBe(false);
+      for (const point of points) {
+        const registered = DECISION_POINTS.find((p) => p.id === point.id);
+        expect(registered, point.id).toBeDefined();
+        // The WebUI shows this sentence; it must be the registry's copy so
+        // the two never drift.
+        expect(point.whenToEnable).toBe(registered!.whenToEnable);
+        expect(point.whenToEnable.length).toBeGreaterThan(0);
+      }
+      // Modes still ride along in the same envelope.
+      expect(points.find((p) => p.id === 'tool.admission')?.mode).toBe('shadow');
     });
   });
 

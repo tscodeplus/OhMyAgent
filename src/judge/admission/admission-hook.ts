@@ -1,13 +1,12 @@
 /**
- * Hook for `tool.admission` + `testlog.fold` (phase-1 M1): optional
- * post-processing between tool result production and transcript entry.
+ * Hook for `tool.admission` (phase-1 M1): optional post-processing between
+ * tool result production and transcript entry.
  *
  * Caller: `AgentToolAdapterImpl` — inside the already-async tool execution
  * flow, every judge call awaited, so no floating/misused promises are
- * introduced. MCP offload (`src/mcp/offload.ts`) runs UPSTREAM of this hook;
- * when the result metadata carries the spill path the `testlog.fold` pointer
- * lines reference it, otherwise they point at the session log (the full
- * result stays in the session record).
+ * introduced. MCP offload (`src/mcp/offload.ts`) runs UPSTREAM of this hook.
+ * Test-log folding is the pure rules layer only (`features.testLogFold`:
+ * 'rules'); the judged fold pass is gone.
  *
  * `tool.admission` ranks and annotates — it NEVER removes a chunk: a
  * low-relevance chunk moves to the end of the block with a `[low relevance: cN]`
@@ -18,8 +17,7 @@
  * STRICT no-ops:
  *   - engine absent — the caller (adapter) skips the hook entirely;
  *   - `tool.admission` mode 'off' → no admission, no ledger line;
- *   - `testlog.fold` mode 'off' → no judged fold pass; the pure rules layer
- *     only runs when `features.testLogFold` is 'rules' or 'jev'.
+ *   - `features.testLogFold` 'off' → no rule folding; 'rules' runs it.
  * Shadow mode asks + ledger writes but keeps the result unchanged (channel
  * level: zero output change — the defining shadow property).
  */
@@ -35,12 +33,6 @@ import {
   TOOL_ADMISSION_POINT_ID,
   type ToolAdmissionChunk,
 } from '../decisions/tool-admission.js';
-import {
-  createTestLogFoldSpec,
-  testLogFoldPointerLine,
-  TESTLOG_FOLD_POINT_ID,
-  type TestLogFoldBlock,
-} from '../testlog-fold.js';
 import { foldTestLogBlocks } from './testlog-fold-rules.js';
 import { activeSkillForSession } from '../../agent/skill-activator.js';
 import { getTurnTaskHint } from '../../agent/agent-context.js';
@@ -88,11 +80,6 @@ function splitBatches(
   return batches;
 }
 
-function pointerFor(result: ToolExecutionResult): string {
-  const spill = (result.metadata as Record<string, unknown> | undefined)?.fullOutputPath;
-  return typeof spill === 'string' && spill.length > 0 ? spill : 'session log';
-}
-
 /** Text blocks merged for judging; everything else (images/files) rides along untouched. */
 function splitResultText(result: ToolExecutionResult): {
   textBlocks: Array<{ type: 'text'; text: string }>;
@@ -105,57 +92,6 @@ function splitResultText(result: ToolExecutionResult): {
   const mergedText = textBlocks.map((block) => block.text).join('\n');
   const nonTextBlocks = result.content.filter((block) => block.type !== 'text');
   return { textBlocks, mergedText, nonTextBlocks };
-}
-
-/**
- * Judged fold pass (`features.testLogFold: 'jev'`): goal-aware noul per block
- * of the rule-folded text; evicts at P(not needed) >= 0.9, gray keeps.
- */
-async function judgeFoldBlocks(input: {
-  engine: JudgeEngine;
-  text: string;
-  chunkSizeChars: number;
-  toolName: string;
-  pointer: string;
-  taskHint: string;
-  sessionId?: string;
-  logger?: Logger;
-}): Promise<string> {
-  const blocks: TestLogFoldBlock[] = chunkToolOutputText(input.text, input.chunkSizeChars).map(
-    (chunk, index) => ({
-      id: `t${index + 1}`,
-      firstLine: chunk.firstLine,
-      sizeChars: chunk.sizeChars,
-      text: chunk.text,
-    }),
-  );
-  if (blocks.length === 0) return input.text;
-
-  const evicted = new Map<string, string>(); // block id → pointer line
-  for (const batch of splitBatches(blocks)) {
-    try {
-      const verdict = await input.engine.decideMany(createTestLogFoldSpec(batch.map((b) => b.id)), {
-        state: { taskHint: input.taskHint, toolName: input.toolName, blocks: batch },
-        sessionId: input.sessionId,
-      });
-      if (
-        verdict.source === 'judge' &&
-        verdict.mode === 'active' &&
-        verdict.outcome.action === 'keep'
-      ) {
-        const kept = new Set(verdict.outcome.ids);
-        for (const block of batch) {
-          if (!kept.has(block.id)) {
-            evicted.set(block.id, testLogFoldPointerLine(block.id, input.toolName, input.pointer));
-          }
-        }
-      }
-    } catch (err) {
-      input.logger?.warn({ err }, 'Judge testlog.fold pass failed (non-fatal)');
-    }
-  }
-  if (evicted.size === 0) return input.text;
-  return blocks.map((block) => evicted.get(block.id) ?? block.text).join('\n');
 }
 
 /**
@@ -240,7 +176,6 @@ export async function admitToolResult(input: AdmitToolResultInput): Promise<Tool
   const { engine, result } = input;
   const features = engine.section.features;
   const { chunkSizeChars, keepThreshold } = admissionFeatureValues(engine.section);
-  const pointer = pointerFor(result);
   const taskHint = input.sessionId ? (getTurnTaskHint(input.sessionId) ?? '') : '';
 
   const { mergedText, nonTextBlocks } = splitResultText(result);
@@ -260,23 +195,10 @@ export async function admitToolResult(input: AdmitToolResultInput): Promise<Tool
     logger: input.logger,
   });
 
-  // ── test-log folding: pure rules, plus the judged pass in 'jev' mode ──
-  const foldMode = features?.testLogFold ?? 'off';
-  if (foldMode !== 'off') {
+  // ── test-log folding: pure rules only ──
+  if ((features?.testLogFold ?? 'off') !== 'off') {
     const folded = foldTestLogBlocks(working);
     if (folded.stats.folded > 0) working = folded.text;
-    if (foldMode === 'jev' && engine.modeFor(TESTLOG_FOLD_POINT_ID) !== 'off') {
-      working = await judgeFoldBlocks({
-        engine,
-        text: working,
-        chunkSizeChars,
-        toolName: input.toolName,
-        pointer,
-        taskHint,
-        sessionId: input.sessionId,
-        logger: input.logger,
-      });
-    }
   }
 
   // ── judged chunk ranking: reorder + annotate, never drop ──

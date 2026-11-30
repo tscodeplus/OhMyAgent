@@ -611,6 +611,24 @@ function buildJudgeSection(jgCfg: YamlNode): Record<string, unknown> | undefined
 
   const autopilotNode = jgCfg.autopilot as YamlNode | undefined;
 
+  // `jev` was the judged fold pass: removed, because the pure rule layer is
+  // what actually paid. A config that still says `jev` must not fail startup —
+  // coerce it to `rules` (the same folding, no judge call) and say so once.
+  const rawTestLogFold = featuresNode
+    ? str(
+        featuresNode?.testLogFold ?? featuresNode?.test_log_fold,
+        'off',
+        'jgCfg?.features?.testLogFold',
+      )
+    : 'off';
+  if (rawTestLogFold === 'jev') {
+    // No pino logger exists yet at load time (see the mcp branch above).
+    console.warn(
+      "[judge] judge.features.test_log_fold: 'jev' is no longer supported — using 'rules'.",
+    );
+  }
+  const testLogFold = rawTestLogFold === 'jev' ? 'rules' : rawTestLogFold;
+
   return {
     enabled: yamlBool(jgCfg.enabled, false, 'jgCfg?.enabled'),
     ...(jgCfg.provider ? { provider: str(jgCfg.provider, '', 'jgCfg?.provider') } : {}),
@@ -637,11 +655,7 @@ function buildJudgeSection(jgCfg: YamlNode): Record<string, unknown> | undefined
     ...(featuresNode
       ? {
           features: {
-            testLogFold: str(
-              featuresNode?.testLogFold ?? featuresNode?.test_log_fold,
-              'off',
-              'jgCfg?.features?.testLogFold',
-            ),
+            testLogFold,
             admission: admissionNode
               ? {
                   chunkSizeChars: num(
