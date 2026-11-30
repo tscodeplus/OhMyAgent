@@ -1581,10 +1581,9 @@ export default function ChatInput({
                     (a <select>, not a chip grid, so it stays one row tall on a
                     phone). Auto in that select = no override (null): the turn
                     inherits the policy. The 默认强度 switch is ON while the
-                    selection equals the model's effective default (per-model
-                    config > Model Router tab's defaultReasoningLevel > 'off')
-                    and restores it in one click. Hidden for models the catalog
-                    marks non-reasoning. */}
+                    selection equals the global default (Model Router tab's
+                    defaultReasoningLevel) and restores it in one click. Hidden
+                    for models the catalog marks non-reasoning. */}
                   {reasoningAvailable && (
                     <div className="shrink-0 border-t border-neutral-200 dark:border-neutral-700">
                       <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
@@ -1617,11 +1616,7 @@ export default function ChatInput({
                         <div className="px-2.5 pb-1.5">
                           <select
                             aria-label={t('chat.input.reasoningLevel')}
-                            value={
-                              selectedReasoningLevel && selectedReasoningLevel !== 'auto'
-                                ? selectedReasoningLevel
-                                : 'auto'
-                            }
+                            value={selectedReasoningLevel ?? policyDefaultLevel}
                             onChange={(e) => {
                               // Auto is a per-turn POLICY, not an inherit: it
                               // wins over the global default and resolves by

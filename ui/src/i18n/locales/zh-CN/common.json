@@ -343,7 +343,7 @@
       "modelId": "模型 ID",
       "modelName": "模型名称",
       "modelApi": "API 类型",
-      "modelReasoning": "推理",
+      "modelReasoning": "支持推理",
       "modelContextWindow": "上下文窗口",
       "modelMaxTokens": "最大 Token",
       "noProviders": "未配置自定义 Providers",

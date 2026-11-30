@@ -343,7 +343,7 @@
       "modelId": "Model ID",
       "modelName": "Model Name",
       "modelApi": "API Type",
-      "modelReasoning": "Reasoning",
+      "modelReasoning": "Supports reasoning",
       "modelContextWindow": "Context Window",
       "modelMaxTokens": "Max Tokens",
       "modelInput": "Input Modalities",
