@@ -20,8 +20,9 @@
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { ToolSearchConfig } from './config.js';
 import { classifyTools, BRIDGE_TOOL_NAMES } from './classifier.js';
-import { estimateTokens, shouldActivate } from './threshold.js';
+import { estimateTokens, shouldActivate, shouldPreselect } from './threshold.js';
 import { createBridgeTools, TOOL_SEARCH_NAME } from './bridge-tools.js';
+import { formatPreselectSuggestion, MAX_PRESELECTED_TOOLS } from './preselect.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,6 +35,33 @@ export interface AssemblyResult {
   deferredTokens: number;
   thresholdTokens: number;
   deferredCatalog: Map<string, AgentTool>;
+  /** Deferred tools hinted in the tool_search description this assembly. */
+  preselectedTools: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Preselection
+// ---------------------------------------------------------------------------
+
+/**
+ * Keep only suggested names that are REALLY deferred in this assembly.
+ *
+ * The shortlist is recalled over a candidate superset (the registry), so a
+ * name that lost the profile/skill/MCP filter on the way here must not reach
+ * the hint — the model would spend a turn on a tool it cannot call.
+ */
+function intersectPreselected(
+  names: readonly string[] | undefined,
+  catalog: Map<string, AgentTool>,
+): string[] {
+  if (!names || names.length === 0) return [];
+  const kept: string[] = [];
+  for (const name of names) {
+    if (kept.length >= MAX_PRESELECTED_TOOLS) break;
+    if (kept.includes(name)) continue;
+    if (catalog.has(name)) kept.push(name);
+  }
+  return kept;
 }
 
 // ---------------------------------------------------------------------------
@@ -45,6 +73,8 @@ export function assembleTools(
   config: ToolSearchConfig,
   contextLength: number,
   forceVisible?: ReadonlySet<string>,
+  /** Judge-assisted shortlist for the current message (rank order, pre-filter). */
+  preselectedNames?: readonly string[],
 ): AssemblyResult {
   // Defensive: strip any bridge tools that may already be in the list
   const incoming = tools.filter((t) => !BRIDGE_TOOL_NAMES.has(t.name));
@@ -66,6 +96,7 @@ export function assembleTools(
     thresholdTokens:
       contextLength > 0 ? Math.floor(contextLength * (config.thresholdPct / 100)) : 0,
     deferredCatalog: new Map(),
+    preselectedTools: [],
   });
 
   if (deferrable.length === 0) return passthrough();
@@ -89,12 +120,20 @@ export function assembleTools(
     deferredFlagged.push(flagged);
   }
 
+  // Judge-assisted preselection: a hint only. Nothing is unlocked, removed or
+  // reordered — the catalog, the deferred flags and the model-facing array are
+  // exactly what they are with the feature off.
+  const preselectedTools = shouldPreselect(config, deferredTokens, contextLength)
+    ? intersectPreselected(preselectedNames, deferredCatalog)
+    : [];
+
   // Create tool_search bridge (search + invoke in one tool)
   const [searchBridge] = createBridgeTools({
     deferredCatalog,
     allTools: incoming,
     config,
     activated: true,
+    suggestion: formatPreselectSuggestion(preselectedTools),
   });
 
   // Replace standalone tool_search with the bridge version; keep forced-visible
@@ -108,5 +147,6 @@ export function assembleTools(
     deferredTokens,
     thresholdTokens: Math.floor(contextLength * (config.thresholdPct / 100)),
     deferredCatalog,
+    preselectedTools,
   };
 }

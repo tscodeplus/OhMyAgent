@@ -36,6 +36,7 @@ function defaultConfig(overrides: Partial<ToolSearchConfig> = {}): ToolSearchCon
     thresholdPct: 10,
     searchDefaultLimit: 5,
     maxSearchLimit: 20,
+    preselect: 'off',
     ...overrides,
   };
 }

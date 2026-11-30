@@ -119,6 +119,14 @@ export interface ToolPipelineOptions {
   /** Resolved context window size in tokens (0 if unknown). Used by tool search. */
   contextLength?: number;
 
+  // ── Tool preselection ──
+  /**
+   * Judge-assisted shortlist for the current message (rank order). Already
+   * recalled over a candidate superset by the callers that can await a judge;
+   * Stage 8 intersects it with the deferred catalog it actually builds.
+   */
+  preselectedToolNames?: string[];
+
   // ── Channel extra tools ──
   extraTools?: any[];
 
@@ -432,13 +440,20 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
         ...(opts.alwaysVisibleTools ?? []),
       ];
       const forceVisible = forceVisibleNames.length > 0 ? new Set(forceVisibleNames) : undefined;
-      toolSearchAssembly = assembleTools(tools, tsConfig, contextLength, forceVisible);
+      toolSearchAssembly = assembleTools(
+        tools,
+        tsConfig,
+        contextLength,
+        forceVisible,
+        opts.preselectedToolNames,
+      );
 
       opts.logger?.debug(
         {
           activated: toolSearchAssembly.activated,
           deferredCount: toolSearchAssembly.deferredCount,
           deferredTokens: toolSearchAssembly.deferredTokens,
+          preselected: toolSearchAssembly.preselectedTools,
         },
         'tool_search assembly',
       );

@@ -177,6 +177,47 @@ describe('AgentFactory', () => {
     expect(sp).not.toMatch(/shell[^\n]*\[deferred/);
   });
 
+  it('hints judged preselected tools in the tool_search description', () => {
+    const preselectConfig: AppConfig = {
+      ...makeMockConfig(),
+      toolSearch: {
+        enabled: 'auto' as const,
+        thresholdPct: 0,
+        searchDefaultLimit: 5,
+        maxSearchLimit: 20,
+        preselect: 'on' as const,
+      },
+    };
+    const registry = makeMockToolRegistry([
+      makeMockTool('shell'),
+      makeMockTool('web_search'),
+      makeMockTool('image_generate'),
+    ]);
+    const factory = createAgentFactory({ config: preselectConfig, toolRegistry: registry });
+
+    // Nonsense name ('file_read' is core) proves the pipeline intersects the
+    // judgement with the catalog it actually built.
+    const agent = factory.create({
+      turnContext: { preselectedToolNames: ['web_search', 'file_read'] },
+    });
+    const search = agent.state.tools.find((t: any) => t.name === 'tool_search')!;
+    expect(search.description).toContain('most likely relevant: `web_search`');
+    expect(search.description).not.toContain('file_read');
+    // The hint is a hint: nothing was unlocked.
+    expect(agent.state.tools.find((t: any) => t.name === 'web_search')!.deferred).toBe(true);
+
+    const offFactory = createAgentFactory({
+      config: {
+        ...preselectConfig,
+        toolSearch: { ...preselectConfig.toolSearch!, preselect: 'off' as const },
+      },
+      toolRegistry: registry,
+    });
+    const offAgent = offFactory.create({ turnContext: { preselectedToolNames: ['web_search'] } });
+    const offSearch = offAgent.state.tools.find((t: any) => t.name === 'tool_search')!;
+    expect(offSearch.description).not.toContain('most likely relevant');
+  });
+
   it('tools catalog has no deferred annotation when tool search is off', () => {
     const offConfig: AppConfig = {
       ...makeMockConfig(),

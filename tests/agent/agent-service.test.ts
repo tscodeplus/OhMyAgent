@@ -8,6 +8,10 @@ import type { ReplyDispatcher } from '../../src/app/types.js';
 import { activeSkillFeedbackIds } from '../../src/agent/skill-activator.js';
 import { createTransformContext } from '../../src/agent/context-transform.js';
 import { memoryObservability } from '../../src/memory/observability.js';
+import { JudgeEngine } from '../../src/judge/index.js';
+import { JudgeLedger } from '../../src/judge/ledger.js';
+import type { AppServices } from '../../src/app/types.js';
+import { createMockTier, mockJudgeConfig } from '../judge/mock.js';
 
 // ---------------------------------------------------------------------------
 // Mock helpers
@@ -1696,6 +1700,105 @@ describe('AgentService', () => {
       expect(texts[1]).toContain('→ Shanghai: cloudy');
       // The answer row keeps its plain text.
       expect(seeded[2].content).toEqual([{ type: 'text', text: '都多云。' }]);
+    });
+  });
+  describe('tool preselection (judge-assisted shortlist)', () => {
+    let ledgerDir: string;
+
+    beforeEach(() => {
+      ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'preselect-svc-'));
+    });
+    afterEach(() => {
+      fs.rmSync(ledgerDir, { recursive: true, force: true });
+    });
+
+    const registryTools = [
+      { name: 'file_read', label: 'file_read', description: 'Read a file', parameters: {} },
+      {
+        name: 'mcp__excel_tool__file',
+        label: 'excel file',
+        description: 'Excel spreadsheet file operations',
+        parameters: {},
+      },
+      {
+        name: 'mcp__excel_tool__sheet',
+        label: 'excel sheet',
+        description: 'Excel worksheet rows',
+        parameters: {},
+      },
+    ];
+
+    function buildPreselectService(input: {
+      preselect: 'off' | 'on' | 'auto';
+      judgeActive: boolean;
+    }): {
+      svc: AgentService;
+      factory: ReturnType<typeof createMockFactory>;
+      listTools: ReturnType<typeof vi.fn>;
+    } {
+      const factory = createMockFactory();
+      const dispatcher = createMockDispatcher();
+      const listTools = vi.fn(() => registryTools as any[]);
+      const tier = createMockTier({
+        judgeId: 'mock/preselect',
+        answers: {
+          t1: { type: 'noul', probability: 0.02 },
+          t2: { type: 'noul', probability: 0.95 },
+        },
+      });
+      const judge = new JudgeEngine({
+        config: mockJudgeConfig({
+          modes: input.judgeActive ? { 'tool.preselect': 'active' } : { 'tool.preselect': 'off' },
+        }),
+        resolver: () => ({ tiers: [tier], noKeyRefs: [], unresolvableRefs: [] }),
+        ledger: new JudgeLedger({ dir: ledgerDir }),
+      });
+      const services = {
+        config: {
+          toolSearch: {
+            enabled: 'on',
+            thresholdPct: 10,
+            searchDefaultLimit: 5,
+            maxSearchLimit: 20,
+            preselect: input.preselect,
+          },
+        },
+        toolRegistry: { listAsAgentTools: listTools },
+        judge,
+      } as unknown as AppServices;
+      const svc = new AgentService(
+        factory as unknown as AgentFactory,
+        () => dispatcher,
+        undefined,
+        undefined,
+        'native_first',
+        undefined,
+        () => services,
+      );
+      return { svc, factory, listTools };
+    }
+
+    it('off: lists no catalog, asks no judge and sets no shortlist', async () => {
+      const { svc, factory, listTools } = buildPreselectService({
+        preselect: 'off',
+        judgeActive: true,
+      });
+      await svc.execute('read this excel spreadsheet', { sessionId: 's-preselect-off' });
+      expect(listTools).not.toHaveBeenCalled();
+      const options = (factory.create as any).mock.calls[0][0];
+      expect(options.turnContext.preselectedToolNames).toBeUndefined();
+    });
+
+    it('on: awaits the judge and carries the narrowed shortlist on the turn context', async () => {
+      const { svc, factory, listTools } = buildPreselectService({
+        preselect: 'on',
+        judgeActive: true,
+      });
+      await svc.execute('read this excel spreadsheet', { sessionId: 's-preselect-on' });
+      expect(listTools).toHaveBeenCalled();
+      const options = (factory.create as any).mock.calls[0][0];
+      // t2 was judged unrelated; only the kept tool survives, in BM25 order.
+      expect(options.turnContext.preselectedToolNames).toEqual(['mcp__excel_tool__file']);
     });
   });
 });

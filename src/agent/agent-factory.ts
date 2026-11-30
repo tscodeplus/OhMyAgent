@@ -282,6 +282,13 @@ export interface AgentTurnContext {
   /** Judged skills.disclosure allow-set: surviving candidate manifest ids.
    *  Applied by activateSkill only when present (active+judged). */
   judgedSkillIds?: string[];
+  /**
+   * Judged tool.preselect shortlist for THIS turn's message (BM25 rank order,
+   * already narrowed by the judge). Set by AgentService at turn start — the
+   * tool assembly path is synchronous, so the judge call has to be awaited
+   * there. Only names present in the assembled deferred catalog are hinted.
+   */
+  preselectedToolNames?: string[];
 }
 
 /** Options for the approval integration. */
@@ -1033,6 +1040,7 @@ export function createAgentFactory(
         modelId,
         modelInput: Array.isArray(model?.input) ? model.input : ['text'],
         contextLength: contextWindow,
+        preselectedToolNames: turnContext?.preselectedToolNames,
         extraTools: options?.extraTools,
         computerUseHost,
         computerUseImageSender: options?.computerUseImageSender,

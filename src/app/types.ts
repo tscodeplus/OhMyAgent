@@ -534,6 +534,12 @@ export interface AppConfig {
     thresholdPct: number;
     searchDefaultLimit: number;
     maxSearchLimit: number;
+    /**
+     * Judge-assisted preselection of deferred tools (off | on | auto).
+     * Optional so configs written before the knob existed stay valid; the
+     * loader reads an absent value as `off`.
+     */
+    preselect?: 'off' | 'on' | 'auto';
   };
   /** Performance tuning knobs for concurrency and parallelism. */
   performance?: PerformanceConfig;

@@ -19,6 +19,7 @@ import {
 } from './agent-context.js';
 import { MAX_CONTEXT_MESSAGES } from './context-transform.js';
 import { judgeSkillsDisclosure, SKILLS_DISCLOSURE_POINT_ID } from '../judge/index.js';
+import { loadConfig as loadToolSearchConfig, preselectTools } from '../tools/tool-search/index.js';
 import type { ReplyDispatcher, FooterConfig, AppServices } from '../app/types.js';
 import type { SessionRepository } from '../memory/repositories/session-repository.js';
 import type { MessageRepository } from '../memory/repositories/message-repository.js';
@@ -608,6 +609,43 @@ export class AgentService {
       }
     }
 
+    // ── Tool preselection: judge-assisted shortlist of deferred tools ──
+    // Same shape and same reason as the skills precompute above: pi-mono bakes
+    // the tool declarations into the initial system message at Agent
+    // construction, so the tool assembly path is synchronous and a judge call
+    // has to be awaited here. `toolSearch.preselect: off` (the default) returns
+    // before the registry is listed at all — no call, no latency, no change.
+    let preselectedToolNames: string[] | undefined;
+    const preselectConfig = loadToolSearchConfig(this.getServices?.()?.config);
+    if (preselectConfig.preselect !== 'off') {
+      const preselectServices = this.getServices?.();
+      try {
+        const registryTools = preselectServices?.toolRegistry?.listAsAgentTools() ?? [];
+        const preselect = await preselectTools({
+          engine: preselectServices?.judge,
+          tools: registryTools,
+          message: input,
+          sessionId,
+        });
+        preselectedToolNames = preselect.names.length > 0 ? preselect.names : undefined;
+        this.persistence?.logger?.debug(
+          {
+            sessionId,
+            candidates: registryTools.length,
+            suggested: preselect.names.length,
+            asked: preselect.asked,
+            fallbackReason: preselect.fallbackReason,
+          },
+          'Tool preselection',
+        );
+      } catch (err) {
+        this.persistence?.logger?.debug(
+          { err, sessionId },
+          'Tool preselection failed — current behavior stands',
+        );
+      }
+    }
+
     // Re-check the session-busy backstop: the awaited judge precompute above
     // (like waitForMcpReady before it) widens the window in which a second
     // execute() could pass the initial check at line ~305 and overwrite the
@@ -706,6 +744,7 @@ export class AgentService {
 
       const turnContext: AgentTurnContext = {
         judgedSkillIds,
+        preselectedToolNames,
       };
       runtime = {
         agent: this.factory.create({
@@ -737,6 +776,7 @@ export class AgentService {
       // Jev kernel overrides for the rebuilt agent (runtime reuses the context);
       // overwrite each turn — undefined clears the previous turn's judgment.
       runtime.turnContext.judgedSkillIds = judgedSkillIds;
+      runtime.turnContext.preselectedToolNames = preselectedToolNames;
       const previousAgent = runtime.agent;
       const preservedMessages = previousAgent.state.messages;
       runtime.auditUnsubscribe?.();

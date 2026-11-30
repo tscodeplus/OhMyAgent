@@ -82,3 +82,28 @@ export function shouldActivate(
   const thresholdTokens = Math.floor(contextLength * (config.thresholdPct / 100));
   return deferrableTokens >= thresholdTokens;
 }
+
+// ---------------------------------------------------------------------------
+// Preselection decision
+// ---------------------------------------------------------------------------
+
+/**
+ * Decide whether judge-assisted tool preselection applies to this assembly.
+ *
+ * * ``"off"`` → never (the pre-feature behavior, byte-identical).
+ * * no deferrable catalog → never (there is nothing to preselect from).
+ * * ``"on"`` → always, whenever the catalog exists.
+ * * ``"auto"`` → only when the deferred catalog would itself activate; the
+ *   threshold is the activation one (same `thresholdPct` of the context
+ *   window), so a catalog too small to defer is never worth a judge call.
+ */
+export function shouldPreselect(
+  config: ToolSearchConfig,
+  deferrableTokens: number,
+  contextLength: number,
+): boolean {
+  if (config.preselect === 'off') return false;
+  if (deferrableTokens <= 0) return false;
+  if (config.preselect === 'on') return true;
+  return shouldActivate({ ...config, enabled: 'auto' }, deferrableTokens, contextLength);
+}
