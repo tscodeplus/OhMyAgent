@@ -35,7 +35,6 @@ import { isSenderAllowed } from '../../src/shared/access-control.js';
 import type { CommandDeps } from '../../src/commands/command-handler.js';
 import { createFeishuMediaTool, createFeishuDownloadTool } from './feishu-media-tool.js';
 import { i18n } from '../../src/i18n/index.js';
-import { triageGroupGateway } from '../../src/judge/hooks/channel-triage.js';
 import { imageBufferToImageContent } from './feishu-media.js';
 import { unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -197,21 +196,12 @@ export class MessageHandler {
       context.sessionKey = this.options.conversations.resolve(context.sessionKey);
     }
 
-    // ── Group gate (@bot mention baseline overridable by channel.triage) ──
-    if (context.chatType === 'group') {
-      const mentioned = this.isMentioningBot(context);
-      const gate = await triageGroupGateway({
-        sessionId: context.sessionKey,
-        text,
-        mentionedBot: mentioned,
-      });
-      if (gate === 'silent') return false;
-      if (!mentioned && gate !== 'respond') {
-        this.options.logger?.warn(
-          `Feishu group message without @bot mention, skipping message ${context.messageId}`,
-        );
-        return false;
-      }
+    // ── Group gate: @bot mention baseline ──
+    if (context.chatType === 'group' && !this.isMentioningBot(context)) {
+      this.options.logger?.warn(
+        `Feishu group message without @bot mention, skipping message ${context.messageId}`,
+      );
+      return false;
     }
 
     // ── Slash command routing ──

@@ -29,8 +29,32 @@ export class JudgeError extends Error {
 /** Decision-point mode: `active` applies, `shadow` questions and records only, `off` never asks. */
 export type JudgeMode = 'active' | 'shadow' | 'off';
 
-/** mu rule: every decision point starts in shadow — record, don't change behavior. */
-export const DEFAULT_JUDGE_MODE: JudgeMode = 'shadow';
+/**
+ * Default mode for a registered point that has no `judge.modes` entry.
+ *
+ * `off` is the floor: a judge call that cannot change behavior is pure cost
+ * (a Termux ledger over 29 days: 163 calls, 2219 ms mean / 10.6 s p95 latency,
+ * 10% timeouts, and 8.6% of calls changed anything). Shadow is therefore an
+ * explicit opt-in, not a default.
+ */
+export const DEFAULT_JUDGE_MODE: JudgeMode = 'off';
+
+/**
+ * The points that keep their historical default (`shadow`) when the operator
+ * enables the kernel without writing a mode for them.
+ *
+ * Both are cheap and concrete: `tool.admission` asks about a real chunk/tool
+ * pair, and `testlog.fold` is pure-rule today (no judge call unless
+ * `judge.features.testLogFold: jev`). Every other registered point is opt-in:
+ * the operator names it in `judge.modes` once its ledger rows show it beating
+ * the rule floor.
+ */
+export const DEFAULT_SHADOW_POINTS: readonly string[] = ['tool.admission', 'testlog.fold'];
+
+/** Effective default for one point when `judge.modes` says nothing about it. */
+export function defaultJudgeModeFor(pointId: string): JudgeMode {
+  return DEFAULT_SHADOW_POINTS.includes(pointId) ? 'shadow' : DEFAULT_JUDGE_MODE;
+}
 
 export type JudgmentSource = 'judge' | 'fallback';
 
@@ -245,6 +269,28 @@ export interface JudgeEntryConfig {
   model?: string;
 }
 
+/**
+ * Calibrated gray band for one point: `[low, high]` in 0..1.
+ *
+ * `noul` answers whose probability falls inside the open interval are
+ * uncertain; `choice`/`score` answers whose confidence is below the band's
+ * midpoint are (the midpoint of `[0.25, 0.75]` is the historical 0.5).
+ */
+export type GrayBand = readonly [low: number, high: number];
+
+/**
+ * The global fallback band. Every point's numbers are supposed to come from
+ * its own measured answer distribution (`judge.points.<id>.grayBand`); this
+ * pair is only what an unmeasured point inherits.
+ */
+export const DEFAULT_GRAY_BAND: GrayBand = [0.25, 0.75];
+
+/** Per-point override block (`judge.points.<id>`). */
+export interface JudgePointConfig {
+  /** Per-point gray band; absent → DEFAULT_GRAY_BAND. */
+  grayBand?: GrayBand;
+}
+
 /** The `judge:` section of config.yaml — the only source of truth (plan §8.1). */
 export interface JudgeSectionConfig {
   enabled: boolean;
@@ -263,8 +309,19 @@ export interface JudgeSectionConfig {
   chain?: string[];
   /** Per-point override: replaces the whole chain for that point. */
   routes?: Record<string, string[]>;
-  /** modes[pointId] ?? modes.default; unset → DEFAULT_JUDGE_MODE (shadow). */
+  /**
+   * modes[pointId] ?? modes.default; unset → defaultJudgeModeFor(pointId)
+   * (`off`, except DEFAULT_SHADOW_POINTS).
+   */
   modes: Record<string, JudgeMode>;
+  /** Per-point knobs (measured gray bands). */
+  points?: Record<string, JudgePointConfig>;
+  /**
+   * Automatic promotion/demotion is retired (`enabled: false`): the gates in
+   * `src/judge/autopilot.ts` stay as diagnostics over the ledger, but nothing
+   * writes `judge.modes` on its own any more. Absent = disabled.
+   */
+  autopilot?: { enabled?: boolean };
   /** Custom judges (phase-M5); keys may be inline (apiKey) or via apiKeyEnv. */
   judges?: Record<string, JudgeEntryConfig>;
   features: {

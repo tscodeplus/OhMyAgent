@@ -214,8 +214,20 @@ export const archiveSectionSchema = z.object({
 });
 
 /**
+ * One point's measured gray band: `[low, high]` probabilities in 0..1.
+ * `low < high` is enforced — an inverted or empty band would silently turn
+ * every answer into a gray-zone fallback.
+ */
+const grayBandSchema = z
+  .tuple([z.coerce.number().min(0).max(1), z.coerce.number().min(0).max(1)])
+  .refine(([low, high]) => low < high, {
+    message: 'grayBand must be [low, high] with low < high',
+  });
+
+/**
  * The `judge:` section. Defaults exist so `judge: {}` is a valid no-op
- * (kernel disabled, shadow mode). Numeric strings stay accepted
+ * (kernel disabled; with no `modes` entry every point falls back to
+ * `defaultJudgeModeFor()` — `off`). Numeric strings stay accepted
  * (`z.coerce`) so `${ENV}` interpolation works.
  */
 export const judgeSectionSchema = z.object({
@@ -227,7 +239,25 @@ export const judgeSectionSchema = z.object({
   /** Full ordered chain the WebUI writes (may contain bare provider ids = model-less groups). */
   chain: z.array(z.string()).optional(),
   routes: z.record(z.string(), z.array(z.string())).optional(),
-  modes: z.record(z.string(), z.enum(['active', 'shadow', 'off'])).default({ default: 'shadow' }),
+  /**
+   * Per-point modes. No implicit `default: shadow`: an absent entry means the
+   * point's own default (`off`, except the two DEFAULT_SHADOW_POINTS).
+   */
+  modes: z.record(z.string(), z.enum(['active', 'shadow', 'off'])).default({}),
+  /**
+   * Per-point measured knobs (`points.<id>.grayBand`). The numbers are meant to
+   * come from each point's answer distribution; an absent band inherits the
+   * global 0.25/0.75 pair.
+   */
+  points: z
+    .record(z.string(), z.object({ grayBand: grayBandSchema.optional() }).strict())
+    .default({}),
+  /**
+   * Automatic promotion/demotion over the shadow ledger. Retired control loop:
+   * the gate math in src/judge/autopilot.ts stays as a diagnostic, but nothing
+   * writes judge.modes on its own — `enabled` defaults to false.
+   */
+  autopilot: z.object({ enabled: z.boolean().default(false) }).default({}),
   judges: z.record(z.string(), judgeEntrySchema).optional(),
   features: z
     .object({

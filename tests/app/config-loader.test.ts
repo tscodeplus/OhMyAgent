@@ -163,6 +163,29 @@ describe('yamlToAppConfigRaw', () => {
     });
   });
 
+  it('maps judge.points gray bands and the retired autopilot flag', () => {
+    // Per-point gray bands are measured numbers, so a hand-edited band must
+    // survive the loader — and an inverted one must fail loudly instead of
+    // silently turning every answer into a gray fallback.
+    const raw = yamlToAppConfigRaw({
+      ...minimalYaml,
+      judge: {
+        enabled: true,
+        points: { tool_admission: { gray_band: [0.35, 0.65] } },
+        autopilot: { enabled: true },
+      },
+    });
+    expect(raw.judge.points).toEqual({ tool_admission: { grayBand: [0.35, 0.65] } });
+    expect(raw.judge.autopilot).toEqual({ enabled: true });
+
+    expect(() =>
+      yamlToAppConfigRaw({
+        ...minimalYaml,
+        judge: { enabled: true, points: { broken: { gray_band: [0.9, 0.1] } } },
+      }),
+    ).toThrow(/jgCfg\?\.points\?\.broken\?\.grayBand/u);
+  });
+
   it('maps fallback_models to fallbackModels array', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,

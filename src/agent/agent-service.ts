@@ -18,19 +18,7 @@ import {
   clearTurnContext,
 } from './agent-context.js';
 import { MAX_CONTEXT_MESSAGES } from './context-transform.js';
-import { resetTurnDrift } from '../judge/decisions/turn-drift.js';
-import {
-  TURN_COMPLETION_POINT_ID,
-  judgeTurnCompletion,
-  lastAssistantTextOf,
-} from '../judge/decisions/turn-completion.js';
-import { turnDriftToolCalls } from '../judge/decisions/turn-drift.js';
-import {
-  judgeIntentAtTurnStart,
-  judgeSkillsDisclosure,
-  SKILLS_DISCLOSURE_POINT_ID,
-} from '../judge/index.js';
-import type { JudgedIntentDomain } from './intent.js';
+import { judgeSkillsDisclosure, SKILLS_DISCLOSURE_POINT_ID } from '../judge/index.js';
 import type { ReplyDispatcher, FooterConfig, AppServices } from '../app/types.js';
 import type { SessionRepository } from '../memory/repositories/session-repository.js';
 import type { MessageRepository } from '../memory/repositories/message-repository.js';
@@ -589,26 +577,16 @@ export class AgentService {
     // frozen (bounded — see MCP_READY_TIMEOUT_MS).
     await this.waitForMcpReady();
 
-    // ── Jev judgment kernel (phase-1 M1): turn-start judged decisions ──
+    // ── Jev judgment kernel: turn-start judged skills disclosure ──
     // Awaited INSIDE this async turn-assembly flow so the synchronous tool
     // pipeline (`isToolVisibleForIntent`) never becomes async. Strict no-op
     // when the engine is absent (bootstrap guarantees judge === undefined);
-    // shadow mode records ledger lines but returns no overrides.
-    let judgedIntentOverride: JudgedIntentDomain | undefined;
+    // the point's mode gates the call.
     let judgedSkillIds: string[] | undefined;
     const judgeEngine = this.getServices?.()?.judge;
     if (judgeEngine) {
       try {
         setTurnTaskHint(sessionId, input.slice(0, 200));
-        // Kernel M3: reset the per-turn drift counters (state for the
-        // prepareNextTurnWithContext drift check in agent-factory).
-        resetTurnDrift(sessionId);
-        const intent = await judgeIntentAtTurnStart({
-          engine: judgeEngine,
-          message: input,
-          sessionId,
-        });
-        judgedIntentOverride = intent.override;
         const skillRegistryForJudge = this.getServices?.()?.skillRegistry;
         const resolvedCandidates =
           skillRegistryForJudge && judgeEngine.modeFor(SKILLS_DISCLOSURE_POINT_ID) !== 'off'
@@ -727,7 +705,6 @@ export class AgentService {
       }
 
       const turnContext: AgentTurnContext = {
-        judgedIntentDomain: judgedIntentOverride,
         judgedSkillIds,
       };
       runtime = {
@@ -759,7 +736,6 @@ export class AgentService {
     } else if (options?.channel) {
       // Jev kernel overrides for the rebuilt agent (runtime reuses the context);
       // overwrite each turn — undefined clears the previous turn's judgment.
-      runtime.turnContext.judgedIntentDomain = judgedIntentOverride;
       runtime.turnContext.judgedSkillIds = judgedSkillIds;
       const previousAgent = runtime.agent;
       const preservedMessages = previousAgent.state.messages;
@@ -1022,33 +998,6 @@ export class AgentService {
         this.detectAndOptimize(runtime, sessionId, null).catch((err) => {
           this.persistence?.logger.warn({ err }, 'Harness optimization failed');
         });
-      }
-
-      // ── Jev kernel (M3): turn.completion — one verification nudge at most ──
-      // Judged only in active mode; runs on tool-bearing turns whose closing
-      // statement cites no verification. One followUp continuation card.
-      try {
-        const judgeEngine = this.getServices?.()?.judge;
-        if (judgeEngine && judgeEngine.modeFor(TURN_COMPLETION_POINT_ID) !== 'off') {
-          const hadToolCalls =
-            turnDriftToolCalls(sessionId) > 0 ||
-            this.extractToolCalls(this.currentTurnMessages(runtime)).toolCalls.length > 0;
-          const judgedCompletion = await judgeTurnCompletion({
-            engine: judgeEngine,
-            sessionId,
-            lastAssistantText: lastAssistantTextOf(agent.state.messages),
-            hadToolCalls,
-          });
-          if (judgedCompletion.nudgedMessage && runtime.turnContext.chatId) {
-            await this.followUp(sessionId, judgedCompletion.nudgedMessage);
-            this.persistence?.logger?.info(
-              { sessionId },
-              'turn.completion judged — one verification nudge queued',
-            );
-          }
-        }
-      } catch (err) {
-        this.persistence?.logger?.debug({ err, sessionId }, 'turn.completion judged check skipped');
       }
 
       return agent;

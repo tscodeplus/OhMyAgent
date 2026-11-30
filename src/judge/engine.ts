@@ -2,8 +2,8 @@
  * JudgeEngine (impl doc §3.1) — decide/decideMany for one decision point.
  *
  * Execution order:
- *   1. mode check (modes[pointId] ?? modes.default ?? shadow) — `off`: not
- *      asked, NO ledger line, fallback verdict returned;
+ *   1. mode check (modes[pointId] ?? modes.default ?? defaultJudgeModeFor(pointId))
+ *      — `off`: not asked, NO ledger line, fallback verdict returned;
  *   2. circuit-breaker check (per decision point);
  *   3. judge chain resolution (JudgeModelResolver — injected, no network);
  *   4. per tier: classify with timeoutMs + merged AbortSignal (classify never
@@ -27,11 +27,13 @@ import { JudgeLedger } from './ledger.js';
 import { outcomeEquals } from './outcome.js';
 import { toClassifierQuestions, validateAnswers } from './protocol-map.js';
 import {
-  DEFAULT_JUDGE_MODE,
+  DEFAULT_GRAY_BAND,
+  defaultJudgeModeFor,
   type DecisionInput,
   type DecisionOutcome,
   type DecisionSpec,
   type FallbackReason,
+  type GrayBand,
   type JudgeAnswerMap,
   type JudgeModelResolver,
   type JudgeQuestion,
@@ -86,10 +88,19 @@ export class JudgeEngine {
     this.config = config;
   }
 
-  /** Effective mode for one point (per-call lookup so reloads apply). */
+  /**
+   * Effective mode for one point (per-call lookup so reloads apply): an
+   * explicit per-point entry wins, then an explicit `modes.default`, then the
+   * point's own default (`off`, except DEFAULT_SHADOW_POINTS).
+   */
   modeFor(pointId: string): JudgeMode {
     const modes = this.config.modes;
-    return modes?.[pointId] ?? modes?.default ?? DEFAULT_JUDGE_MODE;
+    return modes?.[pointId] ?? modes?.default ?? defaultJudgeModeFor(pointId);
+  }
+
+  /** Calibrated gray band for one point (`judge.points.<id>.grayBand`, else the global pair). */
+  grayBandFor(pointId: string): GrayBand {
+    return this.config.points?.[pointId]?.grayBand ?? DEFAULT_GRAY_BAND;
   }
 
   /**
@@ -314,7 +325,7 @@ export class JudgeEngine {
       for (const id of questionIds) {
         predicted[id] = rawAnswers[id];
       }
-      const validate = validateAnswers(questions, predicted);
+      const validate = validateAnswers(questions, predicted, this.grayBandFor(spec.id));
       if (Object.keys(validate.valid).length === 0) {
         // Healthy service, unusable output — fail-closed, next tier. NOT a
         // breaker failure (the service is healthy).
