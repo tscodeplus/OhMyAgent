@@ -19,6 +19,7 @@ import { useSettings } from '../../contexts/SettingsContext';
 import { useWebSocket } from '../../contexts/WebSocketContext';
 import { apiRequest, fetchProjectSession } from '../../utils/api';
 import { useDesktopPlatform } from '../../utils/desktop';
+import { titleScrollToTopHandlers } from '../../lib/chat-scroll';
 import { useToast } from '../ui/Toast';
 import ProjectList from './ProjectList';
 import InboxSidebar from '../inbox/InboxSidebar';
@@ -256,6 +257,10 @@ export default function AppShell() {
   );
 
   const isChatArea = location.pathname.startsWith('/p/');
+  // Pages whose content is a scrollable transcript: the project conversation
+  // and the read-only channel inbox. Their titles answer a double tap with
+  // "back to the beginning of the transcript" (see handleScrollToTopGesture).
+  const isTranscriptPage = isChatArea || location.pathname.startsWith('/inbox/');
 
   // Current session title — replaces the opaque project id in the desktop
   // caption ("<projectId> / 对话" → the session's full title). Fetched from
@@ -377,6 +382,9 @@ export default function AppShell() {
     : selectedProjectId
       ? `${selectedProjectId} / ${pageTitle}`
       : pageTitle;
+
+  // Double-tap on the mobile top-bar title scrolls the conversation back to
+  // its beginning (logic and rationale in `lib/chat-scroll.ts`).
 
   const sidebarEl = (
     <aside
@@ -620,9 +628,29 @@ export default function AppShell() {
             >
               <PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} />
             </button>
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
-              {captionText}
-            </span>
+            {/* Double-tap the session title to scroll the transcript back to
+              its beginning — the phone equivalent of the "back to bottom" pill
+              at the other end. The title is the tap target (there is no room
+              for a separate button in a 44px bar) and stays a plain label on
+              pages without a transcript behind it: only the conversation and
+              the channel inbox render one. */}
+            {isTranscriptPage && sessionId ? (
+              <button
+                type="button"
+                {...titleScrollToTopHandlers}
+                // No `title`: this bar only exists below `md`, where a mouse
+                // hover that could show the tooltip does not happen — the
+                // accessible name is the only place the gesture is announced.
+                aria-label={`${captionText} — ${t('chat.scrollToTop')}`}
+                className="min-w-0 flex-1 touch-manipulation truncate rounded-md px-1 py-1 text-left text-[13px] font-medium text-neutral-700 transition-colors active:bg-neutral-100 dark:text-neutral-300 dark:active:bg-neutral-800"
+              >
+                {captionText}
+              </button>
+            ) : (
+              <span className="min-w-0 flex-1 truncate px-1 text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
+                {captionText}
+              </span>
+            )}
           </div>
           {/* `data-notes-column` is the conversation column, read by the notes review
             drawer so that expanding a draft card on a wide screen lands on the same

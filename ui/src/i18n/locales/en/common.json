@@ -67,6 +67,7 @@
     "streamRetryRetry": "Model {{failed}} failed temporarily, retrying (attempt {{attempt}}/{{max}})…",
     "streamRetryFallback": "Model {{failed}} failed, switching to {{model}}…",
     "backToBottom": "Back to bottom",
+    "scrollToTop": "Double-tap to scroll to top",
     "toolCall": "Tool Call: ",
     "multiToolCalls": "Multi-round tool calls",
     "you": "You",

@@ -189,6 +189,7 @@ export default function ChatView() {
             onRefetched={handleRefetched}
             hideEmptyState={centeredNewSession}
             onHistoryCount={handleHistoryCount}
+            scrollToTopOnRequest
           />
         )}
       </div>

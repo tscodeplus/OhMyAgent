@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { ArrowDown } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import { toEpochMs } from '../../lib/utils';
+import { onChatScrollToTop } from '../../lib/chat-scroll';
 import MessageBubble from './MessageBubble';
 import type { Message } from '../../types/session';
 import Spinner from '../ui/Spinner';
@@ -58,6 +59,11 @@ interface MessageListProps {
   /** Marks one message as the focal hit (search context panel). The row gets a
    *  ring and a data attribute the caller can scroll to; nothing is reordered. */
   focusMessageId?: string;
+  /** Opt in to "scroll to the beginning" requests from the page title
+   *  (`lib/chat-scroll.ts`). The chat page and the channel inbox opt in; the
+   *  read-only search panel does not, so double-tapping a title never moves
+   *  the citation transcript. */
+  scrollToTopOnRequest?: boolean;
 }
 
 /** Tolerance (px) within which the focused row counts as centred. */
@@ -108,6 +114,10 @@ function centreRowInScroller(target: HTMLElement): boolean {
 const PAGE_SIZE = 50;
 /** Viewport is considered "at the bottom" (auto-follow resumes) within this distance. */
 const NEAR_BOTTOM_PX = 40;
+/** Viewport within this distance of the top is treated as "wants the beginning":
+ *  a page that has to be prepended keeps it there instead of restoring the old
+ *  position (see loadMore / tap-to-top). */
+const NEAR_TOP_PX = 8;
 /** Scroll events landing within this window after a programmatic snap are
  *  echoes of our own scroll — never treated as user intent. */
 const SNAP_GRACE_MS = 120;
@@ -127,6 +137,7 @@ export default function MessageList({
   hideEmptyState,
   onHistoryCount,
   focusMessageId,
+  scrollToTopOnRequest,
 }: MessageListProps) {
   const { t } = useTranslation('common');
   const [messages, setMessages] = useState<Message[]>([]);
@@ -145,6 +156,9 @@ export default function MessageList({
   const prevScrollHeightRef = useRef(0);
   // True while a "load more" is in progress — suppress auto-scroll to bottom.
   const isLoadingMoreRef = useRef(false);
+  // Set by loadMore when it starts from the top edge: the prepended page is
+  // what the user asked for, so the position restore is skipped.
+  const keepAtTopRef = useRef(false);
 
   // Stable refs for IntersectionObserver closure
   const hasMoreRef = useRef(hasMore);
@@ -263,6 +277,10 @@ export default function MessageList({
     // Record scrollHeight before DOM update so we can restore position
     if (scrollContainerRef.current) {
       prevScrollHeightRef.current = scrollContainerRef.current.scrollHeight;
+      // ...unless the viewport was already at the very top (tap-to-top, or
+      // scrolling up into the sentinel): then the older page IS the target,
+      // and restoring the previous content's offset would shove it out of view.
+      keepAtTopRef.current = scrollContainerRef.current.scrollTop <= NEAR_TOP_PX;
     }
     try {
       const data = loadPage
@@ -337,10 +355,12 @@ export default function MessageList({
   // Restore scroll position after prepending older messages
   useEffect(() => {
     if (prevScrollHeightRef.current > 0 && scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop =
-        scrollContainerRef.current.scrollHeight - prevScrollHeightRef.current;
+      scrollContainerRef.current.scrollTop = keepAtTopRef.current
+        ? 0
+        : scrollContainerRef.current.scrollHeight - prevScrollHeightRef.current;
       prevScrollHeightRef.current = 0;
     }
+    keepAtTopRef.current = false;
   }, [messages]);
 
   // ---- Auto-follow ("sticky bottom") -------------------------------------
@@ -453,6 +473,31 @@ export default function MessageList({
     const el = scrollContainerRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [setFollowing]);
+
+  // Double-tap on the page title (mobile top bar, or the inbox transcript's own
+  // header) → back to the beginning of the conversation.
+  // Instant, like jump-to-bottom: a smooth animation would race the "load
+  // more" prepend that the top edge triggers, whose position restore snaps the
+  // viewport mid-animation. Older pages revealed at the top keep it pinned
+  // there (see loadMore).
+  const scrollToTop = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    cancelAnimationFrame(rafIdRef.current);
+    el.scrollTop = 0;
+    // Leaving the bottom edge is user intent: stop following, which also
+    // reveals the jump-to-bottom pill as the way back. A conversation shorter
+    // than the viewport has nowhere to go, so it stays on the bottom edge and
+    // the pill stays hidden.
+    if (el.scrollHeight - el.clientHeight > NEAR_BOTTOM_PX) setFollowing(false);
+  }, [setFollowing]);
+
+  // The top bar lives above the router outlet, so its request arrives as a
+  // window event rather than through props.
+  useEffect(() => {
+    if (!scrollToTopOnRequest) return;
+    return onChatScrollToTop(scrollToTop);
+  }, [scrollToTopOnRequest, scrollToTop]);
 
   // Auto-scroll to bottom when new messages arrive, thinking indicator shows,
   // retry status appears, or streaming content changes — only while the user

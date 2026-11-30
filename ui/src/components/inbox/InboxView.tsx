@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router-dom';
 import { Inbox as InboxIcon, Lock } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { titleScrollToTopHandlers } from '../../lib/chat-scroll';
 import { fetchInboxSession } from '../../utils/api';
 import MessageList from '../chat/MessageList';
 import type { MessagePageFetcher } from '../chat/MessageList';
@@ -108,9 +109,17 @@ export default function InboxView() {
         >
           {channelLabel(t, channel, header?.bot_name)}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-neutral-800 dark:text-neutral-200">
+        {/* The conversation title is the phone's natural "back to the top"
+          target here too (double tap, matching the shell's mobile top bar). */}
+        <button
+          type="button"
+          {...titleScrollToTopHandlers}
+          title={t('chat.scrollToTop')}
+          aria-label={`${title} — ${t('chat.scrollToTop')}`}
+          className="min-w-0 flex-1 touch-manipulation truncate rounded-md px-1 py-0.5 text-left text-[13px] font-medium text-neutral-800 transition-colors active:bg-neutral-100 dark:text-neutral-200 dark:active:bg-neutral-800"
+        >
           {title}
-        </span>
+        </button>
         {header?.external_chat_id && header.title && (
           <span className="hidden min-w-0 truncate text-[11px] text-neutral-400 sm:inline dark:text-neutral-500">
             {header.external_chat_id}
@@ -136,6 +145,7 @@ export default function InboxView() {
           loadPage={loadPage}
           readOnly
           emptyStateText={t('inbox.emptyMessages')}
+          scrollToTopOnRequest
         />
       )}
     </div>
