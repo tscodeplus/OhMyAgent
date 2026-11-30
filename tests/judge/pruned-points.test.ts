@@ -18,10 +18,7 @@ import {
   DECISION_SPECS,
   decisionSpecFor,
 } from '../../src/judge/decisions/registry.js';
-import {
-  DEFAULT_JUDGE_MODE,
-  defaultJudgeModeFor,
-} from '../../src/judge/types.js';
+import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor } from '../../src/judge/types.js';
 
 /** Point id → the hook symbol that used to consult it. */
 const PRUNED = {
