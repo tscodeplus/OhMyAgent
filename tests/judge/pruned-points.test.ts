@@ -131,6 +131,13 @@ describe('resolveJudgeMode — the one precedence rule', () => {
     expect(resolveJudgeMode({}, 'tool.risk')).toBe('active');
     expect(resolveJudgeMode({}, 'memory.merge')).toBe('shadow');
     expect(resolveJudgeMode(undefined, 'memory.merge')).toBe('shadow');
+    // A blanket default is bulk statement; the irreversible exception outranks
+    // it, so `default: active` cannot enable the merge judge on its own.
+    expect(resolveJudgeMode({ default: 'active' }, 'memory.merge')).toBe('shadow');
+    expect(resolveJudgeMode({ default: 'active' }, 'tool.risk')).toBe('active');
+    expect(resolveJudgeMode({ default: 'active', 'memory.merge': 'active' }, 'memory.merge')).toBe(
+      'active',
+    );
     // A point entry beats the blanket in both directions.
     expect(resolveJudgeMode({ default: 'shadow', 'tool.risk': 'active' }, 'tool.risk')).toBe(
       'active',

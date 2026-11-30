@@ -30,8 +30,14 @@ export function makeEngine(
   const calls: NonNullable<MockTierSpec['calls']> = [];
   const tier = createMockTier({ judgeId: 'mock/j1', calls, ...overrides });
   const engine = new JudgeEngine({
+    // `active` here means "the judge runs and applies", which for a point in
+    // SHADOW_BY_DEFAULT (memory.merge) needs its own entry: a blanket
+    // `modes.default` deliberately does not override the irreversible
+    // exception (src/judge/types.ts resolveJudgeMode).
     config: mockJudgeConfig(
-      mode === 'active' ? sectionOverrides : { modes: { default: mode }, ...sectionOverrides },
+      mode === 'active'
+        ? { modes: { default: 'active', 'memory.merge': 'active' }, ...sectionOverrides }
+        : { modes: { default: mode }, ...sectionOverrides },
     ),
     resolver: () => ({ tiers: [tier], noKeyRefs: [], unresolvableRefs: [] }),
     ledger: new JudgeLedger({ dir: tmpDir }),

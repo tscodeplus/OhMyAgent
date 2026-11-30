@@ -63,13 +63,25 @@ export function defaultJudgeModeFor(pointId: string): JudgeMode {
 /**
  * THE precedence rule, shared by the engine, the status API and the diagnostic
  * audit so the panel can never show one mode while the ledger shows another:
- * explicit per-point entry → explicit blanket `default` → point default.
+ *
+ *   1. the point's own entry — the only explicit "run this point" statement;
+ *   2. the irreversible exception (`SHADOW_BY_DEFAULT`) — a merge cannot be
+ *      undone, so a *bulk* `modes.default: active` must not enable it;
+ *   3. the blanket `default`, when set;
+ *   4. the point's own default.
+ *
+ * Step 2 sits above step 3 on purpose: the exception is a property of the
+ * decision point, and one `default: active` (written by an older WebUI save)
+ * used to silently turn the merge judge on.
  */
 export function resolveJudgeMode(
   modes: Record<string, JudgeMode> | undefined,
   pointId: string,
 ): JudgeMode {
-  return modes?.[pointId] ?? modes?.default ?? defaultJudgeModeFor(pointId);
+  const pinned = modes?.[pointId];
+  if (pinned) return pinned;
+  if (SHADOW_BY_DEFAULT.includes(pointId)) return 'shadow';
+  return modes?.default ?? DEFAULT_JUDGE_MODE;
 }
 
 export type JudgmentSource = 'judge' | 'fallback';

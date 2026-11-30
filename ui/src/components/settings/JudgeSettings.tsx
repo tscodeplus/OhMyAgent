@@ -1296,6 +1296,27 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
     }
   }, []);
 
+  /* ── Autopilot telemetry (read-only; the promotion gates live server-side) ── */
+  const fetchAutopilotReport = useCallback(
+    () => apiRequest<AutopilotTelemetry>('/api/judge/autopilot'),
+    [],
+  );
+  const [autopilotReport, setAutopilotReport] = useState<AutopilotTelemetry | null>(null);
+  const [autopilotLoading, setAutopilotLoading] = useState(false);
+  /* The report is a snapshot, not a subscription: it only refreshes on demand.
+     Keep it in step with a save, or the statistics would keep showing the mode
+     the point had before the operator changed it. */
+  const autopilotLoadedRef = useRef(false);
+  autopilotLoadedRef.current = autopilotReport !== null;
+  const refreshAutopilotReport = useCallback(() => {
+    if (!autopilotLoadedRef.current) return;
+    setAutopilotLoading(true);
+    void fetchAutopilotReport()
+      .then((data) => setAutopilotReport(data))
+      .catch(() => setAutopilotReport(null))
+      .finally(() => setAutopilotLoading(false));
+  }, [fetchAutopilotReport]);
+
   useEffect(() => {
     fetchJudgeConfig();
     void fetchJudgePointStatus();
@@ -1451,6 +1472,10 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
         // Re-read the persisted config so key status / model enums stay fresh;
         // also resets the draft to synced (same pattern as useConfigDirty).
         await fetchJudgeConfig({ silent: true });
+        // The mode chips in the statistics list are the audit's `mode` field,
+        // i.e. what the point ran at audit time — refresh them with the save.
+        void fetchJudgePointStatus();
+        refreshAutopilotReport();
         setShowMissing(false);
         if (!opts?.silent) showToast(t('settings.saved'), 'success');
       } catch (e) {
@@ -1458,7 +1483,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
         throw e instanceof Error ? e : new Error(errorToMessage(e));
       }
     },
-    [fetchJudgeConfig, showToast, t, i18n],
+    [fetchJudgeConfig, fetchJudgePointStatus, refreshAutopilotReport, showToast, t, i18n],
   );
 
   const performCancel = useCallback(() => {
@@ -1506,13 +1531,6 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
     });
   }, []);
 
-  /* ── Autopilot telemetry (read-only; the promotion gates live server-side) ── */
-  const fetchAutopilotReport = useCallback(
-    () => apiRequest<AutopilotTelemetry>('/api/judge/autopilot'),
-    [],
-  );
-  const [autopilotReport, setAutopilotReport] = useState<AutopilotTelemetry | null>(null);
-  const [autopilotLoading, setAutopilotLoading] = useState(false);
   /* ── Drag preview: a static DragOverlay clone (prevents mid-drag layout/
      transform artifacts on the original row) ── */
   const [dragActiveId, setDragActiveId] = useState<string | null>(null);
@@ -2119,6 +2137,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                 <button
                   type="button"
                   onClick={() => {
+                    autopilotLoadedRef.current = true;
                     setAutopilotLoading(true);
                     void fetchAutopilotReport()
                       .then((data) => setAutopilotReport(data))
