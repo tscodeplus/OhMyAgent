@@ -91,7 +91,7 @@ export class JudgeEngine {
   /**
    * Effective mode for one point (per-call lookup so reloads apply): an
    * explicit per-point entry wins, then an explicit `modes.default`, then the
-   * point's own default (`off`).
+   * point's own default (`active`, or `shadow` for SHADOW_BY_DEFAULT).
    */
   modeFor(pointId: string): JudgeMode {
     const modes = this.config.modes;

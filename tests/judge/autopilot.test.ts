@@ -25,6 +25,7 @@ import {
   HIGH_RISK_POINTS,
   LOW_RISK_GATE,
   runAudit,
+  worthALook,
   windowStats,
   wilsonLowerBound,
   type LedgerLike,
@@ -112,6 +113,8 @@ describe('collectStats', () => {
       parseRejected: 0,
       comparable: 2,
       agreed: 1,
+      differed: 1,
+      slow: 0,
       keyStats: {},
       partialGray: 0,
     });
@@ -556,5 +559,78 @@ describe('engine agreement telemetry', () => {
     expect(verdict.outcome).toEqual({ action: 'discard' }); // applied
     const rec = engine.ledger.recent(1)[0]! as unknown as Record<string, unknown>;
     expect(rec.agree).toBe(false);
+  });
+});
+
+describe('worthALook (mu 0.3.13 ledger rules)', () => {
+  const stats = (o: Partial<ReturnType<typeof emptyStats>>) => ({ ...emptyStats('p'), ...o });
+
+  it('flags a point that rarely gets an answer', () => {
+    expect(worthALook('p', stats({ total: 10, judged: 4 })).map((f) => f.rule)).toEqual([
+      'mostly-unanswered',
+    ]);
+    // Exactly half answered is not "half or more unanswered".
+    expect(worthALook('p', stats({ total: 10, judged: 5 }))).toEqual([]);
+    // Below the minimum ask count it says nothing.
+    expect(worthALook('p', stats({ total: 9, judged: 0 }))).toEqual([]);
+  });
+
+  it('flags a point whose verdicts never differ from the floor', () => {
+    expect(
+      worthALook('p', stats({ total: 20, judged: 20, comparable: 20, agreed: 20 })).map(
+        (f) => f.rule,
+      ),
+    ).toEqual(['never-differed']);
+    expect(worthALook('p', stats({ total: 19, judged: 19, differed: 0 }))).toEqual([]);
+    expect(worthALook('p', stats({ total: 20, judged: 20, differed: 1 }))).toEqual([]);
+  });
+
+  it('exempts the safety points from the never-differed rule', () => {
+    const s = stats({ total: 40, judged: 40, comparable: 40, agreed: 40 });
+    expect(worthALook('tool.risk', s)).toEqual([]);
+    expect(worthALook('injection.screen', s)).toEqual([]);
+    // ...but not from the other rules.
+    expect(worthALook('tool.risk', stats({ total: 40, judged: 2 })).map((f) => f.rule)).toEqual([
+      'mostly-unanswered',
+    ]);
+  });
+
+  it('flags a point whose verdicts mostly arrive late', () => {
+    expect(worthALook('p', stats({ total: 10, judged: 10, slow: 5 })).map((f) => f.rule)).toEqual([
+      'mostly-late',
+    ]);
+    expect(worthALook('p', stats({ total: 10, judged: 10, slow: 4 }))).toEqual([]);
+    expect(worthALook('p', stats({ total: 10, judged: 9, slow: 9 }))).toEqual([]);
+  });
+
+  it('aggregateStats counts differed and slow from the ledger rows', () => {
+    const acc = emptyStats('p');
+    aggregateStats(acc, {
+      pointId: 'p',
+      sessionId: REAL,
+      source: 'judge',
+      agree: false,
+      latencyMs: 3000,
+    });
+    aggregateStats(acc, {
+      pointId: 'p',
+      sessionId: REAL,
+      source: 'judge',
+      agree: true,
+      latencyMs: 100,
+    });
+    expect(acc).toMatchObject({ comparable: 2, agreed: 1, differed: 1, slow: 1 });
+  });
+
+  it('runAudit carries the flags on every report row', () => {
+    const audit = runAudit({
+      stats: new Map([
+        ['p', stats({ total: 20, judged: 20, comparable: 20, agreed: 20, differed: 0 })],
+      ]),
+      entries: [],
+      currentModes: { p: 'active' },
+      managed: {},
+    });
+    expect(audit.report[0]!.worthALook.map((f) => f.rule)).toEqual(['never-differed']);
   });
 });

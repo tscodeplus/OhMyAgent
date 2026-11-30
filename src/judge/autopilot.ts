@@ -23,6 +23,20 @@ import type { DecisionOutcome, JudgmentSource, JudgeMode } from './types.js';
 import { isRealSessionId } from './outcome.js';
 import { decisionSpecFor } from './decisions/registry.js';
 
+/** A judged call slower than this counts as `slow` (mu's "came late"). */
+export const SLOW_JUDGE_MS = 2000;
+
+/** Safety points answer for the rare call; "never differed" is not a defect. */
+export const NEVER_DIFFERED_EXEMPT: ReadonlySet<string> = new Set([
+  'tool.risk',
+  'injection.screen',
+]);
+
+/** Thresholds for {@link worthALook} (mu 0.3.13's ledger rules). */
+export const WORTH_LOOK_MIN_ASKS = 10;
+export const WORTH_LOOK_MIN_VERDICTS = 20;
+export const WORTH_LOOK_MIN_JUDGED = 10;
+
 /** Per-point shadow statistics over the ledger. */
 export interface PointStats {
   pointId: string;
@@ -47,6 +61,15 @@ export interface PointStats {
   /** Of those, how many agreed with the floor. */
   agreed: number;
   /**
+   * Judged entries whose outcome DIFFERED from the no-judge floor
+   * (`comparable - agreed`). mu calls this column "differed": only such a
+   * verdict can have changed anything, so a point at 0/N spent N calls and
+   * changed nothing.
+   */
+  differed: number;
+  /** Judged entries whose latency exceeded {@link SLOW_JUDGE_MS}. */
+  slow: number;
+  /**
    * Per answer key: how often it was answered and how often it came back gray.
    * A multi-candidate point (`context.forget` k1..kN, `tool.admission`
    * c1..cN) fails a whole call on ONE gray key, so the point-level gray rate
@@ -70,6 +93,8 @@ export function emptyStats(pointId: string): PointStats {
     parseRejected: 0,
     comparable: 0,
     agreed: 0,
+    differed: 0,
+    slow: 0,
     keyStats: {},
     partialGray: 0,
   };
@@ -103,7 +128,9 @@ export function aggregateStats(acc: PointStats, entry: LedgerLike): void {
     if (entry.agree !== undefined && entry.agree !== null) {
       acc.comparable += 1;
       if (entry.agree === true) acc.agreed += 1;
+      else acc.differed += 1;
     }
+    if ((entry.latencyMs ?? 0) > SLOW_JUDGE_MS) acc.slow += 1;
   } else if (entry.fallbackReason === 'gray-zone') {
     acc.gray += 1;
     // Rows written before grayKeys existed carry no answers — they still count
@@ -148,6 +175,8 @@ export interface LedgerLike {
   ts?: string;
   /** Judge that answered (`provider/model` or the custom judge name). */
   judgeId?: string;
+  /** Wall-clock of the call; only judged entries are compared against SLOW_JUDGE_MS. */
+  latencyMs?: number;
   /** Judged only: the answers the judge committed to. */
   answers?: Record<string, unknown>;
   /** Gray fallbacks only: the answers that tripped the gray band. */
@@ -543,6 +572,45 @@ export interface AuditDecision {
   report: PointReport[];
 }
 
+export interface WorthALookFlag {
+  rule: 'mostly-unanswered' | 'never-differed' | 'mostly-late';
+  /** English one-liner (same convention as GateReason.message). */
+  message: string;
+}
+
+/**
+ * mu 0.3.13's ("worth a look") ledger rules, deterministic and label-free:
+ * a point that never answers, never differs from the no-judge floor, or comes
+ * back late is spending calls for nothing. Diagnostics only — this never
+ * changes a mode; the operator decides what to switch off.
+ */
+export function worthALook(pointId: string, stats: PointStats): WorthALookFlag[] {
+  const flags: WorthALookFlag[] = [];
+  if (stats.total >= WORTH_LOOK_MIN_ASKS && stats.judged / stats.total < 0.5) {
+    flags.push({
+      rule: 'mostly-unanswered',
+      message: `No verdict for half the asks or more (${stats.judged}/${stats.total}).`,
+    });
+  }
+  if (
+    !NEVER_DIFFERED_EXEMPT.has(pointId) &&
+    stats.total >= WORTH_LOOK_MIN_VERDICTS &&
+    stats.differed === 0
+  ) {
+    flags.push({
+      rule: 'never-differed',
+      message: `${stats.total} verdicts, none of them differed from the no-judge behaviour.`,
+    });
+  }
+  if (stats.judged >= WORTH_LOOK_MIN_JUDGED && stats.slow / stats.judged >= 0.5) {
+    flags.push({
+      rule: 'mostly-late',
+      message: `Half the verdicts or more came back after ${SLOW_JUDGE_MS / 1000} s (${stats.slow}/${stats.judged}).`,
+    });
+  }
+  return flags;
+}
+
 export interface PointReport {
   pointId: string;
   mode: JudgeMode;
@@ -550,6 +618,8 @@ export interface PointReport {
   gate: GateVerdict;
   decision: 'promote' | 'demote' | 'hold';
   reasons: GateReason[];
+  /** "Worth a look" diagnostics ({@link worthALook}); empty when nothing stands out. */
+  worthALook: WorthALookFlag[];
 }
 
 export function runAudit(input: AuditInput): AuditDecision {
@@ -566,7 +636,15 @@ export function runAudit(input: AuditInput): AuditDecision {
 
     if (mode === 'off') {
       // Never auto-manage an explicitly disabled point.
-      report.push({ pointId, mode, stats, gate: { pass: false, reasons: [] }, decision, reasons });
+      report.push({
+        pointId,
+        mode,
+        stats,
+        gate: { pass: false, reasons: [] },
+        decision,
+        reasons,
+        worthALook: worthALook(pointId, stats),
+      });
       continue;
     }
     if (mode === 'shadow') {
@@ -594,6 +672,7 @@ export function runAudit(input: AuditInput): AuditDecision {
       gate: reasons.length === 0 ? { pass: true, reasons } : { pass: false, reasons },
       decision,
       reasons,
+      worthALook: worthALook(pointId, stats),
     });
   }
   return { promote, demote, report };

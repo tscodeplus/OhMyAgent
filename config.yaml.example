@@ -632,8 +632,10 @@ channels:
 #       chunk_size_chars: 2000
 #       keep_threshold: 0.5        # annotation floor (v2: ranks, never drops)
 #   modes:
-#     # default: shadow           # blanket override; an explicit default also
-#                                 # re-enables the points that are off by default
+#     # An absent entry means the point's own default: `active`, except
+#     # memory.merge (record-only: a merge cannot be undone). `"default": "shadow"`
+#     # turns every point into record-only; `off` stops asking.
+#     # default: active
 #     tool.admission: shadow
 #     # memory.capture: active
 #     # skills.disclosure: active

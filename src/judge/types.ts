@@ -32,25 +32,32 @@ export type JudgeMode = 'active' | 'shadow' | 'off';
 /**
  * Default mode for a registered point that has no `judge.modes` entry.
  *
- * `off` is the floor: a judge call that cannot change behavior is pure cost
- * (a Termux ledger over 29 days: 163 calls, 2219 ms mean / 10.6 s p95 latency,
- * 10% timeouts, and 8.6% of calls changed anything). Shadow is therefore an
- * explicit opt-in, not a default.
+ * `active` — the verdict counts. mu (qybaihe/mu 0.3.13) ships
+ * `{"modes":{"default":"active"}}` and 34 of its 41 points act from the first
+ * run; the ledger (not a shadow period) is what tells you a point is not worth
+ * its calls. Every point here is one config line away from `shadow`/`off`, and
+ * a judge that is missing or unreachable is a strict no-op (§`spec.fallback`),
+ * so acting by default cannot make behaviour worse than having no judge at all.
  */
-export const DEFAULT_JUDGE_MODE: JudgeMode = 'off';
+export const DEFAULT_JUDGE_MODE: JudgeMode = 'active';
 
 /**
- * Effective default for one point when `judge.modes` says nothing about it.
+ * Points that record their verdict but never apply it, even with the default
+ * above. Two reasons to list one:
  *
- * Every point defaults to `off` — no exception list. Shadow costs exactly what
- * active costs (same call, same latency budget) and, since the promotion loop
- * is retired, produces nothing but statistics a human must read; a fresh
- * install therefore spends nothing until the operator names a point. Points
- * that were historically shadow-by-default (`tool.admission`, `testlog.fold`)
- * are ordinary opt-ins now.
+ * 1. **Brand new** — no ledger evidence yet. A new point ships here for its
+ *    first release; drop it once `worthALook()` has nothing to say (verdicts
+ *    differ from the no-judge floor and come back on time).
+ * 2. **Irreversible** — the action cannot be undone, so a confident mistake is
+ *    permanent. `memory.merge` is the only one today: a merge rewrites stored
+ *    memories, and `off` already keeps the LLM merge path, so shadow loses
+ *    nothing while still producing the evidence to decide.
  */
-export function defaultJudgeModeFor(_pointId: string): JudgeMode {
-  return DEFAULT_JUDGE_MODE;
+export const SHADOW_BY_DEFAULT: readonly string[] = ['memory.merge'];
+
+/** Effective default for one point when `judge.modes` says nothing about it. */
+export function defaultJudgeModeFor(pointId: string): JudgeMode {
+  return SHADOW_BY_DEFAULT.includes(pointId) ? 'shadow' : DEFAULT_JUDGE_MODE;
 }
 
 export type JudgmentSource = 'judge' | 'fallback';
@@ -313,7 +320,8 @@ export interface JudgeSectionConfig {
   /** Per-point override: replaces the whole chain for that point. */
   routes?: Record<string, string[]>;
   /**
-   * modes[pointId] ?? modes.default; unset → defaultJudgeModeFor(pointId) = off.
+   * modes[pointId] ?? modes.default; unset → defaultJudgeModeFor(pointId)
+   * (`active`, except the points in SHADOW_BY_DEFAULT).
    */
   modes: Record<string, JudgeMode>;
   /** Per-point knobs (measured gray bands). */

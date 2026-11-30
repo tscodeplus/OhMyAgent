@@ -175,12 +175,18 @@ interface AutopilotPointReport {
     gray: number;
     comparable: number;
     agreed: number;
+    /** Judged verdicts that differed from the no-judge floor (mu's "differed"). */
+    differed?: number;
+    /** Judged verdicts slower than the slow threshold. */
+    slow?: number;
     /** Per answer key (newer servers only): answered vs gray sightings. */
     keyStats?: Record<string, { answered: number; gray: number }>;
     /** Gray calls where at least one sibling key was confident. */
     partialGray?: number;
   };
   decision: 'promote' | 'demote' | 'hold';
+  /** Server-computed "worth a look" flags (English; no client-side rules). */
+  worthALook?: Array<{ rule: string; message: string }>;
   /** Structured gate verdicts. No longer rendered: every code is a promotion
    *  gate, and promotion is inert. Kept in the type because the server sends it. */
   reasons: Array<{ code: string; message: string; params?: Record<string, number | string> }>;
@@ -2124,18 +2130,26 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                                     })}
                               </p>
                             )}
+                            {point?.worthALook?.map((flag) => (
+                              <p
+                                key={flag.rule}
+                                className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400"
+                              >
+                                {flag.message}
+                              </p>
+                            ))}
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
                             {stats && (
                               <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
                                 {stats.comparable > 0
-                                  ? t('settings.judge.autopilotAgreement', {
+                                  ? `${t('settings.judge.autopilotAgreement', {
                                       agreement: Math.round(
                                         (stats.agreed / stats.comparable) * 100,
                                       ),
                                       comparable: stats.comparable,
                                       samples: stats.total,
-                                    })
+                                    })} · differed ${stats.differed ?? 0}`
                                   : t('settings.judge.autopilotSamples', {
                                       samples: stats.total,
                                       grayRate: stats.total

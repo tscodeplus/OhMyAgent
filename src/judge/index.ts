@@ -146,6 +146,7 @@ export {
   score,
   defineDecision,
   DEFAULT_JUDGE_MODE,
+  SHADOW_BY_DEFAULT,
   defaultJudgeModeFor,
   DEFAULT_GRAY_BAND,
 } from './types.js';

@@ -19,7 +19,11 @@ import {
   DECISION_SPECS,
   decisionSpecFor,
 } from '../../src/judge/decisions/registry.js';
-import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor } from '../../src/judge/types.js';
+import {
+  DEFAULT_JUDGE_MODE,
+  SHADOW_BY_DEFAULT,
+  defaultJudgeModeFor,
+} from '../../src/judge/types.js';
 
 /** Point id → the hook symbol that used to consult it. */
 const PRUNED = {
@@ -100,26 +104,19 @@ describe('pruned decision points', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('default every point to off — no shadow exception list', () => {
-    expect(DEFAULT_JUDGE_MODE).toBe('off');
-    // Shadow costs what active costs and no longer feeds an automatic decision,
-    // so a fresh install must not spend on points the operator never named.
-    for (const pointId of DECISION_POINT_IDS) {
-      expect(defaultJudgeModeFor(pointId), pointId).toBe('off');
+  it('default every point to active, except the irreversible ones', () => {
+    // mu ships {"modes":{"default":"active"}}: the verdict acts unless config
+    // says otherwise, and the ledger — not a shadow period — shows whether the
+    // calls pay for themselves.
+    expect(DEFAULT_JUDGE_MODE).toBe('active');
+    expect(SHADOW_BY_DEFAULT).toEqual(['memory.merge']);
+    for (const pointId of SHADOW_BY_DEFAULT) {
+      expect(DECISION_POINT_IDS, pointId).toContain(pointId); // never a dead id
+      expect(defaultJudgeModeFor(pointId)).toBe('shadow');
     }
-    for (const pointId of [
-      'memory.capture',
-      'memory.worth',
-      'memory.merge',
-      'memory.inject',
-      'tool.preselect',
-      'skills.disclosure',
-      'tool.risk',
-      'injection.screen',
-      'context.compact',
-    ]) {
-      expect(DECISION_POINT_IDS, pointId).toContain(pointId);
-      expect(defaultJudgeModeFor(pointId)).toBe('off');
+    for (const pointId of DECISION_POINT_IDS) {
+      if (SHADOW_BY_DEFAULT.includes(pointId)) continue;
+      expect(defaultJudgeModeFor(pointId), pointId).toBe('active');
     }
   });
 });
