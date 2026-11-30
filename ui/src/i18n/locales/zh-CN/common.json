@@ -316,6 +316,9 @@
       "globalDefaultsDesc": "这些默认值对所有 Agent 生效，可被单个 Agent 的设置覆盖。",
       "defaultReasoningLevel": "默认推理等级",
       "reasoningLevels": {
+        "auto": "自动",
+        "autoHint": "由网关按每轮任务自动选择强度。",
+        "max": "最大",
         "xhigh": "极高",
         "high": "高",
         "medium": "中",
