@@ -72,6 +72,7 @@ import { JudgeResolver } from '../judge/judge-resolver.js';
 import { FreeJevMonitor } from '../judge/free-jev.js';
 import { setJudgeEngineResolver } from '../judge/engine-lookup.js';
 import { createFreeJevNoticeSender } from '../judge/hooks/free-jev-notice.js';
+import { DECISION_POINT_IDS } from '../judge/decisions/registry.js';
 import { createFeishuServices } from './composers/feishu-services.js';
 import { SubscriptionService } from './subscription/subscription-service.js';
 import { configEventBus } from './config-event-bus.js';
@@ -705,6 +706,17 @@ async function runBootstrap(): Promise<BootstrapResult> {
         },
         'Judge engine enabled',
       );
+      // A pruned point left in `judge.modes` is dead weight that makes the
+      // operator believe a removed decision still runs. Name them once.
+      const staleModes = Object.keys(jc.modes ?? {}).filter(
+        (id) => id !== 'default' && !DECISION_POINT_IDS.includes(id),
+      );
+      if (staleModes.length > 0) {
+        logger.warn(
+          { staleModes },
+          'judge.modes names decision points that no longer exist — remove them from config.yaml',
+        );
+      }
       return new JudgeEngine({
         config: jc,
         resolver: (pointId) => resolver.resolveChain(pointId),

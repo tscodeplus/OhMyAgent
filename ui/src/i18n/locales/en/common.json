@@ -1037,6 +1037,8 @@
       "deleteGroupConfirm": "Delete \"{{name}}\" from the judge chain? Takes effect on save; you can add it back from the Add menu.",
       "deleteCustomJudgeConfirm": "Delete the custom judge \"{{name}}\"? Its name, Base URL and Key settings are removed along with it, on save.",
       "deleteAction": "Delete",
+      "modesSection": "Decision-point modes",
+      "modesHint": "Per point: off = never ask the judge; shadow = ask and record only, which is how thresholds are measured offline; active = apply the verdict. Saving writes judge.modes in config.yaml.",
       "autopilotSection": "Judge statistics",
       "autopilotStatus": "Decision-point statistics (read-only)",
       "autopilotHint": "Read-only: nothing promotes or demotes automatically any more. Point modes are set by hand in config.yaml `judge.modes`; this panel reports samples, agreement and gray-band share so each point's thresholds can be measured offline.",

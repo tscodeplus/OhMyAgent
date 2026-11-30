@@ -103,8 +103,12 @@ function writeState(dir: string, state: AutopilotState, logger?: AutopilotLogger
 export function effectiveModes(judge: JudgeSectionConfig | undefined): Record<string, JudgeMode> {
   const modes: Record<string, JudgeMode> = {};
   const fallback = judge?.modes?.default;
+  const registered = new Set(DECISION_POINT_IDS);
   for (const [point, mode] of Object.entries(judge?.modes ?? {})) {
-    if (point !== 'default') modes[point] = mode;
+    // A pruned point can still be named in config.yaml (the file predates the
+    // prune). Reporting it would resurrect a dead row in the WebUI panel.
+    if (point === 'default' || !registered.has(point)) continue;
+    modes[point] = mode;
   }
   for (const point of DECISION_POINT_IDS) {
     modes[point] ??= fallback ?? defaultJudgeModeFor(point);

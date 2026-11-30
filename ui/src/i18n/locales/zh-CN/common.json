@@ -1037,6 +1037,8 @@
       "deleteGroupConfirm": "确定从裁判链中删除「{{name}}」？保存后生效，之后可用「添加」重新加回。",
       "deleteCustomJudgeConfirm": "确定删除自定义裁判「{{name}}」？条目名称、Base URL 与 Key 配置会一并删除，保存后生效。",
       "deleteAction": "删除",
+      "modesSection": "判定点模式",
+      "modesHint": "每个决策点单独设置：关闭 = 不调用判定；影子 = 只判定并记账、不改变行为，用于积累离线阈值；生效 = 应用判定结果。修改后点保存写入 config.yaml 的 judge.modes。",
       "autopilotSection": "判定统计",
       "autopilotStatus": "判定点统计（只读）",
       "autopilotHint": "只读统计，不再自动晋升或降级：各点的模式在 config.yaml 的 judge.modes 手动设置。这里显示样本数、一致率与灰区占比，用于离线确定每个点自己的阈值。",

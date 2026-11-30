@@ -1858,6 +1858,55 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
           </SettingsCard>
         </section>
 
+        {/* ── Decision-point modes (per point, written by the shared save bar) ── */}
+        <SettingsSection title={t('settings.judge.modesSection')}>
+          <SettingsCard>
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              {t('settings.judge.modesHint')}
+            </p>
+            <div className="space-y-1.5">
+              {JUDGE_POINT_IDS.map((id) => {
+                const mode: JudgeMode = draft.modes[id] ?? 'off';
+                return (
+                  <div
+                    key={id}
+                    className="flex flex-col gap-1.5 border-t border-neutral-100 pt-2 dark:border-neutral-800 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-[13px] font-medium text-neutral-700 dark:text-neutral-200">
+                        {t(`settings.judge.points.${id.replace('.', '-')}.label`)}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                        {t(`settings.judge.points.${id.replace('.', '-')}.desc`)}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {JUDGE_MODES.map((candidate) => (
+                        <button
+                          key={candidate}
+                          type="button"
+                          onClick={() =>
+                            updateDraft({ modes: { ...draft.modes, [id]: candidate } })
+                          }
+                          className={`rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                            candidate === mode
+                              ? 'border-blue-500 bg-blue-50 font-semibold text-blue-700 dark:border-blue-400 dark:bg-blue-500/15 dark:text-blue-300'
+                              : 'border-neutral-200 text-neutral-600 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800'
+                          }`}
+                        >
+                          {t(
+                            `settings.judge.mode${candidate[0]!.toUpperCase()}${candidate.slice(1)}`,
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </SettingsCard>
+        </SettingsSection>
+
         {/* ── Golden-sample test ── */}
         <SettingsSection title={t('settings.judge.testSection')}>
           <SettingsCard>

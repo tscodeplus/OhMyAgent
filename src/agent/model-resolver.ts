@@ -170,17 +170,26 @@ export function resolveModel(options: {
   // One line per resolved turn: the level, where it came from, and the policy
   // that produced it. This is the record that used to be missing entirely when
   // a configured `auto` degraded to `off`.
-  logger.debug(
-    {
-      provider: modelProvider,
-      model: modelId,
-      policy: reasoningPolicy,
-      level: thought.level,
-      source: thought.source,
-      reason: thought.reason,
-    },
-    'Resolved thinking level for turn',
-  );
+  // The audit record for Auto. It must be visible on a stock build:
+  // createLogger() caches the first level for the whole process, so this
+  // module-level logger can never be raised on its own. Explicit pins stay at
+  // debug — one info line per message is only worth it when Auto chose it.
+  const thoughtRecord = {
+    provider: modelProvider,
+    model: modelId,
+    policy: reasoningPolicy,
+    // NOT `level`: pino reserves that key, and a string there makes the
+    // transport drop the whole record (verified: the line vanished for every
+    // auto turn). The field name is part of the contract here.
+    thinkingLevel: thought.level,
+    source: thought.source,
+    reason: thought.reason,
+  };
+  if (reasoningPolicy === 'auto') {
+    logger.info(thoughtRecord, 'Resolved thinking level for turn');
+  } else {
+    logger.debug(thoughtRecord, 'Resolved thinking level for turn');
+  }
 
   // 5. Resolve fallback model chain.
   // A fallback ref that fails to resolve (e.g. a model listed in fallback_models
