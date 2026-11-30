@@ -394,3 +394,105 @@ describe('tool_search dynamic description', () => {
     expect(text).toContain('Call it directly');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Candidate filling + unlocked short-circuit (action #1)
+// ---------------------------------------------------------------------------
+
+describe('tool_search candidate filling and unlocked short-circuit', () => {
+  function findSearch(bridge: AgentTool[]): AgentTool {
+    return bridge.find((t) => t.name === TOOL_SEARCH_NAME)!;
+  }
+
+  function findCall(bridge: AgentTool[]): AgentTool {
+    return bridge.find((t) => t.name === TOOL_CALL_NAME)!;
+  }
+
+  function resultText(result: { content: unknown[] }): string {
+    return (result.content[0]! as { type: 'text'; text: string }).text;
+  }
+
+  /** Unlock a tool the same way the model does: call it through tool_call. */
+  async function unlock(bridge: AgentTool[], name: string): Promise<void> {
+    await findCall(bridge).execute('unlock', { name, arguments: { repo: 'a/b' } });
+  }
+
+  it('returns the next-best scored candidates after an exact name hit', async () => {
+    // 修复前:精确命中只回 1 条;修复后:limit=5 时描述侧次优候选一起返回。
+    const deferred = [
+      realTool('excel_write_cell', 'Write a value into an Excel cell'),
+      realTool('excel_read_range', 'Read a cell range from an Excel sheet'),
+      realTool('shell', 'Run a shell command'),
+    ];
+    const search = findSearch(makeBridgeTools(deferred, deferred, true));
+
+    const parsed = JSON.parse(resultText(await search.execute('1', { query: 'excel_write_cell' })));
+    expect(parsed.matches.length).toBe(2);
+    expect(parsed.matches.map((m: { name: string }) => m.name)).toEqual([
+      'excel_write_cell',
+      'excel_read_range',
+    ]);
+  });
+
+  it('keeps the zero-hit result shape and the concrete hint', async () => {
+    const deferred = [realTool('tool_a')];
+    const search = findSearch(makeBridgeTools(deferred, deferred, true));
+
+    const text = resultText(await search.execute('1', { query: 'xyzzy_nonexistent' }));
+    const parsed = JSON.parse(text);
+    expect(parsed.matches).toEqual([]);
+    expect(parsed.query).toBe('xyzzy_nonexistent');
+    expect(parsed.total_available).toBe(1);
+    // hint 必须给出可执行的 JSON 参数示例,不再出现 `arguments={...}` 占位符
+    expect(parsed.hint).toContain('tool_describe');
+    expect(parsed.hint).toContain('"repo": "owner/name"');
+    expect(parsed.hint).not.toContain('arguments={...}');
+  });
+
+  it('answers "already callable" for an unlocked tool instead of re-serving it', async () => {
+    const deferred = [
+      realTool('cron_create', 'Create a cron job'),
+      realTool('cron_list', 'List cron jobs'),
+    ];
+    const bridge = makeBridgeTools(deferred, deferred, true);
+    const search = findSearch(bridge);
+    await unlock(bridge, 'cron_create');
+
+    const text = resultText(await search.execute('2', { query: 'cron_create' }));
+    expect(text).not.toContain('[ERROR]');
+    const parsed = JSON.parse(text);
+    expect(parsed.unlocked).toBe('cron_create');
+    expect(parsed.note).toContain('UNLOCKED');
+    expect(parsed.note).toContain("Call 'cron_create' directly");
+    // 不再作为候选重新发放,但仍给出其余未解锁候选
+    expect(parsed.matches.map((m: { name: string }) => m.name)).toEqual(['cron_list']);
+  });
+
+  it('keeps other deferred tools searchable after the short-circuit', async () => {
+    const deferred = [
+      realTool('cron_create', 'Create a cron job'),
+      realTool('cron_list', 'List cron jobs'),
+    ];
+    const bridge = makeBridgeTools(deferred, deferred, true);
+    const search = findSearch(bridge);
+    await unlock(bridge, 'cron_create');
+    await search.execute('2', { query: 'cron_create' });
+
+    const parsed = JSON.parse(resultText(await search.execute('3', { query: 'cron_list' })));
+    expect(parsed.unlocked).toBeUndefined();
+    expect(parsed.matches[0].name).toBe('cron_list');
+  });
+
+  it('keeps the deterministic ERROR for invoke=true on an unlocked tool', async () => {
+    const bridge = makeBridgeTools([realTool('cron_create', 'Create a cron job')]);
+    const search = findSearch(bridge);
+    await unlock(bridge, 'cron_create');
+
+    const text = resultText(
+      await search.execute('2', { query: 'cron_create', invoke: true, arguments: { repo: 'x' } }),
+    );
+    expect(text).toContain('[ERROR]');
+    expect(text).toContain('UNLOCKED');
+    expect(text).not.toContain('[invoked');
+  });
+});

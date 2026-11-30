@@ -147,6 +147,28 @@ function capDescription(desc: string | undefined, max: number = 400): string {
   return desc.length > max ? desc.slice(0, max - 3) + '...' : desc;
 }
 
+/**
+ * Hint appended to every search result.
+ *
+ * The previous text told the model to pass `arguments={...}`, which it echoed
+ * back literally (placeholder or nested argument objects). Show a concrete
+ * single-parameter object instead, and point at tool_describe for the real
+ * schema.
+ */
+const SEARCH_HINT =
+  'Call a tool by name directly if it is already in your tools list. To unlock ' +
+  'one, call tool_search with invoke=true and arguments set to a flat JSON object ' +
+  'of that tool\'s own parameters, e.g. arguments={"repo": "owner/name"}. Call ' +
+  'tool_describe(name="<tool name>") first if you do not know the parameters.';
+
+/** Message used when a query targets a tool that is already in the tools list. */
+function alreadyUnlockedMessage(name: string): string {
+  return (
+    `'${name}' is UNLOCKED — it is already in your tools list with its full ` +
+    `schema. Call '${name}' directly by name; tool_search no longer serves it.`
+  );
+}
+
 // ---------------------------------------------------------------------------
 // tool_search
 // ---------------------------------------------------------------------------
@@ -222,22 +244,23 @@ function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>):
 
       const catalog = buildCatalog(entries);
       const hits = searchCatalog(catalog, query, clampedLimit);
+      const topHit = hits[0];
+      // 查询已明确命中一个已解锁工具:它在主工具列表里带着完整 schema,
+      // 再当作搜索结果返回只是白花一轮。
+      const unlockedTopHit =
+        topHit !== undefined && unlockedNames.has(topHit.name) ? topHit : undefined;
 
       // ── invoke mode: auto-execute the best match ──
-      if (params.invoke && hits.length > 0) {
-        const bestName = hits[0]!.name;
+      if (params.invoke && topHit) {
+        const bestName = topHit.name;
         const realTool = deps.deferredCatalog.get(bestName);
         if (realTool) {
           // 行为矫正(已解锁工具):拒绝继续走 tool_search 执行,强制模型
           // 直接按名调用。描述引导已被验证对 deepseek 无效(路径依赖 >
           // 提示词),错误反馈是确定性的:模型收到错误后只能换路直接调用。
           // 纯搜索(非 invoke)不受影响——模型仍可搜索其他未解锁工具。
-          if (unlockedNames.has(bestName)) {
-            return errorResult(
-              `'${bestName}' is UNLOCKED — it is already in your tools list ` +
-                `with its full schema. Call '${bestName}' directly by name; ` +
-                `tool_search no longer serves it.`,
-            );
+          if (unlockedTopHit) {
+            return errorResult(alreadyUnlockedMessage(bestName));
           }
           // 动态解锁(即时生效):取消 deferred 标志,该工具随后立即进入
           // 主工具列表(compactToolsForPrompt 只过滤仍带标志的工具)。
@@ -277,16 +300,28 @@ function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>):
       }
 
       // ── search mode: return matches ──
-      const matches = hits.map((h) => ({
-        name: h.name,
-        description: capDescription(h.description),
-      }));
+      // 已解锁的工具不再作为候选重新发放(它们已在 tools 列表里)。
+      const matches = hits
+        .filter((h) => !unlockedNames.has(h.name))
+        .map((h) => ({ name: h.name, description: capDescription(h.description) }));
+
+      // 行为矫正(非 invoke):告诉模型目标工具已可直接调用,并给出仍在
+      // on-demand 目录里的其余候选,避免这一轮变成死路。
+      if (unlockedTopHit) {
+        return jsonResult({
+          query,
+          unlocked: unlockedTopHit.name,
+          note: alreadyUnlockedMessage(unlockedTopHit.name),
+          total_available: entries.length,
+          matches,
+        });
+      }
 
       return jsonResult({
         query,
         total_available: entries.length,
         matches,
-        hint: 'To invoke a tool, call tool_search again with invoke=true, arguments={...}',
+        hint: SEARCH_HINT,
       });
     },
   };

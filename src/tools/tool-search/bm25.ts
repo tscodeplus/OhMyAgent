@@ -2,7 +2,7 @@
 // Tool search engine — regex + name matching
 // ---------------------------------------------------------------------------
 //
-// Strategy (in priority order):
+// Signals (strongest first, all of them contribute to one score per entry):
 //   1. Exact name match (case-insensitive)
 //   2. Regex match — the model constructs a pattern targeting tool names it
 //      already sees in the tool_search description
@@ -137,75 +137,88 @@ function safeRegexTest(re: RegExp, str: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Search strategies (ordered by priority)
+// Scoring
 // ---------------------------------------------------------------------------
+//
+// Each signal adds weight to a single score per catalog entry; entries are then
+// ranked and sliced to `limit`. This is deliberately NOT first-hit-wins: a
+// single exact or substring hit used to suppress the scored pool, so a
+// tool_search with `limit` 5 answered with one candidate.
+//
+// Weights are tiered so a stronger name signal always outranks a weaker one,
+// while the description-token overlap still orders entries inside a tier and
+// fills the slots the name signals left over. A score of 0 means "nothing
+// matched" — that floor is what keeps a nonsense query returning nothing
+// instead of widening to the whole catalog.
 
-/**
- * Strategy 1: Exact name match (case-insensitive).
- * "image_generation" === "image_generation"
- */
-function exactNameMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] {
-  const ql = query.trim().toLowerCase();
-  return catalog.filter((e) => e.name.toLowerCase() === ql);
+/** Exact tool-name match (case-insensitive) — the literal name must win. */
+const SCORE_EXACT_NAME = 1000;
+/** Query compiled as a regex and tested against the tool name. */
+const SCORE_REGEX_NAME = 500;
+/** Query is a substring of the name, or the name is a substring of the query. */
+const SCORE_SUBSTRING_NAME = 250;
+/** Every query token appears among the tool-name tokens. */
+const SCORE_TOKEN_NAME = 100;
+
+/** Query-derived state shared by every scoreEntry call. */
+interface PreparedQuery {
+  /** Lower-cased, trimmed query — '' for a blank query. */
+  text: string;
+  /** Tokens of the raw query, in order, for the "all tokens in name" signal. */
+  tokens: string[];
+  /** The same tokens de-duplicated, for the description-overlap signal. */
+  tokenSet: Set<string>;
+  /** Compiled query, or null when it is not a usable regex. */
+  regex: RegExp | null;
+}
+
+function prepareQuery(query: string): PreparedQuery {
+  const tokens = tokenize(query);
+  return {
+    text: query.trim().toLowerCase(),
+    tokens,
+    tokenSet: new Set(tokens),
+    regex: tryCompileRegex(query),
+  };
 }
 
 /**
- * Strategy 2: Regex match against tool names.
- * Model constructs pattern like "image.*generat" → matches "image_generation".
+ * Score one catalog entry against a prepared query.
+ *
+ * The strongest matching name signal contributes one tier bonus; the
+ * name + description token overlap is always added on top, so it breaks ties
+ * within a tier and lets description-only matches fill the remaining slots.
  */
-function regexNameMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] {
-  const re = tryCompileRegex(query);
-  if (!re) return [];
-  return catalog.filter((e) => safeRegexTest(re, e.name));
+function scoreEntry(entry: CatalogEntry, q: PreparedQuery): number {
+  const name = entry.name.toLowerCase();
+  let score = 0;
+
+  if (q.text && name === q.text) {
+    score += SCORE_EXACT_NAME;
+  } else if (q.regex && safeRegexTest(q.regex, entry.name)) {
+    score += SCORE_REGEX_NAME;
+  } else if (q.text && (name.includes(q.text) || q.text.includes(name))) {
+    score += SCORE_SUBSTRING_NAME;
+  } else if (q.tokens.length > 0 && q.tokens.every((t) => entry.nameTokens.includes(t))) {
+    score += SCORE_TOKEN_NAME;
+  }
+
+  if (q.tokenSet.size > 0) {
+    const docSet = new Set(entry.tokens);
+    let overlap = 0;
+    for (const token of q.tokenSet) {
+      if (docSet.has(token)) overlap++;
+    }
+    score += overlap;
+  }
+
+  return score;
 }
 
-/**
- * Strategy 3: Bidirectional substring match on tool name.
- * "generate image" contains "image", "config" is contained in "update config".
- */
-function substringNameMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] {
-  const ql = query.trim().toLowerCase();
-  if (!ql) return [];
-  return catalog.filter((e) => {
-    const nl = e.name.toLowerCase();
-    return nl.includes(ql) || ql.includes(nl);
-  });
-}
-
-/**
- * Strategy 4: All query tokens appear in the tool name tokens.
- * query tokens: ["memory", "persona", "rebuild"]
- * name tokens: ["memory", "rebuild", "persona"] → match (all present)
- */
-function tokenNameMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] {
-  const queryTokens = tokenize(query);
-  if (!queryTokens.length) return [];
-  const querySet = new Set(queryTokens);
-  return catalog.filter((e) => {
-    const nameSet = new Set(e.nameTokens);
-    return [...querySet].every((t) => nameSet.has(t));
-  });
-}
-
-/**
- * Strategy 5: Token overlap against name + description (fallback).
- * Used only when the query doesn't target a specific tool name.
- */
-function tokenDescMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] {
-  const queryTokens = tokenize(query);
-  if (!queryTokens.length) return [];
-  const querySet = new Set(queryTokens);
-
-  const scored = catalog
-    .map((e) => {
-      const docSet = new Set(e.tokens);
-      const overlap = [...querySet].filter((t) => docSet.has(t)).length;
-      return { entry: e, score: overlap };
-    })
-    .filter((r) => r.score > 0)
-    .sort((a, b) => b.score - a.score);
-
-  return scored.map((r) => r.entry);
+/** Locale-independent name order, so ranking never depends on the host locale. */
+function compareNames(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -215,20 +228,16 @@ function tokenDescMatch(query: string, catalog: CatalogEntry[]): CatalogEntry[] 
 /**
  * Search a catalog for entries matching the given query.
  *
- * Tries each strategy in priority order. The FIRST strategy that yields
- * results is returned immediately — no ranking across strategies.
+ * Every signal (exact name, regex, substring, name tokens, name+description
+ * tokens) scores each entry; the scored union is then ranked by score and
+ * sliced to ``limit``. An exact name hit keeps a dominant bonus and still
+ * ranks first, but it no longer hides the weaker matches that fill the
+ * remaining slots.
  *
- * Strategy order:
- *   1. Exact name match (case-insensitive)
- *   2. Regex match against tool names
- *   3. Bidirectional substring match on tool name
- *   4. All query tokens present in tool name tokens
- *   5. Token overlap against name + description (fallback)
+ * Ordering is total and deterministic: score descending, then name ascending.
+ * A query that matches nothing on any signal returns ``[]``.
  *
- * Within a strategy, results are sorted alphabetically by name for
- * deterministic ordering.
- *
- * @returns Top-matching entries, up to ``limit``.
+ * @returns Top-scoring entries, up to ``limit``.
  */
 export function searchCatalog(
   catalog: CatalogEntry[],
@@ -237,25 +246,18 @@ export function searchCatalog(
 ): CatalogEntry[] {
   if (!catalog.length || limit <= 0) return [];
 
-  const strategies: Array<{ name: string; fn: () => CatalogEntry[] }> = [
-    { name: 'exact', fn: () => exactNameMatch(query, catalog) },
-    { name: 'regex', fn: () => regexNameMatch(query, catalog) },
-    { name: 'substring', fn: () => substringNameMatch(query, catalog) },
-    { name: 'token-name', fn: () => tokenNameMatch(query, catalog) },
-    { name: 'token-desc', fn: () => tokenDescMatch(query, catalog) },
-  ];
-
-  for (const strategy of strategies) {
-    const hits = strategy.fn();
-    if (hits.length > 0) {
-      // Sort deterministically: for un-ranked strategies use alphabetical
-      // order; token-desc already pre-sorts by relevance score
-      if (strategy.name !== 'token-desc') {
-        hits.sort((a, b) => a.name.localeCompare(b.name));
-      }
-      return hits.slice(0, limit);
-    }
+  const prepared = prepareQuery(query);
+  const scored: Array<{ entry: CatalogEntry; score: number }> = [];
+  for (const entry of catalog) {
+    const score = scoreEntry(entry, prepared);
+    // Score floor: a zero score means no signal matched at all.
+    if (score > 0) scored.push({ entry, score });
   }
 
-  return [];
+  scored.sort((a, b) => {
+    if (a.score !== b.score) return b.score - a.score;
+    return compareNames(a.entry.name, b.entry.name);
+  });
+
+  return scored.slice(0, limit).map((s) => s.entry);
 }

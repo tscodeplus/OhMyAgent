@@ -230,3 +230,46 @@ describe('searchCatalog', () => {
     expect(hits[0]!.name).toBe('mcp_github_tool_b');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Score-and-union ranking
+// ---------------------------------------------------------------------------
+
+describe('searchCatalog score-and-union', () => {
+  it('fills the remaining slots after a single exact name hit', () => {
+    // 精确命中不再独占结果:limit=5 时后续候选(描述 token 重叠)必须补满。
+    const hits = searchCatalog(sampleCatalog(), 'github_create_issue', 5);
+    expect(hits.map((h) => h.name)).toEqual([
+      'github_create_issue',
+      'calendar_create_event',
+      'github_search_repos',
+    ]);
+  });
+
+  it('still caps the candidate list at limit', () => {
+    const hits = searchCatalog(sampleCatalog(), 'github_create_issue', 1);
+    expect(hits.map((h) => h.name)).toEqual(['github_create_issue']);
+  });
+
+  it('ranks an exact name hit above description-only matches', () => {
+    const hits = searchCatalog(sampleCatalog(), 'slack_send_message', 5);
+    expect(hits[0]!.name).toBe('slack_send_message');
+  });
+
+  it('returns [] for nonsense queries instead of widening to the catalog', () => {
+    const catalog = sampleCatalog();
+    expect(searchCatalog(catalog, 'zzz qqq wwww', 5)).toEqual([]);
+    expect(searchCatalog(catalog, '!!!', 5)).toEqual([]);
+    expect(searchCatalog(catalog, 'asdf qwerty foobar xyzzy', 20)).toEqual([]);
+  });
+
+  it('is ordered deterministically across repeated calls', () => {
+    // "create" 命中两条同分候选(tie-break = 名称升序),重复调用必须同序。
+    const first = searchCatalog(sampleCatalog(), 'create', 5).map((h) => h.name);
+    const second = searchCatalog(sampleCatalog(), 'create', 5).map((h) => h.name);
+    const third = searchCatalog(sampleCatalog(), 'create', 5).map((h) => h.name);
+    expect(first).toEqual(['calendar_create_event', 'github_create_issue']);
+    expect(second).toEqual(first);
+    expect(third).toEqual(first);
+  });
+});
