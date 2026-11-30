@@ -1067,6 +1067,14 @@
       "unavailableTitle": "Judge service unavailable",
       "unavailableDesc": "The judge API is not available yet (an older server or the service being off); update the server before configuring.",
       "points": {
+                "memory-inject": {
+          "label": "Recalled-memory injection",
+          "desc": "One verdict per ranked recalled memory; exclude only when confidently unrelated to this turn. The current pool is never judged; gray/timeout keeps everything."
+        },
+        "tool-preselect": {
+          "label": "Tool preselection",
+          "desc": "One verdict per BM25-recalled tool for this turn; drop it from the suggestion block only when confidently unrelated. Never unlocks or removes a tool."
+        },
         "tool-admission": {
           "label": "Tool result admission",
           "desc": "Chunks long tool outputs and judges whether each chunk is still needed by the current task; useless chunks never enter the context."

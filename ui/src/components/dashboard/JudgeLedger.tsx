@@ -39,7 +39,7 @@ const OUTCOME_ACTIONS = [
   'route',
 ] as const;
 
-/** The nine surviving decision points (src/judge/decisions/registry.ts).
+/** The eleven registered decision points (src/judge/decisions/registry.ts).
  *  Six points were pruned; a stale id here would offer a filter that can never match. */
 const JUDGE_POINT_IDS = [
   'tool.admission',
@@ -48,6 +48,8 @@ const JUDGE_POINT_IDS = [
   'memory.capture',
   'memory.worth',
   'memory.merge',
+  'memory.inject',
+  'tool.preselect',
   'context.compact',
   'tool.risk',
   'injection.screen',

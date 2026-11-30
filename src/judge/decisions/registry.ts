@@ -31,6 +31,7 @@ import { memoryCaptureSpec } from './memory-capture.js';
 import { memoryWorthSpec } from './memory-worth.js';
 import { memoryMergeSpec } from './memory-merge.js';
 import { memoryInjectSpec } from './memory-inject.js';
+import { toolPreselectSpec } from '../../tools/tool-search/preselect.js';
 import { contextCompactSpec } from './context-compact.js';
 import { toolRiskSpec } from './tool-risk.js';
 import { injectionScreenSpec } from './injection-screen.js';
@@ -111,6 +112,14 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
     implemented: true,
   },
   {
+    id: 'tool.preselect',
+    kind: 'noul',
+    label: 'Tool preselection for the turn',
+    description:
+      'One noul per BM25 candidate, inverted polarity: drop a deferred tool from the suggestion block only at P(unrelated) >= 0.9. Never unlocks or removes a tool; gray/timeout keeps the BM25 order (action #3).',
+    implemented: true,
+  },
+  {
     id: 'tool.risk',
     kind: 'noul',
     label: 'Command explicitly requested',
@@ -142,6 +151,7 @@ export const DECISION_SPECS: Readonly<Record<string, DecisionSpec>> = {
   'context.compact': contextCompactSpec,
   'tool.risk': toolRiskSpec,
   'injection.screen': injectionScreenSpec,
+  'tool.preselect': toolPreselectSpec,
 };
 
 /** Spec for one point, when one is registered. */

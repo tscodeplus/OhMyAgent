@@ -43,6 +43,7 @@ const SURVIVING = [
   'memory.merge',
   'memory.inject',
   'context.compact',
+  'tool.preselect',
   'tool.risk',
   'injection.screen',
 ];
@@ -112,6 +113,7 @@ describe('pruned decision points', () => {
       'memory.worth',
       'memory.merge',
       'memory.inject',
+      'tool.preselect',
       'skills.disclosure',
       'tool.risk',
       'injection.screen',

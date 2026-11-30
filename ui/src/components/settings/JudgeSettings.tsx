@@ -55,7 +55,7 @@ const JUDGE_MODES = ['off', 'shadow', 'active'] as const;
 const isJudgeMode = (v: unknown): v is JudgeMode =>
   typeof v === 'string' && (JUDGE_MODES as readonly string[]).includes(v);
 
-/** The nine surviving decision points (src/judge/decisions/registry.ts).
+/** The eleven registered decision points (src/judge/decisions/registry.ts).
  *  Keep this list in sync: six points were pruned, and a stale id here would
  *  round-trip a mode for a point that no longer exists. */
 const JUDGE_POINT_IDS = [
@@ -65,6 +65,8 @@ const JUDGE_POINT_IDS = [
   'memory.capture',
   'memory.worth',
   'memory.merge',
+  'memory.inject',
+  'tool.preselect',
   'context.compact',
   'tool.risk',
   'injection.screen',
