@@ -74,6 +74,8 @@ import { neutralizePromptTags } from '../shared/prompt-boundary.js';
 import { LRUCache } from 'lru-cache';
 import type { Logger } from 'pino';
 import { judgeContextCompactPrune } from '../judge/hooks/context-compact.js';
+import { judgeMemoryInjection } from '../judge/decisions/memory-inject.js';
+import { judgeInjectionExclusions, type InjectionJudgeCandidate } from './injection-judge.js';
 import { getTurnTaskHint } from './agent-context.js';
 
 function formatCurrentDatePrefix(
@@ -244,6 +246,23 @@ const desktopBridgeInjectedSessions = new LRUCache<string, true>({ max: 2000 });
 /** v9: last compressed index + summary per session for incremental updates. */
 const lastCompressedIndexBySession = new LRUCache<string, number>({ max: 500 });
 const lastCompressionSummaryBySession = new LRUCache<string, string>({ max: 500 });
+
+/**
+ * `memory.inject` verdicts, keyed by build scope AND the turn's own text.
+ *
+ * Without this, a tool-using turn asks the judge once per prompt build for the
+ * same (request, candidates) pair. With the session key alone it would be worse
+ * than that: snapshot mode `first` serves one retrieved set for the whole
+ * session, so a session-keyed verdict would freeze the FIRST turn's exclusions
+ * onto every later turn — a memory dropped for being off-topic at 10:00 would
+ * stay dropped at 11:00 when it is the point. Keying on the request text makes
+ * the verdict a property of the pair being judged, which is the only thing a
+ * cached verdict is allowed to be.
+ */
+const memoryInjectVerdictByTurn = new LRUCache<string, readonly string[]>({
+  max: 500,
+  ttl: 10 * 60_000,
+});
 
 // ── Reference tracking: what "an injected item was used" means ──────────────
 
@@ -457,10 +476,76 @@ function memoryLaneCandidates(
       text: lines[rank]!,
       ids: [memory.id],
       referenceText: memory.content,
+      pool: memory.sourcePool,
     })),
     // The full block, before the pool drops anything: only the DeepSeek cache
     // signature reads it, and it has to be the same text next build.
     signature: renderInjectedBlock('memories', lines)!,
+  };
+}
+
+/**
+ * `memory.inject` (action #2): ask the judge which ranked memories this turn
+ * cannot use, and return the lane without them.
+ *
+ * Scope is exclusion only. The candidates arrive already ranked by the
+ * retriever (`memoryLaneCandidates` preserves its order), the survivors stay in
+ * that order, and every structural guarantee — never judge the `current` pool,
+ * never drop more than half, hard time budget, never throw — lives in
+ * `judgeInjectionExclusions`. This function is the glue: it names the per-turn
+ * cache key (see `memoryInjectVerdictByTurn`), maps a lane candidate to the
+ * (id, pool, digest) the judge reads, and reports how long the judgement took
+ * so the lane's telemetry keeps telling the truth about what it cost.
+ *
+ * Off by construction: without a judge accessor `judgeMemoryInjection` finds no
+ * engine, returns no exclusions, and the lane is returned untouched.
+ */
+async function excludeUnrelatedMemories(input: {
+  request: string;
+  candidates: InjectionCandidate[];
+  /** Session-scoped prefix of the verdict cache key. */
+  scopeKey: string;
+  judgeGet?: () => import('../judge/engine.js').JudgeEngine | undefined;
+  sessionId?: string;
+  logger?: Pick<Logger, 'debug' | 'warn'>;
+}): Promise<{ kept: InjectionCandidate[]; judgedMs: number }> {
+  const started = performance.now();
+  const candidates = input.candidates;
+  const judged: InjectionJudgeCandidate[] = candidates
+    .filter((candidate) => candidate.lane === 'memories')
+    .map((candidate) => ({
+      id: candidate.ids[0] ?? '',
+      pool: candidate.pool,
+      digest: candidate.referenceText ?? candidate.text,
+    }));
+
+  const cacheKey = `${input.scopeKey}\u0000${input.request}`;
+  let excluded = memoryInjectVerdictByTurn.get(cacheKey);
+  if (excluded === undefined) {
+    const result = await judgeInjectionExclusions({
+      request: input.request,
+      candidates: judged,
+      classify: (judgement) =>
+        judgeMemoryInjection({
+          request: judgement.request,
+          candidates: judgement.candidates,
+          signal: judgement.signal,
+          judgeGet: input.judgeGet,
+          sessionId: input.sessionId,
+        }),
+      logger: input.logger,
+    });
+    // A real answer is worth reusing for the rest of the turn; "nobody looked"
+    // is not (the mode may be turned on between two builds of the same turn).
+    excluded = result.excludedIds;
+    if (result.answered) memoryInjectVerdictByTurn.set(cacheKey, excluded);
+  }
+
+  if (excluded.length === 0) return { kept: candidates, judgedMs: performance.now() - started };
+  const dropped = new Set(excluded);
+  return {
+    kept: candidates.filter((candidate) => !dropped.has(candidate.ids[0] ?? '')),
+    judgedMs: performance.now() - started,
   };
 }
 
@@ -945,6 +1030,12 @@ interface InjectionCandidate {
    * that must not become evidence.
    */
   referenceText?: string;
+  /**
+   * Retrieval pool of a memory candidate (`current` / `shared` / `other`,
+   * `RetrievedMemory.sourcePool`). Only `memory.inject` reads it: the `current`
+   * pool is that lane's live session memory and is never judged away.
+   */
+  pool?: string;
 }
 
 /**
@@ -1566,9 +1657,27 @@ export function createTransformContext(options?: TransformOptions) {
     {
       const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
       const query = lastUserMsg?.content ? getUserQueryText(lastUserMsg.content) : '';
-      const candidates: InjectionCandidate[] = [...memoryLane.candidates];
+      // `memory.inject` (action #2): the judge may EXCLUDE a candidate it is
+      // confident this turn cannot use. Every uncertain answer — off, no
+      // engine, shadow, gray, timeout, outage — keeps the lane exactly as the
+      // retriever ranked it, so the fallback is today's block byte for byte.
+      // Runs before allocation on purpose: the pool and char caps below then
+      // measure the block that actually reaches the prompt.
+      const memoryLaneKept =
+        memoryLane.candidates.length === 0
+          ? { kept: memoryLane.candidates, judgedMs: 0 }
+          : await excludeUnrelatedMemories({
+              request: query,
+              candidates: memoryLane.candidates,
+              scopeKey: nsSessionKey,
+              judgeGet: options?.judgeGet,
+              sessionId: sessionKey,
+              logger: options?.logger,
+            });
+      const candidates: InjectionCandidate[] = [...memoryLaneKept.kept];
       const laneLatencyMs: Record<InjectedBlockLane, number> = {
-        memories: memoryLane.latencyMs,
+        // Retrieval + judgement: both are what this lane cost this build.
+        memories: memoryLane.latencyMs + memoryLaneKept.judgedMs,
         messages: 0,
         notes: 0,
       };

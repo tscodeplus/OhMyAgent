@@ -16,11 +16,11 @@
  * (chunk + tool output, memory + candidate, answer + prior memory), which is
  * where a judge can beat the rule floor.
  *
- * Note on variable-arity specs (`tool.admission`, `skills.disclosure` and the
- * judged `testlog.fold` pass): their question sets depend on the caller's data
- * (chunks / candidates / blocks), so the registered instances are canonical
- * single-question templates and the hooks build per-call specs via the
- * `create*Spec` factories in the spec modules.
+ * Note on variable-arity specs (`tool.admission`, `skills.disclosure`,
+ * `memory.inject` and the judged `testlog.fold` pass): their question sets
+ * depend on the caller's data (chunks / candidates / blocks), so the registered
+ * instances are canonical single-question templates and the hooks build per-call
+ * specs via the `create*Spec` factories in the spec modules.
  */
 
 import type { DecisionSpec } from '../types.js';
@@ -30,6 +30,7 @@ import { skillsDisclosureSpec } from './skills-disclosure.js';
 import { memoryCaptureSpec } from './memory-capture.js';
 import { memoryWorthSpec } from './memory-worth.js';
 import { memoryMergeSpec } from './memory-merge.js';
+import { memoryInjectSpec } from './memory-inject.js';
 import { contextCompactSpec } from './context-compact.js';
 import { toolRiskSpec } from './tool-risk.js';
 import { injectionScreenSpec } from './injection-screen.js';
@@ -94,6 +95,14 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
     implemented: true,
   },
   {
+    id: 'memory.inject',
+    kind: 'noul',
+    label: 'Recalled-memory injection exclusion',
+    description:
+      'One noul per ranked recalled memory, inverted polarity: exclude it only at P(unrelated) >= 0.9. Never judges the current pool, never drops more than half, gray/timeout keeps all.',
+    implemented: true,
+  },
+  {
     id: 'context.compact',
     kind: 'noul',
     label: 'Pre-compaction pruning',
@@ -129,6 +138,7 @@ export const DECISION_SPECS: Readonly<Record<string, DecisionSpec>> = {
   'memory.capture': memoryCaptureSpec,
   'memory.worth': memoryWorthSpec,
   'memory.merge': memoryMergeSpec,
+  'memory.inject': memoryInjectSpec,
   'context.compact': contextCompactSpec,
   'tool.risk': toolRiskSpec,
   'injection.screen': injectionScreenSpec,
