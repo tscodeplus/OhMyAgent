@@ -1,6 +1,6 @@
 {
   "name": "oh-my-agent",
-  "version": "5.0.2",
+  "version": "5.0.3",
   "type": "module",
   "bin": {
     "ohmyagent": "./bin/cli.js"
