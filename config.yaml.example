@@ -619,6 +619,8 @@ channels:
 #     # memory.capture: active
 #     # skills.disclosure: active
 #     # tool.risk: active
+#     # memory.inject: active     # drop a recalled memory only when the judge is
+#                                # confident (P >= 0.9) it is unrelated to the turn
 #   points:
 #     # Gray band [low, high] in 0..1: an answer inside it is too uncertain to
 #     # act on, so the point falls back to its rule floor. These are MEASURED

@@ -83,6 +83,16 @@ export {
   type JudgeMemoryMergeResult,
 } from './decisions/memory-merge.js';
 export {
+  MEMORY_INJECT_POINT_ID,
+  MEMORY_INJECT_EXCLUDE_PROBABILITY,
+  MEMORY_INJECT_MAX_CANDIDATES,
+  createMemoryInjectSpec,
+  judgeMemoryInjection,
+  memoryInjectSpec,
+  type JudgeMemoryInjectionInput,
+  type JudgeMemoryInjectionResult,
+} from './decisions/memory-inject.js';
+export {
   CONTEXT_COMPACT_POINT_ID,
   segmentCompressibleMessages,
   createContextCompactSpec,
