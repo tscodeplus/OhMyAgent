@@ -23,7 +23,7 @@ import { getModels } from '@earendil-works/pi-ai';
 import { getModelType } from '@earendil-works/pi-ai';
 import { judgeSectionSchema, loadConfig } from '../config.js';
 import type { AppConfig, AppServices } from '../types.js';
-import { DECISION_POINT_IDS } from '../../judge/decisions/registry.js';
+import { DECISION_POINTS } from '../../judge/decisions/registry.js';
 import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor } from '../../judge/types.js';
 import { goldenSampleSpec, GOLDEN_SAMPLE_STATE } from '../../judge/golden-sample.js';
 import { auditOnce, recordAuditFailure } from '../judge-autopilot.js';
@@ -149,11 +149,12 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
       modes: {
         default: def ?? DEFAULT_JUDGE_MODE,
         // Same precedence the engine applies: per-point entry, then an explicit
-        // modes.default, then the point's own default (off, except the two
-        // points that keep shadow).
-        points: DECISION_POINT_IDS.map((id) => ({
-          id,
-          mode: config.modes[id] ?? def ?? defaultJudgeModeFor(id),
+        // modes.default, then the point's own default (off for every point).
+        // The enablement metadata rides along so the WebUI never hardcodes it.
+        points: DECISION_POINTS.map((point) => ({
+          id: point.id,
+          mode: config.modes[point.id] ?? def ?? defaultJudgeModeFor(point.id),
+          whenToEnable: point.whenToEnable,
         })),
       },
       recent: judge?.ledger.recent(20) ?? [],

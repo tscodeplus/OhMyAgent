@@ -39,11 +39,10 @@ const OUTCOME_ACTIONS = [
   'route',
 ] as const;
 
-/** The eleven registered decision points (src/judge/decisions/registry.ts).
- *  Six points were pruned; a stale id here would offer a filter that can never match. */
+/** The ten registered decision points (src/judge/decisions/registry.ts).
+ *  Pruned points are gone; a stale id here would offer a filter that can never match. */
 const JUDGE_POINT_IDS = [
   'tool.admission',
-  'testlog.fold',
   'skills.disclosure',
   'memory.capture',
   'memory.worth',

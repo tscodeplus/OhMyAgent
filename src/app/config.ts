@@ -262,7 +262,7 @@ export const judgeSectionSchema = z.object({
   judges: z.record(z.string(), judgeEntrySchema).optional(),
   features: z
     .object({
-      testLogFold: z.enum(['off', 'rules', 'jev']).default('off'),
+      testLogFold: z.enum(['off', 'rules']).default('off'),
       admission: z
         .object({
           chunkSizeChars: z.coerce.number().int().positive().default(2000),

@@ -1,6 +1,7 @@
 /**
  * The pruned judge kernel (action #8): six decision points are gone from the
- * wired set, and no hook may still subscribe to them.
+ * wired set, plus `testlog.fold` (judged pass removed; the pure rule layer
+ * stays), and no hook may still subscribe to them.
  *
  * A "wired" point is three things at once: a DECISION_POINTS entry, a
  * registered DecisionSpec, and at least one caller that consults the engine.
@@ -28,11 +29,11 @@ const PRUNED = {
   'channel.triage': 'triageGroupGateway',
   'notify.routing': 'judgeProactiveNotifyRoute',
   'context.forget': 'judgeContextForget',
+  'testlog.fold': 'judgeFoldBlocks',
 } as const;
 
 const SURVIVING = [
   'tool.admission',
-  'testlog.fold',
   'skills.disclosure',
   'memory.capture',
   'memory.worth',

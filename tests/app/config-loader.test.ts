@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   loadYamlFile,
   yamlToAppConfigRaw as convertYamlToAppConfigRaw,
 } from '../../src/app/config-loader';
+import { judgeSectionSchema } from '../../src/app/config';
 
 const yamlToAppConfigRaw = (
   input: Parameters<typeof convertYamlToAppConfigRaw>[0],
@@ -184,6 +185,36 @@ describe('yamlToAppConfigRaw', () => {
         judge: { enabled: true, points: { broken: { gray_band: [0.9, 0.1] } } },
       }),
     ).toThrow(/jgCfg\?\.points\?\.broken\?\.grayBand/u);
+  });
+
+  it("coerces a legacy test_log_fold: 'jev' to 'rules' instead of failing startup", () => {
+    // The judged fold pass is gone but old configs still say `jev`; their
+    // intent was "fold", and the pure rule layer is that same folding without
+    // the judge call, so the loader must not turn this into a startup error.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const raw = yamlToAppConfigRaw({
+        ...minimalYaml,
+        judge: { enabled: true, features: { test_log_fold: 'jev' } },
+      });
+      const judge = raw.judge as Record<string, any>;
+      expect(judge.features.testLogFold).toBe('rules');
+      // The schema the loaded shape is validated against must accept it.
+      expect(judgeSectionSchema.parse(judge).features.testLogFold).toBe('rules');
+      // Exactly one warning, naming the key the operator has to fix.
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/judge\.features\.test_log_fold/u);
+
+      // The current values stay silent.
+      const rules = yamlToAppConfigRaw({
+        ...minimalYaml,
+        judge: { enabled: true, features: { test_log_fold: 'rules' } },
+      });
+      expect((rules.judge as Record<string, any>).features.testLogFold).toBe('rules');
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('maps fallback_models to fallbackModels array', () => {

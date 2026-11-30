@@ -55,12 +55,11 @@ const JUDGE_MODES = ['off', 'shadow', 'active'] as const;
 const isJudgeMode = (v: unknown): v is JudgeMode =>
   typeof v === 'string' && (JUDGE_MODES as readonly string[]).includes(v);
 
-/** The eleven registered decision points (src/judge/decisions/registry.ts).
- *  Keep this list in sync: six points were pruned, and a stale id here would
+/** The ten registered decision points (src/judge/decisions/registry.ts).
+ *  Keep this list in sync: the pruned points are gone, and a stale id here would
  *  round-trip a mode for a point that no longer exists. */
 const JUDGE_POINT_IDS = [
   'tool.admission',
-  'testlog.fold',
   'skills.disclosure',
   'memory.capture',
   'memory.worth',
@@ -159,6 +158,12 @@ function normalizeJudgeConfigPayload(data: JudgeConfigPayload): JudgeConfigPaylo
     normalized.modelsByProvider = map;
   }
   return normalized;
+}
+
+/** GET /api/judge/status point rows (the server reads them from the registry). */
+interface JudgePointStatus {
+  id: string;
+  whenToEnable?: string;
 }
 
 interface AutopilotPointReport {
@@ -1201,6 +1206,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [payload, setPayload] = useState<JudgeConfigPayload | null>(null);
+  const [pointStatus, setPointStatus] = useState<Record<string, JudgePointStatus>>({});
 
   /* ── Draft (deferred save) ── */
   const [draft, setDraft] = useState<JudgeDraft | null>(null);
@@ -1242,9 +1248,33 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
     }
   }, []);
 
+  /** Enablement hints live on the status endpoint; absent/failed = no hint. */
+  const fetchJudgePointStatus = useCallback(async () => {
+    try {
+      const data = await apiRequest<{ modes?: { points?: unknown } }>('/api/judge/status');
+      const rows = data?.modes?.points;
+      const next: Record<string, JudgePointStatus> = {};
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          const r = row as Record<string, unknown>;
+          if (typeof r.id !== 'string') continue;
+          next[r.id] = {
+            id: r.id,
+            whenToEnable: typeof r.whenToEnable === 'string' ? r.whenToEnable : undefined,
+          };
+        }
+      }
+      setPointStatus(next);
+    } catch {
+      setPointStatus({});
+    }
+  }, []);
+
   useEffect(() => {
     fetchJudgeConfig();
-  }, [fetchJudgeConfig]);
+    void fetchJudgePointStatus();
+  }, [fetchJudgeConfig, fetchJudgePointStatus]);
 
   const dirty = useMemo(
     () => !!draft && !!synced && JSON.stringify(draft) !== JSON.stringify(synced),
@@ -1869,6 +1899,7 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
             <div className="space-y-1.5">
               {JUDGE_POINT_IDS.map((id) => {
                 const mode: JudgeMode = draft.modes[id] ?? 'off';
+                const enableHint = mode === 'off' ? pointStatus[id]?.whenToEnable : undefined;
                 return (
                   <div
                     key={id}
@@ -1881,6 +1912,11 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                       <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
                         {t(`settings.judge.points.${id.replace('.', '-')}.desc`)}
                       </p>
+                      {enableHint && (
+                        <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+                          {enableHint}
+                        </p>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {JUDGE_MODES.map((candidate) => (
