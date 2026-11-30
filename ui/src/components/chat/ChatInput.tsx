@@ -1613,29 +1613,50 @@ export default function ChatInput({
                         </div>
                       </div>
                       {depthEnabled && (
-                        <div className="px-2.5 pb-1.5">
-                          <select
-                            aria-label={t('chat.input.reasoningLevel')}
-                            value={selectedReasoningLevel ?? policyDefaultLevel}
-                            onChange={(e) => {
-                              // Auto is a per-turn POLICY, not an inherit: it
-                              // wins over the global default and resolves by
-                              // rules. A concrete level goes through the same
-                              // "equals the global default" normalization.
-                              if (e.target.value === 'auto') setSelectedReasoningLevel('auto');
-                              else handleSelectReasoningLevel(e.target.value);
-                            }}
-                            className="w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-[11px] text-neutral-900 focus:border-neutral-400 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100 dark:focus:border-neutral-600"
-                          >
-                            <option value="auto">
-                              {t('settings.models.reasoningLevels.auto')}
-                            </option>
-                            {REASONING_LEVELS.filter((level) => level !== 'off').map((level) => (
-                              <option key={level} value={level}>
-                                {reasoningLevelLabel(level)}
-                              </option>
-                            ))}
-                          </select>
+                        // Rows, not a native <select>: a select cannot be
+                        // rounded per row nor match the model list's hover
+                        // fill, and this list lives in the same popover.
+                        <div
+                          role="listbox"
+                          aria-label={t('chat.input.reasoningLevel')}
+                          className="mt-1 max-h-[6.25rem] overflow-y-auto overscroll-contain border-t border-neutral-200/70 px-1 pt-1 dark:border-neutral-700/70"
+                        >
+                          {(
+                            ['auto', ...REASONING_LEVELS.filter((l) => l !== 'off')] as string[]
+                          ).map((level) => {
+                            const current = selectedReasoningLevel ?? policyDefaultLevel;
+                            const active = current === level;
+                            return (
+                              <button
+                                key={level}
+                                type="button"
+                                role="option"
+                                aria-selected={active}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  // Auto is a per-turn POLICY, not an
+                                  // inherit: it wins over the global default
+                                  // and resolves by rules. A concrete level
+                                  // goes through the same "equals the global
+                                  // default" normalization.
+                                  if (level === 'auto') setSelectedReasoningLevel('auto');
+                                  else handleSelectReasoningLevel(level);
+                                }}
+                                className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors ${
+                                  active
+                                    ? 'bg-neutral-100 dark:bg-neutral-800'
+                                    : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                                }`}
+                              >
+                                <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
+                                  {level === 'auto'
+                                    ? t('settings.models.reasoningLevels.auto')
+                                    : reasoningLevelLabel(level)}
+                                </span>
+                                {active && <Check size={12} className="shrink-0 text-blue-500" />}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
