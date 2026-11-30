@@ -1200,9 +1200,11 @@ export default function ModelSettings({
                 { value: 'off', label: t('settings.models.reasoningLevels.off') },
               ]}
             />
-            <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-              {t('settings.models.reasoningLevels.autoHint')}
-            </p>
+            {getField('defaultReasoningLevel', defReasoningLevel || 'off') === 'auto' && (
+              <p className="mt-1 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                {t('settings.models.reasoningLevels.autoHint')}
+              </p>
+            )}
           </SettingsCard>
         </SettingsSection>
       </div>
