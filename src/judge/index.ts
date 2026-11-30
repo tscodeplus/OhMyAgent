@@ -154,6 +154,7 @@ export {
   DEFAULT_JUDGE_MODE,
   SHADOW_BY_DEFAULT,
   defaultJudgeModeFor,
+  resolveJudgeMode,
   DEFAULT_GRAY_BAND,
 } from './types.js';
 export type {

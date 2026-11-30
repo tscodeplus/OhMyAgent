@@ -21,7 +21,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from './types.js';
 import type { JudgeSectionConfig, JudgeMode } from '../judge/types.js';
-import { defaultJudgeModeFor } from '../judge/types.js';
+import { resolveJudgeMode } from '../judge/types.js';
 import {
   collectLedger,
   PROMOTION_WINDOW_DAYS,
@@ -96,13 +96,12 @@ function writeState(dir: string, state: AutopilotState, logger?: AutopilotLogger
 
 /**
  * Effective mode for every registered point
- * (`modes[pointId] ?? modes.default ?? defaultJudgeModeFor(pointId)`), so the
+ * (`resolveJudgeMode`), so the
  * report can name the mode a point is actually in rather than a blanket
  * default.
  */
 export function effectiveModes(judge: JudgeSectionConfig | undefined): Record<string, JudgeMode> {
   const modes: Record<string, JudgeMode> = {};
-  const fallback = judge?.modes?.default;
   const registered = new Set(DECISION_POINT_IDS);
   for (const [point, mode] of Object.entries(judge?.modes ?? {})) {
     // A pruned point can still be named in config.yaml (the file predates the
@@ -111,7 +110,7 @@ export function effectiveModes(judge: JudgeSectionConfig | undefined): Record<st
     modes[point] = mode;
   }
   for (const point of DECISION_POINT_IDS) {
-    modes[point] ??= fallback ?? defaultJudgeModeFor(point);
+    modes[point] = resolveJudgeMode(judge?.modes, point);
   }
   return modes;
 }

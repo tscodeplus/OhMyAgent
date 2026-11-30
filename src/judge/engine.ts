@@ -2,7 +2,7 @@
  * JudgeEngine (impl doc §3.1) — decide/decideMany for one decision point.
  *
  * Execution order:
- *   1. mode check (modes[pointId] ?? modes.default ?? defaultJudgeModeFor(pointId))
+ *   1. mode check (resolveJudgeMode: point entry → blanket default → point default)
  *      — `off`: not asked, NO ledger line, fallback verdict returned;
  *   2. circuit-breaker check (per decision point);
  *   3. judge chain resolution (JudgeModelResolver — injected, no network);
@@ -28,7 +28,7 @@ import { outcomeEquals } from './outcome.js';
 import { toClassifierQuestions, validateAnswers } from './protocol-map.js';
 import {
   DEFAULT_GRAY_BAND,
-  defaultJudgeModeFor,
+  resolveJudgeMode,
   type DecisionInput,
   type DecisionOutcome,
   type DecisionSpec,
@@ -135,8 +135,7 @@ export class JudgeEngine {
    * point's own default (`active`, or `shadow` for SHADOW_BY_DEFAULT).
    */
   modeFor(pointId: string): JudgeMode {
-    const modes = this.config.modes;
-    return modes?.[pointId] ?? modes?.default ?? defaultJudgeModeFor(pointId);
+    return resolveJudgeMode(this.config.modes, pointId);
   }
 
   /** Calibrated gray band for one point (`judge.points.<id>.grayBand`, else the global pair). */

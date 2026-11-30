@@ -24,7 +24,7 @@ import { getModelType } from '@earendil-works/pi-ai';
 import { judgeSectionSchema, loadConfig } from '../config.js';
 import type { AppConfig, AppServices } from '../types.js';
 import { DECISION_POINTS } from '../../judge/decisions/registry.js';
-import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor } from '../../judge/types.js';
+import { DEFAULT_JUDGE_MODE, defaultJudgeModeFor, resolveJudgeMode } from '../../judge/types.js';
 import { goldenSampleSpec, GOLDEN_SAMPLE_STATE } from '../../judge/golden-sample.js';
 import { auditOnce, recordAuditFailure } from '../judge-autopilot.js';
 import { JUDGE_PROVIDER_ENV_KEYS } from '../../judge/judge-resolver.js';
@@ -164,7 +164,7 @@ export function registerJudgeRoutes(app: FastifyInstance, cfg: JudgeRouteConfig)
         // The enablement metadata rides along so the WebUI never hardcodes it.
         points: DECISION_POINTS.map((point) => ({
           id: point.id,
-          mode: config.modes[point.id] ?? def ?? defaultJudgeModeFor(point.id),
+          mode: resolveJudgeMode(config.modes, point.id),
           whenToEnable: point.whenToEnable,
         })),
       },

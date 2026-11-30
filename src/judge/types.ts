@@ -60,6 +60,18 @@ export function defaultJudgeModeFor(pointId: string): JudgeMode {
   return SHADOW_BY_DEFAULT.includes(pointId) ? 'shadow' : DEFAULT_JUDGE_MODE;
 }
 
+/**
+ * THE precedence rule, shared by the engine, the status API and the diagnostic
+ * audit so the panel can never show one mode while the ledger shows another:
+ * explicit per-point entry → explicit blanket `default` → point default.
+ */
+export function resolveJudgeMode(
+  modes: Record<string, JudgeMode> | undefined,
+  pointId: string,
+): JudgeMode {
+  return modes?.[pointId] ?? modes?.default ?? defaultJudgeModeFor(pointId);
+}
+
 export type JudgmentSource = 'judge' | 'fallback';
 
 /** Why a verdict fell back. Ledgered for every shadow/active line (never written for `off`). */

@@ -23,6 +23,7 @@ import {
   DEFAULT_JUDGE_MODE,
   SHADOW_BY_DEFAULT,
   defaultJudgeModeFor,
+  resolveJudgeMode,
 } from '../../src/judge/types.js';
 
 /** Point id → the hook symbol that used to consult it. */
@@ -118,5 +119,21 @@ describe('pruned decision points', () => {
       if (SHADOW_BY_DEFAULT.includes(pointId)) continue;
       expect(defaultJudgeModeFor(pointId), pointId).toBe('active');
     }
+  });
+});
+
+describe('resolveJudgeMode — the one precedence rule', () => {
+  it('prefers the point entry, then the blanket default, then the point default', () => {
+    expect(resolveJudgeMode({ 'tool.risk': 'off' }, 'tool.risk')).toBe('off');
+    expect(resolveJudgeMode({ default: 'shadow' }, 'tool.risk')).toBe('shadow');
+    // No blanket and no entry → the point's own default, including the
+    // irreversible exception that used to drift between panels.
+    expect(resolveJudgeMode({}, 'tool.risk')).toBe('active');
+    expect(resolveJudgeMode({}, 'memory.merge')).toBe('shadow');
+    expect(resolveJudgeMode(undefined, 'memory.merge')).toBe('shadow');
+    // A point entry beats the blanket in both directions.
+    expect(resolveJudgeMode({ default: 'shadow', 'tool.risk': 'active' }, 'tool.risk')).toBe(
+      'active',
+    );
   });
 });
