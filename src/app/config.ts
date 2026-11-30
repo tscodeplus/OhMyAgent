@@ -459,7 +459,6 @@ const configSchema = z.object({
             name: z.string().min(1),
             api: z.string().min(1),
             reasoning: z.boolean().optional(),
-            reasoningLevel: z.string().optional(),
             contextWindow: z.number().int().positive().optional(),
             maxTokens: z.number().int().positive().optional(),
             input: z.array(z.enum(['text', 'image', 'video'])).optional(),
@@ -1037,7 +1036,6 @@ const configSchema = z.object({
           .object({
             primary: z.string().optional(),
             fallback: z.array(z.string()).optional(),
-            reasoning_level: z.string().optional(),
             transport: z.string().optional(),
             max_retry: z.number().int().positive().optional(),
           })

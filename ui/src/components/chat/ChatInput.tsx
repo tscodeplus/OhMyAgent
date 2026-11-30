@@ -61,7 +61,7 @@ interface AgentOption {
 
 interface ModelGroup {
   provider: string;
-  models: Array<{ id: string; name: string; reasoning?: boolean; reasoningLevel?: string }>;
+  models: Array<{ id: string; name: string; reasoning?: boolean }>;
 }
 
 /** Full thinking-level set exposed by the reasoning selector (pi-mono
@@ -229,7 +229,6 @@ export default function ChatInput({
           id: string;
           name?: string;
           reasoning?: boolean;
-          reasoningLevel?: string;
         }>;
       }>;
       defaultReasoningLevel?: string;
@@ -243,7 +242,6 @@ export default function ChatInput({
             id: m.id,
             name: m.name || m.id,
             reasoning: m.reasoning,
-            reasoningLevel: m.reasoningLevel,
           })),
         }));
         // Sort providers A-Z, and each provider's models A-Z (by display name).
@@ -287,12 +285,12 @@ export default function ChatInput({
       modelGroups.find((g) => g.provider === provider)?.models.find((m) => m.id === modelId) ?? null
     );
   }, [effectiveModel, modelGroups]);
-  /** Server precedence: per-model config (customProviders) > global
-   *  defaultReasoningLevel (Model Router tab) > 'off'. */
-  const modelDefaultReasoningLevel =
-    effectiveModelEntry?.reasoningLevel ?? globalDefaultReasoningLevel ?? 'off';
-  /** Level in effect this turn: user override, else the model's default. */
-  const effectiveReasoningLevel = selectedReasoningLevel ?? modelDefaultReasoningLevel;
+  /** The only configured default is the global one (Model Router tab); the
+   *  per-model level field was removed. A per-turn choice — including `auto` —
+   *  wins over it outright and never falls back to this value. */
+  const policyDefaultLevel = globalDefaultReasoningLevel ?? 'off';
+  /** What the UI shows as in effect: this turn's choice, else the global policy. */
+  const effectiveReasoningLevel = selectedReasoningLevel ?? policyDefaultLevel;
   /** Hide the selector entirely for models the catalog marks non-reasoning
    *  (unknown entries stay visible — the catalog may simply not list them). */
   const reasoningAvailable = effectiveModelEntry ? effectiveModelEntry.reasoning !== false : true;
@@ -317,9 +315,9 @@ export default function ChatInput({
       // Switching deep thinking on: restore the model's default level when it
       // is non-off, otherwise fall back to a neutral level for the user to
       // refine (the 默认强度 switch shows OFF — this is now an override).
-      setSelectedReasoningLevel(modelDefaultReasoningLevel !== 'off' ? null : NEUTRAL_LEVEL);
+      setSelectedReasoningLevel(policyDefaultLevel !== 'off' ? null : NEUTRAL_LEVEL);
     },
-    [modelDefaultReasoningLevel],
+    [policyDefaultLevel],
   );
   const handleToggleDefault = useCallback((on: boolean) => {
     // OFF→ON: one-click restore to the model's default. ON→OFF is a no-op —
@@ -393,9 +391,9 @@ export default function ChatInput({
       // Choosing the model's own default clears the override — the 默认强度
       // switch then flips back ON and the next turns follow the configured
       // chain again.
-      setSelectedReasoningLevel(level === modelDefaultReasoningLevel ? null : level);
+      setSelectedReasoningLevel(level === policyDefaultLevel ? null : level);
     },
-    [modelDefaultReasoningLevel],
+    [policyDefaultLevel],
   );
 
   // Switching agent resets the model to that agent's primary (unless the user
@@ -1625,10 +1623,11 @@ export default function ChatInput({
                                 : 'auto'
                             }
                             onChange={(e) => {
-                              // 'auto' clears the override (null = inherit the
-                              // policy); a level goes through the same
-                              // "equals the model default" normalization.
-                              if (e.target.value === 'auto') setSelectedReasoningLevel(null);
+                              // Auto is a per-turn POLICY, not an inherit: it
+                              // wins over the global default and resolves by
+                              // rules. A concrete level goes through the same
+                              // "equals the global default" normalization.
+                              if (e.target.value === 'auto') setSelectedReasoningLevel('auto');
                               else handleSelectReasoningLevel(e.target.value);
                             }}
                             className="w-full rounded-md border border-neutral-300 bg-white px-2 py-1 text-[11px] text-neutral-900 focus:border-neutral-400 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100 dark:focus:border-neutral-600"

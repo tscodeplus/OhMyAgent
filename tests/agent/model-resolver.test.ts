@@ -270,17 +270,45 @@ describe('resolveModel', () => {
     expect((result.model as any).compat).toEqual({});
   });
 
-  it('resolves thinkingLevel from custom model config', () => {
+  it('ignores a legacy per-model reasoning_level in the config', () => {
+    // The field was removed: one default (global) plus the per-turn choice is
+    // the whole surface. A config written before the removal still parses —
+    // the level simply no longer wins over the global default.
     const config = {
       ...baseConfig,
+      defaultReasoningLevel: 'low',
       customProviders: [
         { provider: 'nvidia', models: [{ id: 'meta/llama-3.1-70b', reasoningLevel: 'high' }] },
       ],
-    };
+    } as never;
     const model = makeModel({ provider: 'nvidia', id: 'meta/llama-3.1-70b', reasoning: true });
     const result = resolveModel({ explicitModel: model, config });
 
-    expect(result.thinkingLevel).toBe('high');
+    expect(result.thinkingLevel).toBe('low');
+  });
+
+  it('lets a per-turn auto choice win over a concrete global default', () => {
+    // Per-turn wins outright; `auto` is a policy, so it does not fall back to
+    // the global 'high' — it resolves from the message instead.
+    const config = { ...baseConfig, defaultReasoningLevel: 'high' };
+    const model = makeModel({ reasoning: true });
+    const result = resolveModel({
+      explicitModel: model,
+      config,
+      reasoningLevelOverride: 'auto',
+      userText: 'hi',
+    });
+
+    expect(result.thinkingLevel).not.toBe('high');
+    expect(result.thinkingLevel).not.toBe('off');
+  });
+
+  it('honours a global off even when a model declares a level', () => {
+    const config = { ...baseConfig, defaultReasoningLevel: 'off' };
+    const model = makeModel({ reasoning: true });
+    const result = resolveModel({ explicitModel: model, config });
+
+    expect(result.thinkingLevel).toBe('off');
   });
 
   it('falls back to defaultReasoningLevel', () => {

@@ -14,6 +14,7 @@ import { ensureV1BaseUrl } from '../utils/base-url.js';
 import type { AppConfig } from '../app/types.js';
 import type { ResolvedAgentConfig } from './config-types.js';
 import { resolveThoughtLevel } from './reasoning-policy.js';
+import { isReasoningLevel } from './reasoning-levels.js';
 import { createLogger } from '../app/logger.js';
 
 const logger = createLogger();
@@ -145,21 +146,12 @@ export function resolveModel(options: {
   const modelId = modelProp<string>(model, 'id');
   const cacheProfile = isDeepSeekLikeModel(model) ? ('deepseek' as const) : ('default' as const);
 
-  // 4. Look up custom model config for reasoning / thinking level.
-  //    Precedence: per-turn override (WebUI chat input's reasoning selector)
-  //    > per-model config (customProviders models[].reasoningLevel) > the
-  //    global defaultReasoningLevel (Model Router tab) > 'off'.
-  //    That chain yields a *policy*; reasoning-policy.ts turns it into the
-  //    concrete level handed down to the agent. `auto` never leaves this
-  //    resolver as "auto" — pi-mono would silently treat it as "off".
-  const customModelCfg = config.customProviders
-    ?.find((p) => p.provider === modelProvider)
-    ?.models.find((m) => m.id === modelId);
-  const reasoningPolicy =
-    options.reasoningLevelOverride ??
-    customModelCfg?.reasoningLevel ??
-    config.defaultReasoningLevel ??
-    'off';
+  // 4. Reasoning policy: the per-turn choice wins outright, else the global
+  //    default. `auto` is a policy value at BOTH scopes and is resolved by
+  //    reasoning-policy.ts — it does not fall back to the other scope's value.
+  //    Per-model / per-agent level fields were removed: one default (global)
+  //    plus the current turn's choice is the whole surface.
+  const reasoningPolicy = options.reasoningLevelOverride ?? config.defaultReasoningLevel ?? 'off';
   const thought = resolveThoughtLevel({
     policy: reasoningPolicy,
     model,
@@ -270,7 +262,12 @@ export function resolveModel(options: {
     //    default in compat — but models with reasoning:true need it set
     //    to actually send reasoning_effort via the OpenAI-compatible API.
     if (modelProvider === 'nvidia') {
-      // reasoning override from custom provider model config
+      // Capability override from the custom provider model config. This is the
+      // model's `reasoning: true|false` flag, not a level preference — levels
+      // live in one place (the global default) plus the per-turn choice.
+      const customModelCfg = config.customProviders
+        ?.find((p) => p.provider === modelProvider)
+        ?.models.find((m) => m.id === modelId);
       if (customModelCfg?.reasoning !== undefined) {
         (model as any).reasoning = customModelCfg.reasoning;
       }
@@ -290,7 +287,7 @@ export function resolveModel(options: {
   //    paired with a non-reasoning model (e.g. after an agent switch) surfaces
   //    here instead of disappearing.
   if (
-    options.reasoningLevelOverride !== undefined &&
+    isReasoningLevel(options.reasoningLevelOverride) &&
     options.reasoningLevelOverride !== 'off' &&
     modelProp<boolean>(model, 'reasoning') === false
   ) {

@@ -9,12 +9,10 @@ function resolveModel(agent: AgentConfig, global: AppConfig): ResolvedAgentConfi
   const fallback =
     agent.model?.fallback !== undefined ? agent.model.fallback : global.fallbackModels;
 
-  const reasoning_level = agent.model?.reasoning_level || global.defaultReasoningLevel || 'off';
-
   const transport = agent.model?.transport || 'auto';
   const max_retry = agent.model?.max_retry || 3;
 
-  return { primary, fallback, reasoning_level, transport, max_retry };
+  return { primary, fallback, transport, max_retry };
 }
 
 function resolveTools(agent: AgentConfig, _global: AppConfig): ResolvedAgentConfig['tools'] {

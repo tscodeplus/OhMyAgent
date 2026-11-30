@@ -96,7 +96,6 @@ function mapCustomProvidersToSnake(
       name: m.name,
       api: m.api,
       reasoning: m.reasoning,
-      reasoning_level: m.reasoningLevel || m.reasoning_level,
       context_window: m.contextWindow || m.context_window,
       max_tokens: m.maxTokens || m.max_tokens,
       input: m.input,
@@ -313,8 +312,7 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
     // not only from the process-global registry: `registerModel` runs at
     // bootstrap, so a provider/model saved from the settings UI would not show
     // up in any model dropdown until the process restarted. Custom entries win
-    // on id collisions (same precedence as `getModels` in compat.ts), which
-    // also keeps the per-model `reasoningLevel` override attached.
+    // on id collisions (same precedence as `getModels` in compat.ts).
     const customProvider = config?.customProviders?.find((p) => p.provider === id);
     const customModels = (customProvider?.models ?? []).map((m) => ({
       id: m.id,
@@ -322,9 +320,6 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
       api: m.api,
       baseUrl: customProvider?.baseUrl || undefined,
       reasoning: !!m.reasoning,
-      // The chat input's reasoning selector needs the per-model override to show
-      // the model's effective default (server precedence: model cfg > default).
-      reasoningLevel: m.reasoningLevel,
       input: Array.isArray(m.input) ? m.input : [],
       contextWindow: m.contextWindow || undefined,
       maxTokens: m.maxTokens || undefined,

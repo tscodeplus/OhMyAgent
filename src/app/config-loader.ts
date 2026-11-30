@@ -1371,9 +1371,6 @@ function mapCustomProviders(yamlVal: unknown): CustomProviderConfig[] | undefine
       name: str(m.name, m.id ?? '', 'm.name'),
       api: str(m.api, 'openai-completions', 'm.api'),
       reasoning: m.reasoning !== undefined ? Boolean(m.reasoning) : undefined,
-      reasoningLevel: m.reasoning_level
-        ? str(m.reasoning_level, '', 'm.reasoning_level')
-        : undefined,
       contextWindow: m.context_window ? num(m.context_window, 0, 'm.context_window') : undefined,
       maxTokens: m.max_tokens ? num(m.max_tokens, 0, 'm.max_tokens') : undefined,
       input: Array.isArray(m.input) ? (m.input as ('text' | 'image')[]) : undefined,
@@ -1474,9 +1471,6 @@ function mapAgents(yamlVal: unknown): AgentConfig[] | undefined {
             primary: modelCfg.primary ? str(modelCfg.primary, '', 'modelCfg.primary') : undefined,
             fallback: modelCfg.fallback
               ? strList(modelCfg.fallback, '', 'modelCfg.fallback')
-              : undefined,
-            reasoning_level: modelCfg.reasoning_level
-              ? str(modelCfg.reasoning_level, '', 'modelCfg.reasoning_level')
               : undefined,
             transport: modelCfg.transport
               ? str(modelCfg.transport, '', 'modelCfg.transport')
@@ -1624,7 +1618,6 @@ export function jsConfigToYaml(
                 name: m.name,
                 api: m.api,
                 reasoning: m.reasoning,
-                reasoning_level: m.reasoningLevel ?? m.reasoning_level,
                 context_window: m.contextWindow ?? m.context_window,
                 max_tokens: m.maxTokens ?? m.max_tokens,
                 input: m.input,

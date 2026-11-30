@@ -42,8 +42,6 @@ export interface CustomModelConfig {
   name: string;
   api: string;
   reasoning?: boolean;
-  /** Reasoning effort level. Provider-specific values accepted (e.g. "low", "high", "max"). */
-  reasoningLevel?: string;
   contextWindow?: number;
   maxTokens?: number;
   /** Supported input modalities. Defaults to ["text"] if not set. */

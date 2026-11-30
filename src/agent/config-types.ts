@@ -12,7 +12,6 @@ export interface AgentConfig {
   model?: {
     primary?: string;
     fallback?: string[];
-    reasoning_level?: string;
     transport?: string;
     max_retry?: number;
   };
@@ -44,7 +43,6 @@ export interface ResolvedAgentConfig {
   model: {
     primary: string;
     fallback: string[];
-    reasoning_level: string;
     transport: string;
     max_retry: number;
   };

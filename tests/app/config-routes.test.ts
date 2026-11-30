@@ -201,7 +201,6 @@ describe('GET /api/providers/:id/models with custom_providers config', () => {
         name: 'Agnes One',
         api: 'openai-completions',
         reasoning: true,
-        reasoningLevel: 'high',
         contextWindow: 64000,
         maxTokens: 8000,
         input: ['text', 'image'],
@@ -240,7 +239,6 @@ describe('GET /api/providers/:id/models with custom_providers config', () => {
       api: 'openai-completions',
       baseUrl: 'https://agnes.example.com/v1',
       reasoning: true,
-      reasoningLevel: 'high',
       contextWindow: 64000,
       maxTokens: 8000,
       input: ['text', 'image'],
@@ -258,9 +256,9 @@ describe('GET /api/providers/:id/models with custom_providers config', () => {
     const body = JSON.parse(res.body);
 
     expect(body.models.map((m: { id: string }) => m.id)).toEqual(['agnes-1', 'agnes-2']);
-    // The config entry wins: it carries the reasoningLevel override.
+    // The config entry wins over the registry copy (name + capabilities).
     expect(body.models[0].name).toBe('Agnes One');
-    expect(body.models[0].reasoningLevel).toBe('high');
+    expect(body.models[0].reasoning).toBe(true);
   });
 });
 

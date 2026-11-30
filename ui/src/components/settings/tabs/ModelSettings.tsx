@@ -57,7 +57,6 @@ interface ProviderModel {
   name: string;
   api: string;
   reasoning?: boolean;
-  reasoningLevel?: string;
   contextWindow?: number;
   maxTokens?: number;
   input?: string[];
@@ -407,9 +406,7 @@ export default function ModelSettings({
     });
     setCustomProviders(updated);
     setCustomProvidersDirty(true);
-    if (field !== 'reasoningLevel') {
-      setCustomProvidersNeedsRestart(true);
-    }
+    setCustomProvidersNeedsRestart(true);
   };
 
   const toggleModelInput = (pIdx: number, mIdx: number, inputType: string) => {
@@ -1030,45 +1027,6 @@ export default function ModelSettings({
                                         {t('settings.models.modelReasoning')}
                                       </span>
                                     </div>
-                                    <div className="flex-1">
-                                      <Select
-                                        label={t('settings.models.modelReasoningLevel')}
-                                        value={model.reasoningLevel || 'off'}
-                                        onChange={(e) =>
-                                          updateModel(pIdx, mIdx, 'reasoningLevel', e.target.value)
-                                        }
-                                        options={[
-                                          {
-                                            value: 'off',
-                                            label: t('settings.models.reasoningLevels.off'),
-                                          },
-                                          {
-                                            value: 'minimal',
-                                            label: t('settings.models.reasoningLevels.minimal'),
-                                          },
-                                          {
-                                            value: 'low',
-                                            label: t('settings.models.reasoningLevels.low'),
-                                          },
-                                          {
-                                            value: 'medium',
-                                            label: t('settings.models.reasoningLevels.medium'),
-                                          },
-                                          {
-                                            value: 'high',
-                                            label: t('settings.models.reasoningLevels.high'),
-                                          },
-                                          {
-                                            value: 'xhigh',
-                                            label: t('settings.models.reasoningLevels.xhigh'),
-                                          },
-                                          {
-                                            value: 'max',
-                                            label: t('settings.models.reasoningLevels.max'),
-                                          },
-                                        ]}
-                                      />
-                                    </div>
                                   </div>
                                   <Input
                                     label={t('settings.models.modelContextWindow')}
@@ -1655,24 +1613,6 @@ export default function ModelSettings({
                   <span className="text-[11px] font-semibold text-neutral-600 dark:text-neutral-400">
                     {t('settings.models.modelReasoning')}
                   </span>
-                </div>
-                <div className="flex-1">
-                  <Select
-                    label={t('settings.models.modelReasoningLevel')}
-                    value={modalModel.reasoningLevel || 'off'}
-                    onChange={(e) =>
-                      setModalModel({ ...modalModel, reasoningLevel: e.target.value })
-                    }
-                    options={[
-                      { value: 'off', label: t('settings.models.reasoningLevels.off') },
-                      { value: 'minimal', label: t('settings.models.reasoningLevels.minimal') },
-                      { value: 'low', label: t('settings.models.reasoningLevels.low') },
-                      { value: 'medium', label: t('settings.models.reasoningLevels.medium') },
-                      { value: 'high', label: t('settings.models.reasoningLevels.high') },
-                      { value: 'xhigh', label: t('settings.models.reasoningLevels.xhigh') },
-                      { value: 'max', label: t('settings.models.reasoningLevels.max') },
-                    ]}
-                  />
                 </div>
               </div>
             </div>

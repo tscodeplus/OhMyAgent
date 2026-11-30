@@ -344,7 +344,6 @@
       "modelName": "Model Name",
       "modelApi": "API Type",
       "modelReasoning": "Reasoning",
-      "modelReasoningLevel": "Reasoning Level",
       "modelContextWindow": "Context Window",
       "modelMaxTokens": "Max Tokens",
       "modelInput": "Input Modalities",

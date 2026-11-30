@@ -36,7 +36,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppVersion } from '../version.js';
-import { isReasoningLevel } from '../../agent/reasoning-levels.js';
+import { isThinkingPolicy } from '../../agent/reasoning-levels.js';
 
 import { dataPath } from '../../shared/agent-home.js';
 
@@ -552,7 +552,7 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
     }
     if (reasoningLevel === null) {
       cfg.agentService.clearSessionReasoningLevel(sessionId);
-    } else if (reasoningLevel && isReasoningLevel(reasoningLevel)) {
+    } else if (reasoningLevel && isThinkingPolicy(reasoningLevel)) {
       cfg.agentService.setSessionReasoningLevel(sessionId, reasoningLevel);
     }
     return reply.send({ ok: true });
@@ -649,12 +649,13 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
       );
     }
 
-    // Reasoning level: only well-known values pass through — anything else
-    // falls back to the configured defaults server-side.
+    // Reasoning choice: the turn's choice wins outright and may be `auto` —
+    // `auto` is a policy, not a fallback to the global default. Only a value we
+    // cannot parse falls back to the session pin / global policy.
     let reasoningLevel: string | undefined;
     if (requestedReasoningLevel === null) {
       cfg.agentService.clearSessionReasoningLevel(sessionId);
-    } else if (requestedReasoningLevel && isReasoningLevel(requestedReasoningLevel)) {
+    } else if (requestedReasoningLevel && isThinkingPolicy(requestedReasoningLevel)) {
       reasoningLevel = requestedReasoningLevel;
       cfg.agentService.setSessionReasoningLevel(sessionId, reasoningLevel);
     } else {
