@@ -116,6 +116,44 @@ describe('collectStats', () => {
       partialGray: 0,
     });
   });
+
+  it('ignores rows written under an older spec version', () => {
+    // tool.admission is at v2 (rank+annotate); its v1 eviction rows measure a
+    // different decision, so averaging them in would poison the statistics.
+    writeLedger(
+      [
+        {
+          pointId: 'tool.admission',
+          decisionId: 'tool.admission@v1',
+          sessionId: REAL,
+          source: 'judge',
+          agree: true,
+        },
+        {
+          pointId: 'tool.admission',
+          decisionId: 'tool.admission@v2',
+          sessionId: REAL,
+          source: 'judge',
+          agree: false,
+        },
+        // Pre-version rows count as v1.
+        { pointId: 'tool.admission', sessionId: REAL, source: 'judge', agree: true },
+        // An id the registry does not know keeps every row (ad-hoc ledgers).
+        {
+          pointId: 'diag.point',
+          decisionId: 'diag.point@v9',
+          sessionId: REAL,
+          source: 'judge',
+          agree: true,
+        },
+      ],
+      'versions',
+    );
+    const stats = collectStats(dir);
+    expect(stats.get('tool.admission')!.total).toBe(1);
+    expect(stats.get('tool.admission')!.agreed).toBe(0);
+    expect(stats.get('diag.point')!.total).toBe(1);
+  });
 });
 
 describe('per-key gray tracking', () => {

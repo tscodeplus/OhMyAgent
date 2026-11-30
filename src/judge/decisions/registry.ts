@@ -52,7 +52,7 @@ export const DECISION_POINTS: readonly DecisionPointInfo[] = [
     kind: 'noul',
     label: 'Tool output chunk admission',
     description:
-      'Judged admission of long tool results: one noul per chunk, evict at P(drop) ≥ 0.9 with a pointer line.',
+      'Judged admission of long tool results: one noul per chunk, then rank+annotate — chunks below the keep threshold move to the end with a marker. Nothing is ever dropped.',
     implemented: true,
   },
   {

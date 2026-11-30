@@ -21,6 +21,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DecisionOutcome, JudgmentSource, JudgeMode } from './types.js';
 import { isRealSessionId } from './outcome.js';
+import { decisionSpecFor } from './decisions/registry.js';
 
 /** Per-point shadow statistics over the ledger. */
 export interface PointStats {
@@ -136,6 +137,8 @@ function hasConfidentSibling(
 /** Loose record shape — only what the autopilot reads. */
 export interface LedgerLike {
   pointId: string;
+  /** `pointId@vN` written at judgement time (absent on pre-version rows). */
+  decisionId?: string;
   sessionId: string;
   mode?: JudgeMode;
   source: JudgmentSource;
@@ -238,6 +241,7 @@ function collectStatsInto(
         }
         if (!entry || typeof entry.pointId !== 'string' || !entry.source) continue;
         if (!isRealSessionId(entry.sessionId)) continue;
+        if (!sameSpecVersion(entry)) continue;
         if (!keepEntry(entry, filter)) continue;
         sink?.push(entry);
         let acc = stats.get(entry.pointId);
@@ -250,6 +254,20 @@ function collectStatsInto(
     }
   }
   return stats;
+}
+
+/**
+ * Stats key on (pointId, spec version): a row written under an older
+ * wording/policy (e.g. `tool.admission@v1`, the eviction pass that was replaced
+ * by rank+annotate) measures a different decision and must not be averaged into
+ * the current one. Rows without a decisionId predate the field and count as v1.
+ * Unregistered ids keep their rows so ad-hoc diagnostic ledgers still count.
+ */
+function sameSpecVersion(entry: LedgerLike): boolean {
+  const spec = decisionSpecFor(entry.pointId);
+  if (!spec) return true;
+  const written = typeof entry.decisionId === 'string' ? entry.decisionId : `${entry.pointId}@v1`;
+  return written === `${spec.id}@v${spec.version}`;
 }
 
 // ─── Gates ────────────────────────────────────────────────────────────────
