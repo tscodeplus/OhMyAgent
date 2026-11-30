@@ -9,7 +9,7 @@
  * owns the question wording, the state normalization and the policy.
  *
  * Nothing is ever dropped. The point ranks and annotates:
- *   - P(keep) < keepThreshold (default 0.75) marks a chunk LOW relevance;
+ *   - P(keep) < keepThreshold (default 0.5) marks a chunk LOW relevance;
  *   - low-relevance chunks move to the END of the rendered block and each gets
  *     a one-line text marker (`[low relevance: c3]`) directly above its bytes,
  *     so the model can still read what the judge thought it would not need;

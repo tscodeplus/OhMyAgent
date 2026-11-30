@@ -632,7 +632,7 @@ channels:
 #     test_log_fold: "off"        # off | rules | jev
 #     admission:
 #       chunk_size_chars: 2000
-#       keep_threshold: 0.75
+#       keep_threshold: 0.5        # annotation floor (v2: ranks, never drops)
 #   modes:
 #     # default: shadow           # blanket override; an explicit default also
 #                                 # re-enables the points that are off by default

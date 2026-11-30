@@ -266,7 +266,7 @@ export const judgeSectionSchema = z.object({
       admission: z
         .object({
           chunkSizeChars: z.coerce.number().int().positive().default(2000),
-          keepThreshold: z.coerce.number().min(0).max(1).default(0.75),
+          keepThreshold: z.coerce.number().min(0).max(1).default(0.5),
         })
         .default({}),
       /** context.compact: 'judged' enables pre-compaction pruning (kernel M2); 'llm' is the current behavior. */
