@@ -193,6 +193,12 @@ export interface PolicyContext {
 export type DecisionOutcome =
   | { action: 'keep-all' }
   | { action: 'keep'; ids: string[] }
+  /**
+   * Rank without removing: `order` permutes the caller's item ids, and
+   * `annotations` maps annotated ids to a one-line marker rendered with them
+   * (tool.admission). Every input id must appear exactly once in `order`.
+   */
+  | { action: 'reorder'; order: string[]; annotations: Record<string, string> }
   | { action: 'discard' }
   | { action: 'replace'; find: string; replacement: string }
   | { action: 'none' }

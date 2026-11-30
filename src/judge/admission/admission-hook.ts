@@ -5,9 +5,15 @@
  * Caller: `AgentToolAdapterImpl` — inside the already-async tool execution
  * flow, every judge call awaited, so no floating/misused promises are
  * introduced. MCP offload (`src/mcp/offload.ts`) runs UPSTREAM of this hook;
- * when the result metadata carries the spill path the eviction pointers
- * reference it, otherwise they point at the session log (the full result
- * stays in the session record).
+ * when the result metadata carries the spill path the `testlog.fold` pointer
+ * lines reference it, otherwise they point at the session log (the full
+ * result stays in the session record).
+ *
+ * `tool.admission` ranks and annotates — it NEVER removes a chunk: a
+ * low-relevance chunk moves to the end of the block with a `[low relevance: cN]`
+ * marker above its bytes, so the model can still read it. The whole judged
+ * pass is bounded by `judge.timeoutMs` (one AbortSignal over all batches), and
+ * any failure / no-judgment path returns the text unchanged.
  *
  * STRICT no-ops:
  *   - engine absent — the caller (adapter) skips the hook entirely;
@@ -23,8 +29,8 @@ import type { ToolExecutionResult } from '../../tools/platform/tool-result.js';
 import type { JudgeEngine } from '../engine.js';
 import {
   chunkToolOutputText,
-  applyAdmissionChunks,
-  admissionPointerLine,
+  applyAdmissionOrder,
+  admissionFeatureValues,
   createToolAdmissionSpec,
   TOOL_ADMISSION_POINT_ID,
   type ToolAdmissionChunk,
@@ -44,6 +50,8 @@ import { screenExternalToolResult } from '../hooks/safety-injection-screen.js';
 const STATE_CHAR_CAP = 24_000;
 /** Per-chunk text carried into a state (impl doc §4.1). */
 const STATE_CHUNK_TEXT_MAX = 1500;
+/** Judge wall-clock budget when `judge.timeoutMs` is unset/0 (matches the engine's floor). */
+const ADMISSION_TIMEOUT_FALLBACK_MS = 5000;
 
 export interface AdmitToolResultInput {
   toolName: string;
@@ -151,13 +159,87 @@ async function judgeFoldBlocks(input: {
 }
 
 /**
+ * Judged chunk ranking (`tool.admission`): reorder + annotate, never drop.
+ *
+ * Batches are disjoint (state cap), so the accumulated `low` set orders the
+ * whole block: high-relevance chunks in their original order, then annotated
+ * chunks in their original order. Returns `undefined` — today's text — when
+ * nothing was marked or the judge produced no verdict.
+ *
+ * One AbortSignal covers every batch, so the turn waits at most
+ * `judge.timeoutMs` no matter how many batches the result needs.
+ */
+async function judgeChunkOrder(input: {
+  engine: JudgeEngine;
+  chunks: ToolAdmissionChunk[];
+  keepThreshold: number;
+  toolName: string;
+  taskHint: string;
+  goalHint?: string;
+  sessionId?: string;
+  logger?: Logger;
+}): Promise<string | undefined> {
+  const timeoutMs =
+    input.engine.section.timeoutMs > 0
+      ? input.engine.section.timeoutMs
+      : ADMISSION_TIMEOUT_FALLBACK_MS;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const low = new Set<string>();
+  const annotations: Record<string, string> = {};
+
+  for (const batch of splitBatches(input.chunks)) {
+    if (deadline.aborted) {
+      input.logger?.warn(
+        { toolName: input.toolName, timeoutMs },
+        'Judge tool.admission deadline reached — remaining chunks keep their order',
+      );
+      break;
+    }
+    try {
+      const verdict = await input.engine.decideMany(
+        createToolAdmissionSpec(
+          batch.map((chunk) => chunk.id),
+          { keepThreshold: input.keepThreshold },
+        ),
+        {
+          state: {
+            taskHint: input.taskHint,
+            ...(input.goalHint ? { goalHint: input.goalHint } : {}),
+            toolName: input.toolName,
+            chunks: batch,
+          },
+          sessionId: input.sessionId,
+        },
+        deadline,
+      );
+      // Only `outcome` is applied (shadow/off/gray/fallback all carry
+      // `keep-all`, so they leave the text byte-identical).
+      if (verdict.outcome.action !== 'reorder') continue;
+      for (const [id, marker] of Object.entries(verdict.outcome.annotations)) {
+        annotations[id] = marker;
+        low.add(id);
+      }
+    } catch (err) {
+      input.logger?.warn({ err }, 'Judge tool.admission batch failed (non-fatal)');
+    }
+  }
+
+  if (low.size === 0) return undefined;
+  const order = [
+    ...input.chunks.filter((chunk) => !low.has(chunk.id)).map((chunk) => chunk.id),
+    ...input.chunks.filter((chunk) => low.has(chunk.id)).map((chunk) => chunk.id),
+  ];
+  return applyAdmissionOrder(input.chunks, { action: 'reorder', order, annotations });
+}
+
+/**
  * Apply the judged admission pipeline to one tool result. Never throws —
  * per-batch failures only log and keep that batch.
  */
 export async function admitToolResult(input: AdmitToolResultInput): Promise<ToolExecutionResult> {
   const { engine, result } = input;
   const features = engine.section.features;
-  const chunkSizeChars = features?.admission?.chunkSizeChars ?? 2000;
+  const { chunkSizeChars, keepThreshold } = admissionFeatureValues(engine.section);
   const pointer = pointerFor(result);
   const taskHint = input.sessionId ? (getTurnTaskHint(input.sessionId) ?? '') : '';
 
@@ -197,52 +279,30 @@ export async function admitToolResult(input: AdmitToolResultInput): Promise<Tool
     }
   }
 
-  // ── judged chunk admission (state-cap batched decideMany) ──
+  // ── judged chunk ranking: reorder + annotate, never drop ──
   if (engine.modeFor(TOOL_ADMISSION_POINT_ID) !== 'off' && working.length > chunkSizeChars) {
-    const chunks: ToolAdmissionChunk[] = chunkToolOutputText(working, chunkSizeChars);
-    const goalHint = input.sessionId
-      ? activeSkillForSession.get(input.sessionId)?.skill.manifest.id
-      : undefined;
-    const evicted = new Map<string, string>(); // chunk id → pointer line
-    // Sequential batches (state cap); batches are disjoint, so accumulated
-    // eviction decisions drive the final rebuild.
-    for (const batch of splitBatches(chunks)) {
+    const judged = chunkToolOutputText(working, chunkSizeChars);
+    // One chunk cannot be ranked, and a marker would only add churn.
+    if (judged.length > 1) {
       try {
-        const verdict = await engine.decideMany(
-          createToolAdmissionSpec(batch.map((chunk) => chunk.id)),
-          {
-            state: {
-              taskHint,
-              ...(goalHint ? { goalHint } : {}),
-              toolName: input.toolName,
-              chunks: batch,
-            },
-            sessionId: input.sessionId,
-          },
-        );
-        if (
-          verdict.source === 'judge' &&
-          verdict.mode === 'active' &&
-          verdict.outcome.action === 'keep'
-        ) {
-          const kept = new Set(verdict.outcome.ids);
-          for (const chunk of batch) {
-            if (!kept.has(chunk.id)) {
-              evicted.set(chunk.id, admissionPointerLine(chunk.id, input.toolName, pointer));
-            }
-          }
-        }
+        const goalHint = input.sessionId
+          ? activeSkillForSession.get(input.sessionId)?.skill.manifest.id
+          : undefined;
+        const reordered = await judgeChunkOrder({
+          engine,
+          chunks: judged,
+          keepThreshold,
+          toolName: input.toolName,
+          taskHint,
+          ...(goalHint ? { goalHint } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.logger ? { logger: input.logger } : {}),
+        });
+        if (reordered !== undefined) working = reordered;
       } catch (err) {
-        input.logger?.warn({ err }, 'Judge tool.admission batch failed (non-fatal)');
+        // Belt and braces: the judged pass must never break the turn.
+        input.logger?.warn({ err }, 'Judge tool.admission pass failed (non-fatal)');
       }
-    }
-    if (evicted.size > 0) {
-      const rebuilt = applyAdmissionChunks(
-        chunks,
-        { action: 'keep', ids: chunks.map((chunk) => chunk.id).filter((id) => !evicted.has(id)) },
-        { toolName: input.toolName, pointer },
-      );
-      if (typeof rebuilt === 'string') working = rebuilt;
     }
   }
 

@@ -46,8 +46,12 @@ export {
 } from './testlog-fold.js';
 export {
   TOOL_ADMISSION_POINT_ID,
+  DEFAULT_ADMISSION_KEEP_THRESHOLD,
+  MAX_ANNOTATION_OVERHEAD_CHARS,
   chunkToolOutputText,
-  admissionPointerLine,
+  admissionMarkerLine,
+  applyAdmissionOrder,
+  admissionFeatureValues,
   type ToolAdmissionChunk,
   type ToolAdmissionState,
 } from './decisions/tool-admission.js';
