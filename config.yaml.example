@@ -472,7 +472,7 @@ channels:
 # smart_agent_team:
 #   enabled: true
 #   max_children: 4
-#   child_timeout_sec: 300
+#   child_timeout_sec: 1800     # wall-clock cap per child agent (default 30 min)
 #   child_settle_timeout_ms: 15000
 
 # --- v4 Multimodal Runtime (optional) ---
