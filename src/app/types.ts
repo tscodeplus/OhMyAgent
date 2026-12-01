@@ -649,6 +649,16 @@ export interface FooterConfig {
   showUsage?: boolean;
   /** Show prompt cache hit rate in footer. Default: true. */
   showCacheHitRate?: boolean;
+  /**
+   * Show the turn's reasoning strength in footer. Default: false.
+   *
+   * A turn's strength is a *policy* (`auto` or a concrete level) resolved to a
+   * concrete level by reasoning-policy.ts, so an `auto` turn shows what the
+   * gateway actually picked (`自动→高`). `off` is shown too — the footer then
+   * reads `关闭`, which is the only place a user can confirm reasoning stayed
+   * off on a model that supports it.
+   */
+  showReasoning?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +928,13 @@ export interface ReplyDispatcher {
   setModel(model: string): void;
   /** Update the agent name for footer display. */
   setAgentName(name: string): void;
+  /**
+   * Report the turn's reasoning strength for footer display (OhMyAgent).
+   * Optional — channels without a footer surface simply skip it.
+   * `policy` is what the turn asked for (`auto` or a concrete level), `level`
+   * is what it actually runs at.
+   */
+  setReasoningStrength?(strength: { policy: string; level: string }): void;
   /** Skill activation notification (when showSkillCalls is enabled). */
   onSkillActivated?(skillName: string): void;
   /**

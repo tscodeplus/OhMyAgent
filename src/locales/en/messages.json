@@ -42,5 +42,17 @@
     "approvedSession": "Approved (this session)",
     "approvedAlways": "Approved (always)",
     "rejectedOnce": "Rejected (this time)"
+  },
+  "footer": {
+    "reasoningLevels": {
+      "off": "off",
+      "minimal": "minimal",
+      "low": "low",
+      "medium": "medium",
+      "high": "high",
+      "xhigh": "xhigh",
+      "max": "max",
+      "auto": "auto"
+    }
   }
 }

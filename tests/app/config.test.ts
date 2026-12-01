@@ -115,6 +115,11 @@ describe('loadConfig', () => {
     expect(config.footer.showCacheHitRate).toBe(true);
   });
 
+  it('enables footer reasoning display from env', () => {
+    const config = loadConfig({ ...validEnv, FOOTER_SHOW_REASONING: 'true' });
+    expect(config.footer.showReasoning).toBe(true);
+  });
+
   it('sets wsEnabled based on connection mode', () => {
     const ws = loadConfig({ ...validEnv, FEISHU_CONNECTION_MODE: 'websocket' });
     expect(ws.feishu.wsEnabled).toBe(true);

@@ -8,7 +8,7 @@
 import type { ReplyApprovalRecord } from './approval-tracker.js';
 import type { FooterConfig, Usage } from '../../../src/app/types.js';
 import { i18n } from '../../../src/i18n/index.js';
-import { formatUsageSummary } from '../../../src/channel/usage-summary.js';
+import { formatUsageSummary, formatReasoningStrength } from '../../../src/channel/usage-summary.js';
 
 // ─── Element IDs ───
 
@@ -59,6 +59,8 @@ export interface CompletedCardOptions {
   status?: string;
   /** Token usage and prompt-cache stats for auto-generated footer. */
   usage?: Usage;
+  /** Reasoning strength of the turn for auto-generated footer. */
+  reasoning?: { policy: string; level: string };
   /** Footer display configuration. Controls which parts are shown. */
   footerConfig?: FooterConfig;
 }
@@ -116,6 +118,10 @@ export function buildCompletedCard(options: CompletedCardOptions): Record<string
     }
     if ((cfg?.showModel ?? true) && options.model) {
       parts.push(options.model);
+    }
+    const reasoning = formatReasoningStrength(options.reasoning, cfg);
+    if (reasoning) {
+      parts.push(reasoning);
     }
     const usageSummary = formatUsageSummary(options.usage, cfg);
     if (usageSummary) {

@@ -16,7 +16,7 @@ import { sendChunkedText, sendKeyboardMessage } from './send-message.js';
 import { buildHarnessKeyboard } from './qq-keyboard.js';
 import { harnessApprovalRegistry } from '../../src/harness/harness-approval-registry.js';
 import { summarizeToolInput } from '../../src/channel/tool-summary.js';
-import { formatUsageSummary } from '../../src/channel/usage-summary.js';
+import { formatUsageSummary, formatReasoningStrength } from '../../src/channel/usage-summary.js';
 import { i18n } from '../../src/i18n/index.js';
 import type {
   HarnessImprovementPrompt,
@@ -30,6 +30,8 @@ export class QQReplyDispatcher implements ReplyDispatcher {
 
   private model = '';
   private agentName = '';
+  /** Reasoning strength of this turn (`policy` + resolved `level`), if reported. */
+  private reasoning?: { policy: string; level: string };
   private hasContent = false;
   private showToolCalls: boolean;
   private showSkillCalls: boolean;
@@ -126,6 +128,10 @@ export class QQReplyDispatcher implements ReplyDispatcher {
 
   setAgentName(name: string): void {
     this.agentName = name;
+  }
+
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.reasoning = strength;
   }
 
   onSkillActivated(skillName: string): void {
@@ -258,6 +264,8 @@ export class QQReplyDispatcher implements ReplyDispatcher {
         parts.push(`耗时 ${elapsed}`);
       }
       if (this.footerConfig.showModel && this.model) parts.push(this.model);
+      const reasoning = formatReasoningStrength(this.reasoning, this.footerConfig);
+      if (reasoning) parts.push(reasoning);
       const usageSummary = formatUsageSummary(usage, this.footerConfig);
       if (usageSummary) parts.push(usageSummary);
       if (parts.length > 0) {

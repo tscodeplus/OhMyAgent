@@ -10,6 +10,7 @@ import type { Logger } from 'pino';
 import { computeCacheHitRate } from '../channel/usage-summary.js';
 import { i18n } from '../i18n/index.js';
 import { buildFriendlyErrorMessage, qualifyModelRef } from './provider-error.js';
+import { getTurnReasoning } from './reasoning-display.js';
 
 /** Tags whose text must never reach the user verbatim. */
 const THINK_TAGS = ['<think>', '</think>'] as const;
@@ -357,6 +358,18 @@ export class EventBridge {
         this.replyDispatcher.setModel(modelStr);
       } catch {
         this.logger?.debug('Dispatcher setModel failed — continuing');
+      }
+    }
+
+    // Reasoning strength for the footer, published before the first delta so
+    // even a turn that dies mid-stream carries it. Optional on the dispatcher
+    // interface: channels without a footer simply don't implement it.
+    const reasoning = getTurnReasoning(agent);
+    if (reasoning) {
+      try {
+        this.replyDispatcher.setReasoningStrength?.(reasoning);
+      } catch {
+        this.logger?.debug('Dispatcher setReasoningStrength failed — continuing');
       }
     }
 

@@ -1251,6 +1251,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
         showElapsed: yamlBool(ftCfg?.show_elapsed, true, 'ftCfg?.show_elapsed'),
         showUsage: yamlBool(ftCfg?.show_usage, false, 'ftCfg?.show_usage'),
         showCacheHitRate: yamlBool(ftCfg?.show_cache_hit_rate, false, 'ftCfg?.show_cache_hit_rate'),
+        showReasoning: yamlBool(ftCfg?.show_reasoning, false, 'ftCfg?.show_reasoning'),
       };
     })(),
 
@@ -1924,6 +1925,7 @@ export function jsConfigToYaml(
         if (ft.showElapsed !== undefined) f.show_elapsed = ft.showElapsed;
         if (ft.showUsage !== undefined) f.show_usage = ft.showUsage;
         if (ft.showCacheHitRate !== undefined) f.show_cache_hit_rate = ft.showCacheHitRate;
+        if (ft.showReasoning !== undefined) f.show_reasoning = ft.showReasoning;
         break;
       }
 

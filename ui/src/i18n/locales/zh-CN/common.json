@@ -909,7 +909,8 @@
       "showCompleted": "显示完成状态",
       "showElapsed": "显示耗时",
       "showUsage": "显示 Token 用量",
-      "showCacheHitRate": "显示缓存命中率"
+      "showCacheHitRate": "显示缓存命中率",
+      "showReasoning": "显示推理强度"
     },
     "about": {
       "title": "关于",

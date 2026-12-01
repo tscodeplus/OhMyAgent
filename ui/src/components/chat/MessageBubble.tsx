@@ -16,6 +16,18 @@ import MarkdownTable from '../ui/MarkdownTable';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
 
+/** Thinking levels the reasoning dictionary has labels for (anything else renders raw). */
+const REASONING_LABELS = new Set([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'auto',
+]);
+
 interface MessageBubbleProps {
   message: Message;
   /** Read-only transcript (IM inbox): the approval / question / harness cards
@@ -373,6 +385,27 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
   function formatElapsed(ms: number): string {
     if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
     return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1000)}s`;
+  }
+
+  /** Levels the reasoning dictionary knows; anything else renders raw. */
+  function reasoningLevelLabel(level: string): string {
+    if (!REASONING_LABELS.has(level)) return level;
+    return t(`settings.models.reasoningLevels.${level}`);
+  }
+
+  /**
+   * Footer part for the turn's reasoning strength.
+   *
+   * An `auto` policy is resolved per turn, so the footer composes policy and
+   * outcome (`自动→高`) — showing `自动` alone would just echo the selection.
+   * A model that decides its own strength reports `auto` as its level, and
+   * then the composite collapses to `自动` rather than `自动→自动`.
+   */
+  function formatReasoning(strength?: { policy: string; level: string }): string | undefined {
+    if (!strength) return undefined;
+    const level = reasoningLevelLabel(strength.level);
+    if (strength.policy !== 'auto' || strength.level === 'auto') return level;
+    return `${t('settings.models.reasoningLevels.auto')}→${level}`;
   }
 
   function formatFileSize(bytes: number): string {
@@ -810,6 +843,10 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               if (footer?.completed) parts.push(t('chat.completed'));
               if (footer?.elapsed != null) parts.push(`耗时 ${formatElapsed(footer.elapsed)}`);
               if (footer?.model) parts.push(footer.model);
+              if (footer?.showReasoning) {
+                const reasoning = formatReasoning(footer.reasoning);
+                if (reasoning) parts.push(reasoning);
+              }
               if (footer?.showUsage && footer?.usage) {
                 const inputTokens =
                   (footer.usage.input ?? 0) +

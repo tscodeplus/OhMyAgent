@@ -15,7 +15,7 @@ import type {
   HarnessApprovalResult,
 } from '../../src/harness/types.js';
 import { summarizeToolInput } from '../../src/channel/tool-summary.js';
-import { formatUsageSummary } from '../../src/channel/usage-summary.js';
+import { formatUsageSummary, formatReasoningStrength } from '../../src/channel/usage-summary.js';
 import { i18n } from '../../src/i18n/index.js';
 import { harnessApprovalRegistry } from '../../src/harness/harness-approval-registry.js';
 import { encodeCallbackAction } from './inline-keyboard.js';
@@ -33,6 +33,8 @@ export class TelegramReplyDispatcher implements ReplyDispatcher {
 
   private model = '';
   private agentName = '';
+  /** Reasoning strength of this turn (`policy` + resolved `level`), if reported. */
+  private reasoning?: { policy: string; level: string };
   private justCompletedTool = false;
   private startTime = 0;
 
@@ -126,6 +128,10 @@ export class TelegramReplyDispatcher implements ReplyDispatcher {
     this.agentName = name;
   }
 
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.reasoning = strength;
+  }
+
   onSkillActivated(skillName: string): void {
     if (!this.showSkillCalls) return;
     // No leading \n — onSkillActivated is always the first content after
@@ -180,6 +186,8 @@ export class TelegramReplyDispatcher implements ReplyDispatcher {
       footerParts.push(`耗时 ${elapsed}`);
     }
     if (this.footerConfig.showModel && this.model) footerParts.push(this.model);
+    const reasoning = formatReasoningStrength(this.reasoning, this.footerConfig);
+    if (reasoning) footerParts.push(reasoning);
     const usageSummary = formatUsageSummary(usage, this.footerConfig);
     if (usageSummary) footerParts.push(usageSummary);
     if (footerParts.length > 0) {

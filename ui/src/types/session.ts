@@ -133,6 +133,15 @@ export interface MessageFooter {
   };
   showUsage?: boolean;
   showCacheHitRate?: boolean;
+  /** Whether this message should render its reasoning strength. */
+  showReasoning?: boolean;
+  /**
+   * Strength the turn ran at. `policy` is what the turn asked for (`auto` or a
+   * concrete level), `level` is what the gateway actually applied — so an
+   * `auto` turn renders as `自动→高`. `level` can itself be `auto` for a model
+   * that decides its own strength, which collapses to the plain `自动` label.
+   */
+  reasoning?: { policy: string; level: string };
 }
 
 export interface ToolCall {

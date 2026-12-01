@@ -31,7 +31,14 @@ export interface ResolvedModel {
   modelId?: string;
   /** Cache profile used by context-transform: 'deepseek' triggers prefix-cache-aware compaction. */
   cacheProfile: 'deepseek' | 'default';
+  /** Concrete level the turn runs at (reasoning-policy.ts resolved `auto`). */
   thinkingLevel: string;
+  /**
+   * The policy the turn asked for: `auto` or a concrete level. Kept alongside
+   * `thinkingLevel` so a footer can show `自动→高` instead of repeating one of
+   * the two — only this function knows which one the operator chose.
+   */
+  reasoningPolicy: string;
   fallbackModels: ModelInstance[];
   /** Resolved context window size in tokens (0 if unknown). */
   contextWindow: number;
@@ -308,6 +315,7 @@ export function resolveModel(options: {
     modelId,
     cacheProfile,
     thinkingLevel,
+    reasoningPolicy,
     fallbackModels,
     contextWindow,
   };

@@ -130,6 +130,10 @@ export class ReplyDispatcher {
     this.controller.setAgentName(name);
   }
 
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.controller.setReasoningStrength(strength);
+  }
+
   onSkillActivated(skillName: string): void {
     if (!this.showSkillCalls) return;
     // No leading \n — onSkillActivated fires right after onStart (which

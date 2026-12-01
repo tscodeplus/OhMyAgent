@@ -114,6 +114,8 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   private replyMessageId?: string;
   private model = '';
   private agentName = '';
+  /** Reasoning strength of the current turn (see setReasoningStrength). */
+  private reasoning: { policy: string; level: string } | undefined;
   private startTime = 0;
   private footerConfig: FooterConfig;
   private db: Database.Database | undefined;
@@ -146,6 +148,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
       showElapsed: true,
       showUsage: false,
       showCacheHitRate: false,
+      showReasoning: false,
     };
     this.db = db;
     this.sessionId = sessionId;
@@ -166,6 +169,14 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   }
   setAgentName(name: string): void {
     this.agentName = name;
+  }
+  /**
+   * Reasoning strength for the footer. Sent as the raw policy/level pair —
+   * the UI localizes it (`自动→高`) with its own dictionary, so a language
+   * switch or a reload renders the same message correctly.
+   */
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.reasoning = strength;
   }
   onSkillActivated(skillName: string): void {
     if (!this.showSkillCalls) return;
@@ -348,6 +359,8 @@ class SSEReplyDispatcher implements ReplyDispatcher {
           : undefined,
         showUsage: this.footerConfig.showUsage ?? false,
         showCacheHitRate: this.footerConfig.showCacheHitRate ?? false,
+        showReasoning: this.footerConfig.showReasoning ?? false,
+        reasoning: this.reasoning,
       },
     });
   }

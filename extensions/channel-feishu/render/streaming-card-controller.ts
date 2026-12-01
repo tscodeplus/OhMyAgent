@@ -114,6 +114,7 @@ export class StreamingCardController {
     model?: string;
     agentName?: string;
     usage?: Usage;
+    reasoning?: { policy: string; level: string };
   };
 
   // Timing, model, and agent info for footer
@@ -121,6 +122,7 @@ export class StreamingCardController {
   private model?: string;
   private agentName?: string;
   private usage?: Usage;
+  private reasoning?: { policy: string; level: string };
   private readonly footerConfig?: FooterConfig;
   private readonly logger?: Logger;
 
@@ -151,6 +153,11 @@ export class StreamingCardController {
   /** Update the agent name for the footer (call before complete()). */
   setAgentName(name: string): void {
     this.agentName = name;
+  }
+
+  /** Update the reasoning strength for the footer (call before complete()). */
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.reasoning = strength;
   }
 
   /** Update usage stats for the footer (call before complete()). */
@@ -424,6 +431,7 @@ export class StreamingCardController {
         model: this.model,
         agentName: this.agentName,
         usage: this.usage,
+        reasoning: this.reasoning,
       };
 
       // Close streaming mode first (official implementation pattern).
@@ -864,6 +872,7 @@ export class StreamingCardController {
       model: this.model,
       agentName: this.agentName,
       usage: this.usage,
+      reasoning: this.reasoning,
     };
     return buildCompletedCard({
       ...snapshot,

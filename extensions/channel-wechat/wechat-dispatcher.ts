@@ -17,7 +17,7 @@
 import type { ReplyDispatcher, Usage, FooterConfig } from '../../src/app/types.js';
 import { StreamingMarkdownFilter } from './markdown-filter.js';
 import { summarizeToolInput } from '../../src/channel/tool-summary.js';
-import { formatUsageSummary } from '../../src/channel/usage-summary.js';
+import { formatUsageSummary, formatReasoningStrength } from '../../src/channel/usage-summary.js';
 import { i18n } from '../../src/i18n/index.js';
 import type {
   HarnessImprovementPrompt,
@@ -54,6 +54,8 @@ export class WechatReplyDispatcher implements ReplyDispatcher {
   private buffer = '';
   private model = '';
   private agentName = '';
+  /** Reasoning strength of this turn (`policy` + resolved `level`), if reported. */
+  private reasoning?: { policy: string; level: string };
   private typingInterval?: ReturnType<typeof setInterval>;
   private justCompletedTool = false;
   private footerConfig: FooterConfig;
@@ -146,6 +148,10 @@ export class WechatReplyDispatcher implements ReplyDispatcher {
 
   setAgentName(name: string): void {
     this.agentName = name;
+  }
+
+  setReasoningStrength(strength: { policy: string; level: string }): void {
+    this.reasoning = strength;
   }
 
   onSkillActivated(skillName: string): void {
@@ -262,6 +268,8 @@ export class WechatReplyDispatcher implements ReplyDispatcher {
       footerParts.push(`耗时 ${elapsed}`);
     }
     if (this.footerConfig.showModel && this.model) footerParts.push(this.model);
+    const reasoning = formatReasoningStrength(this.reasoning, this.footerConfig);
+    if (reasoning) footerParts.push(reasoning);
     const usageSummary = formatUsageSummary(usage, this.footerConfig);
     if (usageSummary) footerParts.push(usageSummary);
     if (footerParts.length > 0) {

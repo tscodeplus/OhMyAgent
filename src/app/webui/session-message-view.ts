@@ -354,6 +354,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
           showElapsed: true,
           showUsage: false,
           showCacheHitRate: false,
+          showReasoning: false,
         };
       result.footer = {
         agentName: fc.showAgentName ? (meta.agentName as string | undefined) : undefined,
@@ -367,6 +368,10 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         },
         showUsage: fc.showUsage ?? false,
         showCacheHitRate: fc.showCacheHitRate ?? false,
+        showReasoning: fc.showReasoning ?? false,
+        // Recorded per message, so a turn that ran on `auto` still shows the
+        // level the gateway picked for it long after the fact.
+        reasoning: meta.reasoning as { policy: string; level: string } | undefined,
       };
     }
 

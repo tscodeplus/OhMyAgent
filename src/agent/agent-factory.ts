@@ -19,6 +19,7 @@ import type {
 import type { SkillRegistry } from '../skills/skill-registry.js';
 import { getDefaultModel } from '../provider/pi-ai-setup.js';
 import { createTransformContext } from './context-transform.js';
+import { rememberTurnReasoning } from './reasoning-display.js';
 import type { EpisodicContextItem, NotesContextOffer } from './context-transform.js';
 import { stripBackReferencePhrases } from './context-transform.js';
 import { searchMessages } from '../memory/conversation-search.js';
@@ -632,6 +633,7 @@ export function createAgentFactory(
         modelId,
         cacheProfile,
         thinkingLevel,
+        reasoningPolicy,
         fallbackModels,
         contextWindow,
       } = resolvedModel;
@@ -1610,6 +1612,11 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
       });
 
       agent.ohmyagent_agentName = agentConfig?.name;
+      // Footer display state: the policy this turn asked for and the level it
+      // actually runs at (resolveModel produced both). Read by the event
+      // bridge, the message persister and the channel dispatchers; kept off
+      // the Agent surface because it is display state, not behaviour.
+      rememberTurnReasoning(agent, reasoningPolicy, thinkingLevel);
 
       return agent;
     },

@@ -109,4 +109,40 @@ describe('formatMessageRows — skill segments', () => {
       { type: 'text', content: '已经查完' },
     ]);
   });
+
+  it('projects the recorded reasoning strength into the footer', () => {
+    // `auto` is resolved per turn, so a historical row must carry BOTH the
+    // policy and the level it resolved to — otherwise reopening a session
+    // could only render the user's original choice.
+    const [row] = formatMessageRows([
+      assistantRow('答案', {
+        model: 'deepseek/deepseek-chat',
+        footerConfig: {
+          showAgentName: true,
+          showModel: true,
+          showElapsed: true,
+          showReasoning: true,
+        },
+        reasoning: { policy: 'auto', level: 'high' },
+      }),
+    ]);
+
+    expect(row.footer?.showReasoning).toBe(true);
+    expect(row.footer?.reasoning).toEqual({ policy: 'auto', level: 'high' });
+  });
+
+  it('keeps the footer silent about reasoning when the snapshot had it off', () => {
+    const [row] = formatMessageRows([
+      assistantRow('答案', {
+        model: 'deepseek/deepseek-chat',
+        footerConfig: { showAgentName: true, showModel: true, showElapsed: true },
+        reasoning: { policy: 'auto', level: 'high' },
+      }),
+    ]);
+
+    expect(row.footer?.showReasoning).toBe(false);
+    // The value is still projected — the flag is what decides rendering, so a
+    // later toggle never rewrites what an old message showed.
+    expect(row.footer?.reasoning).toEqual({ policy: 'auto', level: 'high' });
+  });
 });

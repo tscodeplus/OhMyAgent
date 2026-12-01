@@ -193,6 +193,7 @@ export default function GeneralSettings({
             { key: 'showElapsed', label: t('settings.footer.showElapsed') },
             { key: 'showUsage', label: t('settings.footer.showUsage') },
             { key: 'showCacheHitRate', label: t('settings.footer.showCacheHitRate') },
+            { key: 'showReasoning', label: t('settings.footer.showReasoning') },
           ].map(({ key, label }) => (
             <div key={key} className="flex items-center justify-between">
               <span className="text-sm text-neutral-700 dark:text-neutral-300">{label}</span>

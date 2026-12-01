@@ -870,6 +870,7 @@ const configSchema = z.object({
       showElapsed: z.boolean().default(true),
       showUsage: z.boolean().default(false),
       showCacheHitRate: z.boolean().default(false),
+      showReasoning: z.boolean().default(false),
     })
     .default({}),
   // -----------------------------------------------------------------------
@@ -1408,6 +1409,7 @@ function buildRawFromEnv(env: Record<string, string | undefined>): Record<string
       showElapsed: envBool(env.FOOTER_SHOW_ELAPSED, true),
       showUsage: envBool(env.FOOTER_SHOW_USAGE, false),
       showCacheHitRate: envBool(env.FOOTER_SHOW_CACHE_HIT_RATE, false),
+      showReasoning: envBool(env.FOOTER_SHOW_REASONING, false),
     },
     performance: {
       embeddingApiConcurrency: env.PERFORMANCE_EMBEDDING_API_CONCURRENCY,
@@ -1717,7 +1719,8 @@ function applyEnvOverrides(
     env.FOOTER_SHOW_COMPLETED !== undefined ||
     env.FOOTER_SHOW_ELAPSED !== undefined ||
     env.FOOTER_SHOW_USAGE !== undefined ||
-    env.FOOTER_SHOW_CACHE_HIT_RATE !== undefined
+    env.FOOTER_SHOW_CACHE_HIT_RATE !== undefined ||
+    env.FOOTER_SHOW_REASONING !== undefined
   ) {
     raw.footer = envRaw.footer;
   }

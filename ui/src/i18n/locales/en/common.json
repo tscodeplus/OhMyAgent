@@ -909,7 +909,8 @@
       "showCompleted": "Show Completed",
       "showElapsed": "Show Elapsed",
       "showUsage": "Show Token Usage",
-      "showCacheHitRate": "Show Cache Hit Rate"
+      "showCacheHitRate": "Show Cache Hit Rate",
+      "showReasoning": "Show Reasoning Level"
     },
     "about": {
       "title": "About",
