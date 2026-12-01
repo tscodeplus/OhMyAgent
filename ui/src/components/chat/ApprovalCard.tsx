@@ -89,7 +89,11 @@ export default function ApprovalCard({
     const rejectedLabel = timeoutReason
       ? timeoutReason === 'steered'
         ? t('chat.steeredRejected', '收到新消息，自动拒绝未审批项')
-        : t('chat.timeoutRejected', '超时已自动拒绝')
+        : timeoutReason === 'stale_after_restart'
+          ? // Orphaned by a restart, not by the approval clock: the wait never
+            // timed out, the process holding the pending promise went away.
+            t('chat.restartRejected', '服务重启，未完成的审批已自动拒绝')
+          : t('chat.timeoutRejected', '超时已自动拒绝')
       : t('chat.rejected');
     return (
       <div

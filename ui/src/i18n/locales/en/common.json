@@ -83,6 +83,7 @@
     "approved": "Approved",
     "rejected": "Rejected",
     "timeoutRejected": "Auto-rejected (timeout)",
+    "restartRejected": "Auto-rejected (service restarted)",
     "approvalRequest": "Approval Request",
     "approve": "Approve",
     "approveOnce": "Approve (Once)",

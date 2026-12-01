@@ -171,6 +171,19 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
               /* ignore */
             }
             const approval = (meta.approval || {}) as Record<string, unknown>;
+            // A decision the user already made is final. `recoverFromDB()` runs
+            // for every row still marked pending, and before resolutions were
+            // persisted that included approvals the user had just granted — the
+            // transcript then showed a granted command as "auto-rejected".
+            // Keep the human decision and stop here: the card was already
+            // replaced on every channel when it resolved.
+            if (approval.status === 'approved' || approval.status === 'rejected') {
+              logger.info(
+                { requestId, reason, status: approval.status },
+                'Skipped auto-reject for an already-decided approval',
+              );
+              return;
+            }
             approval.status = 'rejected';
             approval.decision = 'reject_once';
             approval.timeoutReason = reason;

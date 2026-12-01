@@ -73,6 +73,8 @@ function setup() {
     }) => {
       rows.push({ ...input });
     },
+    /** Pause cards (approvals / questions) the persister must split at. */
+    findCardCreatedAts: () => [] as number[],
   } as never;
   return { rows, repo };
 }
@@ -245,6 +247,52 @@ describe('persistMessages counter semantics', () => {
 });
 
 describe('persistMessages row timestamps', () => {
+  it('splits an assistant group at an approval card so pre-approval text stays above it', async () => {
+    // Live streaming shows "text → approval card → approve → text". The turn is
+    // flushed in one pass, and the assistant group used to span the card: the
+    // whole row was stamped with its LAST message, so history rendered
+    // "approval result → answer" and the text that preceded the pause jumped
+    // below the decision it had actually caused.
+    const t0 = 1_700_000_700_000;
+    const cardAt = t0 + 3_000;
+    const { rows, repo } = setup();
+    (repo as unknown as { findCardCreatedAts: () => number[] }).findCardCreatedAts = () => [cardAt];
+
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('帮我把临时目录清掉', t0),
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '需要删掉 /tmp/build' },
+            {
+              type: 'toolCall',
+              id: 'tc1',
+              name: 'shell',
+              arguments: { command: 'rm -rf /tmp/build' },
+            },
+          ],
+          timestamp: t0 + 1_000,
+        },
+        assistantMsg('已清理完成', t0 + 5_000),
+      ]),
+      sessionKey: 's-card',
+      // The eager user message for this turn is already persisted.
+      runtime: { persistedMessageCount: 1 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    // Two assistant rows: the text before the card, then the answer after it.
+    expect(rows.map((r) => r.role)).toEqual(['assistant', 'assistant']);
+    expect(rows[0]!.content).toBe('需要删掉 /tmp/build');
+    expect(rows[1]!.content).toBe('已清理完成');
+    // The pre-approval row is stamped before the card, so it sorts above it.
+    expect(rows[0]!.created_at!).toBeLessThan(cardAt);
+    expect(rows[1]!.created_at!).toBeGreaterThan(cardAt);
+  });
+
   it('stamps assistant rows with their own generation time, not the flush time', async () => {
     // One turn: prompt at t0, a tool round at t1, a mid-turn steer at t2, the
     // rest of the answer at t3. The batch is written in ONE pass at agent_end,

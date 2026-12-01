@@ -167,6 +167,34 @@ function isStreamOnlyCard(m: Message): boolean {
 }
 
 /**
+ * True for cards still waiting for the user, which are pinned to the END of the
+ * streaming list: they are a pause point, so anything streamed after them would
+ * otherwise render below the buttons.
+ *
+ * A RESOLVED card is not pinned. Once the user answers, the turn continues and
+ * the reply that follows has to sit BELOW the card — pinning it to the end made
+ * the tail of the answer jump above the decision it happened after.
+ */
+function isPinnedCard(m: Message): boolean {
+  if (m.approval) return !m.approval.status || m.approval.status === 'pending';
+  return !!m.userQuestion && m.userQuestion.status !== 'answered';
+}
+
+/**
+ * A bubble that a pause card (approval / question) ended.
+ *
+ * It is already published; the record is kept so a tool call that started on it
+ * can still flip from `running` to its final status when the tool actually runs
+ * — that event arrives only AFTER the approval, i.e. after the bubble closed.
+ */
+interface ClosedBubble {
+  id: string;
+  createdAt: string;
+  timeline: AssistantTimeline;
+  toolCalls: ToolCall[];
+}
+
+/**
  * Stream state of one session: the reducer, the transport, and the snapshot
  * React reads. One instance per session, created on demand.
  */
@@ -188,10 +216,16 @@ class SessionStream {
    * Ordered text/tool/skill/media run of the current bubble. Fragment
    * boundaries flush explicitly, so a replayed baseline (no throttled flush
    * between events) produces exactly the same segments as live streaming.
+   *
+   * A pause card (approval / user question) closes the bubble: the reply that
+   * continues after the user answers must be its own message, or it is merged
+   * into a bubble stamped BEFORE the card and renders above it.
    */
   private timeline = new AssistantTimeline();
   private assistantCreatedAt = '';
   private toolCalls: ToolCall[] = [];
+  /** Bubbles closed by a pause card, oldest first (see {@link ClosedBubble}). */
+  private closedBubbles: ClosedBubble[] = [];
   private runningTools = new Map<string, ToolCall>();
   private steerBubble = false;
   private approvalMessages = new Map<string, Message>();
@@ -610,8 +644,21 @@ class SessionStream {
 
   private setMessages(next: Message[]): void {
     this.messages = next;
+    this.syncClosedBubbles();
     this.messagesChanged();
     this.notify();
+  }
+
+  /**
+   * Drop records of bubbles that no longer exist in the stream (a new turn
+   * cleared them, or the refetch pruned them). Keeping the records is what lets
+   * a late `tool_call_end` reach a bubble a pause card already closed, but a
+   * bubble that is gone can never be republished.
+   */
+  private syncClosedBubbles(): void {
+    if (this.closedBubbles.length === 0) return;
+    const live = new Set(this.messages.map((m) => m.id));
+    this.closedBubbles = this.closedBubbles.filter((b) => live.has(b.id));
   }
 
   /**
@@ -641,26 +688,77 @@ class SessionStream {
     const merged = Array.from(existing.values()).sort(
       (a, b) => toEpochMs(a.created_at) - toEpochMs(b.created_at),
     );
-    // Pin pending approval / user-question cards to the END of the list: they
-    // are a pause point waiting for input, so text streamed afterwards must
-    // render ABOVE the card, not below it.
-    const pinned = merged.filter((m) => isStreamOnlyCard(m));
+    // Pin cards that are still waiting for input to the END of the list: they
+    // are a pause point, so text streamed before them must render above them.
+    // A resolved card is ordered by its own timestamp instead — the answer
+    // continued after it and belongs below it.
+    const pinned = merged.filter((m) => isPinnedCard(m));
     const next =
-      pinned.length > 0 ? [...merged.filter((m) => !isStreamOnlyCard(m)), ...pinned] : merged;
+      pinned.length > 0 ? [...merged.filter((m) => !isPinnedCard(m)), ...pinned] : merged;
 
     this.setMessages(next);
   }
 
   /** Start a fresh assistant bubble for this turn. */
   private beginTurn(): void {
+    this.startBubble();
+    this.activeTurns += 1;
+  }
+
+  /**
+   * Open a new (empty) assistant bubble without touching the turn counter.
+   *
+   * Used both by `beginTurn` and after a pause card so the continuation is a
+   * separate message stamped at its own time.
+   */
+  private startBubble(): void {
     this.assistantId = uid();
-    this.timeline.reset();
+    this.timeline = new AssistantTimeline();
     this.assistantCreatedAt = new Date().toISOString();
     this.toolCalls = [];
-    // NOTE: runningTools / approvalMessages are intentionally NOT cleared here.
-    // beginTurn also runs for steer/follow-up turns, and clearing them would
-    // drop tool_call_end / approval_resolved events that arrive afterwards.
-    this.activeTurns += 1;
+  }
+
+  /** Create the bubble lazily — the first content event after a pause. */
+  private ensureBubble(): void {
+    if (this.assistantId) return;
+    // Keep the current timeline: a text delta may already have landed in it
+    // before the bubble was opened (the throttled flush is what opens it), and
+    // replacing it here would silently drop that text.
+    this.assistantId = uid();
+    this.assistantCreatedAt = new Date().toISOString();
+  }
+
+  /**
+   * Close the current bubble at a pause card (approval / user question).
+   *
+   * Text streamed from here on gets a new bubble with a LATER `created_at`, so
+   * the timeline renders `text → card → text` instead of collapsing the whole
+   * turn into one bubble that sorts above the card it was interrupted by.
+   * The closed bubble is remembered: a tool card it holds may still be waiting
+   * for its `tool_call_end` (which only arrives after the approval).
+   */
+  private closeBubble(): void {
+    if (!this.assistantId) return;
+    if (!this.timeline.isEmpty || this.toolCalls.length > 0) {
+      // Publish the tail first: a delta may still be sitting in the throttle
+      // window, and it belongs to the bubble ABOVE the card.
+      if (this.deltaTimer) {
+        clearTimeout(this.deltaTimer);
+        this.deltaTimer = null;
+      }
+      this.timeline.flushText();
+      this.applyMessages([this.buildAssistantMessage({ content: this.timeline.cleaned })]);
+      this.closedBubbles.push({
+        id: this.assistantId,
+        createdAt: this.assistantCreatedAt,
+        timeline: this.timeline,
+        toolCalls: this.toolCalls,
+      });
+    }
+    this.assistantId = '';
+    this.assistantCreatedAt = '';
+    this.timeline = new AssistantTimeline();
+    this.toolCalls = [];
   }
 
   /** End the current turn. Returns true if this was the last active turn. */
@@ -684,23 +782,63 @@ class SessionStream {
     this.activeTurns = 0;
     this.steerBubble = false;
     this.assistantId = '';
-    this.timeline.reset();
+    this.timeline = new AssistantTimeline();
     this.assistantCreatedAt = '';
     this.toolCalls = [];
+    this.closedBubbles = [];
     this.runningTools.clear();
   }
 
   private buildAssistantMessage(extra?: Partial<Message>): Message {
+    return this.buildMessage(
+      this.assistantId,
+      this.assistantCreatedAt,
+      this.timeline,
+      this.toolCalls,
+      extra,
+    );
+  }
+
+  /** Materialize one bubble (the live one, or one a pause card closed). */
+  private buildMessage(
+    id: string,
+    createdAt: string,
+    timeline: AssistantTimeline,
+    toolCalls: ToolCall[],
+    extra?: Partial<Message>,
+  ): Message {
     return {
-      id: this.assistantId,
+      id,
       session_id: this.sessionId,
       role: 'assistant',
-      content: this.timeline.cleaned,
-      tool_calls: this.toolCalls.length > 0 ? [...this.toolCalls] : undefined,
-      segments: [...this.timeline.segments],
-      created_at: this.assistantCreatedAt,
+      content: timeline.cleaned,
+      tool_calls: toolCalls.length > 0 ? [...toolCalls] : undefined,
+      segments: [...timeline.segments],
+      created_at: createdAt,
       ...extra,
     };
+  }
+
+  private buildMessageFor(bubble: ClosedBubble, extra?: Partial<Message>): Message {
+    return this.buildMessage(bubble.id, bubble.createdAt, bubble.timeline, bubble.toolCalls, extra);
+  }
+
+  /**
+   * Locate the tool card for `toolCallId`: on the live bubble, or on a bubble a
+   * pause card closed. `tool_call_end` for an approval-gated tool always lands
+   * after the split, so the live timeline alone is not enough.
+   */
+  private bubbleOwningTool(
+    toolCallId: string,
+  ): { timeline: AssistantTimeline; index: number; bubble?: ClosedBubble } | undefined {
+    const liveIndex = this.timeline.indexOfToolCall(toolCallId);
+    if (liveIndex >= 0) return { timeline: this.timeline, index: liveIndex };
+    for (let i = this.closedBubbles.length - 1; i >= 0; i -= 1) {
+      const bubble = this.closedBubbles[i]!;
+      const index = bubble.timeline.indexOfToolCall(toolCallId);
+      if (index >= 0) return { timeline: bubble.timeline, index, bubble };
+    }
+    return undefined;
   }
 
   /**
@@ -708,6 +846,9 @@ class SessionStream {
    * what makes segment order independent of flush timing.
    */
   private emitAssistantUpdate(): void {
+    // First content after a pause card: open the continuation bubble now, so
+    // its `created_at` is the time of this content (after the card).
+    this.ensureBubble();
     this.timeline.flushText();
     this.applyMessages([this.buildAssistantMessage({ content: this.timeline.cleaned })]);
   }
@@ -857,12 +998,10 @@ class SessionStream {
           existing.status = event.isError ? 'error' : 'success';
           existing.output = event.data ?? '';
           this.runningTools.delete(toolCallId);
-        }
-        if (existing && toolCallId) {
-          const index = this.timeline.indexOfToolCall(toolCallId);
-          if (index >= 0) {
+          const owner = this.bubbleOwningTool(toolCallId);
+          if (owner) {
             // A clone forces the card to re-render with its final status.
-            this.timeline.updateToolCall(index, { ...existing });
+            owner.timeline.updateToolCall(owner.index, { ...existing });
             // Immediately extract media from webui_send_media / computer_use
             // (send_screenshot) output for inline display.
             if (
@@ -871,15 +1010,28 @@ class SessionStream {
               existing.output
             ) {
               const media = extractMediaSegment(existing.output);
-              if (media) this.timeline.insertAfter(index, media);
+              if (media) owner.timeline.insertAfter(owner.index, media);
+            }
+            if (owner.bubble) {
+              // The card sits in a bubble a pause card already closed (the
+              // approval gated this very tool). Republish that bubble, or its
+              // card stays "running" for the rest of the conversation.
+              this.applyMessages([this.buildMessageFor(owner.bubble)]);
+              break;
             }
           }
         }
-        this.emitAssistantUpdate();
+        // Nothing on the live bubble to publish: emitting here would open an
+        // empty bubble at the end of a turn that only resumed a paused tool.
+        if (this.assistantId) this.emitAssistantUpdate();
+        else this.notify();
         break;
       }
 
       case 'approval_required': {
+        // The approval is a pause in the reply: close the bubble so what comes
+        // after the user's decision is a separate message BELOW the card.
+        this.closeBubble();
         const approvalData: MessageApproval = {
           approvalId: event.approvalId || '',
           command: event.command || event.toolName || '',
@@ -920,6 +1072,8 @@ class SessionStream {
       }
 
       case 'user_question': {
+        // Same pause semantics as an approval (see approval_required).
+        this.closeBubble();
         const questionData: UserQuestion = {
           requestId: event.requestId || '',
           question: event.question || '',
@@ -1054,7 +1208,11 @@ class SessionStream {
     };
     const finalText = this.timeline.cleaned;
     extractImages(finalText);
-    for (const tc of this.toolCalls) {
+    // Tool calls of the whole turn, including those that ran before a pause
+    // card split the reply: the media/files they produced still belong to this
+    // turn's tail.
+    const allToolCalls = [...this.closedBubbles.flatMap((b) => b.toolCalls), ...this.toolCalls];
+    for (const tc of allToolCalls) {
       // Only media-emitting tools may surface images in chat.
       if (tc.status === 'success' && tc.output && CHAT_MEDIA_TOOL_NAMES.has(tc.name)) {
         extractImages(tc.output);
@@ -1075,7 +1233,7 @@ class SessionStream {
         files.push({ name: label, path: url });
       }
     }
-    for (const tc of this.toolCalls) {
+    for (const tc of allToolCalls) {
       if (tc.status === 'success' && tc.output) {
         linkRegex.lastIndex = 0;
         while ((linkMatch = linkRegex.exec(tc.output)) !== null) {
@@ -1096,21 +1254,28 @@ class SessionStream {
     const dedupedImages = mediaUrls.size > 0 ? images.filter((i) => !mediaUrls.has(i.url)) : images;
     const dedupedFiles = mediaUrls.size > 0 ? files.filter((f) => !mediaUrls.has(f.path)) : files;
 
-    this.applyMessages([
-      this.buildAssistantMessage({
-        content: finalText,
-        footer: footer || undefined,
-        images: dedupedImages.length > 0 ? dedupedImages : undefined,
-        files: dedupedFiles.length > 0 ? dedupedFiles : undefined,
-        // Keep the original creation time so this bubble stays in its correct
-        // chronological position relative to user messages.
-        created_at: this.assistantCreatedAt || new Date().toISOString(),
-      }),
-    ]);
+    // Nothing is open when the reply ended right at a pause card (the user
+    // approved and the model had nothing left to say): publishing here would
+    // add an empty bubble below the card.
+    const hasOpenBubble =
+      !!this.assistantId && (!this.timeline.isEmpty || this.toolCalls.length > 0);
+    if (hasOpenBubble) {
+      this.applyMessages([
+        this.buildAssistantMessage({
+          content: finalText,
+          footer: footer || undefined,
+          images: dedupedImages.length > 0 ? dedupedImages : undefined,
+          files: dedupedFiles.length > 0 ? dedupedFiles : undefined,
+          // Keep the original creation time so this bubble stays in its correct
+          // chronological position relative to user messages.
+          created_at: this.assistantCreatedAt || new Date().toISOString(),
+        }),
+      ]);
 
-    // The server persisted this turn's content BEFORE dispatching done, so the
-    // bubble can be pruned once the refetch returns the persisted copy.
-    if (this.assistantId) this.completedBubbles.add(this.assistantId);
+      // The server persisted this turn's content BEFORE dispatching done, so
+      // the bubble can be pruned once the refetch returns the persisted copy.
+      this.completedBubbles.add(this.assistantId);
+    }
 
     if (this.endTurn()) {
       this.sendingFlag = false;

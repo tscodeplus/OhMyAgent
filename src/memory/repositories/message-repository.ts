@@ -129,6 +129,27 @@ export class MessageRepository {
     return row?.c ?? 0;
   }
 
+  /**
+   * `created_at` of the interactive cards written after `sinceMs`, oldest first.
+   *
+   * Approval and ask_user_question cards are chat rows of their own (ids
+   * `approval-*` / `question-*`), stamped when they appeared. The persister
+   * reads them back to find the pause points inside a turn it is about to write
+   * as one pass: an assistant group spanning a card timestamp would otherwise
+   * be stamped at its LAST message and land BELOW the card, dragging the text
+   * that preceded the pause down with it.
+   */
+  findCardCreatedAts(sessionId: string, sinceMs: number = 0): number[] {
+    const rows = this.db
+      .prepare(
+        'SELECT CAST(created_at AS INTEGER) AS ts FROM messages ' +
+          "WHERE session_id = ? AND (id LIKE 'approval-%' OR id LIKE 'question-%') " +
+          'AND CAST(created_at AS INTEGER) > ? ORDER BY ts ASC',
+      )
+      .all(sessionId, sinceMs) as Array<{ ts: number | null }>;
+    return rows.map((r) => Number(r.ts) || 0).filter((ts) => ts > 0);
+  }
+
   update(id: string, input: UpdateMessageInput): Message | undefined {
     const fields: string[] = [];
     const values: Record<string, unknown> = { id };

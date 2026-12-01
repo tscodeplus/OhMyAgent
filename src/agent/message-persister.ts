@@ -369,8 +369,43 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       });
     };
 
+    // ── Pause-card boundaries ──
+    // An approval / ask_user_question card is its own row, stamped when it
+    // appeared. The turn is flushed in ONE pass at agent_end, and an assistant
+    // group (text + toolCall … tool result … text) spanning a card would be
+    // written as a single row stamped at its LAST message — below the card in
+    // history, dragging the text that preceded the pause down with it. History
+    // then read "approved/rejected → answer" while the live stream had shown
+    // "answer → card → approved → answer". Splitting the group at each card
+    // restores the timeline: the pre-pause text keeps its own row above it.
+    let cardTimes: number[] = [];
+    if (typeof messageRepository.findCardCreatedAts === 'function') {
+      const firstTs = newMessages[0]?.timestamp;
+      try {
+        cardTimes = messageRepository.findCardCreatedAts(
+          sessionKey,
+          typeof firstTs === 'number' ? firstTs : 0,
+        );
+      } catch (err) {
+        logger.warn({ err, sessionKey }, 'Failed to read pause-card timestamps');
+      }
+    }
+    let nextCard = 0;
+    /** Flush the open group when a message was produced after a pause card. */
+    const splitAtCard = (timestamp: unknown): void => {
+      if (typeof timestamp !== 'number') return;
+      while (nextCard < cardTimes.length && cardTimes[nextCard]! <= timestamp) {
+        nextCard += 1;
+        if (pendingAssistant !== null) {
+          flushPendingAssistant(false);
+          pendingAssistant = null;
+        }
+      }
+    };
+
     for (let mi = 0; mi < newMessages.length; mi++) {
       const msg = newMessages[mi];
+      splitAtCard(msg.timestamp);
 
       if (msg.role === 'user') {
         const guardKind = (msg as { ohmyagentGuard?: string }).ohmyagentGuard;

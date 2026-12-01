@@ -83,6 +83,7 @@
     "approved": "已批准",
     "rejected": "已拒绝",
     "timeoutRejected": "超时已自动拒绝",
+    "restartRejected": "服务重启，未完成的审批已自动拒绝",
     "approvalRequest": "审批请求",
     "approve": "允许",
     "approveOnce": "批准（仅此次）",

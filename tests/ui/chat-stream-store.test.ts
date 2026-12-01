@@ -214,3 +214,84 @@ describe('chat stream store — epoch-ms created_at ordering', () => {
     ]);
   });
 });
+
+describe('chat stream store — pause cards keep the timeline', () => {
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    chatStreamStore.reset();
+  });
+
+  it('renders the reply that follows an approval BELOW the resolved card', () => {
+    // The reported bug: text streamed after the user approved kept riding in the
+    // bubble created before the card, and the card was pinned to the end — so the
+    // turn rendered as "answer (all of it) → approved" with no timeline.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'text_delta', data: '先删掉构建目录' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'shell',
+      toolCallId: 'call-1',
+      data: '{"command":"rm -rf /tmp/build"}',
+    });
+    vi.advanceTimersByTime(60);
+    send.onEvent({
+      type: 'approval_required',
+      approvalId: 'ap-1',
+      command: 'rm -rf /tmp/build',
+      risk: 'high',
+    });
+    send.onEvent({ type: 'approval_resolved', approvalId: 'ap-1', decision: 'approve_once' });
+    send.onEvent({ type: 'tool_call_end', toolCallId: 'call-1', data: 'ok' });
+    send.onEvent({ type: 'text_delta', data: '已经清理完成' });
+    vi.advanceTimersByTime(60);
+    send.onEvent({ type: 'done', footer: {} });
+
+    const messages = chatStreamStore.snapshot('session-1').messages;
+    expect(messages.map((m) => (m.approval ? `card:${m.approval.status}` : m.role))).toEqual([
+      'user',
+      'assistant',
+      'card:approved',
+      'assistant',
+    ]);
+    expect(messages[1]!.content).toBe('先删掉构建目录');
+    expect(messages[3]!.content).toBe('已经清理完成');
+
+    // The tool card the approval gated lives on the CLOSED bubble and must
+    // still reach its final status instead of staying "running" forever.
+    const toolCall = messages[1]!.segments?.find((s) => s.type === 'tool_call')?.toolCall;
+    expect(toolCall?.status).toBe('success');
+  });
+
+  it('keeps a pending card pinned last and the reply above it', () => {
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'text_delta', data: '需要你批准' });
+    vi.advanceTimersByTime(60);
+    send.onEvent({
+      type: 'approval_required',
+      approvalId: 'ap-2',
+      command: 'rm -rf /tmp/build',
+      risk: 'high',
+    });
+
+    const messages = chatStreamStore.snapshot('session-1').messages;
+    expect(messages.map((m) => (m.approval ? `card:${m.approval.status}` : m.role))).toEqual([
+      'user',
+      'assistant',
+      'card:pending',
+    ]);
+  });
+});

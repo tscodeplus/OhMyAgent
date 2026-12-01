@@ -20,6 +20,13 @@ import type { ApprovalRequestRepository } from '../memory/repositories/approval-
 interface PendingApprovalEntry {
   timer: ReturnType<typeof setTimeout>;
   sessionKey: string;
+  /**
+   * Durable row backing this request, captured at create() so every resolution
+   * path can close it. Without this the row stayed `pending` after a human
+   * decision and `recoverFromDB()` re-rejected it on the next startup — which
+   * relabelled approvals the user had already granted as auto-rejected.
+   */
+  approvalRepo?: ApprovalRequestRepository;
   /** Risk level captured at create() — timeout-allow must never auto-approve high-risk requests. */
   riskLevel?: string;
   /** Absolute path this approval was about (file-access approvals only). When
@@ -112,6 +119,32 @@ export class PendingApprovalStore {
     );
   }
 
+  /**
+   * Close the durable request row with the human decision.
+   *
+   * Only the timeout / stop / steer paths used to touch this row, so every
+   * WebUI (and Telegram/QQ) decision left it `pending`. On the next startup
+   * `recoverFromDB()` treated those as orphaned and re-rejected them, which the
+   * transcript then rendered as "auto-rejected (timeout)" — even though the
+   * user had approved or denied it minutes earlier.
+   */
+  private persistDecision(
+    entry: PendingApprovalEntry,
+    requestId: string,
+    decision: ApprovalDecisionType,
+  ): void {
+    if (!entry.approvalRepo) return;
+    try {
+      entry.approvalRepo.update(requestId, {
+        status: decision.startsWith('approve') ? 'approved' : 'rejected',
+        decision_mode: decision,
+      });
+    } catch {
+      // The in-memory decision already unblocked the tool call; failing to
+      // write the audit row must not turn an approval into an error.
+    }
+  }
+
   setTimeoutAction(action: 'deny' | 'allow'): void {
     this.timeoutAction = action;
   }
@@ -119,6 +152,7 @@ export class PendingApprovalStore {
   resolve(requestId: string, decision: ApprovalDecisionType): boolean {
     const entry = this.pending.get(requestId);
     if (!entry) return false;
+    this.persistDecision(entry, requestId, decision);
     this.events.emit(requestId, decision);
     this.notifyFileServeApproved(entry, requestId, decision);
     return true;
@@ -133,6 +167,7 @@ export class PendingApprovalStore {
       if (entry.sessionKey !== sessionKey) continue;
       clearTimeout(entry.timer);
       this.pending.delete(requestId);
+      this.persistDecision(entry, requestId, decision);
       this.events.emit(requestId, decision);
       this.notifyFileServeApproved(entry, requestId, decision);
       return true;
@@ -150,6 +185,7 @@ export class PendingApprovalStore {
       if (entry.sessionKey !== sessionKey) continue;
       clearTimeout(entry.timer);
       this.pending.delete(requestId);
+      this.persistDecision(entry, requestId, decision);
       this.events.emit(requestId, decision);
       this.notifyFileServeApproved(entry, requestId, decision);
       count++;
@@ -165,7 +201,7 @@ export class PendingApprovalStore {
       if (!req.expires_at) continue;
       const expiresAt = new Date(req.expires_at).getTime();
       const reason = Date.now() >= expiresAt ? 'expired_before_recovery' : 'stale_after_restart';
-      approvalRepo.update(req.id, { status: 'rejected', reason });
+      approvalRepo.update(req.id, { status: 'rejected', decision_mode: 'reject_once', reason });
       this.onAutoReject?.(req.id, reason);
       rejected++;
     }
@@ -240,6 +276,7 @@ export class PendingApprovalStore {
         sessionKey: sessionKey ?? '',
         riskLevel,
         fileServePath,
+        approvalRepo,
       });
     });
   }
