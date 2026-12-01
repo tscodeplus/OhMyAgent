@@ -40,6 +40,19 @@ const decisionLabels: Record<ApprovalDecision, { icon: ReactNode; text: string }
   reject_once: { icon: <X size={14} className="text-red-500" />, text: 'chat.reject' },
 };
 
+/**
+ * The server packs the approval subject as `<tool> <args-json>` (generic-tool and
+ * file-access gates) or as a bare shell command (shell gate, whose first word is
+ * then the binary: `rm`, `grep`, …). Only that leading word is shown in the
+ * header — the rest is a JSON arg blob full of long path segments with no break
+ * opportunities, which on a phone pushes the header text far past the card
+ * border. The full subject is rendered in the <pre> below it.
+ */
+function approvalToolLabel(subject: string): string {
+  const first = subject.trim().split(/\s+/)[0] ?? '';
+  return /^[A-Za-z][\w.-]{0,39}$/.test(first) ? first : '';
+}
+
 export default function ApprovalCard({
   approvalId,
   toolName,
@@ -53,6 +66,7 @@ export default function ApprovalCard({
 }: ApprovalCardProps) {
   const { t } = useTranslation('common');
   const [localStatus, setLocalStatus] = useState<'pending' | 'approved' | 'rejected' | null>(null);
+  const toolLabel = approvalToolLabel(toolName || commandText);
 
   // Derive effective status: initialStatus from props (SSE / page refresh)
   // takes precedence over local state set by button clicks. This ensures
@@ -79,45 +93,57 @@ export default function ApprovalCard({
       : t('chat.rejected');
     return (
       <div
-        className={`rounded-lg border px-4 py-3 text-sm ${status === 'approved' ? 'bg-success/10 border-success/30' : 'bg-danger/10 border-danger/30'}`}
+        className={`rounded-lg border px-3 py-3 text-sm break-words sm:px-4 ${status === 'approved' ? 'bg-success/10 border-success/30' : 'bg-danger/10 border-danger/30'}`}
       >
-        {status === 'approved' ? t('chat.approved') : rejectedLabel} — {toolName}
+        {status === 'approved' ? t('chat.approved') : rejectedLabel} — {toolLabel || toolName}
       </div>
     );
   }
 
   return (
-    <div className={`rounded-lg border px-4 py-3 ${riskColors[riskLevel]}`}>
-      <div className="flex items-center gap-2 mb-2">
-        <Shield size={16} />
-        <span className="font-semibold text-sm">
-          {t('chat.approvalRequest')}: {toolName}
+    <div className={`rounded-lg border px-3 py-3 sm:px-4 ${riskColors[riskLevel]}`}>
+      <div className="mb-2 flex items-start gap-2">
+        <Shield size={16} className="mt-0.5 shrink-0" />
+        <span className="min-w-0 break-words text-sm font-semibold">
+          {t('chat.approvalRequest')}
+          {toolLabel ? `: ${toolLabel}` : ''}
         </span>
       </div>
       {/* The command being approved is the thing the reader may want to run (or hand to
           someone else), so it gets the same copy control the transcript's code blocks
-          have; `pr-8` keeps the text out from under it. */}
-      <div className="relative mb-2">
-        <pre className="text-xs whitespace-pre-wrap rounded bg-black/10 px-2 py-1 pr-8">
+          have; `pr-8` keeps the text out from under it. `break-words` matters: shell
+          commands are full of long paths and URLs with no break opportunities, and
+          `pre-wrap` alone lets them run past the card border on a phone. */}
+      <div className="relative mb-2 min-w-0">
+        <pre className="whitespace-pre-wrap break-words rounded bg-black/10 px-2 py-1 pr-8 text-xs">
           {commandText}
         </pre>
         <CopyIconButton value={commandText} className="absolute right-1 top-1" />
       </div>
-      {reason && <p className="text-xs mb-3">{reason}</p>}
-      <div className="flex flex-wrap gap-1.5 sm:gap-2">
+      {reason && <p className="mb-3 break-words text-xs">{reason}</p>}
+      {/* Icon-only buttons were unreadable on phones (two identical green ticks for
+          approve-once and approve-session, a star, an X) — the label stays visible at
+          every width instead. One button per row below `sm`: the zh labels are too
+          long for a two-column grid on a 360px screen. */}
+      <div className="grid grid-cols-1 gap-1.5 sm:flex sm:flex-wrap sm:gap-2">
         {(
           ['approve_once', 'approve_session', 'approve_always', 'reject_once'] as ApprovalDecision[]
-        ).map((decision) => (
-          <Button
-            key={decision}
-            size="sm"
-            variant={decision === 'reject_once' ? 'danger' : 'primary'}
-            onClick={() => handleResolve(decision)}
-          >
-            {decisionLabels[decision].icon}
-            <span className="hidden sm:inline">{t(decisionLabels[decision].text)}</span>
-          </Button>
-        ))}
+        ).map((decision) => {
+          const label = t(decisionLabels[decision].text);
+          return (
+            <Button
+              key={decision}
+              size="sm"
+              variant={decision === 'reject_once' ? 'danger' : 'primary'}
+              onClick={() => handleResolve(decision)}
+              title={label}
+              className="justify-start sm:justify-center"
+            >
+              <span className="shrink-0">{decisionLabels[decision].icon}</span>
+              <span>{label}</span>
+            </Button>
+          );
+        })}
       </div>
     </div>
   );
