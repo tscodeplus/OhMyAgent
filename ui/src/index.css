@@ -178,11 +178,44 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #a3a3a3;
 }
+
+/* Dark mode thumb. The old value was neutral-700 (#3f4650): ~1.4:1 against the
+   #161b22 panel and #0d1117 canvas, i.e. invisible in the chat log. Lift it to
+   a mid-gray (~3.9:1, roughly a native dark-mode scrollbar's contrast) that
+   still reads as a soft rail rather than a white bar. */
 html.dark ::-webkit-scrollbar-thumb {
-  background: var(--color-neutral-700);
+  background: var(--color-neutral-500); /* #6e7681 */
 }
 html.dark ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-neutral-600);
+  background: var(--color-neutral-400); /* #a6b0bc */
+}
+
+/* Safari. `::-webkit-scrollbar` is ignored by WebKit on iOS/iPadOS, so there
+   the only styling hook is `scrollbar-color` (Safari 18.2+): it tints the
+   overlay scroll indicator, which otherwise fades to near-invisible over the
+   dark canvas — the reason the dark-mode scrollbar "disappeared" on iPhone.
+   Two guards keep this from leaking into Chromium, where declaring
+   `scrollbar-color` makes the 4px `::-webkit-scrollbar` rendering be dropped
+   for the system scrollbar (the "dark scrollbar is fatter" bug):
+   `hanging-punctuation` is a Safari-only capability, and the coarse-pointer
+   query leaves desktop Safari on the 4px custom scrollbar as well. */
+@supports (hanging-punctuation: first) {
+  @media (any-pointer: coarse) {
+    html.dark {
+      scrollbar-color: var(--color-neutral-500) transparent;
+      /* If a given WebKit build lets the standard property win over
+         `::-webkit-scrollbar`, keep the rail thin instead of system-width. */
+      scrollbar-width: thin;
+    }
+  }
+}
+
+/* Firefox — no `::-webkit-scrollbar` support at all, so `scrollbar-color` is
+   its only hook for matching the dark thumb. */
+@supports not selector(::-webkit-scrollbar) {
+  html.dark {
+    scrollbar-color: var(--color-neutral-500) transparent;
+  }
 }
 
 /* Prevent content overflow on narrow screens */
