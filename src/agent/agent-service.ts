@@ -43,6 +43,10 @@ import { waitForIdleWithTimeout } from '../shared/with-timeout.js';
 import { subscribeToolRunAudit } from './tool-audit.js';
 import { readInjectionReferences } from './context-transform.js';
 import { extractText } from '../shared/text-extract.js';
+import {
+  toolSilenceWindowMs,
+  type RuntimeBudgetedTool,
+} from '../tools/platform/tool-runtime-budget.js';
 import { activeSkillFeedbackIds } from './skill-activator.js';
 import { inferSatisfaction } from '../skills/skill-evolution/skill-metrics.js';
 import type { HarnessServices } from '../harness/factory.js';
@@ -1154,13 +1158,26 @@ export class AgentService {
     // genuinely hung provider stream or tool still trips the cap after
     // `timeoutMs` of silence. The listener is synchronous and never throws,
     // so it adds no observable latency to event dispatch.
+    //
+    // While a tool is executing, the window widens to that tool's declared
+    // runtime budget (tool-runtime-budget.ts): a silent 8-minute shell or MCP
+    // call is work, not a stall, and must not be aborted at the model-silence
+    // size. The window shrinks back as soon as the tool ends.
+    const activeToolWindows = new Map<string, number>();
+    const currentWindowMs = () => {
+      let windowMs = timeoutMs;
+      for (const toolWindowMs of activeToolWindows.values()) {
+        if (toolWindowMs > windowMs) windowMs = toolWindowMs;
+      }
+      return windowMs;
+    };
     const armTimer = () => {
       if (timedOut) return;
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {
         timedOut = true;
         resolveTimeout?.(true);
-      }, timeoutMs);
+      }, currentWindowMs());
     };
     const ACTIVITY_EVENTS = new Set<AgentEvent['type']>([
       'turn_start',
@@ -1183,7 +1200,22 @@ export class AgentService {
       'stream_retry',
     ]);
     const unsubscribeActivity = agent.subscribe((event) => {
-      if (ACTIVITY_EVENTS.has(event.type)) armTimer();
+      if (!ACTIVITY_EVENTS.has(event.type)) return;
+      if (event.type === 'tool_execution_start') {
+        activeToolWindows.set(
+          event.toolCallId,
+          toolSilenceWindowMs(
+            agent.state?.tools as RuntimeBudgetedTool[] | undefined,
+            event.toolName,
+            event.args,
+            timeoutMs,
+            TURN_SETTLE_GRACE_MS,
+          ),
+        );
+      } else if (event.type === 'tool_execution_end') {
+        activeToolWindows.delete(event.toolCallId);
+      }
+      armTimer();
     });
     try {
       const timeoutPromise = new Promise<boolean>((resolve) => {

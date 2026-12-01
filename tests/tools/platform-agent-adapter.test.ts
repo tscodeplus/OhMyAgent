@@ -261,3 +261,47 @@ describe('AgentToolAdapterImpl — progress forwarding', () => {
     expect(progress).toBeUndefined();
   });
 });
+
+describe('AgentToolAdapterImpl — runtime budget publication', () => {
+  function makeDef(extra: Record<string, unknown>) {
+    return {
+      name: 'budget_probe',
+      label: 'Probe',
+      description: 'declares a runtime budget',
+      category: 'shell' as const,
+      parametersSchema: { type: 'object', properties: {} } as any,
+      capability: {
+        category: 'shell' as const,
+        readOnly: false,
+        readsFiles: false,
+        writesFiles: false,
+        usesShell: true,
+        usesNetwork: false,
+        usesComputerUse: false,
+        pathAccess: 'none' as const,
+        approvalDefault: 'safe' as const,
+      },
+      execute: async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }),
+      ...extra,
+    };
+  }
+
+  it('publishes a declared budget so the turn watchdog can extend its window', () => {
+    const adapter = new AgentToolAdapterImpl({});
+    const tool = adapter.toAgentTool(makeDef({ runtimeBudgetMs: 65_000 }) as any);
+    expect((tool as any).runtimeBudgetMs).toBe(65_000);
+
+    const dynamic = adapter.toAgentTool(
+      makeDef({
+        runtimeBudgetMs: (args: any) => args?.timeoutSec && args.timeoutSec * 1000,
+      }) as any,
+    );
+    expect(typeof (dynamic as any).runtimeBudgetMs).toBe('function');
+  });
+
+  it('omits the field entirely when the tool declares nothing', () => {
+    const adapter = new AgentToolAdapterImpl({});
+    const tool = adapter.toAgentTool(makeDef({}) as any);
+    expect('runtimeBudgetMs' in (tool as any)).toBe(false);
+  });
+});

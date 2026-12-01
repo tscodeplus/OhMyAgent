@@ -932,6 +932,13 @@ const configSchema = z.object({
       // sent immediately by healthy gateways), while halving the worst-case
       // silent failover cost of a fully-down fallback chain vs. the old 120s.
       request_timeout_ms: z.coerce.number().int().nonnegative().default(60_000),
+      // Mid-stream idle timeout (0 disables). request_timeout_ms only covers
+      // connect + response headers; a stream that stalls after the first byte
+      // would otherwise stay silent until the turn watchdog gives up on the
+      // whole turn. 90s of total silence is far past any healthy inter-token
+      // gap (even long thinking blocks stream deltas), so this retries the
+      // attempt — or fails over to the next model — instead of losing the turn.
+      stream_idle_timeout_ms: z.coerce.number().int().nonnegative().default(90_000),
     })
     .default({}),
   multimodal: z

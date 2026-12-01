@@ -1116,6 +1116,10 @@ export function createAgentFactory(
         streamFn: (() => {
           const baseStreamFn = createRetryingStreamFn(streamSimple as any, {
             maxRetries: options?.maxRetries ?? configRef.current.agent?.max_retries ?? 2,
+            // Mid-stream stall guard: request_timeout_ms only bounds connect +
+            // headers, so a stream that dies after the first byte has no other
+            // timeout before the turn watchdog throws the turn away.
+            idleTimeoutMs: configRef.current.agent?.stream_idle_timeout_ms ?? 90_000,
           }) as any;
           // OpenCode session-affinity headers (mirrors upstream pi's coding-agent
           // provider-attribution layer, which is NOT part of the embedded

@@ -1294,6 +1294,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
           // value was silently ignored.
           max_tool_cycles: num((root.agent as YamlNode)?.max_tool_cycles, 50),
           request_timeout_ms: num((root.agent as YamlNode)?.request_timeout_ms, 60_000),
+          stream_idle_timeout_ms: num((root.agent as YamlNode)?.stream_idle_timeout_ms, 90_000),
         }
       : undefined,
 

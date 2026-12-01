@@ -445,8 +445,9 @@ channels:
 
 # --- Agent Watchdog (optional) ---
 # agent:
-#   turn_timeout_sec: 300         # wall-clock cap per agent turn (0 disables)
+#   turn_timeout_sec: 300         # inactivity cap per agent turn (0 disables)
 #   max_retries: 2                # transient provider/transport error retries
+#   stream_idle_timeout_ms: 90000 # mid-stream stall → retry/failover (0 disables)
 
 # --- Extensions ---
 # extensions:

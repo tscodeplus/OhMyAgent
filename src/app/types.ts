@@ -576,6 +576,11 @@ export interface AgentRuntimeConfig {
   max_tool_cycles: number;
   /** HTTP-level first-response timeout for LLM requests in ms (0 disables). */
   request_timeout_ms: number;
+  /**
+   * Mid-stream idle timeout in ms: a provider stream that sends nothing for
+   * this long is aborted and retried/failed over (0 disables).
+   */
+  stream_idle_timeout_ms: number;
 }
 
 // ---------------------------------------------------------------------------

@@ -34,6 +34,10 @@ export const shellToolCapability: ToolCapabilityDescriptor = {
 
 export function createShellToolDefinition(options: ShellToolOptions = {}): ToolDefinition {
   const legacyTool = createShellTool(options);
+  // A silent command (build, download) emits no events while it runs, so the
+  // turn watchdog needs this tool's own ceiling to avoid killing it as if the
+  // model had stalled. +5s covers the SIGTERM→SIGKILL grace in shell-tool.
+  const commandTimeoutMs = options.timeoutMs ?? 60_000;
 
   return {
     name: legacyTool.name,
@@ -42,6 +46,7 @@ export function createShellToolDefinition(options: ShellToolOptions = {}): ToolD
     category: 'shell',
     parametersSchema: legacyTool.parameters,
     capability: shellToolCapability,
+    runtimeBudgetMs: commandTimeoutMs + 5_000,
     execute: async (args, ctx) => {
       // Forward to desktop bridge if one is registered for this session
       if (ctx.desktopBridge) {

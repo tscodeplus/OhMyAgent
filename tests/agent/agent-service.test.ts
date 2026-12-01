@@ -563,6 +563,108 @@ describe('AgentService', () => {
       expect(agent.abort).toHaveBeenCalledTimes(1);
     });
 
+    it("widens the window to a running tool's declared runtime budget", async () => {
+      vi.useFakeTimers();
+      const agent = createMockAgent();
+      agent.prompt.mockImplementation(
+        () =>
+          new Promise<void>(() => {
+            /* never settles */
+          }),
+      );
+      // A silent-but-working tool: 20 minutes declared, no progress ticks.
+      (agent.state as any).tools = [
+        { name: 'shell', runtimeBudgetMs: 1_200_000 },
+        { name: 'computer_use' },
+      ];
+      const factory = createMockFactory(agent);
+      const service = new AgentService(
+        factory as unknown as AgentFactory,
+        () => dispatcher,
+        undefined,
+        undefined,
+        'native_first',
+        undefined,
+        undefined,
+        30_000, // turnTimeoutMs — deliberately far below the tool budget
+      );
+
+      const promise = service.execute('Hello');
+      promise.catch(() => {});
+      // Let execute() reach the point where the watchdog is subscribed.
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      agent._emit({
+        type: 'tool_execution_start',
+        toolCallId: 'call-1',
+        toolName: 'shell',
+        args: { command: 'make build' },
+      } as any);
+
+      // Past the model-silence window, still inside the tool's budget.
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(agent.abort).not.toHaveBeenCalled();
+
+      // Still alive right up to budget + settle grace …
+      await vi.advanceTimersByTimeAsync(1_160_000);
+      expect(agent.abort).not.toHaveBeenCalled();
+
+      // … and only then does the watchdog give up on the tool.
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(promise).rejects.toThrow(/timed out after/);
+      expect(agent.abort).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to the default tool budget for undeclared tools, then back to the base window', async () => {
+      vi.useFakeTimers();
+      const agent = createMockAgent();
+      agent.prompt.mockImplementation(
+        () =>
+          new Promise<void>(() => {
+            /* never settles */
+          }),
+      );
+      (agent.state as any).tools = [{ name: 'computer_use' }];
+      const factory = createMockFactory(agent);
+      const service = new AgentService(
+        factory as unknown as AgentFactory,
+        () => dispatcher,
+        undefined,
+        undefined,
+        'native_first',
+        undefined,
+        undefined,
+        30_000, // turnTimeoutMs
+      );
+
+      const promise = service.execute('Hello');
+      promise.catch(() => {});
+      // Let execute() reach the point where the watchdog is subscribed.
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      agent._emit({
+        type: 'tool_execution_start',
+        toolCallId: 'call-2',
+        toolName: 'computer_use',
+        args: {},
+      } as any);
+
+      // Undeclared → DEFAULT_TOOL_RUNTIME_MS (600s) + grace, not 30s.
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(agent.abort).not.toHaveBeenCalled();
+
+      // Once the tool ends, the model-silence window applies again.
+      agent._emit({
+        type: 'tool_execution_end',
+        toolCallId: 'call-2',
+        toolName: 'computer_use',
+        result: { content: [] },
+        isError: false,
+      } as any);
+      await vi.advanceTimersByTimeAsync(35_000);
+      await expect(promise).rejects.toThrow(/timed out after/);
+    });
+
     it('sends an error card when the aborted turn never settles (hung tool)', async () => {
       vi.useFakeTimers();
       const agent = createMockAgent();

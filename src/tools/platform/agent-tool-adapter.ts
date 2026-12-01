@@ -48,6 +48,9 @@ export class AgentToolAdapterImpl implements AgentToolAdapter {
       label: def.label,
       description: def.description,
       parameters: def.parametersSchema as any,
+      // Published for the turn watchdog: a declared budget extends its
+      // inactivity window while this tool runs (see tool-runtime-budget.ts).
+      ...(def.runtimeBudgetMs !== undefined ? { runtimeBudgetMs: def.runtimeBudgetMs } : {}),
 
       execute: async (_toolCallId, params, signal?, onUpdate?) => {
         // 1. Build ToolExecutionContext (per-invocation signal wins over

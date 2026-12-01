@@ -1312,6 +1312,7 @@ class McpManagerImpl implements McpManager {
           callTool: (rawToolName, args, opts) =>
             this.callTool(rt.config.name, rawToolName, args, opts),
           offload: { store: this.deps.offloadStore, maxBytes: () => this.section.maxOutputBytes },
+          requestTimeoutMs: this.serverRequestTimeoutMs(rt),
         }),
       );
       this.registerCapability(name, capabilityFromAnnotations(entry.tool.annotations, rt.config));

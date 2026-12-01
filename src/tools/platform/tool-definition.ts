@@ -5,6 +5,7 @@
 import type { ToolCapabilityDescriptor } from './tool-capabilities.js';
 import type { ToolExecutionContext } from './tool-context.js';
 import type { ToolExecutionResult } from './tool-result.js';
+import type { ToolRuntimeBudget } from './tool-runtime-budget.js';
 
 // ---------------------------------------------------------------------------
 // ToolCategory
@@ -42,6 +43,18 @@ export interface ToolDefinition<TArgs = unknown> {
    * - `undefined` — auto-classified by name against CORE_TOOL_NAMES
    */
   deferrable?: boolean;
+  /**
+   * How long this tool may run before it counts as hung, in ms (or derived from
+   * the call's arguments). While the tool executes, the turn watchdog uses
+   * `max(agent.turn_timeout_sec, budget + grace)` as its inactivity window
+   * instead of the model-silence default — a legitimately slow shell/MCP call
+   * must not be killed as if the model had stalled.
+   *
+   * Omit for tools that keep ticking `ctx.onProgress` (their activity already
+   * resets the watchdog) and for tools the DEFAULT_TOOL_RUNTIME_MS fallback
+   * covers. See tool-runtime-budget.ts.
+   */
+  runtimeBudgetMs?: ToolRuntimeBudget;
   execute(args: TArgs, ctx: ToolExecutionContext): Promise<ToolExecutionResult>;
 }
 

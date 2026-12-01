@@ -77,6 +77,9 @@ function decodeResponseBody(body: Buffer, encodingHeader: string | string[] | un
  * Perform an HTTP GET request using Node.js built-in modules.
  * Returns the response body as a string along with the Content-Type header.
  */
+/** Socket timeout for the fetch itself — also published as the tool's budget. */
+const WEB_FETCH_TIMEOUT_MS = 30_000;
+
 function httpGet(
   targetUrl: string,
   timeoutMs: number,
@@ -168,6 +171,9 @@ export function createWebFetchToolDefinition(): ToolDefinition {
       ),
     }),
     capability: webFetchToolCapability,
+    // The fetch itself is socket-bounded (WEB_FETCH_TIMEOUT_MS); declare it so
+    // a slow site is not mistaken for a stalled model.
+    runtimeBudgetMs: WEB_FETCH_TIMEOUT_MS + 5_000,
     execute: async (args: { url: string; prompt?: string }, _ctx: ToolExecutionContext) => {
       try {
         // ---------- URL parsing & protocol validation ----------
@@ -212,7 +218,11 @@ export function createWebFetchToolDefinition(): ToolDefinition {
 
         // ---------- HTTP GET ----------
 
-        const { data, contentType } = await httpGet(args.url, 30_000, resolvedAddress);
+        const { data, contentType } = await httpGet(
+          args.url,
+          WEB_FETCH_TIMEOUT_MS,
+          resolvedAddress,
+        );
 
         // ---------- Response handling ----------
 

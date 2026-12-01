@@ -14,6 +14,73 @@ export interface RetryingStreamOptions {
   maxRetries?: number;
   /** Base backoff delay in ms; per-attempt delay is baseDelayMs * 2^(attempt-1). */
   baseDelayMs?: number;
+  /**
+   * Mid-stream idle timeout in ms (0 disables). A provider stream that emits
+   * nothing for this long is aborted and treated as a transient failure, so the
+   * attempt is retried / failed over instead of leaving the turn silent until
+   * the turn watchdog gives up on it. `agent.request_timeout_ms` only bounds
+   * connect + response headers and cannot catch this.
+   */
+  idleTimeoutMs?: number;
+}
+
+/** Mid-stream silence — classified as retryable by pi's error patterns. */
+class StreamIdleTimeoutError extends Error {
+  constructor(idleMs: number) {
+    super(`Provider stream timed out: no data for ${Math.round(idleMs / 1000)}s`);
+    this.name = 'StreamIdleTimeoutError';
+  }
+}
+
+/**
+ * Yield the source's events, failing if the source goes silent for `idleMs`.
+ *
+ * The iterator is closed on every exit path so an abandoned attempt cannot keep
+ * the provider connection (and its socket) alive behind the retry loop.
+ */
+async function* iterateWithIdleTimeout<T>(
+  source: AsyncIterable<T>,
+  idleMs: number,
+): AsyncGenerator<T> {
+  if (idleMs <= 0) {
+    yield* source;
+    return;
+  }
+
+  const iterator = source[Symbol.asyncIterator]();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectIdle: ((error: Error) => void) | undefined;
+  const idle = new Promise<never>((_resolve, reject) => {
+    rejectIdle = reject;
+  });
+  // Handled here so the rejection is never reported as unhandled; the race
+  // below still observes it.
+  idle.catch(() => {});
+  const arm = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => rejectIdle?.(new StreamIdleTimeoutError(idleMs)), idleMs);
+    timer.unref?.();
+  };
+
+  try {
+    arm();
+    for (;;) {
+      const next: IteratorResult<T> = await Promise.race([iterator.next(), idle]);
+      if (next.done) return;
+      yield next.value;
+      arm();
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // Best-effort close, never awaited: an iterator parked on `next()` may not
+    // resolve `return()` promptly, and the retry path must not block on it.
+    try {
+      const closing = iterator.return?.(undefined);
+      if (closing) closing.catch(() => {});
+    } catch {
+      // Closing an already-broken stream is not an error worth reporting.
+    }
+  }
 }
 
 function createAbortError(): Error {
@@ -90,6 +157,7 @@ export function createRetryingStreamFn(
 ): StreamFn {
   const maxRetries = options.maxRetries ?? 2;
   const baseDelayMs = options.baseDelayMs ?? 2000;
+  const idleTimeoutMs = options.idleTimeoutMs ?? 0;
 
   return (model, context, streamOptions) => {
     const out = new AssistantMessageEventStream();
@@ -142,7 +210,7 @@ export function createRetryingStreamFn(
         let terminal: AssistantMessage | undefined;
 
         try {
-          for await (const event of await baseStream) {
+          for await (const event of iterateWithIdleTimeout(await baseStream, idleTimeoutMs)) {
             if (event.type === 'start') {
               // Only the first attempt's start event may be forwarded —
               // the agent loop uses it to create the partial message.

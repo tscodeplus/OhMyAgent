@@ -95,6 +95,12 @@ export interface McpToolDefinitionDeps {
    * applies to tools that are already registered (R5).
    */
   offload: { store: OffloadStore; maxBytes: () => number };
+  /**
+   * Per-server request timeout (ms). Published as the tool's runtime budget so
+   * a long-running MCP call is not killed by the turn watchdog's model-silence
+   * window before the server's own timeout can report a real error.
+   */
+  requestTimeoutMs?: number;
 }
 
 /**
@@ -115,6 +121,9 @@ export function toMcpToolDefinition(deps: McpToolDefinitionDeps): ToolDefinition
     parametersSchema: normaliseInputSchema(tool.inputSchema),
     capability: capabilityFromAnnotations(tool.annotations, server),
     deferrable: deps.exposure !== 'direct',
+    ...(deps.requestTimeoutMs && deps.requestTimeoutMs > 0
+      ? { runtimeBudgetMs: deps.requestTimeoutMs + 5_000 }
+      : {}),
     execute: async (rawArgs: unknown, ctx) => {
       let result: CallToolResult;
       try {

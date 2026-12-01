@@ -239,3 +239,101 @@ describe('createRetryingStreamFn', () => {
     expect(onStreamRetry).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Mid-stream idle timeout
+// ---------------------------------------------------------------------------
+
+/** A stream that emits the given events and then goes silent forever. */
+function makeStallingStream(events: AssistantMessageEvent[]): AssistantMessageEventStream {
+  const stream = new AssistantMessageEventStream();
+  for (const event of events) stream.push(event);
+  return stream; // never end()ed — the provider stalled
+}
+
+describe('createRetryingStreamFn — idle timeout', () => {
+  it('retries an attempt that goes silent after the first byte', async () => {
+    const base = vi
+      .fn()
+      .mockReturnValueOnce(makeStallingStream([startEvent(), deltaEvent('partial ')]))
+      .mockReturnValueOnce(makeStream([startEvent(), deltaEvent('full'), doneEvent()]));
+    const wrapped = createRetryingStreamFn(base, {
+      maxRetries: 2,
+      baseDelayMs: 1,
+      idleTimeoutMs: 20,
+    })(model, context, {});
+
+    const { events, result } = await collect(wrapped);
+
+    expect(base).toHaveBeenCalledTimes(2);
+    expect(result.stopReason).toBe('stop');
+    expect(events.at(-1)?.type).toBe('done');
+    // 'start' still forwarded exactly once across attempts.
+    expect(events.filter((e) => e.type === 'start')).toHaveLength(1);
+  });
+
+  it('keeps a stream that is slow but never silent alive', async () => {
+    const stream = new AssistantMessageEventStream();
+    const wrapped = createRetryingStreamFn(() => stream, {
+      maxRetries: 1,
+      baseDelayMs: 1,
+      idleTimeoutMs: 30,
+    })(model, context, {});
+
+    const consuming = collect(wrapped);
+    stream.push(startEvent());
+    // Pause 15ms between deltas — under the 30ms idle cap every time.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    stream.push(deltaEvent('a'));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    stream.push(deltaEvent('b'));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    stream.push(doneEvent());
+    stream.end(makeMessage({ content: [{ type: 'text', text: 'ok' }] }));
+
+    const { events, result } = await consuming;
+
+    expect(result.stopReason).toBe('stop');
+    expect(events.map((e) => e.type)).toEqual(['start', 'text_delta', 'text_delta', 'done']);
+  });
+
+  it('reports a retryable idle error when every attempt stalls', async () => {
+    const base = vi
+      .fn()
+      .mockImplementation(() => makeStallingStream([startEvent(), deltaEvent('partial ')]));
+    const onStreamRetry = vi.fn().mockResolvedValue(undefined);
+    const wrapped = createRetryingStreamFn(base, {
+      maxRetries: 1,
+      baseDelayMs: 1,
+      idleTimeoutMs: 20,
+    })(model, context, { onStreamRetry } as any);
+
+    const { events, result } = await collect(wrapped);
+
+    expect(base).toHaveBeenCalledTimes(2); // initial + 1 retry
+    expect(onStreamRetry).toHaveBeenCalledTimes(1);
+    expect(result.stopReason).toBe('error');
+    expect(result.errorMessage).toMatch(/timed out/i);
+    expect(events.at(-1)?.type).toBe('error');
+  });
+
+  it('is disabled by default (no idle timeout without an explicit option)', async () => {
+    const stalling = makeStallingStream([startEvent()]);
+    const base = vi.fn().mockReturnValue(stalling);
+    const wrapped = createRetryingStreamFn(base, { maxRetries: 2, baseDelayMs: 1 })(
+      model,
+      context,
+      {},
+    );
+
+    const consuming = collect(wrapped);
+    // 60ms of silence with no idle timeout configured: still the same attempt.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    stalling.push(doneEvent());
+    stalling.end(makeMessage({ content: [{ type: 'text', text: 'ok' }] }));
+
+    const { result } = await consuming;
+    expect(base).toHaveBeenCalledTimes(1);
+    expect(result.stopReason).toBe('stop');
+  });
+});
