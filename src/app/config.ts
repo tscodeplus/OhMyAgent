@@ -908,7 +908,7 @@ const configSchema = z.object({
       enabled: z.boolean().default(true),
       max_children: z.number().int().min(1).max(10).default(4),
       // P1 M5: child agent wall-clock cap + abort settle grace period
-      child_timeout_sec: z.coerce.number().int().positive().default(300),
+      child_timeout_sec: z.coerce.number().int().positive().default(1800),
       child_settle_timeout_ms: z.coerce.number().int().positive().default(15_000),
     })
     .default({}),

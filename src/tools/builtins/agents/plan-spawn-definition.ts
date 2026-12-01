@@ -89,7 +89,7 @@ export function createPlanAndSpawnToolDefinition(deps: DAGExecutorDeps): ToolDef
       '- "parallel": independent subtasks run concurrently by topological level',
       '- "sequential": run one at a time in order, stops on first failure',
       '',
-      'Timeouts: each subtask is capped by smart_agent_team.child_timeout_sec (300s by default).',
+      'Timeouts: each subtask is capped by smart_agent_team.child_timeout_sec (30 min by default).',
       'Pass `timeoutSec` (plan-wide) or a per-subtask `timeoutSec` to allow slower work;',
       '`0` disables the cap. A subtask that hits the cap is aborted and reported as failed.',
     ].join('\n'),

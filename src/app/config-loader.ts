@@ -1275,7 +1275,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
           enabled: yamlBool((root.smart_agent_team as YamlNode)?.enabled, true),
           max_children: num((root.smart_agent_team as YamlNode)?.max_children, 4),
           // P1 M5: child agent wall-clock cap + abort settle grace period
-          child_timeout_sec: num((root.smart_agent_team as YamlNode)?.child_timeout_sec, 300),
+          child_timeout_sec: num((root.smart_agent_team as YamlNode)?.child_timeout_sec, 1800),
           child_settle_timeout_ms: num(
             (root.smart_agent_team as YamlNode)?.child_settle_timeout_ms,
             15_000,

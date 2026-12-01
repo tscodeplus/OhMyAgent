@@ -32,7 +32,7 @@ export const teamModeStore = {
     const config = defaultConfig ?? {
       enabled: true,
       max_children: 4,
-      child_timeout_sec: 300,
+      child_timeout_sec: 1800,
       child_settle_timeout_ms: 15_000,
     };
     store.set(sessionId, { enabled: true, oneShot, config });

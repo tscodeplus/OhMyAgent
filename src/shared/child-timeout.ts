@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 
 /** Default wall-clock cap for one child agent when config does not say. */
-export const DEFAULT_CHILD_TIMEOUT_MS = 300_000; // 5 minutes
+export const DEFAULT_CHILD_TIMEOUT_MS = 1_800_000; // 30 minutes
 
 /** Grace period to wait for an aborted child to unwind before abandoning it. */
 export const DEFAULT_CHILD_SETTLE_TIMEOUT_MS = 15_000; // 15s
