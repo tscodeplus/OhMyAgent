@@ -517,6 +517,52 @@ describe('AgentService', () => {
       expect(agent.abort).toHaveBeenCalledTimes(1);
     });
 
+    it('counts tool progress updates as activity (a long tool is not a hung turn)', async () => {
+      vi.useFakeTimers();
+      const agent = createMockAgent();
+      agent.prompt.mockImplementation(
+        () =>
+          new Promise<void>(() => {
+            /* never settles */
+          }),
+      );
+      const factory = createMockFactory(agent);
+      const service = new AgentService(
+        factory as unknown as AgentFactory,
+        () => dispatcher,
+        undefined,
+        undefined,
+        'native_first',
+        undefined,
+        undefined,
+        1000, // turnTimeoutMs
+      );
+
+      const promise = service.execute('Hello');
+      promise.catch(() => {});
+
+      // A tool that blocks for minutes can only report progress through
+      // tool_execution_update — without it the watchdog would abort the very
+      // turn the tool is working for (spawn_agent / plan_and_spawn).
+      for (let tick = 0; tick < 4; tick++) {
+        await vi.advanceTimersByTimeAsync(900);
+        agent._emit({
+          type: 'tool_execution_update',
+          toolCallId: 'call-1',
+          toolName: 'spawn_agent',
+          args: {},
+          partialResult: { content: [{ type: 'text', text: '子任务运行中' }], details: {} },
+        } as any);
+      }
+      // 3.6s elapsed, every gap under the 1s cap → still alive.
+      expect(agent.abort).not.toHaveBeenCalled();
+
+      // Silence after the last tick still trips it.
+      await vi.advanceTimersByTimeAsync(1200);
+      await expect(promise).rejects.toThrow(/timed out after/);
+      expect(agent.abort).toHaveBeenCalledTimes(1);
+    });
+
     it('sends an error card when the aborted turn never settles (hung tool)', async () => {
       vi.useFakeTimers();
       const agent = createMockAgent();

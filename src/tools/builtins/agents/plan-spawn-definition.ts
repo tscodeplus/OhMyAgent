@@ -88,6 +88,10 @@ export function createPlanAndSpawnToolDefinition(deps: DAGExecutorDeps): ToolDef
       'Strategies:',
       '- "parallel": independent subtasks run concurrently by topological level',
       '- "sequential": run one at a time in order, stops on first failure',
+      '',
+      'Timeouts: each subtask is capped by smart_agent_team.child_timeout_sec (300s by default).',
+      'Pass `timeoutSec` (plan-wide) or a per-subtask `timeoutSec` to allow slower work;',
+      '`0` disables the cap. A subtask that hits the cap is aborted and reported as failed.',
     ].join('\n'),
     category: 'agent',
     parametersSchema: PlanAndSpawnParams,
@@ -107,7 +111,10 @@ export function createPlanAndSpawnToolDefinition(deps: DAGExecutorDeps): ToolDef
           return errorResult('plan_and_spawn: maximum 20 subtasks allowed.');
         }
 
-        const result = await executor.execute(input);
+        const result = await executor.execute(input, {
+          onProgress: ctx.onProgress,
+          signal: ctx.signal,
+        });
         return textResult(result.combinedSummary);
       } catch (err: any) {
         return errorResult(`plan_and_spawn failed: ${err.message}`);

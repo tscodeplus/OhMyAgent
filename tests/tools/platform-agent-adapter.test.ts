@@ -192,3 +192,72 @@ describe('AgentToolAdapterImpl', () => {
     expect(policyCenter.evaluateToolCall).toHaveBeenCalledOnce();
   });
 });
+
+describe('AgentToolAdapterImpl — progress forwarding', () => {
+  it('exposes the loop update sink to tools as ctx.onProgress', async () => {
+    const adapter = new AgentToolAdapterImpl({});
+    let seen: string | undefined;
+    const def = {
+      name: 'progress_probe',
+      label: 'Probe',
+      description: 'reports progress',
+      category: 'agent' as const,
+      parametersSchema: { type: 'object', properties: {} } as any,
+      capability: {
+        category: 'agent' as const,
+        readOnly: true,
+        readsFiles: false,
+        writesFiles: false,
+        usesShell: false,
+        usesNetwork: false,
+        usesComputerUse: false,
+        pathAccess: 'none' as const,
+        approvalDefault: 'safe' as const,
+      },
+      execute: async (_args: unknown, ctx: any) => {
+        ctx.onProgress?.('halfway');
+        seen = 'called';
+        return { content: [{ type: 'text' as const, text: 'done' }] };
+      },
+    };
+
+    const tool = adapter.toAgentTool(def as any);
+    const updates: any[] = [];
+    const result = await tool.execute('call-1', {}, undefined, (partial) => updates.push(partial));
+
+    expect(seen).toBe('called');
+    expect(updates).toHaveLength(1);
+    expect(updates[0].content[0]).toEqual({ type: 'text', text: 'halfway' });
+    expect(extractToolText(result)).toContain('done');
+  });
+
+  it('omits ctx.onProgress when the caller has no update channel', async () => {
+    const adapter = new AgentToolAdapterImpl({});
+    let progress: unknown = 'unset';
+    const def = {
+      name: 'progress_probe',
+      label: 'Probe',
+      description: 'reports progress',
+      category: 'agent' as const,
+      parametersSchema: { type: 'object', properties: {} } as any,
+      capability: {
+        category: 'agent' as const,
+        readOnly: true,
+        readsFiles: false,
+        writesFiles: false,
+        usesShell: false,
+        usesNetwork: false,
+        usesComputerUse: false,
+        pathAccess: 'none' as const,
+        approvalDefault: 'safe' as const,
+      },
+      execute: async (_args: unknown, ctx: any) => {
+        progress = ctx.onProgress;
+        return { content: [{ type: 'text' as const, text: 'done' }] };
+      },
+    };
+
+    await adapter.toAgentTool(def as any).execute('call-1', {});
+    expect(progress).toBeUndefined();
+  });
+});

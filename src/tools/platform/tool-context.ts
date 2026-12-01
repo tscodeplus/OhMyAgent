@@ -32,6 +32,13 @@ export interface ToolExecutionContext {
   approvalAlreadyHandled?: boolean;
   /** Canonical path approved by PolicyCenter for file tools. */
   resolvedPath?: string;
+  /**
+   * Progress sink for long-blocking tools. Each call surfaces as a
+   * `tool_execution_update` agent event, which (a) keeps the turn watchdog from
+   * treating a legitimately slow tool as a hung one and (b) lets a UI show
+   * what the tool is waiting on. Absent when the caller has no update channel.
+   */
+  onProgress?: (text: string) => void;
   cwd: string;
   policyScope: AgentPolicyScope;
   services: AppServices;

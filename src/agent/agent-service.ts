@@ -1169,6 +1169,12 @@ export class AgentService {
       'message_end',
       'tool_execution_start',
       'tool_execution_end',
+      // Progress ticks from long-blocking tools (spawn_agent / plan_and_spawn
+      // waiting on child agents). Without this a child that legitimately runs
+      // for minutes is indistinguishable from a hung turn: the parent has no
+      // other event to report, so the watchdog aborts the very turn the child
+      // is working for. See shared/progress-heartbeat.ts.
+      'tool_execution_update',
       'turn_end',
       // Retry/fallback progress: silent retry backoffs and model switches
       // must keep the turn alive, otherwise a chain of failing fallback

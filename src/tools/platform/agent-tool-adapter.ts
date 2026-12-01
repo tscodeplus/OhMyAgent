@@ -10,6 +10,7 @@ import type { PolicyCenter } from '../../policy/policy-center.js';
 import { DEFAULT_POLICY_SCOPE } from '../../policy/types.js';
 import type { AppServices } from '../../app/types.js';
 import { admitToolResult } from '../../judge/admission/admission-hook.js';
+import { progressFromToolUpdate } from './tool-progress.js';
 
 /**
  * Runtime hooks executed around every tool invocation.
@@ -48,7 +49,7 @@ export class AgentToolAdapterImpl implements AgentToolAdapter {
       description: def.description,
       parameters: def.parametersSchema as any,
 
-      execute: async (_toolCallId, params, signal?, _onUpdate?) => {
+      execute: async (_toolCallId, params, signal?, onUpdate?) => {
         // 1. Build ToolExecutionContext (per-invocation signal wins over
         //    context overrides so /stop aborts reach the tool)
         const ctx: ToolExecutionContext = {
@@ -57,6 +58,10 @@ export class AgentToolAdapterImpl implements AgentToolAdapter {
           services: this.deps.getServices?.() ?? ({} as AppServices),
           ...this.deps.getContextOverrides?.(),
           signal,
+          // Forward the loop's update sink so a tool that blocks for minutes
+          // (spawn_agent / plan_and_spawn) can report progress — which is also
+          // what keeps the turn watchdog from mistaking it for a hung turn.
+          ...(onUpdate ? { onProgress: progressFromToolUpdate(onUpdate) } : {}),
         };
 
         // 2. beforeExecute hooks (PolicyCenter gate)

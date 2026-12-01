@@ -23,6 +23,7 @@ function makeExecutorDeps(
     orchestrator: any;
     logger: any;
     maxConcurrency: number;
+    timeoutMs: number;
   }>,
 ) {
   const childRun = {
@@ -71,6 +72,7 @@ function makeExecutorDeps(
         debug: vi.fn(),
       } as any),
     maxConcurrency: overrides?.maxConcurrency ?? 4,
+    timeoutMs: overrides?.timeoutMs,
   };
 }
 
@@ -381,5 +383,169 @@ describe('P4: DAGExecutor — maxConcurrency enforcement', () => {
     const result = await executor.execute(input);
     expect(result.completed).toBe(3);
     expect(maxConcurrent).toBe(1);
+  });
+});
+
+// ============================================================================
+// Per-subtask / plan-wide timeout: `timeoutSec`
+// ============================================================================
+
+describe('DAGExecutor — per-subtask timeoutSec', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeHungChild() {
+    return {
+      prompt: vi.fn(
+        () =>
+          new Promise<void>(() => {
+            /* never settles */
+          }),
+      ),
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+      state: { messages: [] },
+    };
+  }
+
+  it('caps a subtask at its own timeoutSec rather than the configured default', async () => {
+    vi.useFakeTimers();
+    const hung = makeHungChild();
+    const deps = makeExecutorDeps({ createAgent: vi.fn(() => hung as any) });
+    deps.timeoutMs = 50; // configured default — deliberately tiny
+    const executor = new DAGExecutor(deps);
+
+    const promise = executor.execute({
+      task: 'slow plan',
+      strategy: 'parallel',
+      subtasks: [{ title: 'Slow', description: 'slow work', timeoutSec: 120 }],
+    });
+
+    await vi.advanceTimersByTimeAsync(200); // well past the 50ms default
+    expect(hung.abort).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    const result = await promise;
+
+    expect(hung.abort).toHaveBeenCalledTimes(1);
+    expect(result.failed).toBe(1);
+    expect(result.results[0].error).toContain('120s');
+  });
+
+  it('applies the plan-wide timeoutSec to subtasks without their own', async () => {
+    vi.useFakeTimers();
+    const hung = makeHungChild();
+    const deps = makeExecutorDeps({ createAgent: vi.fn(() => hung as any) });
+    deps.timeoutMs = 50;
+    const executor = new DAGExecutor(deps);
+
+    const promise = executor.execute({
+      task: 'slow plan',
+      strategy: 'parallel',
+      timeoutSec: 90,
+      subtasks: [{ title: 'Slow', description: 'slow work' }],
+    });
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(hung.abort).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(90_000);
+    const result = await promise;
+
+    expect(hung.abort).toHaveBeenCalledTimes(1);
+    expect(result.results[0].error).toContain('90s');
+  });
+
+  it('accepts timeoutSec: 0 as "no cap" — the subtask outlives the default', async () => {
+    vi.useFakeTimers();
+    // Resolves after 400s of fake time: longer than the 50ms configured
+    // default and longer than the 300s built-in default.
+    const slowChild = {
+      prompt: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 400_000);
+          }),
+      ),
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+      state: { messages: [{ role: 'assistant', content: 'slow result' }] },
+    };
+    const deps = makeExecutorDeps({ createAgent: vi.fn(() => slowChild as any) });
+    deps.timeoutMs = 50;
+    const executor = new DAGExecutor(deps);
+
+    const promise = executor.execute({
+      task: 'uncapped plan',
+      strategy: 'parallel',
+      subtasks: [{ title: 'Slow', description: 'slow work', timeoutSec: 0 }],
+    });
+
+    await vi.advanceTimersByTimeAsync(400_000);
+    const result = await promise;
+
+    expect(slowChild.abort).not.toHaveBeenCalled();
+    expect(result.completed).toBe(1);
+  });
+
+  it('aborts the child when the plan is cancelled through the signal hook', async () => {
+    let rejectPrompt: ((err: unknown) => void) | undefined;
+    let aborted = false;
+    const child = {
+      prompt: vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            // Abort may land before prompt() is called (spawnChildAgent is
+            // async) — honour it either way.
+            if (aborted) {
+              reject(new Error('aborted by parent'));
+              return;
+            }
+            rejectPrompt = reject;
+          }),
+      ),
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(() => {
+        aborted = true;
+        rejectPrompt?.(new Error('aborted by parent'));
+      }),
+      state: { messages: [] },
+    };
+    const deps = makeExecutorDeps({ createAgent: vi.fn(() => child as any) });
+    const executor = new DAGExecutor(deps);
+    const controller = new AbortController();
+
+    const promise = executor.execute(
+      {
+        task: 'cancelled plan',
+        strategy: 'parallel',
+        subtasks: [{ title: 'Slow', description: 'slow work' }],
+      },
+      { signal: controller.signal },
+    );
+
+    controller.abort();
+    const result = await promise;
+
+    expect(child.abort).toHaveBeenCalledTimes(1);
+    expect(result.failed).toBe(1);
+  });
+
+  it('ticks progress while subtasks run and stops when the plan finishes', async () => {
+    const deps = makeExecutorDeps();
+    const executor = new DAGExecutor(deps);
+    const ticks: string[] = [];
+
+    const result = await executor.execute(makeSimpleInput(), {
+      onProgress: (text) => ticks.push(text),
+    });
+
+    expect(result.completed).toBe(2);
+    // The heartbeat interval is 30s and the mocked children finish instantly,
+    // so no tick is owed — but the sink must never be called after stop().
+    const afterReturn = ticks.length;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(ticks.length).toBe(afterReturn);
   });
 });

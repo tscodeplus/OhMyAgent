@@ -1,10 +1,18 @@
 import { Type } from 'typebox';
 import { generateId } from '../../shared/ids.js';
 import { waitForIdleWithTimeout } from '../../shared/with-timeout.js';
+import {
+  DEFAULT_CHILD_SETTLE_TIMEOUT_MS,
+  DEFAULT_CHILD_TIMEOUT_MS,
+  formatTimeoutLabel,
+  resolveChildTimeoutMs,
+} from '../../shared/child-timeout.js';
+import { startProgressHeartbeat } from '../../shared/progress-heartbeat.js';
+import { progressFromToolUpdate } from '../platform/tool-progress.js';
 import type { AgentManager } from '../../agent/agent-manager.js';
 import type { ResolvedAgentConfig } from '../../agent/config-types.js';
 import type { Agent } from '../../pi-mono/agent/agent.js';
-import type { AgentTool } from '../../pi-mono/agent/types.js';
+import type { AgentTool, AgentToolUpdateCallback } from '../../pi-mono/agent/types.js';
 import type { Logger } from 'pino';
 import type { AgentPolicyScope } from '../../policy/types.js';
 
@@ -24,7 +32,8 @@ export interface SpawnAgentDeps {
   // P0: Maximum concurrent sub-agents (default 4). Injected from resolved config.
   maxParallel?: number;
   // P1 M5: Wall-clock cap for a single child agent, in ms. Injected from
-  // config (smart_agent_team.child_timeout_sec).
+  // config (smart_agent_team.child_timeout_sec). A per-call `timeoutSec`
+  // parameter overrides it (0 = no cap).
   childTimeoutMs?: number;
   // P1 M5: Grace period (ms) to wait for an aborted child to unwind before
   // abandoning the wait — a child stuck in a hung tool must not hang the
@@ -37,11 +46,11 @@ const activeSubAgents = new Map<string, Set<string>>();
 // P0: MAX_PARALLEL is now injected via SpawnAgentDeps.maxParallel.
 // This default only applies when no explicit value is provided.
 const DEFAULT_MAX_PARALLEL = 4;
-const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
-const DEFAULT_SETTLE_TIMEOUT_MS = 15_000; // 15s — abort settle grace
 
 /** @deprecated Use `createSpawnAgentToolDefinition` from `./agents/spawn-definition.js` instead. */
 export function createSpawnAgentTool(deps: SpawnAgentDeps): AgentTool<any> {
+  const defaultTimeoutMs = deps.childTimeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS;
+
   return {
     name: 'spawn_agent',
     label: 'Spawn Agent',
@@ -57,9 +66,25 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): AgentTool<any> {
             'agent ID to use as the sub-agent persona. Must match an existing agent configuration(e.g. "default", "coder", "designer"). If omitted, inherits current agent. Do NOT invent persona names — only use IDs from the agent list.',
         }),
       ),
+      timeoutSec: Type.Optional(
+        Type.Number({
+          description: `Wall-clock cap for this child agent in seconds (default ${Math.round(defaultTimeoutMs / 1000)}, configured by smart_agent_team.child_timeout_sec). Raise it for slow work (web research, downloads, multi-step builds); 0 disables the cap. A child that hits the cap is aborted and its partial result is returned.`,
+          minimum: 0,
+        }),
+      ),
     }),
-    execute: async (_toolCallId: string, params: unknown, _signal?: AbortSignal) => {
-      const { task, persona } = params as { task: string; persona?: string };
+    execute: async (
+      _toolCallId: string,
+      params: unknown,
+      signal?: AbortSignal,
+      onUpdate?: AgentToolUpdateCallback,
+    ) => {
+      const { task, persona, timeoutSec } = params as {
+        task: string;
+        persona?: string;
+        timeoutSec?: number;
+      };
+      const onProgress = progressFromToolUpdate(onUpdate);
       const parentCtx = deps.getParentContext?.();
       const parentSessionId = parentCtx?.sessionId || 'default';
       const currentAgentId = parentCtx?.agentId || 'default';
@@ -103,67 +128,110 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): AgentTool<any> {
       const subAgentId = generateId();
       sessionSubs.add(subAgentId);
 
+      // Resolve the wall-clock cap for THIS child: per-call `timeoutSec` wins
+      // over the configured default (smart_agent_team.child_timeout_sec).
+      const timeoutMs = resolveChildTimeoutMs(timeoutSec, defaultTimeoutMs);
+      const settleTimeoutMs = deps.childSettleTimeoutMs ?? DEFAULT_CHILD_SETTLE_TIMEOUT_MS;
+
+      // A child run emits no parent-visible events, so tick progress while we
+      // wait: the turn watchdog counts each tick as activity and does not kill
+      // the parent turn (and this child) at the watchdog window.
+      const heartbeat = startProgressHeartbeat(
+        onProgress,
+        (elapsedMs) =>
+          `子任务运行中… 已用时 ${Math.round(elapsedMs / 1000)}s` +
+          ` / ${timeoutMs > 0 ? formatTimeoutLabel(timeoutMs) : '无超时'}`,
+      );
+
       try {
         // Create sub-agent instance
         const subAgent = deps.createAgent(subConfig, task);
 
-        // Set timeout race
-        const timeoutMs = deps.childTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-        const settleTimeoutMs = deps.childSettleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS;
-        const timeoutPromise = new Promise<'timeout'>((resolve) => {
-          setTimeout(() => resolve('timeout'), timeoutMs);
-        });
-
-        // Run sub-agent
-        const runPromise = (async (): Promise<'completed'> => {
-          await subAgent.prompt(task);
-          await subAgent.waitForIdle();
-          return 'completed';
-        })();
-
-        const raceResult = await Promise.race([runPromise, timeoutPromise]);
-
-        if (raceResult === 'timeout') {
-          subAgent.abort();
-          // P1 M5: bounded settle — a child stuck in a hung tool never
-          // unwinds; abandon the wait after the grace period instead of
-          // hanging the parent agent's turn forever.
-          const settled = await waitForIdleWithTimeout(
-            () => subAgent.waitForIdle(),
-            settleTimeoutMs,
-          );
-          if (!settled) {
-            deps.logger.warn(
-              { subAgentId, parentSessionId, settleTimeoutMs },
-              '子任务中止后未在宽限期内收敛，已放弃等待（子代理可能卡在工具执行中）',
-            );
-          }
-
-          // Extract partial results if any
-          const state = subAgent.state as any;
-          const messages = state?.messages || [];
-          const partialSummary = extractSummary(messages, task, true);
-
+        // Abort (/stop or the parent's own watchdog) must reach the child —
+        // without this the child keeps burning tokens after the parent turn is
+        // gone and the session looks like it "interrupted by itself".
+        const onParentAbort = () => subAgent.abort();
+        if (signal?.aborted) {
           return {
-            content: [
-              {
-                type: 'text',
-                text: `子任务超时 (${timeoutMs / 1000}s)。\n\n部分结果:\n${partialSummary.content}`,
-              },
-            ],
-            details: partialSummary.details,
+            content: [{ type: 'text', text: '子任务已取消（父任务已中止）。' }],
+            details: {},
           };
         }
+        signal?.addEventListener('abort', onParentAbort, { once: true });
+        // The signal may have aborted between the check above and this
+        // registration — a listener added afterwards would never fire.
+        if (signal?.aborted) onParentAbort();
 
-        // Extract summary from sub-agent messages
-        const state = subAgent.state as any;
-        const messages = state?.messages || [];
-        const summary = extractSummary(messages, task);
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          // Run sub-agent
+          const runPromise = (async (): Promise<'completed'> => {
+            await subAgent.prompt(task);
+            await subAgent.waitForIdle();
+            return 'completed';
+          })();
 
-        return {
-          content: [{ type: 'text', text: summary.content }],
-          details: summary.details,
-        };
+          // timeoutMs === 0 means "no cap": wait for the child, keep ticking.
+          const timeoutPromise =
+            timeoutMs > 0
+              ? new Promise<'timeout'>((resolve) => {
+                  timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs);
+                })
+              : undefined;
+          const raceResult: 'completed' | 'timeout' = await (timeoutPromise
+            ? Promise.race([runPromise, timeoutPromise])
+            : runPromise);
+
+          if (raceResult === 'timeout') {
+            subAgent.abort();
+            // P1 M5: bounded settle — a child stuck in a hung tool never
+            // unwinds; abandon the wait after the grace period instead of
+            // hanging the parent agent's turn forever.
+            const settled = await waitForIdleWithTimeout(
+              () => subAgent.waitForIdle(),
+              settleTimeoutMs,
+            );
+            if (!settled) {
+              deps.logger.warn(
+                { subAgentId, parentSessionId, settleTimeoutMs },
+                '子任务中止后未在宽限期内收敛，已放弃等待（子代理可能卡在工具执行中）',
+              );
+            }
+
+            // Extract partial results if any
+            const state = subAgent.state as any;
+            const messages = state?.messages || [];
+            const partialSummary = extractSummary(messages, task, true);
+
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `子任务超时 (${formatTimeoutLabel(timeoutMs)})，已中止。` +
+                    `如需更长时间，下次调用可传 timeoutSec（秒），或在配置 smart_agent_team.child_timeout_sec 修改默认值。` +
+                    `\n\n部分结果:\n${partialSummary.content}`,
+                },
+              ],
+              details: partialSummary.details,
+            };
+          }
+
+          // Extract summary from sub-agent messages
+          const state = subAgent.state as any;
+          const messages = state?.messages || [];
+          const summary = extractSummary(messages, task);
+
+          return {
+            content: [{ type: 'text', text: summary.content }],
+            details: summary.details,
+          };
+        } finally {
+          // A fast (or failed) child must not keep the event loop alive until
+          // the cap elapses.
+          if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+          signal?.removeEventListener('abort', onParentAbort);
+        }
       } catch (err) {
         deps.logger.error({ err, subAgentId, parentSessionId }, '子任务执行失败');
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -172,6 +240,7 @@ export function createSpawnAgentTool(deps: SpawnAgentDeps): AgentTool<any> {
           details: {},
         };
       } finally {
+        heartbeat.stop();
         sessionSubs.delete(subAgentId);
         if (sessionSubs.size === 0) {
           activeSubAgents.delete(parentSessionId);

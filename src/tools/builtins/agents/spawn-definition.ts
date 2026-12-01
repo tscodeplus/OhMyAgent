@@ -9,9 +9,14 @@ import type { ToolExecutionResult } from '../../platform/tool-result.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { createSpawnAgentTool, type SpawnAgentDeps } from '../spawn-agent-tool.js';
 import { waitForIdleWithTimeout } from '../../../shared/with-timeout.js';
-
-const DEFAULT_TIMEOUT_MS = 300_000;
-const DEFAULT_SETTLE_TIMEOUT_MS = 15_000; // 15s — abort settle grace
+import {
+  DEFAULT_CHILD_SETTLE_TIMEOUT_MS,
+  DEFAULT_CHILD_TIMEOUT_MS,
+  formatTimeoutLabel,
+  resolveChildTimeoutMs,
+} from '../../../shared/child-timeout.js';
+import { startProgressHeartbeat } from '../../../shared/progress-heartbeat.js';
+import { toolUpdateFromProgress } from '../../platform/tool-progress.js';
 
 export const spawnAgentToolCapability: ToolCapabilityDescriptor = {
   category: 'agent',
@@ -45,8 +50,14 @@ export function createSpawnAgentToolDefinition(deps: SpawnAgentDeps): ToolDefini
         );
       }
 
-      // Legacy path: existing code unchanged
-      const result = await legacyTool.execute('' as any, args as any);
+      // Legacy path: existing code unchanged (progress + abort are forwarded so
+      // a long child run behaves the same on both paths).
+      const result = await legacyTool.execute(
+        '' as any,
+        args as any,
+        ctx.signal,
+        toolUpdateFromProgress(ctx.onProgress),
+      );
       return {
         content: (result.content ?? []) as any,
         isError: !result.content?.length,
@@ -62,7 +73,13 @@ export function createSpawnAgentToolDefinition(deps: SpawnAgentDeps): ToolDefini
  */
 async function executeViaOrchestrator(
   deps: SpawnAgentDeps & { orchestrator: NonNullable<SpawnAgentDeps['orchestrator']> },
-  args: { persona?: string; task: string; toolsProfile?: string; readOnly?: boolean },
+  args: {
+    persona?: string;
+    task: string;
+    toolsProfile?: string;
+    readOnly?: boolean;
+    timeoutSec?: number;
+  },
   ctx: ToolExecutionContext,
 ): Promise<ToolExecutionResult> {
   const parentAgentId = ctx.agentId ?? deps.getParentContext?.()?.agentId ?? 'default';
@@ -116,20 +133,54 @@ async function executeViaOrchestrator(
     waitForIdle: () => subAgent.waitForIdle(),
   });
 
-  const timeoutMs = deps.childTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const settleTimeoutMs = deps.childSettleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS;
+  const timeoutMs = resolveChildTimeoutMs(
+    args.timeoutSec,
+    deps.childTimeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS,
+  );
+  const settleTimeoutMs = deps.childSettleTimeoutMs ?? DEFAULT_CHILD_SETTLE_TIMEOUT_MS;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Keep the parent turn's watchdog alive while the child works — a child run
+  // produces no parent-visible events, and the watchdog kills the turn (and
+  // with it this child) after `agent.turn_timeout_sec` of silence.
+  const heartbeat = startProgressHeartbeat(
+    ctx.onProgress,
+    (elapsedMs) =>
+      `子任务运行中… 已用时 ${Math.round(elapsedMs / 1000)}s` +
+      ` / ${timeoutMs > 0 ? formatTimeoutLabel(timeoutMs) : '无超时'}`,
+  );
+
+  // /stop (or the parent watchdog) must reach the child instead of leaving it
+  // running invisibly after the parent turn is gone.
+  if (ctx.signal?.aborted) {
+    heartbeat.stop();
+    await deps.orchestrator.finishAgent(childRun.agentId, 'failed', 'aborted');
+    deps.orchestrator.unregisterRuntime(childRun.agentId);
+    return errorResult('Child agent cancelled: parent turn was aborted.');
+  }
+  const onParentAbort = () => subAgent.abort();
+  ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
+  // The signal may have aborted while the child run was being registered —
+  // a listener added after the fact would never fire.
+  if (ctx.signal?.aborted) onParentAbort();
+
   try {
-    const timeoutPromise = new Promise<'timeout'>((resolve) => {
-      timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs);
-    });
     const runPromise = (async (): Promise<'completed'> => {
       await subAgent.prompt(args.task);
       await subAgent.waitForIdle();
       return 'completed';
     })();
 
-    const raceResult = await Promise.race([runPromise, timeoutPromise]);
+    // timeoutMs === 0 = no cap: wait for the child (heartbeats keep the turn).
+    const timeoutPromise =
+      timeoutMs > 0
+        ? new Promise<'timeout'>((resolve) => {
+            timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs);
+          })
+        : undefined;
+    const raceResult: 'completed' | 'timeout' = await (timeoutPromise
+      ? Promise.race([runPromise, timeoutPromise])
+      : runPromise);
     if (raceResult === 'timeout') {
       subAgent.abort();
       // P1 M5: bounded settle — a child stuck in a hung tool never
@@ -143,7 +194,11 @@ async function executeViaOrchestrator(
         );
       }
       await deps.orchestrator.finishAgent(childRun.agentId, 'failed', 'timeout');
-      return errorResult(`Child agent timed out after ${timeoutMs / 1000}s.`);
+      return errorResult(
+        `Child agent timed out after ${formatTimeoutLabel(timeoutMs)} (aborted). ` +
+          'Pass a larger `timeoutSec` for slow work, or raise ' +
+          'smart_agent_team.child_timeout_sec for the default.',
+      );
     }
 
     // Extract summary from sub-agent state
@@ -170,8 +225,10 @@ async function executeViaOrchestrator(
     await deps.orchestrator.finishAgent(childRun.agentId, 'failed', err.message);
     return errorResult(`Child agent failed: ${err.message}`);
   } finally {
+    heartbeat.stop();
+    ctx.signal?.removeEventListener('abort', onParentAbort);
     // Cancel the timeout timer (if still armed) so a fast/failed child doesn't
-    // keep the event loop alive for the full DEFAULT_TIMEOUT_MS.
+    // keep the event loop alive for the full timeout.
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     // F4: Ensure runtime is unregistered even if error handling was skipped
     deps.orchestrator.unregisterRuntime(childRun.agentId);

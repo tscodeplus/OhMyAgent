@@ -364,3 +364,115 @@ describe('spawn_agent ToolDefinition — P0 maxParallel', () => {
     // The actual enforcement is tested at the unit level in spawn-agent-tool.
   });
 });
+
+// ============================================================================
+// Per-call timeout: `timeoutSec` overrides smart_agent_team.child_timeout_sec
+// ============================================================================
+
+describe('spawn_agent ToolDefinition — per-call timeoutSec', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeTimeoutHarness() {
+    vi.useFakeTimers();
+    const childRun: AgentRun = {
+      agentId: 'child-1',
+      parentAgentId: 'parent-1',
+      rootSessionId: 'session-1',
+      role: 'child',
+      status: 'running',
+      createdAt: Date.now(),
+      scope: { ...DEFAULT_POLICY_SCOPE },
+    };
+
+    const orchestrator = {
+      spawnChildAgent: vi.fn(async () => childRun),
+      stopAgent: vi.fn(),
+      finishAgent: vi.fn(),
+      getAgentRun: vi.fn(() => childRun),
+      registerRuntime: vi.fn(),
+      unregisterRuntime: vi.fn(),
+    } as unknown as Orchestrator;
+
+    const subAgent = {
+      prompt: vi.fn(
+        () =>
+          new Promise<void>(() => {
+            /* never settles */
+          }),
+      ),
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+      state: { messages: [] },
+    };
+
+    const def = createSpawnAgentToolDefinition({
+      agentManager: {
+        get: vi.fn(() => ({
+          id: 'default',
+          name: 'Default',
+          system_prompt: '',
+          model: {},
+          tools: { profile: 'standard', add: [], deny: [] },
+          channels: [],
+          memory: {},
+          metadata: {},
+        })),
+        list: vi.fn(() => [{ id: 'default' }]),
+      } as any,
+      logger: { error: vi.fn(), warn: vi.fn() } as any,
+      orchestrator,
+      createAgent: vi.fn(() => subAgent as any),
+      childTimeoutMs: 30, // configured default stays low on purpose
+      childSettleTimeoutMs: 10,
+    });
+
+    const call = (args: Record<string, unknown>, onProgress?: (text: string) => void) =>
+      def.execute(args, {
+        cwd: process.cwd(),
+        services: {} as any,
+        policyScope: DEFAULT_POLICY_SCOPE,
+        sessionId: 'session-1',
+        agentId: 'parent-1',
+        onProgress,
+      });
+
+    return { orchestrator, subAgent, call };
+  }
+
+  it('honours a per-call timeoutSec instead of the configured default', async () => {
+    const { subAgent, call } = makeTimeoutHarness();
+
+    const promise = call({ task: 'slow research', timeoutSec: 600 });
+    // Past the configured default (30ms) but far below the requested cap.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(subAgent.abort).not.toHaveBeenCalled();
+
+    // ... and the requested 600s cap is the one that fires.
+    await vi.advanceTimersByTimeAsync(600_000);
+    const result = await promise;
+
+    expect(subAgent.abort).toHaveBeenCalledTimes(1);
+    const text = (result.content[0] as any).text;
+    expect(text).toContain('600s');
+    expect(text).toContain('timeoutSec');
+  });
+
+  it('ticks progress updates while the child runs (keeps the turn watchdog alive)', async () => {
+    const { call } = makeTimeoutHarness();
+    const ticks: string[] = [];
+
+    const promise = call({ task: 'slow research', timeoutSec: 600 }, (text) => ticks.push(text));
+    await vi.advanceTimersByTimeAsync(61_000); // two 30s heartbeats
+
+    expect(ticks.length).toBeGreaterThanOrEqual(2);
+    expect(ticks[0]).toContain('子任务运行中');
+
+    await vi.advanceTimersByTimeAsync(600_000);
+    await promise;
+    const afterSettle = ticks.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ticks.length).toBe(afterSettle); // heartbeat stopped with the call
+  });
+});

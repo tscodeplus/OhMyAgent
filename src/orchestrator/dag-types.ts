@@ -10,6 +10,11 @@ export interface SubTaskDef {
   description: string;
   persona?: string;
   dependsOn?: string[];
+  /**
+   * Wall-clock cap for this subtask in seconds. Omit to inherit the plan's
+   * `timeoutSec` / the configured default; 0 disables the cap.
+   */
+  timeoutSec?: number;
 }
 
 export interface PlanAndSpawnInput {
@@ -17,6 +22,8 @@ export interface PlanAndSpawnInput {
   subtasks: SubTaskDef[];
   strategy: 'parallel' | 'sequential' | 'pipeline';
   maxConcurrency?: number;
+  /** Plan-wide cap in seconds for every subtask without its own `timeoutSec`. */
+  timeoutSec?: number;
 }
 
 export type SubTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'blocked';

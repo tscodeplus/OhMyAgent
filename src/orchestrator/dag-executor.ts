@@ -17,6 +17,13 @@ import type { AgentManager } from '../agent/agent-manager.js';
 import type { Orchestrator } from './orchestrator.js';
 import type { Logger } from 'pino';
 import { waitForIdleWithTimeout } from '../shared/with-timeout.js';
+import {
+  DEFAULT_CHILD_SETTLE_TIMEOUT_MS,
+  DEFAULT_CHILD_TIMEOUT_MS,
+  formatTimeoutLabel,
+  resolveChildTimeoutMs,
+} from '../shared/child-timeout.js';
+import { startProgressHeartbeat } from '../shared/progress-heartbeat.js';
 import { i18n } from '../i18n/index.js';
 import type {
   SubTaskDef,
@@ -24,9 +31,6 @@ import type {
   SubTaskResult,
   PlanAndSpawnResult,
 } from './dag-types.js';
-
-const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
-const DEFAULT_SETTLE_TIMEOUT_MS = 15_000; // 15s — abort settle grace
 
 export interface DAGExecutorDeps {
   agentManager: AgentManager;
@@ -46,13 +50,21 @@ export interface DAGExecutorDeps {
   settleTimeoutMs?: number;
 }
 
+/** Per-call execution hooks (progress reporting, abort). */
+export interface DAGExecuteHooks {
+  /** Progress sink — ticks while subtasks run, keeps the turn watchdog alive. */
+  onProgress?: (text: string) => void;
+  /** Aborts every running subtask (`/stop`). */
+  signal?: AbortSignal;
+}
+
 export class DAGExecutor {
   constructor(private deps: DAGExecutorDeps) {}
 
   /**
    * Execute a plan. Throws on invalid dependency graph.
    */
-  async execute(input: PlanAndSpawnInput): Promise<PlanAndSpawnResult> {
+  async execute(input: PlanAndSpawnInput, hooks?: DAGExecuteHooks): Promise<PlanAndSpawnResult> {
     const strategy = input.strategy;
     if (strategy === 'pipeline') {
       throw new Error('Pipeline strategy is not yet implemented. Use parallel or sequential.');
@@ -64,12 +76,22 @@ export class DAGExecutor {
     // 2. Group by topological level
     const levels = this.topologicalSort(input.subtasks);
 
-    // 3. Execute according to strategy
+    // 3. Execute according to strategy — one heartbeat covers the whole plan
+    //    (every subtask wait is included), so a long-running child can never
+    //    look like a hung turn to the parent's inactivity watchdog.
+    const heartbeat = startProgressHeartbeat(
+      hooks?.onProgress,
+      (elapsedMs) => `子任务运行中… 已用时 ${Math.round(elapsedMs / 1000)}s`,
+    );
     let results: SubTaskResult[];
-    if (strategy === 'sequential') {
-      results = await this.executeSequential(input.subtasks, input);
-    } else {
-      results = await this.executeParallel(levels, input);
+    try {
+      if (strategy === 'sequential') {
+        results = await this.executeSequential(input.subtasks, input, hooks);
+      } else {
+        results = await this.executeParallel(levels, input, hooks);
+      }
+    } finally {
+      heartbeat.stop();
     }
 
     // 4. Combine summaries
@@ -182,10 +204,11 @@ export class DAGExecutor {
   private async executeSequential(
     subtasks: SubTaskDef[],
     input: PlanAndSpawnInput,
+    hooks?: DAGExecuteHooks,
   ): Promise<SubTaskResult[]> {
     const results: SubTaskResult[] = [];
     for (const st of subtasks) {
-      const result = await this.spawnAndWait(st, input);
+      const result = await this.spawnAndWait(st, input, hooks);
       results.push(result);
       if (result.status === 'failed') {
         // Mark remaining as blocked
@@ -207,6 +230,7 @@ export class DAGExecutor {
   private async executeParallel(
     levels: SubTaskDef[][],
     input: PlanAndSpawnInput,
+    hooks?: DAGExecuteHooks,
   ): Promise<SubTaskResult[]> {
     const results: SubTaskResult[] = [];
     const limit = input.maxConcurrency ?? this.deps.maxConcurrency;
@@ -217,7 +241,9 @@ export class DAGExecutor {
       const levelResults: SubTaskResult[] = [];
 
       for (const chunk of chunks) {
-        const chunkResults = await Promise.all(chunk.map((st) => this.spawnAndWait(st, input)));
+        const chunkResults = await Promise.all(
+          chunk.map((st) => this.spawnAndWait(st, input, hooks)),
+        );
         levelResults.push(...chunkResults);
       }
 
@@ -241,8 +267,19 @@ export class DAGExecutor {
 
   // ── Spawn single subtask ────────────────────────────────────────────────────
 
-  private async spawnAndWait(st: SubTaskDef, input: PlanAndSpawnInput): Promise<SubTaskResult> {
+  private async spawnAndWait(
+    st: SubTaskDef,
+    input: PlanAndSpawnInput,
+    hooks?: DAGExecuteHooks,
+  ): Promise<SubTaskResult> {
     const startTime = Date.now();
+
+    // Per-subtask cap beats the plan-wide cap, which beats the configured
+    // default (smart_agent_team.child_timeout_sec). 0 = no cap.
+    const timeoutMs = resolveChildTimeoutMs(
+      st.timeoutSec ?? input.timeoutSec,
+      this.deps.timeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS,
+    );
 
     // Resolve parent context from orchestrator's runtime state
     // We use a placeholder parent — the orchestrator figures out the actual parent
@@ -262,6 +299,16 @@ export class DAGExecutor {
 
     // Use a synthetic session ID — spawnChildAgent creates its own tracking
     const sessionId = `plan-spawn-${Date.now()}-${st.title.replace(/[^a-zA-Z0-9]/g, '-')}`;
+
+    // A subtask inherits the plan's abort signal so /stop reaches every child.
+    if (hooks?.signal?.aborted) {
+      return {
+        title: st.title,
+        status: 'blocked',
+        error: 'Plan aborted before this subtask started',
+        durationMs: 0,
+      };
+    }
 
     try {
       // Spawn via orchestrator
@@ -287,21 +334,32 @@ export class DAGExecutor {
         waitForIdle: () => subAgent.waitForIdle(),
       });
 
-      const timeoutMs = this.deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const onParentAbort = () => subAgent.abort();
+      hooks?.signal?.addEventListener('abort', onParentAbort, { once: true });
+      // The signal may have aborted between the pre-check above and this
+      // registration (spawnChildAgent awaits), in which case the listener
+      // would never fire — abort the child now.
+      if (hooks?.signal?.aborted) onParentAbort();
 
       try {
-        const timeoutPromise = new Promise<'timeout'>((resolve) => {
-          timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs);
-        });
-
         const runPromise = (async (): Promise<'completed'> => {
           await subAgent.prompt(st.description);
           await subAgent.waitForIdle();
           return 'completed';
         })();
 
-        const raceResult = await Promise.race([runPromise, timeoutPromise]);
+        // timeoutMs === 0 = no cap: the plan-level heartbeat keeps the parent
+        // turn alive while the subtask runs.
+        const timeoutPromise =
+          timeoutMs > 0
+            ? new Promise<'timeout'>((resolve) => {
+                timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs);
+              })
+            : undefined;
+        const raceResult: 'completed' | 'timeout' = await (timeoutPromise
+          ? Promise.race([runPromise, timeoutPromise])
+          : runPromise);
 
         if (raceResult === 'timeout') {
           subAgent.abort();
@@ -310,7 +368,7 @@ export class DAGExecutor {
           // hanging the whole plan execution forever.
           const settled = await waitForIdleWithTimeout(
             () => subAgent.waitForIdle(),
-            this.deps.settleTimeoutMs ?? DEFAULT_SETTLE_TIMEOUT_MS,
+            this.deps.settleTimeoutMs ?? DEFAULT_CHILD_SETTLE_TIMEOUT_MS,
           );
           if (!settled) {
             this.deps.logger.warn(
@@ -322,7 +380,7 @@ export class DAGExecutor {
           return {
             title: st.title,
             status: 'failed',
-            error: `Timed out after ${timeoutMs / 1000}s`,
+            error: `Timed out after ${formatTimeoutLabel(timeoutMs)} (aborted)`,
             agentId: childRun.agentId,
             durationMs: Date.now() - startTime,
           };
@@ -373,6 +431,7 @@ export class DAGExecutor {
           durationMs: Date.now() - startTime,
         };
       } finally {
+        hooks?.signal?.removeEventListener('abort', onParentAbort);
         if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
         this.deps.orchestrator.unregisterRuntime(childRun.agentId);
       }
