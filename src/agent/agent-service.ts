@@ -10,6 +10,7 @@ import type { AgentFactory } from './agent-factory.js';
 import type { AgentTurnContext } from './agent-factory.js';
 import { i18n } from '../i18n/i18n-service.js';
 import type { Agent } from '../pi-mono/agent/agent.js';
+import type { TurnTraceAccumulator } from './turn-trace.js';
 import type { AgentEvent, AgentMessage } from '../pi-mono/agent/types.js';
 import {
   setSessionAgent,
@@ -491,13 +492,13 @@ export class AgentService {
        */
       /**
        * What the turn did, for the collapsed summary row the history renders
-       * (counts + durations only — never the reasoning text). Captured by
+       * (ordered steps with timings — never the reasoning text). Captured by
        * reference from the dispatcher at turn start and read at agent_end, so
-       * the numbers are final by the time the row is written.
+       * the numbers are final by the time the row is written. The persister
+       * splits it at each pause card, so every assistant row summarises the
+       * work that led to it.
        */
-      turnTrace?: {
-        reasoningMs: number;
-        toolCount: number;
+      turnTrace?: TurnTraceAccumulator & {
         /** Tool call id → measured duration, persisted onto each tool call. */
         tools?: Map<string, number>;
       };
@@ -842,13 +843,7 @@ export class AgentService {
     // Capture the turn summary: the dispatcher accumulates it as
     // reasoning/tool events arrive, the persister reads it at agent_end.
     runtime.turnTrace = dispatcherAny.turnTrace as
-      | {
-          reasoningMs: number;
-          toolCount: number;
-          tools?: Map<string, number>;
-          steps?: Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>;
-        }
-      | undefined;
+      (TurnTraceAccumulator & { tools?: Map<string, number> }) | undefined;
     // Clear cached approval session so each turn gets a fresh tracker
     (runtime.turnContext as Record<string, unknown>).approvalSession = undefined;
     runtime.bridge = new EventBridge(dispatcher, this.persistence?.logger);

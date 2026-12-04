@@ -16,6 +16,7 @@
 
 import type Database from 'better-sqlite3';
 import { MessageRepository } from '../../memory/repositories/message-repository.js';
+import type { TraceSnapshot } from '../../agent/turn-trace.js';
 
 export interface WebUIApprovalSender {
   sendApprovalMessage(
@@ -39,6 +40,8 @@ export function createWebUIApprovalSender(
   db?: Database.Database,
   sessionId?: string,
   logger?: { warn: (...args: any[]) => void },
+  /** Closes the turn's trace segment at this card (see `notePause`). */
+  notePause?: () => TraceSnapshot,
 ): WebUIApprovalSender {
   return {
     async sendApprovalMessage(_chatId, requestId, command, risk, reason) {
@@ -50,6 +53,9 @@ export function createWebUIApprovalSender(
         reason: reason ?? '',
         // toolName for the frontend ApprovalCard
         toolName: command.length > 50 ? command.slice(0, 50) + '...' : command,
+        // The work that led to this card: the bubble above it summarises that
+        // segment, and the strip below restarts once the operator decides.
+        trace: notePause?.(),
       });
 
       // Persist approval request as a message so it survives page refresh.

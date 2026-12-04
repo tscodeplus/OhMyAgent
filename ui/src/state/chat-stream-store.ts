@@ -947,7 +947,7 @@ class SessionStream {
    * The closed bubble is remembered: a tool card it holds may still be waiting
    * for its `tool_call_end` (which only arrives after the approval).
    */
-  private closeBubble(): void {
+  private closeBubble(trace?: TurnTrace): void {
     if (!this.assistantId) return;
     if (!this.timeline.isEmpty || this.toolCalls.length > 0) {
       // Publish the tail first: a delta may still be sitting in the throttle
@@ -957,7 +957,15 @@ class SessionStream {
         this.deltaTimer = null;
       }
       this.timeline.flushText();
-      this.applyMessages([this.buildAssistantMessage({ content: this.timeline.cleaned })]);
+      this.applyMessages([
+        this.buildAssistantMessage({
+          content: this.timeline.cleaned,
+          // The work that led to the card: the server closes the turn's trace
+          // segment when it publishes the card, so this bubble's summary covers
+          // only what happened before the pause — never the answer afterwards.
+          trace,
+        }),
+      ]);
       this.closedBubbles.push({
         id: this.assistantId,
         createdAt: this.assistantCreatedAt,
@@ -969,6 +977,20 @@ class SessionStream {
     this.assistantCreatedAt = '';
     this.timeline = new AssistantTimeline();
     this.toolCalls = [];
+  }
+
+  /**
+   * Drop the steps shown so far and keep the strip's clock/phase.
+   *
+   * A pause card ends a trace segment: everything before it is summarised on
+   * the bubble above, so the strip below must not keep displaying it. The turn's
+   * clock deliberately keeps running — the turn has not ended, it is waiting.
+   */
+  private resetActivitySegment(): void {
+    this.activityEntries = [];
+    if (this.activity) {
+      this.activity = { ...this.activity, entries: [] };
+    }
   }
 
   /** End the current turn. Returns true if this was the last active turn. */
@@ -1379,7 +1401,11 @@ class SessionStream {
       case 'approval_required': {
         // The approval is a pause in the reply: close the bubble so what comes
         // after the user's decision is a separate message BELOW the card.
-        this.closeBubble();
+        this.closeBubble(summarizeTurnTrace(event));
+        // The strip restarts empty on the far side of the card — the steps it
+        // just showed are summarised on the bubble above, and replaying them
+        // below the approval would read as work done after it.
+        this.resetActivitySegment();
         const approvalData: MessageApproval = {
           approvalId: event.approvalId || '',
           command: event.command || event.toolName || '',
@@ -1428,7 +1454,8 @@ class SessionStream {
 
       case 'user_question': {
         // Same pause semantics as an approval (see approval_required).
-        this.closeBubble();
+        this.closeBubble(summarizeTurnTrace(event));
+        this.resetActivitySegment();
         const questionData: UserQuestion = {
           requestId: event.requestId || '',
           question: event.question || '',

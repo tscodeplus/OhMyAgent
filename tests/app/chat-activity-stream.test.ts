@@ -142,6 +142,42 @@ describe('POST /chat — activity stream contract', () => {
     expect(progress[0]).toMatchObject({ toolCallId: 'call-1', data: 'run 2' });
   });
 
+  it('cuts the trace at a pause card, so the answer below it counts only its own work', async () => {
+    // A turn is not interrupted by a tool: it is interrupted by a CARD. The
+    // bubble above the card must summarise what led to it (that is what the
+    // strip showed while it ran), and the summary under it must start at zero —
+    // otherwise history reads "approved → this answer took 3 tool calls" while
+    // those calls actually ran before the approval.
+    let segment: Record<string, any> | undefined;
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onPhase('reasoning', { round: 1, since: 1_000 });
+      d.onReasoningDelta('先看临时目录');
+      d.onPhase('tool', { round: 1, since: 2_000, toolName: 'bash' });
+      d.onToolStart('bash', { command: 'rm -rf /tmp/build' }, 'call-1');
+      // The approval sender closes the segment exactly here.
+      segment = d.notePause();
+      d.onToolEnd('bash', 'ok', false, 'call-1');
+      d.onPhase('reasoning', { round: 2, since: 4_000 });
+      d.onReasoningDelta('批准了，总结一下');
+      d.onPhase('composing', { round: 2, since: 5_000 });
+      d.onTextDelta('已清理');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    // Above the card: the thinking and the call that needed approval.
+    expect(segment!.toolCount).toBe(1);
+    expect(segment!.steps.map((s: any) => s.type)).toEqual(['thinking', 'tool']);
+    expect(segment!.reasoningMs).toBeGreaterThan(0);
+    // Timestamps are a splitting aid; they never leave the server.
+    expect(segment!.steps.some((s: any) => 'at' in s)).toBe(false);
+
+    // Below it: only what happened after the pause.
+    const done = frames.at(-1)!;
+    expect(done.trace.toolCount).toBe(0);
+    expect(done.trace.steps.map((s: any) => s.type)).toEqual(['thinking']);
+  });
+
   it('drops the reasoning text but keeps the timing when show_reasoning is off', async () => {
     const app = Fastify({ logger: false });
     registerChatRoutes(app, {

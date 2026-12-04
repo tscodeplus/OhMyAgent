@@ -318,6 +318,49 @@ describe('chat stream store — live activity strip', () => {
     expect(shape).toEqual(['r:先看仓库', 'tool:c1', 'r:再看测试', 'tool:c2']);
   });
 
+  it('closes the segment at a pause card and restarts the strip below it', () => {
+    // The card is a boundary in the turn: the bubble above it keeps the work
+    // that led to the card (as its collapsed summary), and the strip below
+    // starts empty instead of replaying steps the user just watched happen —
+    // which is what made the card look like it was filed under later work.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'thinking', data: '先看临时目录' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, toolName: 'bash' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'c1', data: {} });
+
+    // The approval sender publishes the segment with the card.
+    send.onEvent({
+      type: 'approval_required',
+      approvalId: 'a1',
+      command: 'rm -rf /tmp/build',
+      risk: 'high',
+      trace: {
+        reasoningMs: 900,
+        toolCount: 1,
+        steps: [
+          { type: 'thinking', ms: 900 },
+          { type: 'tool', id: 'c1' },
+        ],
+      },
+    });
+
+    // The bubble above the card carries the summary of that segment.
+    const above = chatStreamStore
+      .snapshot('session-1')
+      .messages.find((m) => m.role === 'assistant' && m.trace);
+    expect(above?.trace).toMatchObject({ reasoningMs: 900, toolCount: 1 });
+
+    // The strip restarted: no steps, but the turn is still running.
+    const activity = chatStreamStore.snapshot('session-1').activity!;
+    expect(activity.entries).toEqual([]);
+    expect(activity.phase).toBe('awaiting_user');
+  });
+
   it('records a skill activation as a step of the timeline, not a card', () => {
     // The activation is process, like a tool call: it sits between the reasoning
     // runs, in the order it fired, and the bubble stays prose.

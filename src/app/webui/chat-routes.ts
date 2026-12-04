@@ -24,6 +24,8 @@ import { computeCacheHitRate } from '../../channel/usage-summary.js';
 import { createWebUIApprovalSender } from './approval-sender.js';
 import { createWebUIUserQuestionSender } from './user-question-sender.js';
 import { MessageRepository } from '../../memory/repositories/message-repository.js';
+import { summarizeTrace, traceFromIndex } from '../../agent/turn-trace.js';
+import type { TimedTraceStep, TraceSnapshot } from '../../agent/turn-trace.js';
 import type { UserQuestionSender } from '../../agent/user-question-port.js';
 import { safeEqual } from '../../shared/safe-equal.js';
 // Reuse the gateway's existing sliding-window limiter rather than a second
@@ -187,13 +189,21 @@ class SSEReplyDispatcher implements ReplyDispatcher {
    * live only, and the database never stores a thinking transcript.
    */
   readonly turnTrace = {
-    reasoningMs: 0,
-    toolCount: 0,
     /** Tool call id → measured wall-clock duration. Keyed by id because the
      *  persister pairs durations with persisted tool calls by id, not order. */
     tools: new Map<string, number>(),
-    steps: [] as Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>,
+    /** Ordered steps with the instant each began. That timestamp is what lets a
+     *  pause card split the trace; it is stripped before anything is emitted. */
+    steps: [] as TimedTraceStep[],
   };
+  /**
+   * Index in {@link turnTrace}.steps where the current segment begins. A pause
+   * card ends one segment: the summary above the card describes only the work
+   * before it, and the strip restarts once the operator answers. Positional
+   * rather than time-based so a tool that starts in the same millisecond as the
+   * card cannot land on both sides.
+   */
+  private segmentStartIndex = 0;
   /** Start of the reasoning phase in progress (0 = not reasoning right now). */
   private reasoningPhaseStart = 0;
   /** Timestamp of the newest reasoning delta of that phase. */
@@ -390,6 +400,23 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     this.callback({ type: 'text_delta', data: delta });
   }
 
+  /**
+   * A pause card (approval / `ask_user_question`) just stopped the turn.
+   *
+   * Returns the summary of everything that ran BEFORE it, and starts a new
+   * segment. The caller publishes the returned snapshot on the card's own SSE
+   * frame, so the bubble above the card carries the work that led to it and the
+   * strip below it starts empty — the same split the persister makes in history
+   * (it slices by card row timestamps).
+   */
+  notePause(): TraceSnapshot {
+    // A phase cut short by the card still counts as work above it.
+    this.flushReasoningPhase();
+    const segment = summarizeTrace(traceFromIndex(this.turnTrace, this.segmentStartIndex));
+    this.segmentStartIndex = this.turnTrace.steps.length;
+    return segment;
+  }
+
   onReasoningDelta(delta: string): void {
     // Time the reasoning lane regardless of whether it is displayed: the summary
     // row reports how long the model actually spent thinking, which is the
@@ -412,11 +439,11 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   private flushReasoningPhase(): void {
     if (!this.reasoningPhaseStart) return;
     const ms = Math.max(1, this.reasoningPhaseLast - this.reasoningPhaseStart);
-    this.turnTrace.reasoningMs += ms;
     // Ordered step: the settled summary replays the turn as it happened
     // (thinking → tool → thinking → …), so each phase is recorded where it
-    // falls rather than being summed into one number up front.
-    this.turnTrace.steps.push({ type: 'thinking', ms });
+    // falls rather than being summed into one number up front. `at` is the
+    // phase's START, so a phase that ran before a pause card stays above it.
+    this.turnTrace.steps.push({ type: 'thinking', ms, at: this.reasoningPhaseStart });
     this.reasoningPhaseStart = 0;
     this.reasoningPhaseLast = 0;
   }
@@ -440,11 +467,10 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   }
 
   onToolStart(name: string, args: unknown, toolCallId?: string): void {
-    this.turnTrace.toolCount += 1;
     const startedAt = Date.now();
     if (toolCallId) {
       this.toolStartedAt.set(toolCallId, startedAt);
-      this.turnTrace.steps.push({ type: 'tool', id: toolCallId });
+      this.turnTrace.steps.push({ type: 'tool', id: toolCallId, at: startedAt });
     }
     this.callback({
       type: 'tool_call_start',
@@ -512,11 +538,12 @@ class SSEReplyDispatcher implements ReplyDispatcher {
       // Collapsed summary of the turn (counts, durations, ordered steps). The
       // client renders it as a single line and the persister stores the same
       // record, so a reload shows the same row instead of the whole trace.
-      trace: {
-        reasoningMs: this.turnTrace.reasoningMs,
-        toolCount: this.turnTrace.toolCount,
-        steps: this.turnTrace.steps,
-      },
+      //
+      // Only the CURRENT segment: a turn interrupted by an approval or a
+      // question published the earlier segments on those frames already, and
+      // counting them again here would put work from above the card into the
+      // summary of the row below it.
+      trace: summarizeTrace(traceFromIndex(this.turnTrace, this.segmentStartIndex)),
       footer: {
         model: this.footerConfig.showModel ? this.model : undefined,
         agentName: this.footerConfig.showAgentName ? this.agentName : undefined,
@@ -1001,10 +1028,20 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
 
     // WebUI approval sender — sends approval requests via the SSE stream
     // so the frontend can render interactive ApprovalCards.
-    const approvalSender = createWebUIApprovalSender(sendSSE, cfg.db, sessionId, app.log);
+    // Both senders close the turn's trace segment at the card they publish, so
+    // the summary above the card covers only the work that led to it.
+    const approvalSender = createWebUIApprovalSender(sendSSE, cfg.db, sessionId, app.log, () =>
+      dispatcher.notePause(),
+    );
 
     // WebUI user question sender — sends ask_user_question prompts via SSE
-    const userQuestionSender = createWebUIUserQuestionSender(sendSSE, cfg.db, sessionId, app.log);
+    const userQuestionSender = createWebUIUserQuestionSender(
+      sendSSE,
+      cfg.db,
+      sessionId,
+      app.log,
+      () => dispatcher.notePause(),
+    );
     const questionSessionKey = `webui:${sessionId}`;
     cfg.userQuestionSenderRegistry?.set(questionSessionKey, userQuestionSender);
 

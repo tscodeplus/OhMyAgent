@@ -16,6 +16,8 @@ import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../shared/chat-media.js';
 import { i18n } from '../i18n/index.js';
 import { toChatError, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
+import { splitTraceAt, summarizeTrace } from './turn-trace.js';
+import type { TraceSnapshot, TurnTraceAccumulator } from './turn-trace.js';
 
 // ── Types ──
 
@@ -37,18 +39,15 @@ export interface PersistMessagesOptions {
     /** Skill name activated for this turn (consumed on first assistant message). */
     skillActivatedName?: string;
     /**
-     * Turn summary (reasoning duration + tool count) captured from the
-     * dispatcher. Persisted on the turn's FINAL assistant row so the history
-     * renders the same one-line summary the live activity strip collapsed to;
-     * the reasoning text itself is never stored.
+     * The turn's ordered work steps, captured from the dispatcher. Split across
+     * the assistant rows the turn produces: each row's summary describes the
+     * work that led to it, so a question or approval card separates "before"
+     * from "after" instead of the last row counting everything. The reasoning
+     * text itself is never stored.
      */
-    turnTrace?: {
-      reasoningMs: number;
-      toolCount: number;
+    turnTrace?: TurnTraceAccumulator & {
       /** Tool call id → measured duration, written onto each persisted call. */
       tools?: Map<string, number>;
-      /** Ordered phases of the turn — replayed by the expanded summary row. */
-      steps?: Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>;
     };
   };
   messageRepository: MessageRepository;
@@ -246,7 +245,45 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       return taken;
     };
 
-    const flushPendingAssistant = (isFinal: boolean) => {
+    /**
+     * The trace steps not yet written to a row. A turn is persisted in one pass
+     * at agent_end, but its assistant rows are several (one per pause card, per
+     * steer, per media batch) — each takes the steps that ran before its own
+     * boundary, so no row claims work that belongs to another.
+     */
+    let remainingTrace: TurnTraceAccumulator | undefined = runtime.turnTrace
+      ? { steps: [...runtime.turnTrace.steps] }
+      : undefined;
+
+    /**
+     * The steps the next written row owns. `boundaryTs` is where that row ends
+     * (the card, steer or message that follows it); the final row takes the
+     * rest. Each call consumes what it returns, so two rows can never claim the
+     * same step.
+     */
+    const takeRowTrace = (isFinal: boolean, boundaryTs?: number): TraceSnapshot | undefined => {
+      if (!remainingTrace) return undefined;
+      if (isFinal || boundaryTs === undefined) {
+        const all = summarizeTrace(remainingTrace);
+        remainingTrace = { steps: [] };
+        return all;
+      }
+      const parts = splitTraceAt(remainingTrace, boundaryTs);
+      remainingTrace = parts.after;
+      return summarizeTrace(parts.before);
+    };
+
+    /** Attach a row's summary — skipped when the segment has nothing to report. */
+    const attachTrace = (meta: Record<string, unknown>, trace?: TraceSnapshot): void => {
+      if (!trace || (trace.reasoningMs <= 0 && trace.toolCount <= 0)) return;
+      meta.trace = {
+        reasoningMs: trace.reasoningMs,
+        toolCount: trace.toolCount,
+        ...(trace.steps.length > 0 ? { steps: trace.steps } : {}),
+      };
+    };
+
+    const flushPendingAssistant = (isFinal: boolean, boundaryTs?: number) => {
       const pending = pendingAssistant!;
       if (!pending || pending.blocks.length === 0) return;
 
@@ -351,24 +388,15 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       if (isFinal) {
         if (batchImages.length > 0) meta.images = batchImages;
         if (batchFiles.length > 0) meta.files = batchFiles;
-        // Summary of the turn's work: durations and counts only, so the
-        // history can render one collapsed line where the live activity strip
-        // was. Stored on the final row (like images/files) because that is the
-        // row the reply's last bubble renders. A turn with neither reasoning
-        // nor tools gets no summary row — there is nothing to summarize.
-        if (
-          runtime.turnTrace &&
-          (runtime.turnTrace.reasoningMs > 0 || runtime.turnTrace.toolCount > 0)
-        ) {
-          meta.trace = {
-            reasoningMs: runtime.turnTrace.reasoningMs,
-            toolCount: runtime.turnTrace.toolCount,
-            ...(runtime.turnTrace.steps && runtime.turnTrace.steps.length > 0
-              ? { steps: runtime.turnTrace.steps }
-              : {}),
-          };
-        }
       }
+      // Summary of the work THIS row represents: durations and counts only, so
+      // the history renders one collapsed line where the live activity strip
+      // was. Every assistant row of a split turn carries its own segment — the
+      // row above an approval/question card must not report the work that
+      // happened after the answer (and vice versa). Taken here, past the
+      // "nothing to persist" return above: a dropped group must not consume the
+      // steps of a row that will never exist.
+      attachTrace(meta, takeRowTrace(isFinal, boundaryTs));
       // A failed provider stream carries a zero-initialized usage that never
       // saw its final usage chunk — persist the error instead so the UI never
       // shows a misleading "↓0 ↑0" footer for a response that consumed tokens.
@@ -436,13 +464,22 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     const splitAtCard = (timestamp: unknown): void => {
       if (typeof timestamp !== 'number') return;
       while (nextCard < cardTimes.length && cardTimes[nextCard]! <= timestamp) {
+        const cardAt = cardTimes[nextCard]!;
         nextCard += 1;
         if (pendingAssistant !== null) {
-          flushPendingAssistant(false);
+          // The card's stamp is also the trace boundary: steps that began
+          // before it belong to the row above (the work that led to the card).
+          flushPendingAssistant(false, cardAt);
           pendingAssistant = null;
         }
       }
     };
+
+    /** Index of the turn's last assistant message — the row the tail belongs to. */
+    const lastAssistantIndex = newMessages.reduce(
+      (last, m, i) => (m.role === 'assistant' ? i : last),
+      -1,
+    );
 
     for (let mi = 0; mi < newMessages.length; mi++) {
       const msg = newMessages[mi];
@@ -456,7 +493,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           // lands in the timeline at the point it was injected, then hold it for
           // the NEXT row's trace — never as a user row of its own.
           if (pendingAssistant !== null) {
-            flushPendingAssistant(false);
+            flushPendingAssistant(false, msg.timestamp);
             pendingAssistant = null;
           }
           pendingGuards.push({
@@ -467,7 +504,9 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           continue;
         }
         if (pendingAssistant !== null) {
-          flushPendingAssistant(false);
+          // A steer / follow-up message also ends a segment: the summary above
+          // it must not report the work the user interrupted.
+          flushPendingAssistant(false, msg.timestamp);
           pendingAssistant = null;
         }
         const content = extractUserText(msg.content);
@@ -511,7 +550,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         // Persist immediately when no tool calls are involved
         if (!hasToolCalls && !pendingHasToolCalls) {
           if (pendingAssistant !== null) {
-            flushPendingAssistant(false);
+            flushPendingAssistant(false, msg.timestamp);
             pendingAssistant = null;
           }
 
@@ -590,14 +629,14 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             if (runtime.footerConfig) meta.footerConfig = runtime.footerConfig;
             const reasoning = getTurnReasoning(agent);
             if (reasoning) meta.reasoning = reasoning;
-            const lastAssistantIndex = newMessages.reduce(
-              (last, m, i) => (m.role === 'assistant' ? i : last),
-              -1,
-            );
             if (mi === lastAssistantIndex) {
               if (batchImages.length > 0) meta.images = batchImages;
               if (batchFiles.length > 0) meta.files = batchFiles;
             }
+            // This row bypasses the group flush (no tool calls), so it takes its
+            // own segment here — otherwise a turn that only thought, or one
+            // that answered in prose after an approval, would lose its summary.
+            attachTrace(meta, takeRowTrace(mi === lastAssistantIndex, msg.timestamp));
             const metadata = Object.keys(meta).length > 0 ? JSON.stringify(meta) : null;
 
             messageRepository.create({

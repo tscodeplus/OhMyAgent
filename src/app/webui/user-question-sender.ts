@@ -15,6 +15,7 @@ import type Database from 'better-sqlite3';
 import pino from 'pino';
 import type { UserQuestionSender, UserQuestionOption } from '../../agent/user-question-port.js';
 import { MessageRepository } from '../../memory/repositories/message-repository.js';
+import type { TraceSnapshot } from '../../agent/turn-trace.js';
 
 const fallbackLogger = pino();
 
@@ -23,6 +24,8 @@ export function createWebUIUserQuestionSender(
   db?: Database.Database,
   sessionId?: string,
   logger?: { warn: (...args: any[]) => void },
+  /** Closes the turn's trace segment at this card (see `notePause`). */
+  notePause?: () => TraceSnapshot,
 ): UserQuestionSender {
   return {
     async sendQuestion(
@@ -38,6 +41,9 @@ export function createWebUIUserQuestionSender(
         requestId,
         question,
         options: opts,
+        // The work that led to this question (see approval-sender): the summary
+        // above the card, then a fresh segment once it is answered.
+        trace: notePause?.(),
       });
 
       // Persist question as a message so it survives page refresh.

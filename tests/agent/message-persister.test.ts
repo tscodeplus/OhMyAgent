@@ -337,6 +337,73 @@ describe('persistMessages row timestamps', () => {
     expect(rows[1]!.created_at!).toBeGreaterThan(cardAt);
   });
 
+  it('splits the turn summary at the card too, so no row reports work it did not do', async () => {
+    // The trace rides on the rows like the text does: counts from before the
+    // pause belong to the row above the card, and the row below it starts its
+    // own count at zero. Otherwise the answer under an approval claims the tool
+    // calls that led to it — and the strip above already showed them.
+    const t0 = 1_700_000_900_000;
+    const cardAt = t0 + 4_000;
+    const { rows, repo } = setup();
+    (repo as unknown as { findCardCreatedAts: () => number[] }).findCardCreatedAts = () => [cardAt];
+
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('清掉临时目录', t0),
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '需要删掉 /tmp/build' },
+            {
+              type: 'toolCall',
+              id: 'tc1',
+              name: 'shell',
+              arguments: { command: 'rm -rf /tmp/build' },
+            },
+          ],
+          timestamp: t0 + 1_500,
+        },
+        assistantMsg('已清理完成', t0 + 7_000),
+      ]),
+      sessionKey: 's-card-trace',
+      runtime: {
+        persistedMessageCount: 1,
+        turnTrace: {
+          tools: new Map([['tc1', 900]]),
+          steps: [
+            { type: 'thinking', ms: 1_200, at: t0 + 1_000 },
+            { type: 'tool', id: 'tc1', at: t0 + 1_500 },
+            // After the approval: the model thinks about the output, then answers.
+            { type: 'thinking', ms: 800, at: t0 + 5_000 },
+          ],
+        },
+      },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const metas = rows.map((r) => JSON.parse(String(r.metadata)));
+    expect(rows).toHaveLength(2);
+    // Above the card: the thinking and the call that caused it.
+    expect(metas[0].trace).toEqual({
+      reasoningMs: 1_200,
+      toolCount: 1,
+      steps: [
+        { type: 'thinking', ms: 1_200 },
+        { type: 'tool', id: 'tc1' },
+      ],
+    });
+    // Below it: only the work that happened after the operator answered.
+    expect(metas[1].trace).toEqual({
+      reasoningMs: 800,
+      toolCount: 0,
+      steps: [{ type: 'thinking', ms: 800 }],
+    });
+    // The splitting timestamps never reach storage.
+    expect(JSON.stringify(metas)).not.toContain('"at"');
+  });
+
   it('stamps assistant rows with their own generation time, not the flush time', async () => {
     // One turn: prompt at t0, a tool round at t1, a mid-turn steer at t2, the
     // rest of the answer at t3. The batch is written in ONE pass at agent_end,
