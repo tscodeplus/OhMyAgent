@@ -75,14 +75,25 @@ export default function ToolCallCard({ toolCall, bodyOnly = false }: ToolCallCar
     <div className="border border-neutral-200 dark:border-neutral-800 rounded-lg overflow-hidden bg-white dark:bg-neutral-900">
       <button
         onClick={() => setExpanded(!expanded)}
-        className="flex items-center gap-2 w-full px-3 py-2 text-sm  text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 transition-colors"
+        // `text-left` is load-bearing: a <button> centers its own text, and this
+        // header wraps on a phone. Centered lines put the tool name under a
+        // label it no longer sits beside, so the two read as separate, oddly
+        // indented blocks.
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 transition-colors"
       >
-        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        <Wrench size={14} className="text-neutral-500 dark:text-neutral-400" />
-        <span className="font-medium">
-          {t('chat.toolCall')}
-          {toolCall.name}
+        <span className="shrink-0">
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>
+        <Wrench size={14} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+        {/* The prefix is a label, not content: the wrench icon already says
+            "tool", so on a narrow screen it is the first thing to go rather
+            than the name of the call. */}
+        <span className="hidden shrink-0 text-neutral-500 sm:inline dark:text-neutral-400">
+          {t('chat.toolCall')}
+        </span>
+        {/* No `shrink-0`: a long MCP name has to be allowed to ellipsize, or the
+            row overflows the card on a narrow screen instead of truncating. */}
+        <span className="min-w-0 truncate font-medium">{toolCall.name}</span>
         {/* What the call was about, and how long it took — the two things a
             reader asks of a tool line. Both come from the server, so a replayed
             stream and the persisted history show the same numbers. */}
@@ -96,7 +107,7 @@ export default function ToolCallCard({ toolCall, bodyOnly = false }: ToolCallCar
             {formatToolDuration(toolCall.durationMs)}
           </span>
         )}
-        {statusIcon[toolCall.status]}
+        <span className="shrink-0">{statusIcon[toolCall.status]}</span>
       </button>
       {expanded && (
         <div className="px-4 py-2 border-t border-neutral-200 dark:border-neutral-800 bg-neutral-100 dark:bg-neutral-800/50">
