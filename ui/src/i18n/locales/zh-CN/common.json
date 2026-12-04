@@ -73,7 +73,10 @@
       "toolRunning": "正在执行 {{name}}",
       "reasoningTitle": "思考过程",
       "phaseAwaiting": "等待你确认",
-      "awaitingHint": "已暂停，等你处理上方的确认卡片后继续"
+      "awaitingHint": "已暂停，等你处理上方的确认卡片后继续",
+      "phaseJudge": "判官决策中",
+      "judgeRunning": "判官 · {{name}}",
+      "judgeFallback": "回退"
     },
     "trace": {
       "tools": "工具调用：{{n}} 次",
@@ -83,7 +86,11 @@
       "elapsedOf": "耗时 {{duration}}",
       "durationMs": "{{ms}} 毫秒",
       "durationS": "{{seconds}} 秒",
-      "skill": "技能"
+      "skill": "技能",
+      "judges": "判官 {{n}} 次",
+      "judge": "判官 · {{name}}",
+      "judgeFallback": "{{name}}（回退 {{reason}}）",
+      "judgeLedger": "打开本次会话的判官决策记录"
     },
     "streamRetryRetry": "模型 {{failed}} 暂时调用失败，正在重试（第 {{attempt}}/{{max}} 次）…",
     "streamRetryFallback": "模型 {{failed}} 调用失败，已切换到 {{model}}…",
@@ -1299,7 +1306,8 @@
       "empty": "暂无判决记录",
       "unavailable": "判决账本不可用——裁判内核未启用或未运行",
       "refresh": "刷新",
-      "pageInfo": "第 {{page}} / {{pages}} 页"
+      "pageInfo": "第 {{page}} / {{pages}} 页",
+      "sessionLabel": "会话 ID（如 2026-…）"
     }
   },
   "cron": {

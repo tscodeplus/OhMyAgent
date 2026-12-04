@@ -24,6 +24,7 @@ import { JudgeCircuitBreaker } from './circuit-breaker.js';
 import type { FreeJevMonitor } from './free-jev.js';
 import { isFreeJevJudgeId } from './free-jev.js';
 import { JudgeLedger } from './ledger.js';
+import { notifyJudgeEnd, notifyJudgeStart } from './observers.js';
 import { outcomeEquals } from './outcome.js';
 import { toClassifierQuestions, validateAnswers } from './protocol-map.js';
 import {
@@ -45,6 +46,18 @@ import {
   type Verdict,
   type VerdictTierFailure,
 } from './types.js';
+
+/**
+ * One decision call in flight. `watching` marks a call whose provider round has
+ * been announced to the session's observers (src/judge/observers.ts), so the end
+ * is reported exactly once and only for calls that actually asked a provider.
+ */
+interface JudgeCall {
+  state: unknown;
+  sessionId?: string;
+  questionIds?: string[];
+  watching?: boolean;
+}
 
 export interface JudgeEngineOptions {
   config: JudgeSectionConfig;
@@ -149,7 +162,7 @@ export class JudgeEngine {
    */
   async decide(spec: DecisionSpec, input?: DecisionInput, signal?: AbortSignal): Promise<Verdict> {
     const started = this.now();
-    const call = {
+    const call: JudgeCall = {
       state: input?.state,
       sessionId: input?.sessionId,
       questionIds: input?.questionIds,
@@ -193,6 +206,11 @@ export class JudgeEngine {
           fallbackReason: reason,
         });
       }
+
+      // Only now: a point that short-circuits above (mode off, breaker open, no
+      // key) never told anyone it was working, so there is nothing in flight to
+      // explain on the chat surface.
+      this.beginWatch(call, spec.id, mode);
 
       const run = await this.runCascade(spec, call, started, mode, chain, signal);
       if (run.verdict) {
@@ -286,7 +304,7 @@ export class JudgeEngine {
 
   private async runCascade(
     spec: DecisionSpec,
-    call: { state: unknown; sessionId?: string; questionIds?: string[] },
+    call: JudgeCall,
     started: number,
     mode: JudgeMode,
     chain: ResolvedJudgeChain & { tiers: JudgeTier[] },
@@ -497,10 +515,23 @@ export class JudgeEngine {
     }
   }
 
+  /**
+   * Announce the provider round of a call to the session's observers.
+   *
+   * Display-only and best-effort: sessions with no listener (every IM channel,
+   * every background sweep) skip the work, and the engine's behaviour — mode,
+   * breaker, ledger, verdict — is identical either way.
+   */
+  private beginWatch(call: JudgeCall, pointId: string, mode: JudgeMode): void {
+    if (!call.sessionId) return;
+    call.watching = true;
+    notifyJudgeStart(call.sessionId, { pointId, mode });
+  }
+
   /** Build the verdict, apply policy (active + judged only), ledger every non-off call. */
   private finish(
     spec: DecisionSpec,
-    call: { state: unknown; sessionId?: string; questionIds?: string[] },
+    call: JudgeCall,
     started: number,
     mode: JudgeMode,
     judgment: {
@@ -553,6 +584,20 @@ export class JudgeEngine {
       ...(judgment.grayAnswers ? { grayAnswers: judgment.grayAnswers } : {}),
       ...(judgment.grayKeys && judgment.grayKeys.length > 0 ? { grayKeys: judgment.grayKeys } : {}),
     };
+
+    if (call.watching) {
+      // Same funnel as the ledger, so the strip and `data/judge-ledger` can
+      // never disagree about what was asked or how long it took.
+      call.watching = false;
+      notifyJudgeEnd(call.sessionId, {
+        pointId: spec.id,
+        mode,
+        source: verdict.source,
+        fallbackReason: verdict.fallbackReason,
+        latencyMs: verdict.latencyMs,
+        action: verdict.outcome.action,
+      });
+    }
 
     if (this.ledger && mode !== 'off') {
       // Shadow-flight telemetry (judged entries only): what active would have

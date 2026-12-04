@@ -168,7 +168,24 @@ export type ActivityEntry =
       lastAt: number;
       text: string;
     }
-  | { kind: 'tool'; tool: ActivityTool };
+  | { kind: 'tool'; tool: ActivityTool }
+  | {
+      /**
+       * One judge-kernel decision the turn waited for. A row, not a phase: the
+       * phase only explains the silence *while* it runs, the row is what makes
+       * the decision reviewable afterwards (and in history).
+       */
+      kind: 'judge';
+      pointId: string;
+      /** Policy action that was applied (`allow`, `discard`, `keep-all`…). */
+      action?: string;
+      /** Judged by the model, or the pre-judge fallback. */
+      source?: 'judge' | 'fallback';
+      /** Why it fell back (`circuit-open`, `gray-zone`, …). */
+      fallbackReason?: string;
+      startedAt: number;
+      durationMs?: number;
+    };
 
 /**
  * What the agent is doing right now, as reported by the server's `phase`
@@ -181,8 +198,10 @@ export type ActivityEntry =
  */
 export interface ChatActivity {
   /** Current phase. `awaiting_user` is client-derived: an approval or question
-   *  card is on screen and the turn is paused until it is answered. */
-  phase: 'reasoning' | 'composing' | 'tool' | 'awaiting_user';
+   *  card is on screen and the turn is paused until it is answered. `judging`
+   *  is the judge kernel waiting on its own provider — a blocking call the
+   *  model is not making, so it must not be labelled "thinking". */
+  phase: 'reasoning' | 'composing' | 'tool' | 'awaiting_user' | 'judging';
   /** LLM round within the turn (1-based, 0 until the server reports one). */
   round: number;
   /** Epoch ms this phase started — the strip's per-phase clock. */
@@ -191,6 +210,8 @@ export interface ChatActivity {
   turnStartedAt: number;
   /** Tool running in the `tool` phase, when the server named one. */
   toolName?: string;
+  /** Decision point of the `judging` phase, when the server named one. */
+  judgePoint?: string;
   /**
    * What the turn has done so far, oldest first: reasoning runs and tool calls
    * interleaved exactly as they happened. Reasoning is a live-only lane — it is
@@ -353,6 +374,17 @@ class SessionStream {
    * text is the answer (persisted), this is the model's working (live only).
    */
   private activityEntries: ActivityEntry[] = [];
+  /**
+   * The phase a judge call interrupted. Restored when the decision arrives:
+   * judging is a detour inside a tool or a round, not a phase the turn moves
+   * on from.
+   */
+  private phaseBeforeJudge?: {
+    phase: ChatActivity['phase'];
+    round: number;
+    since: number;
+    toolName?: string;
+  };
   /** Epoch ms the current turn started — the strip's total elapsed clock. */
   private turnStartedAt = 0;
   /** Throttles activity-only notifications (reasoning arrives per token). */
@@ -988,6 +1020,7 @@ class SessionStream {
    */
   private resetActivitySegment(): void {
     this.activityEntries = [];
+    this.phaseBeforeJudge = undefined;
     if (this.activity) {
       this.activity = { ...this.activity, entries: [] };
     }
@@ -1075,6 +1108,7 @@ class SessionStream {
   private resetActivity(): void {
     this.activity = null;
     this.activityEntries = [];
+    this.phaseBeforeJudge = undefined;
     this.turnStartedAt = Date.now();
     if (this.notifyTimer) {
       clearTimeout(this.notifyTimer);
@@ -1122,6 +1156,7 @@ class SessionStream {
     round?: number;
     since?: number;
     toolName?: string;
+    judgePoint?: string;
   }): void {
     const prev = this.activity;
     this.activity = {
@@ -1132,6 +1167,7 @@ class SessionStream {
       // `reasoning` would leave a stale "running bash" line under a model that
       // already got its result back.
       toolName: patch.toolName ?? (patch.phase === 'tool' ? prev?.toolName : undefined),
+      judgePoint: patch.phase === 'judging' ? patch.judgePoint : undefined,
       turnStartedAt: this.turnStartedAt,
       entries: this.activityEntries,
     };
@@ -1270,6 +1306,45 @@ class SessionStream {
         // text_delta that did notify had already cleared the flag again).
         this.notify();
         break;
+
+      case 'judge_decision': {
+        const pointId = typeof event.pointId === 'string' ? event.pointId : '';
+        if (!pointId) {
+          this.notify();
+          break;
+        }
+        const latencyMs = typeof event.latencyMs === 'number' ? event.latencyMs : 0;
+        this.activityEntries.push({
+          kind: 'judge',
+          pointId,
+          startedAt: typeof event.startedAt === 'number' ? event.startedAt : Date.now(),
+          ...(typeof event.action === 'string' ? { action: event.action } : {}),
+          ...(event.source === 'judge' || event.source === 'fallback'
+            ? { source: event.source }
+            : {}),
+          ...(typeof event.fallbackReason === 'string'
+            ? { fallbackReason: event.fallbackReason }
+            : {}),
+          ...(latencyMs > 0 ? { durationMs: latencyMs } : {}),
+        });
+        // Back to the interrupted phase, with its original clock: the tool or
+        // the round was paused, not restarted.
+        const previous = this.phaseBeforeJudge;
+        this.phaseBeforeJudge = undefined;
+        if (this.activity?.phase === 'judging' && previous) {
+          this.setActivity({
+            phase: previous.phase,
+            round: previous.round,
+            since: previous.since,
+            ...(previous.toolName ? { toolName: previous.toolName } : {}),
+          });
+        } else if (this.activity?.phase === 'judging') {
+          this.setActivity({ phase: this.runningTool() ? 'tool' : 'reasoning' });
+        }
+        if (this.activity) this.activity.entries = this.activityEntries;
+        this.notify();
+        break;
+      }
 
       case 'skill_activated': {
         // Skill activation is a response — stop the "thinking" indicator.
@@ -1531,10 +1606,35 @@ class SessionStream {
         // Phase transitions are the whole point: they are what keeps the strip
         // alive during the two windows that used to look frozen — a tool
         // running, and the gap between a tool result and the next answer token.
+        if (event.phase === 'judging') {
+          // A judge call is a detour, not a phase change: remember what it
+          // interrupted so `judge_decision` (or a reconnect baseline's next
+          // phase) puts the strip back where it was.
+          this.thinkingFlag = false;
+          this.retryStatusValue = null;
+          if (this.activity && this.activity.phase !== 'judging') {
+            this.phaseBeforeJudge = {
+              phase: this.activity.phase,
+              round: this.activity.round,
+              since: this.activity.since,
+              toolName: this.activity.toolName,
+            };
+          }
+          this.setActivity({
+            phase: 'judging',
+            round: typeof event.round === 'number' ? event.round : undefined,
+            since: typeof event.since === 'number' ? event.since : undefined,
+            judgePoint: typeof event.judgePoint === 'string' ? event.judgePoint : undefined,
+          });
+          this.notify();
+          break;
+        }
         const phase =
           event.phase === 'tool' || event.phase === 'composing' ? event.phase : 'reasoning';
         this.thinkingFlag = false;
         this.retryStatusValue = null;
+        // A real phase event supersedes whatever a judge call interrupted.
+        this.phaseBeforeJudge = undefined;
         const round = typeof event.round === 'number' ? event.round : undefined;
         const since = typeof event.since === 'number' ? event.since : undefined;
         if (phase === 'reasoning' && this.runningTool()) {
@@ -1796,10 +1896,12 @@ class SessionStream {
  */
 function summarizeTurnTrace(event: SSEEvent, footer?: MessageFooter): TurnTrace | undefined {
   const raw = event.trace as
-    { reasoningMs?: unknown; toolCount?: unknown; steps?: unknown } | undefined;
+    | { reasoningMs?: unknown; toolCount?: unknown; judgeCount?: unknown; steps?: unknown }
+    | undefined;
   const reasoningMs = typeof raw?.reasoningMs === 'number' ? raw.reasoningMs : 0;
   const toolCount = typeof raw?.toolCount === 'number' ? raw.toolCount : 0;
-  if (reasoningMs <= 0 && toolCount <= 0) return undefined;
+  const judgeCount = typeof raw?.judgeCount === 'number' ? raw.judgeCount : 0;
+  if (reasoningMs <= 0 && toolCount <= 0 && judgeCount <= 0) return undefined;
   // Steps keep the settled summary in the order the turn ran (thinking → tool
   // → thinking). Malformed entries are dropped rather than trusted: the list
   // is rendered as-is and a bad one would throw at render time.
@@ -1811,12 +1913,16 @@ function summarizeTurnTrace(event: SSEEvent, footer?: MessageFooter): TurnTrace 
           return [{ type: 'thinking', ms: s.ms }];
         }
         if (s.type === 'tool' && typeof s.id === 'string') return [{ type: 'tool', id: s.id }];
+        if (s.type === 'judge' && typeof s.id === 'string') {
+          return [{ type: 'judge', id: s.id, ...(typeof s.ms === 'number' ? { ms: s.ms } : {}) }];
+        }
         return [];
       })
     : [];
   return {
     reasoningMs,
     toolCount,
+    ...(judgeCount > 0 ? { judgeCount } : {}),
     elapsedMs: footer?.elapsed ?? 0,
     ...(steps.length > 0 ? { steps } : {}),
   };

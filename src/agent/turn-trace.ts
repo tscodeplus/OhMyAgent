@@ -18,18 +18,33 @@
 
 /** A step with the server timestamp that placed it inside the turn. */
 export type TimedTraceStep =
-  { type: 'thinking'; ms: number; at: number } | { type: 'tool'; id: string; at: number };
+  | { type: 'thinking'; ms: number; at: number }
+  | { type: 'tool'; id: string; at: number }
+  /**
+   * One judge-kernel decision (`id` is the decision point, e.g. `tool.risk`).
+   * A judge call is work the turn waited for — blocking the tool or the round
+   * for up to `judge.timeoutMs` — so it is a step, not invisible overhead.
+   */
+  | { type: 'judge'; id: string; ms: number; at: number };
 
 /** What the dispatcher accumulates: ordered steps, totals derived from them. */
 export interface TurnTraceAccumulator {
   steps: TimedTraceStep[];
 }
 
+/** One step as emitted on the wire and stored in `metadata.trace`. */
+export type TraceStepSnapshot =
+  | { type: 'thinking'; ms: number }
+  | { type: 'tool'; id: string }
+  | { type: 'judge'; id: string; ms: number };
+
 /** The shape emitted on the wire and stored in `metadata.trace`. */
 export interface TraceSnapshot {
   reasoningMs: number;
   toolCount: number;
-  steps: Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>;
+  /** Judge decisions this segment waited for (any decision point, any mode). */
+  judgeCount: number;
+  steps: TraceStepSnapshot[];
 }
 
 /**
@@ -40,14 +55,20 @@ export interface TraceSnapshot {
  * cannot place it in the order), which is the one way the sum can land below
  * the turn's own tool count.
  */
-function totalsOf(steps: TimedTraceStep[]): { reasoningMs: number; toolCount: number } {
+function totalsOf(steps: TimedTraceStep[]): {
+  reasoningMs: number;
+  toolCount: number;
+  judgeCount: number;
+} {
   let reasoningMs = 0;
   let toolCount = 0;
+  let judgeCount = 0;
   for (const step of steps) {
     if (step.type === 'thinking') reasoningMs += step.ms;
-    else toolCount += 1;
+    else if (step.type === 'tool') toolCount += 1;
+    else judgeCount += 1;
   }
-  return { reasoningMs, toolCount };
+  return { reasoningMs, toolCount, judgeCount };
 }
 
 /**
@@ -81,10 +102,8 @@ export function summarizeTrace(trace: TurnTraceAccumulator): TraceSnapshot {
   return { ...totalsOf(trace.steps), steps: trace.steps.map(stripTimestamp) };
 }
 
-function stripTimestamp(
-  step: TimedTraceStep,
-): { type: 'thinking'; ms: number } | { type: 'tool'; id: string } {
-  return step.type === 'thinking'
-    ? { type: 'thinking', ms: step.ms }
-    : { type: 'tool', id: step.id };
+function stripTimestamp(step: TimedTraceStep): TraceStepSnapshot {
+  if (step.type === 'thinking') return { type: 'thinking', ms: step.ms };
+  if (step.type === 'judge') return { type: 'judge', id: step.id, ms: step.ms };
+  return { type: 'tool', id: step.id };
 }

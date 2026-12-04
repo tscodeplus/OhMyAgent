@@ -313,7 +313,9 @@ describe('chat stream store — live activity strip', () => {
         ? `tool:${e.tool.call.id}`
         : e.kind === 'skill'
           ? `k:${e.name}`
-          : `r:${e.text}`,
+          : e.kind === 'judge'
+            ? `j:${e.pointId}`
+            : `r:${e.text}`,
     );
     expect(shape).toEqual(['r:先看仓库', 'tool:c1', 'r:再看测试', 'tool:c2']);
   });
@@ -359,6 +361,75 @@ describe('chat stream store — live activity strip', () => {
     const activity = chatStreamStore.snapshot('session-1').activity!;
     expect(activity.entries).toEqual([]);
     expect(activity.phase).toBe('awaiting_user');
+  });
+
+  it('shows the judge as a phase, a row, and hands the strip back where it was', () => {
+    // A judge call blocks the turn on its own provider. It is neither the
+    // model thinking nor the tool running, so it gets its own phase — with the
+    // interrupted phase restored afterwards, because a tool that started 3s
+    // ago must not look like it just started.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, since: 1_000, toolName: 'shell' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'shell', toolCallId: 'c1', data: {} });
+    const beforeJudge = chatStreamStore.snapshot('session-1').activity!.since;
+
+    send.onEvent({ type: 'phase', phase: 'judging', round: 1, judgePoint: 'tool.risk' });
+    const judging = chatStreamStore.snapshot('session-1').activity!;
+    expect(judging.phase).toBe('judging');
+    expect(judging.judgePoint).toBe('tool.risk');
+
+    send.onEvent({
+      type: 'judge_decision',
+      pointId: 'tool.risk',
+      mode: 'active',
+      source: 'judge',
+      action: 'ask',
+      latencyMs: 420,
+      startedAt: Date.now() - 420,
+    });
+    const after = chatStreamStore.snapshot('session-1').activity!;
+    // Back inside the tool, on its original clock.
+    expect(after.phase).toBe('tool');
+    expect(after.toolName).toBe('shell');
+    expect(after.since).toBe(beforeJudge);
+    expect(after.judgePoint).toBeUndefined();
+    // The decision is a row of the timeline, in the order it happened.
+    const judge = after.entries.find((e) => e.kind === 'judge');
+    expect(judge).toMatchObject({ pointId: 'tool.risk', action: 'ask', durationMs: 420 });
+    expect(after.entries.map((e) => e.kind)).toEqual(['tool', 'judge']);
+  });
+
+  it('summarises judge decisions in the settled trace of a turn', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'composing', round: 1 });
+    send.onEvent({ type: 'text_delta', data: '答案' });
+    send.onEvent({
+      type: 'done',
+      trace: {
+        reasoningMs: 0,
+        toolCount: 0,
+        judgeCount: 1,
+        steps: [{ type: 'judge', id: 'memory.inject', ms: 300 }],
+      },
+    });
+
+    // A turn that only waited on the judge still has something to summarise.
+    const bubble = chatStreamStore
+      .snapshot('session-1')
+      .messages.filter((m) => m.role === 'assistant')
+      .at(-1);
+    expect(bubble?.trace).toMatchObject({
+      judgeCount: 1,
+      steps: [{ type: 'judge', id: 'memory.inject', ms: 300 }],
+    });
   });
 
   it('records a skill activation as a step of the timeline, not a card', () => {

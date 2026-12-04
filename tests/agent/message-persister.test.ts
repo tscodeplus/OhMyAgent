@@ -156,6 +156,7 @@ describe('persistMessages counter semantics', () => {
     expect(final.trace).toEqual({
       reasoningMs: 4_200,
       toolCount: 1,
+      judgeCount: 0,
       steps: [
         { type: 'thinking', ms: 4_200 },
         { type: 'tool', id: 'tc1' },
@@ -389,6 +390,7 @@ describe('persistMessages row timestamps', () => {
     expect(metas[0].trace).toEqual({
       reasoningMs: 1_200,
       toolCount: 1,
+      judgeCount: 0,
       steps: [
         { type: 'thinking', ms: 1_200 },
         { type: 'tool', id: 'tc1' },
@@ -398,10 +400,57 @@ describe('persistMessages row timestamps', () => {
     expect(metas[1].trace).toEqual({
       reasoningMs: 800,
       toolCount: 0,
+      judgeCount: 0,
       steps: [{ type: 'thinking', ms: 800 }],
     });
     // The splitting timestamps never reach storage.
     expect(JSON.stringify(metas)).not.toContain('"at"');
+  });
+  it('persists a judge decision as its own step, so history shows what gated the turn', async () => {
+    // A judge call is work the turn waited on. Without it in the trace, a turn
+    // that spent four seconds in `tool.risk` while doing nothing else is
+    // indistinguishable from a turn that did nothing at all.
+    const t0 = 1_700_000_950_000;
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑一下', t0),
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '好的' },
+            { type: 'toolCall', id: 'tc1', name: 'shell', arguments: { command: 'ls' } },
+          ],
+          timestamp: t0 + 2_000,
+        },
+        assistantMsg('跑完了', t0 + 3_000),
+      ]),
+      sessionKey: 's-judge-trace',
+      runtime: {
+        persistedMessageCount: 1,
+        turnTrace: {
+          tools: new Map([['tc1', 900]]),
+          steps: [
+            { type: 'judge', id: 'tool.risk', ms: 420, at: t0 + 1_000 },
+            { type: 'tool', id: 'tc1', at: t0 + 1_500 },
+          ],
+        },
+      },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const metas = rows.map((r) => JSON.parse(String(r.metadata)));
+    expect(metas[0].trace).toEqual({
+      reasoningMs: 0,
+      toolCount: 1,
+      judgeCount: 1,
+      steps: [
+        { type: 'judge', id: 'tool.risk', ms: 420 },
+        { type: 'tool', id: 'tc1' },
+      ],
+    });
   });
 
   it('stamps assistant rows with their own generation time, not the flush time', async () => {

@@ -15,6 +15,12 @@ export type SSEEventType =
    * state, not progress: the activity strip renders it and ticks its own clock.
    */
   | 'phase'
+  /**
+   * Judge-kernel decision (OhMyAgent): one row for the activity strip, carrying
+   * the decision point, the policy action, the measured latency and whether a
+   * model judged it or the hard-coded fallback answered.
+   */
+  | 'judge_decision'
   | 'done'
   | 'error'
   | 'turn_start'
@@ -54,14 +60,24 @@ export interface SSEEvent {
   reason?: string;
   decision?: string;
   footer?: Record<string, unknown>;
-  /** Live phase fields (see the `phase` event). */
-  phase?: 'reasoning' | 'composing' | 'tool';
+  /** Live phase fields (see the `phase` event). `judging` is the judge kernel
+   *  waiting on its provider — a pause the model is not responsible for. */
+  phase?: 'reasoning' | 'composing' | 'tool' | 'judging';
+  /** Decision point of a `judging` phase or a `judge_decision` row. */
+  judgePoint?: string;
+  pointId?: string;
+  /** Judge verdict fields (`judge_decision`): who answered, what was applied. */
+  source?: 'judge' | 'fallback';
+  action?: string;
+  fallbackReason?: string;
+  latencyMs?: number;
+  mode?: string;
   /** LLM round within the turn, 1-based. */
   round?: number;
   /** Epoch ms the phase started (server clock). */
   since?: number;
   /** Turn summary attached to `done` (counts and durations, never text). */
-  trace?: { reasoningMs?: number; toolCount?: number };
+  trace?: { reasoningMs?: number; toolCount?: number; judgeCount?: number; steps?: unknown[] };
   // User question fields
   requestId?: string;
   question?: string;

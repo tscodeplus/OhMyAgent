@@ -174,6 +174,12 @@ export interface TurnTrace {
   reasoningMs: number;
   /** Tool calls executed in the turn. */
   toolCount: number;
+  /**
+   * Judge-kernel decisions the turn waited for. Work, not overhead: each is a
+   * blocking classifier call (up to `judge.timeoutMs`) the answer was gated on.
+   * Absent on rows persisted by older builds.
+   */
+  judgeCount?: number;
   /** Wall-clock length of the turn, when the footer reported one. */
   elapsedMs?: number;
   /**
@@ -187,4 +193,6 @@ export interface TurnTrace {
 export type TraceStep =
   | { type: 'thinking'; ms: number }
   /** `id` joins the step to a persisted call in the same message's `tool_calls`. */
-  | { type: 'tool'; id: string };
+  | { type: 'tool'; id: string }
+  /** `id` is the judge decision point (`tool.risk`, `memory.inject`, …). */
+  | { type: 'judge'; id: string; ms?: number };

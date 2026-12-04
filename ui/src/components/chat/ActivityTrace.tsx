@@ -25,6 +25,7 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  Scale,
   Wrench,
   XCircle,
   Zap,
@@ -33,6 +34,7 @@ import type { ActivityEntry, ChatActivity } from '../../state/chat-stream-store'
 import type { ToolCall, TurnTrace } from '../../types/session';
 import { describeToolCall, formatToolDuration } from '../../utils/toolLabel';
 import ToolCallCard from './ToolCallCard';
+import { useNavigate } from 'react-router-dom';
 
 /** Clock refresh period. Timers, not events, are what prove a turn is alive. */
 const TICK_MS = 1000;
@@ -223,7 +225,9 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
         ? t('chat.activity.phaseComposing')
         : activity.phase === 'awaiting_user'
           ? t('chat.activity.phaseAwaiting')
-          : t('chat.activity.phaseReasoning');
+          : activity.phase === 'judging'
+            ? t('chat.activity.phaseJudge')
+            : t('chat.activity.phaseReasoning');
 
   // The total clock is what a user actually judges ("this has been running for
   // two minutes"), so it comes from the turn start, not the phase start.
@@ -231,7 +235,11 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
   // The single "running X" line covers a tool between the server's phase event
   // and its call event — the only window where a tool exists without a row.
   const showCurrentTool = activity.phase === 'tool' && entries.length === 0 && !!activity.toolName;
-  const hasBody = showCurrentTool || activity.phase === 'awaiting_user' || entries.length > 0;
+  // The judge's own call has a phase but no row yet (the row arrives with its
+  // verdict) — same window as a tool's, same reason to spell it out.
+  const showCurrentJudge = activity.phase === 'judging';
+  const hasBody =
+    showCurrentTool || showCurrentJudge || activity.phase === 'awaiting_user' || entries.length > 0;
 
   /**
    * What the agent is doing right now, for the one-line header of a collapsed
@@ -248,19 +256,29 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
   // label is the honest answer and a stale call would be noise.
   const toolIsCurrent =
     !!lastTool && (lastTool.call.status === 'running' || activity.phase === 'tool');
-  const currentStep: { kind: 'tool' | 'skill'; title: string; label?: string } | null = !expanded
-    ? lastTool && toolIsCurrent
-      ? {
-          kind: 'tool',
-          title: lastTool.call.name,
-          label: describeToolCall(lastTool.call.name, lastTool.call.arguments),
-        }
-      : lastEntry?.kind === 'skill'
-        ? { kind: 'skill', title: lastEntry.name }
-        : showCurrentTool
-          ? { kind: 'tool', title: String(activity.toolName) }
-          : null
-    : null;
+  const currentStep: { kind: 'tool' | 'skill' | 'judge'; title: string; label?: string } | null =
+    !expanded
+      ? lastTool && toolIsCurrent
+        ? {
+            kind: 'tool',
+            title: lastTool.call.name,
+            label: describeToolCall(lastTool.call.name, lastTool.call.arguments),
+          }
+        : lastEntry?.kind === 'skill'
+          ? { kind: 'skill', title: lastEntry.name }
+          : lastEntry?.kind === 'judge' && activity.phase === 'judging'
+            ? { kind: 'judge', title: t('chat.activity.judgeRunning', { name: lastEntry.pointId }) }
+            : showCurrentJudge
+              ? {
+                  kind: 'judge',
+                  title: t('chat.activity.judgeRunning', {
+                    name: activity.judgePoint ?? '',
+                  }),
+                }
+              : showCurrentTool
+                ? { kind: 'tool', title: String(activity.toolName) }
+                : null
+      : null;
 
   return (
     <div className="flex gap-3">
@@ -290,6 +308,8 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
                 <span className="shrink-0">·</span>
                 {currentStep.kind === 'skill' ? (
                   <Zap size={11} className="shrink-0 text-amber-500 dark:text-amber-400" />
+                ) : currentStep.kind === 'judge' ? (
+                  <Scale size={11} className="shrink-0 text-violet-500 dark:text-violet-400" />
                 ) : (
                   <Wrench size={11} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
                 )}
@@ -327,6 +347,15 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
                   <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
                 </div>
               )}
+              {showCurrentJudge && (
+                <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
+                  <Scale size={13} className="shrink-0 text-violet-500 dark:text-violet-400" />
+                  <span className="min-w-0 truncate">
+                    {t('chat.activity.judgeRunning', { name: activity.judgePoint ?? '' })}
+                  </span>
+                  <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
+                </div>
+              )}
               {activity.phase === 'awaiting_user' && (
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">
                   {t('chat.activity.awaitingHint')}
@@ -345,6 +374,17 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
                     onScroll={
                       entry.startedAt === activeReasoningKey ? onReasoningScroll : undefined
                     }
+                  />
+                ) : entry.kind === 'judge' ? (
+                  <JudgeRow
+                    key={`j-${entry.startedAt}-${entry.pointId}`}
+                    pointId={entry.pointId}
+                    action={entry.action}
+                    source={entry.source}
+                    fallbackReason={entry.fallbackReason}
+                    durationMs={entry.durationMs}
+                    startedAt={entry.startedAt}
+                    now={now}
                   />
                 ) : (
                   <ToolRow
@@ -374,6 +414,80 @@ function SkillRow({ name }: { name: string }) {
       <Zap size={11} className="shrink-0 text-amber-500 dark:text-amber-400" />
       <span className="min-w-0 truncate">{name}</span>
     </div>
+  );
+}
+
+/**
+ * One judge-kernel decision, live or replayed.
+ *
+ * The judge is work the turn waits on (a blocking classify, up to
+ * `judge.timeoutMs`), so it is a row of the timeline rather than invisible
+ * overhead: without it a `tool.risk` gate that took four seconds reads as a
+ * tool that hung. The row names the decision point, what was applied and how
+ * long it took; the full answers (every question, the raw verdict) live in the
+ * dashboard ledger, which is the only surface with room for them.
+ */
+function JudgeRow({
+  pointId,
+  action,
+  source,
+  fallbackReason,
+  durationMs,
+  startedAt,
+  now,
+  sessionId,
+}: {
+  pointId: string;
+  action?: string;
+  source?: 'judge' | 'fallback';
+  fallbackReason?: string;
+  durationMs?: number;
+  /** Live rows only: derive the elapsed time from the clock until it ends. */
+  startedAt?: number;
+  now?: number;
+  /** Settled rows: the conversation to open the ledger for (see JudgeLedger). */
+  sessionId?: string;
+}) {
+  const { t } = useTranslation('common');
+  const navigate = useNavigate();
+  const elapsed = durationMs ?? (startedAt && now ? Math.max(0, now - startedAt) : undefined);
+  const fellBack = source === 'fallback';
+  // The row is one line by design; the questions, raw answers and outcome live
+  // in the dashboard ledger, so the row is the door to them.
+  const openLedger = sessionId
+    ? () => navigate(`/dashboard?session=${encodeURIComponent(sessionId)}`)
+    : undefined;
+  const Wrapper = openLedger ? 'button' : 'div';
+  return (
+    <Wrapper
+      {...(openLedger
+        ? {
+            onClick: openLedger,
+            title: t('chat.trace.judgeLedger'),
+            className:
+              'flex w-full items-center gap-1.5 px-1 text-left text-xs text-neutral-500 hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200',
+          }
+        : {
+            className:
+              'flex items-center gap-1.5 px-1 text-xs text-neutral-500 dark:text-neutral-400',
+          })}
+    >
+      <Scale
+        size={11}
+        className={`shrink-0 ${fellBack ? 'text-neutral-400 dark:text-neutral-500' : 'text-violet-500 dark:text-violet-400'}`}
+      />
+      <span className="min-w-0 truncate">
+        {fellBack && fallbackReason
+          ? t('chat.trace.judgeFallback', { name: pointId, reason: fallbackReason })
+          : pointId}
+        {action && !fellBack && (
+          <span className="ml-1 text-neutral-400 dark:text-neutral-500">→ {action}</span>
+        )}
+      </span>
+      {elapsed !== undefined && elapsed > 0 && (
+        <span className="ml-auto shrink-0 tabular-nums">{formatToolDuration(elapsed)}</span>
+      )}
+    </Wrapper>
   );
 }
 
@@ -439,6 +553,7 @@ export function TraceSummaryLine({
   tools,
   skills,
   plan,
+  sessionId,
 }: {
   trace: TurnTrace;
   /** The message's tool calls; joined to `trace.steps` by call id. */
@@ -447,6 +562,8 @@ export function TraceSummaryLine({
   skills?: string[];
   /** The model's plan block, already rendered (markdown lives in the bubble). */
   plan?: ReactNode;
+  /** Conversation id, so a judge step can open its decisions in the ledger. */
+  sessionId?: string;
 }) {
   const { t } = useTranslation('common');
   const [expanded, setExpanded] = useState(false);
@@ -457,6 +574,9 @@ export function TraceSummaryLine({
   const parts: string[] = [];
   if (typeof trace.reasoningMs === 'number' && trace.reasoningMs > 0) {
     parts.push(t('chat.trace.thinkingOf', { duration: formatDuration(trace.reasoningMs, t) }));
+  }
+  if (typeof trace.judgeCount === 'number' && trace.judgeCount > 0) {
+    parts.push(t('chat.trace.judges', { n: trace.judgeCount }));
   }
   if (typeof trace.toolCount === 'number' && trace.toolCount > 0) {
     // `n`, not `count`: i18next would route `count` through plural rules and
@@ -501,7 +621,14 @@ export function TraceSummaryLine({
           ))}
           {hasSteps
             ? steps.map((step, i) =>
-                step.type === 'thinking' ? (
+                step.type === 'judge' ? (
+                  <JudgeRow
+                    key={`j-${i}`}
+                    pointId={step.id}
+                    durationMs={step.ms}
+                    sessionId={sessionId}
+                  />
+                ) : step.type === 'thinking' ? (
                   <div
                     key={`t-${i}`}
                     className="flex items-center gap-1 px-1 text-xs text-neutral-400 dark:text-neutral-500"

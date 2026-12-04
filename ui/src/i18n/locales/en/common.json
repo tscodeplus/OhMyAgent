@@ -73,7 +73,10 @@
       "toolRunning": "Running {{name}}",
       "reasoningTitle": "Thought process",
       "phaseAwaiting": "Waiting for you",
-      "awaitingHint": "Paused until you answer the card above"
+      "awaitingHint": "Paused until you answer the card above",
+      "phaseJudge": "judging",
+      "judgeRunning": "Judge · {{name}}",
+      "judgeFallback": "fallback"
     },
     "trace": {
       "tools": "Tool calls: {{n}}",
@@ -83,7 +86,11 @@
       "elapsedOf": "{{duration}} total",
       "durationMs": "{{ms}} ms",
       "durationS": "{{seconds}}s",
-      "skill": "skill"
+      "skill": "skill",
+      "judges": "{{n}} judge calls",
+      "judge": "Judge · {{name}}",
+      "judgeFallback": "{{name}} (fallback: {{reason}})",
+      "judgeLedger": "Open this conversation’s judge decisions"
     },
     "streamRetryRetry": "Model {{failed}} failed temporarily, retrying (attempt {{attempt}}/{{max}})…",
     "streamRetryFallback": "Model {{failed}} failed, switching to {{model}}…",
@@ -1299,7 +1306,8 @@
       "empty": "No verdicts recorded yet",
       "unavailable": "Judge ledger unavailable — the judge kernel is not enabled or not running",
       "refresh": "Refresh",
-      "pageInfo": "Page {{page}} of {{pages}}"
+      "pageInfo": "Page {{page}} of {{pages}}",
+      "sessionLabel": "Session ID"
     }
   },
   "cron": {

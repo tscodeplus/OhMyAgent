@@ -26,6 +26,8 @@ import { createWebUIUserQuestionSender } from './user-question-sender.js';
 import { MessageRepository } from '../../memory/repositories/message-repository.js';
 import { summarizeTrace, traceFromIndex } from '../../agent/turn-trace.js';
 import type { TimedTraceStep, TraceSnapshot } from '../../agent/turn-trace.js';
+import { attachJudgeObserver } from '../../judge/observers.js';
+import type { JudgeVerdictObservation } from '../../judge/observers.js';
 import type { UserQuestionSender } from '../../agent/user-question-port.js';
 import { safeEqual } from '../../shared/safe-equal.js';
 // Reuse the gateway's existing sliding-window limiter rather than a second
@@ -210,6 +212,15 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   private reasoningPhaseLast = 0;
   /** Tool call id → start time, for the duration on the card/row. */
   private toolStartedAt = new Map<string, number>();
+  /**
+   * This turn's tap into the judge kernel (see src/judge/observers.ts). Set on
+   * start, cleared by every terminal path: a settled turn must not keep
+   * receiving judge events, or a late decision would append a step to a summary
+   * the client already sealed.
+   */
+  private detachJudgeWatch?: () => void;
+  /** Round of the newest `phase` event, reported with a judge phase. */
+  private currentRound = 0;
   /** Tool call id → last progress frame sent, for throttling + dedupe. */
   private lastProgressAt = new Map<string, number>();
   private lastProgressText = new Map<string, string>();
@@ -246,11 +257,69 @@ class SSEReplyDispatcher implements ReplyDispatcher {
 
   onStart(): void {
     this.startTime = Date.now();
+    this.watchJudge();
     // Signal frontend to create a new assistant message bubble for this turn.
     // This separates steer/follow-up responses from the original reply.
     debugLog('SSE onStart → turn_start');
     this.callback({ type: 'turn_start' });
   }
+  /**
+   * Tap this session's judge calls for the length of the turn.
+   *
+   * The judge is otherwise invisible from the chat: a classify that blocks the
+   * turn for up to `judge.timeoutMs` (5s by default) looks like a stalled
+   * agent. Attaching is a map insert, so a turn that never judges pays nothing.
+   */
+  private watchJudge(): void {
+    if (this.detachJudgeWatch || !this.sessionId) return;
+    this.detachJudgeWatch = attachJudgeObserver(this.sessionId, {
+      onJudgeStart: (info) => this.judgeStarted(info.pointId),
+      onJudgeEnd: (info) => this.judgeFinished(info),
+    });
+  }
+
+  private unwatchJudge(): void {
+    this.detachJudgeWatch?.();
+    this.detachJudgeWatch = undefined;
+  }
+
+  /**
+   * A provider round the judge just started.
+   *
+   * The reasoning phase is closed first: the model is not thinking while the
+   * judge answers, so folding that window into "思考 N 秒" would overstate the
+   * model's time. The next reasoning delta reopens the phase.
+   */
+  private judgeStarted(pointId: string): void {
+    this.flushReasoningPhase();
+    this.callback({
+      type: 'phase',
+      phase: 'judging',
+      round: this.currentRound,
+      since: Date.now(),
+      judgePoint: pointId,
+    });
+  }
+
+  /** The judge answered (or fell back): one step of the turn, plus its row. */
+  private judgeFinished(info: JudgeVerdictObservation): void {
+    // `at` is the step's start — the engine measured the latency, so the start
+    // is derived rather than tracked, and a pause card splitting the trace sees
+    // the step where it actually ran.
+    const at = Math.max(0, Date.now() - info.latencyMs);
+    this.turnTrace.steps.push({ type: 'judge', id: info.pointId, ms: info.latencyMs, at });
+    this.callback({
+      type: 'judge_decision',
+      pointId: info.pointId,
+      mode: info.mode,
+      source: info.source,
+      action: info.action,
+      fallbackReason: info.fallbackReason,
+      latencyMs: info.latencyMs,
+      startedAt: at,
+    });
+  }
+
   setModel(model: string): void {
     this.model = model;
   }
@@ -457,6 +526,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
    */
   onPhase(phase: TurnPhase, meta: { round: number; since: number; toolName?: string }): void {
     if (phase !== 'reasoning') this.flushReasoningPhase();
+    if (meta.round > 0) this.currentRound = meta.round;
     this.callback({
       type: 'phase',
       phase,
@@ -530,6 +600,9 @@ class SSEReplyDispatcher implements ReplyDispatcher {
    * Order: agentName · completed · elapsed · model · usage · cacheHitRate
    */
   onComplete(usage?: Usage): void {
+    // Detach BEFORE the summary is published: everything below describes a
+    // sealed turn, and a decision arriving after `done` has no row to belong to.
+    this.unwatchJudge();
     this.flushReasoningPhase();
     const elapsed = this.startTime ? Date.now() - this.startTime : 0;
     debugLog('SSE onComplete → done', { elapsed });
@@ -566,11 +639,13 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   }
 
   onError(error: Error): void {
+    this.unwatchJudge();
     debugLog('SSE onError', { error: error.message });
     this.callback({ type: 'error', error: error.message });
   }
 
   onAborted(): void {
+    this.unwatchJudge();
     debugLog('SSE onAborted');
     this.callback({ type: 'error', error: 'Aborted' });
   }

@@ -16,6 +16,7 @@
 import { describe, it, expect } from 'vitest';
 import Fastify from 'fastify';
 import { registerChatRoutes } from '../../src/app/webui/chat-routes.js';
+import { judgeObserverCount, notifyJudgeEnd, notifyJudgeStart } from '../../src/judge/observers.js';
 
 /** Parse the SSE payload of an inject response into frames. */
 function framesOf(payload: string): Array<Record<string, any>> {
@@ -176,6 +177,65 @@ describe('POST /chat — activity stream contract', () => {
     const done = frames.at(-1)!;
     expect(done.trace.toolCount).toBe(0);
     expect(done.trace.steps.map((s: any) => s.type)).toEqual(['thinking']);
+  });
+
+  it('reports a judge decision as a phase while it runs and a step once it answers', async () => {
+    // The kernel's classify blocks the turn for up to judge.timeoutMs. Without
+    // these two frames the strip sits on the previous phase and the gateway
+    // looks stalled for as long as the judge takes.
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onPhase('tool', { round: 1, since: 1_000, toolName: 'shell' });
+      d.onToolStart('shell', { command: 'rm -rf /tmp/x' }, 'call-1');
+      notifyJudgeStart('sess-1', { pointId: 'tool.risk', mode: 'active' });
+      notifyJudgeEnd('sess-1', {
+        pointId: 'tool.risk',
+        mode: 'active',
+        source: 'judge',
+        action: 'ask',
+        latencyMs: 420,
+      });
+      d.onToolEnd('shell', 'ok', false, 'call-1');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    const judging = frames.find((f) => f.type === 'phase' && f.phase === 'judging');
+    expect(judging).toMatchObject({ judgePoint: 'tool.risk', round: 1 });
+
+    const decision = frames.find((f) => f.type === 'judge_decision');
+    expect(decision).toMatchObject({
+      pointId: 'tool.risk',
+      mode: 'active',
+      source: 'judge',
+      action: 'ask',
+      latencyMs: 420,
+    });
+    // Derived from the engine's measurement, so a pause card splits the trace
+    // where the call actually ran.
+    expect(typeof decision!.startedAt).toBe('number');
+
+    // The decision is part of the turn's work summary, in the order it ran.
+    const done = frames.at(-1)!;
+    expect(done.trace.judgeCount).toBe(1);
+    expect(done.trace.steps.map((s: any) => s.type)).toEqual(['tool', 'judge']);
+    expect(done.trace.steps[1]).toEqual({ type: 'judge', id: 'tool.risk', ms: 420 });
+    // Timestamps stay on the server.
+    expect(done.trace.steps.some((s: any) => 'at' in s)).toBe(false);
+  });
+
+  it('stops listening for judge calls once the turn is sealed', async () => {
+    // A decision arriving after `done` (a post-turn memory point) must not
+    // rewrite a summary the client already rendered.
+    let countAfterDone: number | undefined;
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onPhase('composing', { round: 1, since: 1_000 });
+      d.onTextDelta('done');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+      countAfterDone = judgeObserverCount('sess-1');
+    });
+    expect(countAfterDone).toBe(0);
+    expect(frames.at(-1)!.type).toBe('done');
   });
 
   it('drops the reasoning text but keeps the timing when show_reasoning is off', async () => {

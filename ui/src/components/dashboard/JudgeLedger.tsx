@@ -14,6 +14,7 @@
  * ('—'). Missing endpoint / unavailable lifecycle → muted hint, not an error.
  */
 import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { apiRequest } from '../../utils/api';
 import Select from '../ui/Select';
@@ -184,6 +185,13 @@ export default function JudgeLedger() {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [page, setPage] = useState(1);
+  /**
+   * Conversation the rows belong to. Seeded from `?session=` so a judge row in
+   * a transcript can link straight to the decisions of that turn — the strip
+   * says "judge · tool.risk", this is where the answers are.
+   */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [session, setSession] = useState(() => searchParams.get('session') ?? '');
 
   const fetchLedger = useCallback(
     async (signal?: AbortSignal) => {
@@ -199,6 +207,7 @@ export default function JudgeLedger() {
         if (fromIso) params.set('from', fromIso);
         const toIsoValue = toIso(to);
         if (toIsoValue) params.set('to', toIsoValue);
+        if (session.trim()) params.set('session', session.trim());
         const data = await apiRequest<JudgeLedgerPayload>(`/api/judge/ledger?${params}`, {
           signal,
         });
@@ -212,7 +221,7 @@ export default function JudgeLedger() {
         setLoading(false);
       }
     },
-    [page, pointFilter, modeFilter, outcomeFilter, from, to],
+    [page, pointFilter, modeFilter, outcomeFilter, from, to, session],
   );
 
   /* Debounced fetch; filter changes reset the page first. */
@@ -231,6 +240,15 @@ export default function JudgeLedger() {
       setPage(1);
       setter(value as T);
     };
+
+  const setSessionFilter = (value: string) => {
+    setPage(1);
+    setSession(value);
+    const next = new URLSearchParams(searchParams);
+    if (value.trim()) next.set('session', value.trim());
+    else next.delete('session');
+    setSearchParams(next, { replace: true });
+  };
 
   const entries = Array.isArray(payload?.entries) ? payload.entries : [];
   const total = typeof payload?.total === 'number' ? payload.total : entries.length;
@@ -304,6 +322,14 @@ export default function JudgeLedger() {
             onChange={(e) => setFilter(setTo)(e.target.value)}
             className="h-8 w-[180px] text-xs"
             aria-label={t('dashboard.judgeLedger.toLabel')}
+          />
+          <Input
+            type="text"
+            value={session}
+            onChange={(e) => setSessionFilter(e.target.value)}
+            placeholder={t('dashboard.judgeLedger.sessionLabel')}
+            className="h-8 w-[200px] text-xs"
+            aria-label={t('dashboard.judgeLedger.sessionLabel')}
           />
           <Button
             variant="secondary"

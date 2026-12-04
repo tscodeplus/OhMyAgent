@@ -545,6 +545,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
             tools={foldedTools}
             skills={foldedSkills}
             plan={planNode}
+            sessionId={message.session_id}
           />
         )}
         {renderBubble && (

@@ -275,10 +275,13 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
 
     /** Attach a row's summary — skipped when the segment has nothing to report. */
     const attachTrace = (meta: Record<string, unknown>, trace?: TraceSnapshot): void => {
-      if (!trace || (trace.reasoningMs <= 0 && trace.toolCount <= 0)) return;
+      if (!trace || (trace.reasoningMs <= 0 && trace.toolCount <= 0 && trace.judgeCount <= 0)) {
+        return;
+      }
       meta.trace = {
         reasoningMs: trace.reasoningMs,
         toolCount: trace.toolCount,
+        judgeCount: trace.judgeCount,
         ...(trace.steps.length > 0 ? { steps: trace.steps } : {}),
       };
     };
