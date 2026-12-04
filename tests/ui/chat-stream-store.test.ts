@@ -17,7 +17,13 @@ interface StartCall {
   onEnd?: () => void;
 }
 
-const mock = vi.hoisted(() => ({ calls: [] as StartCall[] }));
+interface OpenCall {
+  url: string;
+  onEvent: (event: Record<string, unknown>) => void;
+  onEnd?: () => void;
+}
+
+const mock = vi.hoisted(() => ({ calls: [] as StartCall[], opens: [] as OpenCall[] }));
 
 vi.mock('../../ui/src/utils/sse-client', () => ({
   createSSEClient: () => ({
@@ -32,7 +38,16 @@ vi.mock('../../ui/src/utils/sse-client', () => ({
       mock.calls.push({ url, body, onEvent, onEnd });
       return new AbortController();
     },
-    open: () => new AbortController(),
+    open: (
+      url: string,
+      onEvent: (event: Record<string, unknown>) => void,
+      _onError?: (error: Error) => void,
+      _onChunk?: () => void,
+      onEnd?: () => void,
+    ) => {
+      mock.opens.push({ url, onEvent, onEnd });
+      return new AbortController();
+    },
   }),
 }));
 
@@ -178,6 +193,97 @@ describe('chat stream store — pruning streamed bubbles against the snapshot', 
       'user',
       'assistant',
     ]);
+  });
+});
+
+describe('chat stream store — a suspended page rebuilds its transport', () => {
+  beforeEach(() => {
+    mock.calls.length = 0;
+    mock.opens.length = 0;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    chatStreamStore.reset();
+  });
+
+  it('re-attaches on wake-up and rebuilds the reply from the baseline', () => {
+    // A locked phone / app switch freezes the page. The socket behind the
+    // stream is dead by the time it comes back, but it never errors and its
+    // buffered keepalives can even make it look healthy — so waiting for a
+    // silence timeout left the reply frozen mid-sentence. A wake-up must open
+    // a new connection instead, and the gateway answers with the compacted
+    // baseline of the same turn.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'text_delta', data: '前半段' });
+    vi.advanceTimersByTime(60);
+    expect(chatStreamStore.snapshot('session-1').live).toBe(true);
+
+    chatStreamStore.handleWake('session-1', 'project-1', true);
+    vi.advanceTimersByTime(1_000);
+    expect(mock.opens).toHaveLength(1);
+    expect(mock.opens[0]!.url).toContain('/chat/stream');
+
+    mock.opens[0]!.onEvent({
+      type: 'resume',
+      live: true,
+      events: [
+        { type: 'turn_start' },
+        { type: 'text_delta', data: '前半段' },
+        { type: 'text_delta', data: '后半段' },
+      ],
+    });
+    // The replayed deltas ride the same throttled flush as live ones.
+    vi.advanceTimersByTime(60);
+
+    const snapshot = chatStreamStore.snapshot('session-1');
+    expect(snapshot.sending).toBe(true);
+    expect(snapshot.messages.at(-1)?.content).toBe('前半段后半段');
+  });
+
+  it('asks for a history refetch when the turn ended while the page was away', () => {
+    // The terminal event is gone for good in that case: without this the store
+    // clears its spinner but the frozen partial bubble stays on screen until a
+    // manual reload.
+    vi.useFakeTimers();
+    const completes: number[] = [];
+    chatStreamStore.subscribeTurnComplete('session-1', () => completes.push(Date.now()));
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    mock.calls[0]!.onEvent({ type: 'turn_start' });
+    mock.calls[0]!.onEvent({ type: 'text_delta', data: '前半段' });
+    vi.advanceTimersByTime(60);
+
+    chatStreamStore.handleWake('session-1', 'project-1', true);
+    vi.advanceTimersByTime(1_000);
+    mock.opens[0]!.onEvent({ type: 'idle' });
+
+    expect(completes).toHaveLength(1);
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(false);
+  });
+
+  it('keeps retrying instead of abandoning the turn after a fixed attempt budget', () => {
+    // 1s, 2s, 4s, 8s, 8s … forever: a mobile hand-off or a long suspend can
+    // outlast any fixed window, and giving up left the turn unstreamable until
+    // its completion push arrived.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    mock.calls[0]!.onEvent({ type: 'turn_start' });
+
+    chatStreamStore.handleWake('session-1', 'project-1', true);
+    vi.advanceTimersByTime(1_000);
+    for (let i = 0; i < 10; i += 1) {
+      mock.opens.at(-1)!.onEnd?.();
+      vi.advanceTimersByTime(9_000);
+    }
+
+    expect(mock.opens.length).toBeGreaterThan(6);
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(true);
   });
 });
 

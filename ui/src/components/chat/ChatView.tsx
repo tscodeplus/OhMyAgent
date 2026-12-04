@@ -57,21 +57,33 @@ export default function ChatView() {
     chatStreamStore.ensureAttached(sessionId, projectId);
 
     // Phones and PWAs rarely reload: the tab is suspended and resumed in
-    // place. Re-probe this session on wake-up so a turn that started while the
-    // app was in the background (another device, another tab, or this one
-    // before the OS froze it) shows up live instead of waiting for its
-    // completion push.
-    const onWake = () => chatStreamStore.handleWake(sessionId, projectId);
+    // place. A wake-up therefore both re-probes this session (a turn may have
+    // started while the app was frozen) and rebuilds a stream the suspension
+    // killed. When this page was the one streaming, history is pulled again
+    // too — the reconciliation deepseek-harness does on a reconnect, and the
+    // only thing that repairs a view whose `agent_turn_complete` push or
+    // terminal SSE event never arrived. Nothing to reconcile otherwise, so a
+    // plain "come back to the app" does not throw away a paged-back history.
+    const onWake = (force = false) => {
+      const wasStreaming = chatStreamStore.isSending(sessionId);
+      chatStreamStore.handleWake(sessionId, projectId, force);
+      if (wasStreaming) triggerRefetch();
+    };
     const onVisible = () => {
       if (document.visibilityState === 'visible') onWake();
     };
+    // `pageshow` also fires on the initial load — only a bfcache restore is a
+    // wake-up worth acting on.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) onWake(true);
+    };
     document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('pageshow', onWake);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('pageshow', onWake);
+      window.removeEventListener('pageshow', onPageShow);
     };
-  }, [projectId, sessionId]);
+  }, [projectId, sessionId, triggerRefetch]);
 
   // A turn's `done`/`error` means the server persisted it — refetch history and
   // let MessageList prune the streaming bubbles (see handleRefetched).

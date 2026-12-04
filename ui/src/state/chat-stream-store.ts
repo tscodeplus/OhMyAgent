@@ -16,6 +16,14 @@
  *      answers with a compacted `resume` baseline of the in-flight turn. The
  *      baseline events are replayed through the same reducer as live events,
  *      then the live tail continues on that connection.
+ *
+ * A wake-up (phone unlocked, app switched back to, bfcache restore) always
+ * starts a NEW connection instead of trusting the old one: a suspended page
+ * cannot tell whether its socket survived, and on iOS it usually did not. The
+ * retry loop behind a dropped connection is unbounded, and a turn the gateway
+ * no longer has (`idle`) asks for a history refetch — the same shape
+ * deepseek-harness uses to rebuild a connection generation, and what keeps a
+ * reply from freezing mid-sentence on a phone.
  */
 import { createSSEClient, type SSEEvent } from '../utils/sse-client';
 import i18n from '../i18n/config';
@@ -56,12 +64,56 @@ const STREAM_IDLE_TIMEOUT_MS = 45_000;
 const WAKE_IDLE_TIMEOUT_MS = 20_000;
 
 /**
- * Bounded re-attach attempts after a transport failure. Mobile connectivity
- * outages (cell hand-off, tunnel, suspended WebView) routinely last longer
- * than a desktop blip, so the window spans ~30s: 1s, 2s, 4s, 8s, 8s, 8s. A
- * regained connection (`online`) short-circuits the wait entirely.
+ * Re-attach backoff ceiling. Retries are UNBOUNDED and widen to this cap
+ * (1s, 2s, 4s, 8s, 8s, …) — the shape deepseek-harness uses when it rebuilds a
+ * lost connection. A phone that slept through a tunnel hand-off, a suspended
+ * PWA or a parked laptop must land back on its turn whenever the page returns,
+ * no matter how long that took; a fixed attempt budget silently abandoned the
+ * turn after ~30s and left the reply frozen mid-sentence. The loop terminates
+ * on its own: an attempt the gateway answers with `idle` ends it.
  */
-const MAX_RESUME_ATTEMPTS = 6;
+const RESUME_BACKOFF_MAX_MS = 8_000;
+
+/**
+ * How long a page must have been hidden before a wake-up starts a NEW
+ * connection generation instead of trusting the old one.
+ *
+ * A suspended page cannot tell whether its socket survived: iOS freezes the
+ * process, the pending stream read never errors, and buffered keepalives can
+ * even make the connection look healthy while no event ever arrives again.
+ * Waiting for a silence heuristic therefore leaves the reply frozen for the
+ * whole window (and a half-open socket may never trip it at all), so bias
+ * toward rebuilding — re-attaching costs one request and the gateway answers
+ * with the compacted baseline of the same turn. A shorter blip keeps the old
+ * heuristic so a desktop tab peek does not reconnect needlessly.
+ */
+const WAKE_FORCE_REATTACH_MS = 3_000;
+
+/** Coalesces the visibility / pageshow / focus events one wake-up fires. */
+const WAKE_EVENT_DEBOUNCE_MS = 800;
+
+/** Period of the shared liveness sweep (see {@link ChatStreamStore.ensureAliveWatcher}). */
+const ALIVE_SWEEP_MS = 15_000;
+
+/**
+ * True for a re-attach failure that will never succeed: the gateway refused the
+ * request itself (unknown project or session, auth, bad params). `408`/`429`
+ * are the two 4xx that do mean "try again later".
+ */
+function isPermanentReattachFailure(message: string): boolean {
+  const status = /\b(4\d\d)\b/.exec(message)?.[1];
+  if (!status) return false;
+  return status !== '408' && status !== '429';
+}
+
+/**
+ * True when the page is (or may be) visible. A hidden tab throttles its timers
+ * to ~1/min, which looks exactly like the drift a suspended page produces —
+ * without this guard a background tab would reconnect on every tick.
+ */
+function pageIsVisible(): boolean {
+  return typeof document === 'undefined' || document.visibilityState === 'visible';
+}
 
 /** Minimum gap between two cheap "is a turn running?" probes for a session. */
 const PROBE_MIN_INTERVAL_MS = 10_000;
@@ -260,6 +312,8 @@ class SessionStream {
   private replaying = false;
   /** Time the current wake-up check started from — avoids re-attach storms. */
   private lastVisibleCheck = 0;
+  /** Time of the last forced rebuild (see {@link reattach}). */
+  private lastReattachAt = 0;
 
   private listeners = new Set<() => void>();
   private turnListeners = new Set<() => void>();
@@ -430,7 +484,10 @@ class SessionStream {
       `/api/projects/${this.projectId}/chat/stream` +
       `?sessionId=${encodeURIComponent(this.sessionId)}` +
       (opts.liveOnly ? '&probe=1' : '');
-    devLog('[chatStream] re-attaching', { sessionId: this.sessionId.slice(0, 8) });
+    devLog('[chatStream] attaching to the server baseline', {
+      sessionId: this.sessionId.slice(0, 8),
+      liveOnly: opts.liveOnly === true,
+    });
 
     this.openTransport((handlers) =>
       sseClient.open(url, handlers.onEvent, handlers.onError, handlers.onChunk, handlers.onEnd),
@@ -496,11 +553,57 @@ class SessionStream {
     this.lastVisibleCheck = now;
     const idleLimit = aggressive ? WAKE_IDLE_TIMEOUT_MS : STREAM_IDLE_TIMEOUT_MS;
     if (now - this.lastActivity < idleLimit) return;
-    devLog('[chatStream] stream looks dead after wake-up — re-attaching', {
+    this.reattach(`silent stream (${now - this.lastActivity}ms)`);
+  }
+
+  /**
+   * The page woke up: visible again after a suspend, restored from bfcache, or
+   * focused again.
+   *
+   * The transport is rebuilt rather than trusted. Nothing is streaming → there
+   * is nothing to repair (the history fetch owns the view). A short blip → the
+   * old heuristic, which only acts on real silence.
+   *
+   * @param hiddenForMs - how long the page was hidden; `0` when unknown.
+   * @param force - the carrier reported a genuine resume (persisted pageshow).
+   */
+  wake(hiddenForMs: number, force = false): void {
+    if (!this.sendingFlag) return;
+    if (this.listeners.size === 0) return;
+    if (force || hiddenForMs >= WAKE_FORCE_REATTACH_MS) {
+      this.reattach(`page woke after ${hiddenForMs}ms hidden`);
+      return;
+    }
+    this.checkAlive(true);
+  }
+
+  /**
+   * Cut the current connection and attach a fresh one.
+   *
+   * The turn lives on the gateway, not on the socket, so a new connection
+   * replays the compacted baseline of the SAME turn: the client lands exactly
+   * where the turn is instead of waiting on a socket that may already be
+   * half-open (what a suspended iOS PWA leaves behind).
+   */
+  private reattach(reason: string): void {
+    // One resume fires several signals (visibility, focus, and the liveness
+    // sweep's wall-clock jump) — rebuild once, not three times.
+    if (Date.now() - this.lastReattachAt < 2_000) return;
+    this.lastReattachAt = Date.now();
+    devLog('[chatStream] re-attaching', {
       sessionId: this.sessionId.slice(0, 8),
-      idleMs: now - this.lastActivity,
+      reason,
     });
+    if (this.resumeTimer) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = null;
+    }
+    this.resumeAttempts = 0;
+    this.lastVisibleCheck = Date.now();
     this.abortTransport();
+    // Not immediate: right after a wake-up the radio is often still coming
+    // back, and a POST sent a heartbeat ago may not have reached the gateway
+    // yet. The backoff path re-tries on its own if this one fails.
     this.scheduleResume();
   }
 
@@ -581,6 +684,19 @@ class SessionStream {
       this.notify();
       return;
     }
+    if (isPermanentReattachFailure(error.message)) {
+      // Retrying forever cannot help a turn the gateway refuses to serve
+      // (session deleted, project gone, token rejected). Stop streaming and let
+      // the history refetch settle the view.
+      this.activeTurns = 0;
+      this.sendingFlag = false;
+      this.thinkingFlag = false;
+      this.retryStatusValue = null;
+      this.notify();
+      this.notifyTurnComplete();
+      this.scheduleGc();
+      return;
+    }
     this.scheduleResume();
   }
 
@@ -599,35 +715,22 @@ class SessionStream {
 
   private scheduleResume(): void {
     if (this.resumeTimer || !this.sendingFlag) return;
-    if (this.resumeAttempts >= MAX_RESUME_ATTEMPTS) {
-      devLog('[chatStream] giving up on re-attach — waiting for turn completion');
-      this.finishTurnWithoutStream();
-      return;
-    }
     this.resumeAttempts += 1;
-    // 1s, 2s, 4s, then the 8s cap — long enough to ride out a mobile hand-off.
-    const delay = Math.min(1000 * 2 ** (this.resumeAttempts - 1), 8_000);
+    // 1s, 2s, 4s, then the 8s cap — long enough to ride out a mobile hand-off,
+    // and still running when the same hand-off lasts minutes.
+    const delay = Math.min(1000 * 2 ** (this.resumeAttempts - 1), RESUME_BACKOFF_MAX_MS);
+    if (this.resumeAttempts % 10 === 1) {
+      devLog('[chatStream] re-attach attempt', {
+        sessionId: this.sessionId.slice(0, 8),
+        attempt: this.resumeAttempts,
+      });
+    }
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
       if (!this.sendingFlag) return;
       this.liveFlag = false;
       this.resume();
     }, delay);
-  }
-
-  /**
-   * Re-attach is exhausted: stop pretending we can stream. The turn's content
-   * still lands in history — the WS completion push (or the next open of this
-   * session) refetches it.
-   */
-  private finishTurnWithoutStream(): void {
-    this.activeTurns = 0;
-    this.sendingFlag = false;
-    this.thinkingFlag = false;
-    this.retryStatusValue = null;
-    this.notify();
-    this.notifyTurnComplete();
-    this.scheduleGc();
   }
 
   private scheduleGc(): void {
@@ -893,12 +996,18 @@ class SessionStream {
       case 'idle':
       case 'resume_unavailable': {
         // Nothing to recover on the server: stop pretending we are streaming.
+        // The turn we thought was live finished (or was lost) while this page
+        // was away, so its terminal event is gone for good — the persisted
+        // reply is now the only truth, and a history refetch is what replaces
+        // the frozen partial bubble with it.
+        const wasSending = this.sendingFlag;
         this.activeTurns = 0;
         this.sendingFlag = false;
         this.thinkingFlag = false;
         this.retryStatusValue = null;
         this.liveFlag = false;
         this.notify();
+        if (wasSending) this.notifyTurnComplete();
         this.scheduleGc();
         break;
       }
@@ -1402,6 +1511,10 @@ class ChatStreamStore {
   private sessions = new Map<string, SessionStream>();
   private aliveTimer: ReturnType<typeof setInterval> | null = null;
   private visibilityBound = false;
+  /** When the page last went hidden (null = visible since the last wake-up). */
+  private hiddenSince: number | null = null;
+  /** Last wake-up already handled — coalesces the events one resume fires. */
+  private lastWakeAt = 0;
 
   private stream(sessionId: string, projectId: string): SessionStream {
     let stream = this.sessions.get(sessionId);
@@ -1478,10 +1591,20 @@ class ChatStreamStore {
   /**
    * The page woke up. Repair a stream that looks dead and, for the session the
    * user is looking at, re-probe for a turn that started while we were away.
+   *
+   * @param force - the carrier reported a genuine resume (persisted pageshow).
    */
-  handleWake(currentSessionId?: string, projectId?: string): void {
+  handleWake(currentSessionId?: string, projectId?: string, force = false): void {
+    const now = Date.now();
+    const hiddenFor = this.hiddenSince === null ? 0 : now - this.hiddenSince;
+    this.hiddenSince = null;
+    // Probing is throttled on its own and is the only path that discovers a
+    // turn started elsewhere, so it runs even when the wake-up is coalesced
+    // with a sibling event (visibilitychange + focus + pageshow).
     if (currentSessionId && projectId) this.ensureAttached(currentSessionId, projectId);
-    for (const stream of this.sessions.values()) stream.checkAlive(true);
+    if (now - this.lastWakeAt < WAKE_EVENT_DEBOUNCE_MS) return;
+    this.lastWakeAt = now;
+    for (const stream of this.sessions.values()) stream.wake(hiddenFor, force);
   }
 
   /** The network came back: retry stalled streams immediately. */
@@ -1509,6 +1632,8 @@ class ChatStreamStore {
       clearInterval(this.aliveTimer);
       this.aliveTimer = null;
     }
+    this.hiddenSince = null;
+    this.lastWakeAt = 0;
   }
 
   /**
@@ -1520,26 +1645,45 @@ class ChatStreamStore {
     if (typeof document !== 'undefined' && !this.visibilityBound) {
       this.visibilityBound = true;
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return;
-        for (const stream of this.sessions.values()) stream.checkAlive(true);
+        if (document.visibilityState !== 'visible') {
+          this.hiddenSince = Date.now();
+          return;
+        }
+        this.handleWake();
       });
       // bfcache restore (iOS/Android return to a suspended page) and a
       // regained network are both "the world changed" moments for a stream.
-      window.addEventListener('pageshow', () => {
-        for (const stream of this.sessions.values()) stream.checkAlive(true);
+      window.addEventListener('pageshow', (event) => {
+        this.handleWake(undefined, undefined, (event as PageTransitionEvent).persisted === true);
       });
+      // A standalone PWA resumed from the app switcher does not always report a
+      // visibility round-trip; focus is the belt to that braces.
+      window.addEventListener('focus', () => this.handleWake());
       window.addEventListener('online', () => this.handleOnline());
     }
     if (this.aliveTimer) return;
     if (typeof setInterval === 'undefined') return;
+    let lastTick = Date.now();
     this.aliveTimer = setInterval(() => {
       if (this.sessions.size === 0) {
         if (this.aliveTimer) clearInterval(this.aliveTimer);
         this.aliveTimer = null;
         return;
       }
+      const now = Date.now();
+      const drift = now - lastTick - ALIVE_SWEEP_MS;
+      lastTick = now;
+      if (drift >= WAKE_FORCE_REATTACH_MS && pageIsVisible()) {
+        // Wall-clock drift: timers do not run while the app is suspended, so a
+        // tick that should have been 15s ago is how a frozen page announces
+        // itself on the way back. iOS does not always report a visibility
+        // round-trip in standalone mode, so this is the fallback that still
+        // rebuilds the transport after a lock-screen or an app switch.
+        for (const stream of this.sessions.values()) stream.wake(drift);
+        return;
+      }
       for (const stream of this.sessions.values()) stream.checkAlive();
-    }, 15_000);
+    }, ALIVE_SWEEP_MS);
   }
 }
 
