@@ -12,5 +12,7 @@ export function resolveWechatConfig(raw: Partial<WechatConfig>): WechatConfig {
     textLimit: raw.textLimit ?? 2048,
     aesKey: raw.aesKey || undefined,
     allowedUsers: raw.allowedUsers ?? [],
+    showToolCalls: raw.showToolCalls !== false,
+    showSkillCalls: raw.showSkillCalls !== false,
   };
 }

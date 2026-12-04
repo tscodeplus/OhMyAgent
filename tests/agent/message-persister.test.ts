@@ -121,6 +121,50 @@ describe('persistMessages counter semantics', () => {
     expect(persisted.filter((r) => r.startsWith('user:')).length).toBe(1);
   });
 
+  it('writes the measured tool duration onto each persisted tool call and the turn summary', async () => {
+    // The history's collapsed row shows per-tool durations; the join key is the
+    // tool call id, never the order (a turn can be persisted in several
+    // batches, and the dispatcher's map is cumulative for the whole turn).
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([userMsg('q'), assistantToolCall('tc1'), assistantMsg('done')]),
+      sessionKey: 's4',
+      runtime: {
+        persistedMessageCount: 1,
+        turnTrace: {
+          reasoningMs: 4_200,
+          toolCount: 1,
+          tools: new Map([['tc1', 1_234]]),
+          steps: [
+            { type: 'thinking', ms: 4_200 },
+            { type: 'tool', id: 'tc1' },
+          ],
+        },
+      },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const metas = rows.map((r) => (r.metadata ? JSON.parse(String(r.metadata)) : {}));
+    const withTools = metas.find((m) => Array.isArray(m.tool_calls));
+    expect(withTools.tool_calls[0]).toMatchObject({ id: 'tc1', durationMs: 1_234 });
+    // The summary rides on the FINAL row (the one the reply's last bubble is).
+    const final = metas[metas.length - 1];
+    // The ordered steps are what let the expanded summary replay the turn
+    // (thinking → tool) instead of listing totals.
+    expect(final.trace).toEqual({
+      reasoningMs: 4_200,
+      toolCount: 1,
+      steps: [
+        { type: 'thinking', ms: 4_200 },
+        { type: 'tool', id: 'tc1' },
+      ],
+    });
+    // Reasoning TEXT is never stored — a step carries its duration only.
+    expect(JSON.stringify(metas)).not.toContain('thought about it');
+  });
+
   it('advances the counter so sequential turns do not overlap', async () => {
     const { rows, repo } = setup();
     const runtime = { persistedMessageCount: 1 };

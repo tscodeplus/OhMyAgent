@@ -215,7 +215,6 @@ describe('config', () => {
   const minimalConfig: AppConfig = {
     logging: { level: 'info' },
     uiLanguage: 'zh-CN',
-    showToolCalls: true,
     feishu: {
       enabled: false,
       appId: 'test-app',

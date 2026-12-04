@@ -5,7 +5,16 @@ export type SSEEventType =
   | 'text_delta'
   | 'tool_call_start'
   | 'tool_call_end'
+  /** Partial output of the tool in flight, throttled by the gateway (one line). */
+  | 'tool_progress'
   | 'thinking'
+  /**
+   * Live agent phase (OhMyAgent): `phase` carries what the agent is doing
+   * inside the turn (`reasoning` | `composing` | `tool`), the model round it
+   * belongs to, when it started, and the tool name for a `tool` phase. It is
+   * state, not progress: the activity strip renders it and ticks its own clock.
+   */
+  | 'phase'
   | 'done'
   | 'error'
   | 'turn_start'
@@ -34,6 +43,8 @@ export interface SSEEvent {
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  /** Measured wall-clock duration of a finished tool call. */
+  durationMs?: number;
   error?: string;
   message?: string;
   // Approval-related fields
@@ -43,6 +54,14 @@ export interface SSEEvent {
   reason?: string;
   decision?: string;
   footer?: Record<string, unknown>;
+  /** Live phase fields (see the `phase` event). */
+  phase?: 'reasoning' | 'composing' | 'tool';
+  /** LLM round within the turn, 1-based. */
+  round?: number;
+  /** Epoch ms the phase started (server clock). */
+  since?: number;
+  /** Turn summary attached to `done` (counts and durations, never text). */
+  trace?: { reasoningMs?: number; toolCount?: number };
   // User question fields
   requestId?: string;
   question?: string;
@@ -50,12 +69,14 @@ export interface SSEEvent {
   answer?: string;
   // Self-Harness improvement proposal fields
   proposal?: HarnessImprovementProposal;
-  // Re-attach (`resume`) fields
+  /** Re-attach (`resume`) fields. */
   streamId?: string;
   /** Monotone index of the newest event folded into the baseline. */
   index?: number;
   /** False when the replayed turn already finished (its log ends with done/error). */
   live?: boolean;
+  /** Epoch ms: the turn start on a `resume` frame, the call start on
+   *  `tool_call_start`. Server clock either way. */
   startedAt?: number;
   /** Compacted event log replaying the turn from its start. */
   events?: SSEEvent[];

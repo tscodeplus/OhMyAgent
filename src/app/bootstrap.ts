@@ -998,7 +998,6 @@ async function runBootstrap(): Promise<BootstrapResult> {
     logger.info(
       {
         logLevel: newConfig.logging.level,
-        showToolCalls: newConfig.showToolCalls,
         uiLanguage: newConfig.uiLanguage,
         memoryAutoRecall: newConfig.memory.autoRecall,
         fallbackModels: newConfig.fallbackModels,

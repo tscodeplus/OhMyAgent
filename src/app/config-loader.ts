@@ -63,7 +63,7 @@ function parseModelRef(ref: string): { provider: string; model: string } {
 //
 // A config typo must surface as a startup error, not silently become a
 // default (previously `port: 91O1` quietly became the default port and
-// `show_tool_calls: "false"` quietly became `true`). Rules:
+// `show_reasoning: "false"` quietly became `true`). Rules:
 //
 //   - missing (undefined/null)  → default (normal absence)
 //   - correct scalar type       → used as-is
@@ -878,11 +878,24 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     logging: { level: str(root.log_level, 'info', 'root.log_level') },
     uiLanguage: str(root.ui_language, 'en', 'root.ui_language'),
     setupWizardDone: root.setup_wizard_done === true,
-    showToolCalls: yamlBool(root.show_tool_calls, true, 'root.show_tool_calls'),
-    showSkillCalls: yamlBool(root.show_skill_calls, true, 'root.show_skill_calls'),
+    showReasoning: yamlBool(root.show_reasoning, true, 'root.show_reasoning'),
+    expandWorkTrace: yamlBool(root.expand_work_trace, true, 'root.expand_work_trace'),
 
     feishu: {
       enabled: yamlBool(feishu?.enabled, false, 'feishu?.enabled'),
+      // Tool / skill activity inside Feishu replies — independent of the WebUI,
+      // whose turn summary owns that surface. Missing → shown (the old global
+      // default), so an existing config keeps its behaviour.
+      showToolCalls: yamlBool(
+        feishu?.showToolCalls ?? feishu?.show_tool_calls,
+        true,
+        'feishu?.showToolCalls??feishu?.show_tool_calls',
+      ),
+      showSkillCalls: yamlBool(
+        feishu?.showSkillCalls ?? feishu?.show_skill_calls,
+        true,
+        'feishu?.showSkillCalls??feishu?.show_skill_calls',
+      ),
       // Accept both camelCase (from WebUI save) and snake_case (from manual YAML edit)
       appId: str(feishu?.appId ?? feishu?.app_id, '', 'feishu?.appId??feishu?.app_id'),
       appSecret: str(
@@ -1039,6 +1052,16 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
       (telegram?.botToken || telegram?.bot_token)
         ? {
             enabled: true,
+            showToolCalls: yamlBool(
+              telegram?.showToolCalls ?? telegram?.show_tool_calls,
+              true,
+              'telegram?.showToolCalls??telegram?.show_tool_calls',
+            ),
+            showSkillCalls: yamlBool(
+              telegram?.showSkillCalls ?? telegram?.show_skill_calls,
+              true,
+              'telegram?.showSkillCalls??telegram?.show_skill_calls',
+            ),
             // Accept both camelCase (from WebUI) and snake_case (manual YAML)
             botToken: str(
               telegram?.botToken ?? telegram?.bot_token,
@@ -1111,6 +1134,16 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     wechat: yamlBool(wechat?.enabled, false, 'wechat?.enabled')
       ? {
           enabled: true,
+          showToolCalls: yamlBool(
+            wechat?.showToolCalls ?? wechat?.show_tool_calls,
+            true,
+            'wechat?.showToolCalls??wechat?.show_tool_calls',
+          ),
+          showSkillCalls: yamlBool(
+            wechat?.showSkillCalls ?? wechat?.show_skill_calls,
+            true,
+            'wechat?.showSkillCalls??wechat?.show_skill_calls',
+          ),
           // Accept both camelCase (from WebUI) and snake_case (manual YAML)
           botToken:
             (wechat?.botToken ?? wechat?.bot_token)
@@ -1154,6 +1187,16 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
       (qq?.clientSecret || qq?.client_secret)
         ? {
             enabled: true,
+            showToolCalls: yamlBool(
+              qq?.showToolCalls ?? qq?.show_tool_calls,
+              true,
+              'qq?.showToolCalls??qq?.show_tool_calls',
+            ),
+            showSkillCalls: yamlBool(
+              qq?.showSkillCalls ?? qq?.show_skill_calls,
+              true,
+              'qq?.showSkillCalls??qq?.show_skill_calls',
+            ),
             // Accept both camelCase (from WebUI) and snake_case (manual YAML)
             appId: str(qq?.appId ?? qq?.app_id, '', 'qq?.appId??qq?.app_id'),
             clientSecret: str(
@@ -1578,11 +1621,11 @@ export function jsConfigToYaml(
       case 'defaultReasoningLevel':
         yaml.default_reasoning_level = value;
         break;
-      case 'showToolCalls':
-        yaml.show_tool_calls = value;
+      case 'expandWorkTrace':
+        yaml.expand_work_trace = value;
         break;
-      case 'showSkillCalls':
-        yaml.show_skill_calls = value;
+      case 'showReasoning':
+        yaml.show_reasoning = value;
         break;
       case 'uiLanguage':
         yaml.ui_language = value;

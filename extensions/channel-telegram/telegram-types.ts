@@ -16,6 +16,10 @@ export interface TelegramConfig {
   streamMode: 'edit' | 'send';
   textLimit: number;
   streamIntervalMs: number;
+  /** Show 🔧 tool lines inside the reply (default true). */
+  showToolCalls?: boolean;
+  /** Show ⚡️ skill lines inside the reply (default true). */
+  showSkillCalls?: boolean;
 }
 
 /** Union type for all callback/inline-query actions sent from Telegram inline keyboards. */

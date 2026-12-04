@@ -1,0 +1,230 @@
+/**
+ * The POST /chat SSE contract, as the WebUI stream store consumes it.
+ *
+ * The store is a pure reducer over these frames, so the frames ARE the product:
+ * `turn_start` opens the bubble, `phase` drives the running activity strip,
+ * `thinking` fills its reasoning lane, `tool_call_*` builds the strip's tool
+ * rows, and `done.trace` is the summary the strip collapses to (and the
+ * persister writes to `metadata.trace`).
+ *
+ * A fake agent service drives the real `SSEReplyDispatcher` through one turn, so
+ * the assertion covers the layer that actually publishes those events — a change
+ * to `onPhase`/`onReasoningDelta`/`onComplete` wiring breaks this test rather
+ * than silently freezing the UI again.
+ */
+
+import { describe, it, expect } from 'vitest';
+import Fastify from 'fastify';
+import { registerChatRoutes } from '../../src/app/webui/chat-routes.js';
+
+/** Parse the SSE payload of an inject response into frames. */
+function framesOf(payload: string): Array<Record<string, any>> {
+  return payload
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)) as Record<string, any>);
+}
+
+/**
+ * Build an app whose agent service runs a scripted turn. The dispatcher is the
+ * only thing under test, so the "agent" is whatever calls it.
+ */
+function makeApp(script: (dispatcher: any) => void) {
+  const app = Fastify({ logger: false });
+  const agentService = {
+    getSessionModel: () => undefined,
+    getSessionReasoningLevel: () => undefined,
+    getSessionAgentId: () => undefined,
+    execute: async (_message: string, options: any) => {
+      script(options.replyDispatcherOverride);
+    },
+  };
+  registerChatRoutes(app, {
+    agentService: agentService as any,
+    projectStore: {
+      getById: (id: string) => (id === 'proj-1' ? { id, agent_id: undefined } : undefined),
+    } as any,
+    getFooterConfig: () => ({
+      showAgentName: false,
+      showModel: true,
+      showCompleted: true,
+      showElapsed: true,
+      showUsage: false,
+      showCacheHitRate: false,
+      showReasoning: false,
+    }),
+    getShowSkillCalls: () => true,
+  } as any);
+  return app;
+}
+
+async function runTurn(script: (dispatcher: any) => void) {
+  const app = makeApp(script);
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/projects/proj-1/chat',
+    payload: { sessionId: 'sess-1', message: 'hi', clientMsgId: 'client-msg-0001' },
+  });
+  await app.close();
+  return framesOf(res.payload);
+}
+
+describe('POST /chat — activity stream contract', () => {
+  it('publishes reasoning, phases and a measured trace summary', async () => {
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onPhase('reasoning', { round: 1, since: 1_000 });
+      d.onReasoningDelta('先看 ');
+      d.onReasoningDelta('chat-routes');
+      d.onPhase('tool', { round: 1, since: 2_000, toolName: 'shell' });
+      d.onToolStart('shell', { command: 'ls' }, 'call-1');
+      d.onToolEnd('shell', 'ok', false, 'call-1');
+      d.onPhase('reasoning', { round: 2, since: 3_000 });
+      d.onPhase('composing', { round: 2, since: 3_500 });
+      d.onTextDelta('答案');
+      d.onComplete({ input: 10, output: 5, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    const types = frames.map((f) => f.type);
+    expect(types).toEqual([
+      'turn_start',
+      'phase',
+      'thinking',
+      'thinking',
+      'phase',
+      'tool_call_start',
+      'tool_call_end',
+      'phase',
+      'phase',
+      'text_delta',
+      'done',
+    ]);
+
+    // The reasoning lane reaches the client verbatim — it is the text the strip
+    // streams. It is NOT part of the answer and never persisted.
+    const reasoning = frames.filter((f) => f.type === 'thinking').map((f) => f.data);
+    expect(reasoning).toEqual(['先看 ', 'chat-routes']);
+
+    // A tool phase carries the tool name even before the tool call event.
+    const toolPhase = frames.find((f) => f.type === 'phase' && f.phase === 'tool');
+    expect(toolPhase).toMatchObject({ toolName: 'shell', round: 1 });
+
+    // The done frame carries the summary the strip collapses to.
+    const done = frames.at(-1)!;
+    expect(done.trace).toMatchObject({ toolCount: 1 });
+    expect(done.trace.reasoningMs).toBeGreaterThan(0);
+  });
+
+  it('timestamps tool calls so the strip can time them without a local clock', async () => {
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onPhase('tool', { round: 1, since: 1_000, toolName: 'bash' });
+      d.onToolStart('bash', { command: 'pnpm test' }, 'call-1');
+      // Progress is throttled: the second frame inside the window is dropped,
+      // and an identical digest is never re-sent.
+      d.onToolProgress('bash', { content: [{ type: 'text', text: 'run 1\nrun 2' }] }, 'call-1');
+      d.onToolProgress('bash', { content: [{ type: 'text', text: 'run 3' }] }, 'call-1');
+      d.onToolEnd('bash', 'ok', false, 'call-1');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    const start = frames.find((f) => f.type === 'tool_call_start')!;
+    // Server clock, so a replayed baseline shows the same duration.
+    expect(typeof start.startedAt).toBe('number');
+
+    const end = frames.find((f) => f.type === 'tool_call_end')!;
+    expect(typeof end.durationMs).toBe('number');
+    expect(end.durationMs).toBeGreaterThanOrEqual(0);
+
+    const progress = frames.filter((f) => f.type === 'tool_progress');
+    expect(progress).toHaveLength(1);
+    // One line, and the newest one — progress is a ticker, not a log.
+    expect(progress[0]).toMatchObject({ toolCallId: 'call-1', data: 'run 2' });
+  });
+
+  it('drops the reasoning text but keeps the timing when show_reasoning is off', async () => {
+    const app = Fastify({ logger: false });
+    registerChatRoutes(app, {
+      agentService: {
+        getSessionModel: () => undefined,
+        getSessionReasoningLevel: () => undefined,
+        execute: async (_m: string, options: any) => {
+          const d = options.replyDispatcherOverride;
+          d.onStart();
+          d.onPhase('reasoning', { round: 1, since: 1_000 });
+          d.onReasoningDelta('internal thoughts');
+          d.onTextDelta('答案');
+          d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+        },
+      } as any,
+      projectStore: {
+        getById: (id: string) => (id === 'proj-1' ? { id, agent_id: undefined } : undefined),
+      } as any,
+      getShowReasoning: () => false,
+    } as any);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/projects/proj-1/chat',
+      payload: { sessionId: 'sess-1', message: 'hi' },
+    });
+    await app.close();
+    const frames = framesOf(res.payload);
+
+    // No thought text on the wire...
+    expect(JSON.stringify(frames)).not.toContain('internal thoughts');
+    expect(frames.map((f) => f.type)).not.toContain('thinking');
+    // ...but the phase strip still says the model is thinking, and the turn
+    // still reports how long it spent (the summary row is not disabled).
+    expect(frames.some((f) => f.type === 'phase' && f.phase === 'reasoning')).toBe(true);
+    expect(frames.at(-1)!.trace.reasoningMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('carries the tool call and the ordered steps the summary renders', async () => {
+    // There is no "hide tool calls" switch any more: a call is visible only
+    // through the activity strip and the settled summary, so the stream always
+    // carries it — name, timing, progress, and the order the turn ran in.
+    const frames: Array<Record<string, any>> = [];
+    const app = makeApp((d) => {
+      d.onStart();
+      d.onPhase('reasoning', { round: 1, since: 1_000 });
+      d.onReasoningDelta('look at the repo');
+      d.onPhase('tool', { round: 1, since: 1_500, toolName: 'bash' });
+      d.onToolStart('bash', { command: 'sleep 1' }, 'call-1');
+      d.onToolProgress('bash', { content: [{ type: 'text', text: 'working' }] }, 'call-1');
+      d.onToolEnd('bash', 'ok', false, 'call-1');
+      d.onPhase('reasoning', { round: 2, since: 2_000 });
+      d.onReasoningDelta('now answer');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/projects/proj-1/chat',
+      payload: { sessionId: 'sess-1', message: 'hi' },
+    });
+    await app.close();
+    frames.push(...framesOf(res.payload));
+    const types = frames.map((f) => f.type);
+
+    expect(types).toContain('tool_call_start');
+    expect(types).toContain('tool_progress');
+    const start = frames.find((f) => f.type === 'tool_call_start')!;
+    expect(start.toolName).toBe('bash');
+    expect(start.toolCallId).toBe('call-1');
+    expect(typeof start.startedAt).toBe('number');
+    expect(frames.find((f) => f.type === 'tool_progress')!.data).toBe('working');
+
+    // The settled summary needs the ORDER, not just the totals: thinking, the
+    // call, then the thinking that followed it. The reasoning TEXT never
+    // travels in `done` — the strip is its only home.
+    const done = frames.at(-1)!;
+    expect(done.trace).toMatchObject({ toolCount: 1 });
+    expect(done.trace.steps.map((s: { type: string }) => s.type)).toEqual([
+      'thinking',
+      'tool',
+      'thinking',
+    ]);
+    expect(done.trace.steps[1]).toEqual({ type: 'tool', id: 'call-1' });
+    expect(JSON.stringify(done.trace)).not.toContain('look at the repo');
+  });
+});

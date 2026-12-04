@@ -10,8 +10,6 @@ export const SEARCH_INDEX: SearchEntry[] = [
   { tabId: 'general', labelKey: 'settings.appearance.theme' },
   { tabId: 'general', labelKey: 'settings.appearance.language' },
   { tabId: 'general', labelKey: 'settings.general.logLevel' },
-  { tabId: 'general', labelKey: 'settings.general.showToolCalls' },
-  { tabId: 'general', labelKey: 'settings.general.showSkillCalls' },
   { tabId: 'general', labelKey: 'settings.footer.title' },
   { tabId: 'general', labelKey: 'settings.general.advanced' },
   { tabId: 'general', labelKey: 'settings.general.databasePath' },
@@ -107,6 +105,11 @@ export const SEARCH_INDEX: SearchEntry[] = [
   { tabId: 'channels', labelKey: 'settings.channels.telegram' },
   { tabId: 'channels', labelKey: 'settings.channels.wechat' },
   { tabId: 'channels', labelKey: 'settings.channels.qq' },
+  // The WebUI's own switches; they live in the channels tab's WebUI card.
+  { tabId: 'channels', labelKey: 'settings.channels.showReasoning' },
+  { tabId: 'channels', labelKey: 'settings.channels.expandWorkTrace' },
+  { tabId: 'channels', labelKey: 'settings.channels.showToolCalls' },
+  { tabId: 'channels', labelKey: 'settings.channels.showSkillCalls' },
 
   // Tools
   { tabId: 'tools', labelKey: 'settings.groups.toolsPolicy' },

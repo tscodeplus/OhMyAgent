@@ -36,8 +36,20 @@ export interface PersistMessagesOptions {
     agentName?: string;
     /** Skill name activated for this turn (consumed on first assistant message). */
     skillActivatedName?: string;
-    /** Respect showToolCalls setting — skip tool call metadata when false. */
-    showToolCalls?: boolean;
+    /**
+     * Turn summary (reasoning duration + tool count) captured from the
+     * dispatcher. Persisted on the turn's FINAL assistant row so the history
+     * renders the same one-line summary the live activity strip collapsed to;
+     * the reasoning text itself is never stored.
+     */
+    turnTrace?: {
+      reasoningMs: number;
+      toolCount: number;
+      /** Tool call id → measured duration, written onto each persisted call. */
+      tools?: Map<string, number>;
+      /** Ordered phases of the turn — replayed by the expanded summary row. */
+      steps?: Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>;
+    };
   };
   messageRepository: MessageRepository;
   logger: Logger;
@@ -276,21 +288,26 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       }
 
       // 2. Extract tool calls from blocks (deduplicated by id).
-      // Skip when showToolCalls is off — tool metadata must not leak into
-      // persisted messages, otherwise they'd appear on page refresh.
-      const persistTools = runtime.showToolCalls !== false;
-      const toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> = [];
+      const toolCalls: Array<{
+        id: string;
+        name: string;
+        arguments: Record<string, unknown>;
+        /** Wall-clock duration the call took, when the dispatcher measured it.
+         *  Kept on the call itself (not in a parallel array) so history can pair
+         *  it with no ordering assumption — the id is the join key. */
+        durationMs?: number;
+      }> = [];
       const toolCallIds = new Set<string>();
-      if (persistTools) {
-        for (const block of pending.blocks) {
-          if (block.type === 'toolCall' && block.id && block.name && !toolCallIds.has(block.id)) {
-            toolCallIds.add(block.id);
-            toolCalls.push({
-              id: block.id,
-              name: block.name,
-              arguments: (block.arguments || {}) as Record<string, unknown>,
-            });
-          }
+      for (const block of pending.blocks) {
+        if (block.type === 'toolCall' && block.id && block.name && !toolCallIds.has(block.id)) {
+          toolCallIds.add(block.id);
+          const durationMs = runtime.turnTrace?.tools?.get(block.id);
+          toolCalls.push({
+            id: block.id,
+            name: block.name,
+            arguments: (block.arguments || {}) as Record<string, unknown>,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          });
         }
       }
 
@@ -306,7 +323,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           >
         | undefined;
       const hasSkill = !!runtime.skillActivatedName;
-      const hasToolSegments = persistTools && toolCalls.length > 0;
+      const hasToolSegments = toolCalls.length > 0;
       if (hasToolSegments || hasSkill || guardSegments.length > 0) {
         segments = [...guardSegments];
         // Skill activation segment goes first (before any text/tool blocks)
@@ -316,7 +333,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         for (const block of pending.blocks) {
           if (block.type === 'text' && block.text) {
             segments.push({ type: 'text', content: block.text });
-          } else if (persistTools && block.type === 'toolCall' && block.id) {
+          } else if (block.type === 'toolCall' && block.id) {
             segments.push({ type: 'tool_call', id: block.id });
           }
         }
@@ -330,10 +347,27 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         runtime.skillActivatedName = undefined;
       }
       if (segments) meta.segments = segments;
-      if (persistTools && toolCalls.length > 0) meta.tool_calls = toolCalls;
+      if (toolCalls.length > 0) meta.tool_calls = toolCalls;
       if (isFinal) {
         if (batchImages.length > 0) meta.images = batchImages;
         if (batchFiles.length > 0) meta.files = batchFiles;
+        // Summary of the turn's work: durations and counts only, so the
+        // history can render one collapsed line where the live activity strip
+        // was. Stored on the final row (like images/files) because that is the
+        // row the reply's last bubble renders. A turn with neither reasoning
+        // nor tools gets no summary row — there is nothing to summarize.
+        if (
+          runtime.turnTrace &&
+          (runtime.turnTrace.reasoningMs > 0 || runtime.turnTrace.toolCount > 0)
+        ) {
+          meta.trace = {
+            reasoningMs: runtime.turnTrace.reasoningMs,
+            toolCount: runtime.turnTrace.toolCount,
+            ...(runtime.turnTrace.steps && runtime.turnTrace.steps.length > 0
+              ? { steps: runtime.turnTrace.steps }
+              : {}),
+          };
+        }
       }
       // A failed provider stream carries a zero-initialized usage that never
       // saw its final usage chunk — persist the error instead so the UI never

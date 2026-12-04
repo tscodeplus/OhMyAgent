@@ -485,8 +485,22 @@ export class AgentService {
       footerConfig?: FooterConfig;
       /** Skill name activated for this turn (consumed by persistMessages on first assistant msg). */
       skillActivatedName?: string;
-      /** Whether to persist tool call metadata (respects showToolCalls setting). */
-      showToolCalls?: boolean;
+      /**
+       * Tool calls always persist: the collapsed summary row and its expandable
+       * tool list are the only place history shows them.
+       */
+      /**
+       * What the turn did, for the collapsed summary row the history renders
+       * (counts + durations only — never the reasoning text). Captured by
+       * reference from the dispatcher at turn start and read at agent_end, so
+       * the numbers are final by the time the row is written.
+       */
+      turnTrace?: {
+        reasoningMs: number;
+        toolCount: number;
+        /** Tool call id → measured duration, persisted onto each tool call. */
+        tools?: Map<string, number>;
+      };
       /** Timestamp of the last turn on this session — idle-TTL eviction key. */
       lastTouchedAt: number;
       /** True while execute() is running a turn; the sweeper must never drop
@@ -825,9 +839,16 @@ export class AgentService {
     if (!runtime.agentName && dispatcherAny.agentName) {
       runtime.agentName = dispatcherAny.agentName as string;
     }
-    // Capture showToolCalls for persistence gating — when off, skip tool
-    // call metadata so tool cards don't appear on page refresh.
-    runtime.showToolCalls = dispatcherAny.showToolCalls !== false;
+    // Capture the turn summary: the dispatcher accumulates it as
+    // reasoning/tool events arrive, the persister reads it at agent_end.
+    runtime.turnTrace = dispatcherAny.turnTrace as
+      | {
+          reasoningMs: number;
+          toolCount: number;
+          tools?: Map<string, number>;
+          steps?: Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>;
+        }
+      | undefined;
     // Clear cached approval session so each turn gets a fresh tracker
     (runtime.turnContext as Record<string, unknown>).approvalSession = undefined;
     runtime.bridge = new EventBridge(dispatcher, this.persistence?.logger);
@@ -838,12 +859,10 @@ export class AgentService {
     // text_delta arrives. EventBridge dispatches pendingSkillName after onStart.
     const skillName = runtime.turnContext.activatedSkillName;
     if (skillName) {
-      // Respect showSkillCalls setting for both SSE dispatch AND persistence.
-      // When off, skip both so the notification doesn't appear on refresh either.
-      if (dispatcherAny.showSkillCalls !== false) {
-        runtime.bridge.pendingSkillName = skillName;
-        runtime.skillActivatedName = skillName;
-      }
+      // Always dispatched and persisted: the activation shows up as a step in
+      // the turn's work summary, which is the only place it belongs.
+      runtime.bridge.pendingSkillName = skillName;
+      runtime.skillActivatedName = skillName;
       // Clear turnContext so it only fires once per turn
       runtime.turnContext.activatedSkillName = undefined;
     }

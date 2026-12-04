@@ -184,8 +184,7 @@ export async function registerWebUIRoutes(
     projectStore,
     db: cfg.db,
     getFooterConfig: () => cfg.getConfig().footer,
-    getShowSkillCalls: () => cfg.getConfig().showSkillCalls,
-    getShowToolCalls: () => cfg.getConfig().showToolCalls,
+    getShowReasoning: () => cfg.getConfig().showReasoning,
     agentManager: cfg.services.agentManager,
     getConfig: () => cfg.getConfig(),
     commandDeps: {

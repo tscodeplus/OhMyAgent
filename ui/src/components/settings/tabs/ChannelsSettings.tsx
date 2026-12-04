@@ -9,8 +9,18 @@ import Spinner from '../../ui/Spinner';
 import QRCodeModal from '../QRCodeModal';
 import { CHANNELS_REQUIRED_RULES } from '../requiredFields';
 
-function ChannelCard({ name, children }: { name: string; children: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
+function ChannelCard({
+  name,
+  defaultOpen = false,
+  children,
+}: {
+  name: string;
+  /** Open on mount. Only the WebUI card does: it holds two switches and no
+   *  credentials, so a collapsed card would just hide them behind a click. */
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   // overflow-hidden only while collapsed: when open it would clip the
   // absolutely-positioned Select dropdown panels rendered inside the content.
   return (
@@ -35,6 +45,59 @@ function ChannelCard({ name, children }: { name: string; children: React.ReactNo
   );
 }
 
+/**
+ * What a channel's replies show while the agent works.
+ *
+ * Per channel on purpose: a group chat and a private DM have different noise
+ * budgets. The WebUI is not one of these — it renders the turn's work summary
+ * instead of 🔧/⚡️ lines, and its own two switches sit in the card above.
+ * Both default to on, which is what the retired global switches defaulted to.
+ */
+function ReplyDetailToggles({
+  channel,
+  config,
+  getField,
+  setField,
+  t,
+}: {
+  channel: ChannelType;
+  config: Record<string, unknown>;
+  getField: <T>(path: string, fallback: T) => T;
+  setField: (path: string, value: unknown) => void;
+  t: (key: string) => string;
+}) {
+  return (
+    <div className="rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 space-y-2">
+      <div className="flex items-center justify-between">
+        <div>
+          <label className="text-sm">{t('settings.channels.showToolCalls')}</label>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.channels.showToolCallsDesc')}
+          </p>
+        </div>
+        <Toggle
+          checked={getField(`${channel}.showToolCalls`, config.showToolCalls !== false) as boolean}
+          onChange={(v) => setField(`${channel}.showToolCalls`, v)}
+        />
+      </div>
+      <div className="flex items-center justify-between">
+        <div>
+          <label className="text-sm">{t('settings.channels.showSkillCalls')}</label>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.channels.showSkillCallsDesc')}
+          </p>
+        </div>
+        <Toggle
+          checked={
+            getField(`${channel}.showSkillCalls`, config.showSkillCalls !== false) as boolean
+          }
+          onChange={(v) => setField(`${channel}.showSkillCalls`, v)}
+        />
+      </div>
+    </div>
+  );
+}
+
 interface ChannelsSettingsProps {
   tabId?: string;
   registerHandle?: (tabId: string, handle: SettingsTabHandle | null) => void;
@@ -42,6 +105,9 @@ interface ChannelsSettingsProps {
 }
 
 type ChannelType = 'feishu' | 'wechat' | 'qq' | 'telegram';
+
+/** Config prefixes whose changes require a gateway restart. */
+const CHANNEL_RESTART_PREFIXES = ['feishu.', 'telegram.', 'wechat.', 'qq.'];
 
 export default function ChannelsSettings({
   tabId = 'channels',
@@ -53,7 +119,10 @@ export default function ChannelsSettings({
     tabId,
     registerHandle,
     onDirtyChange,
-    undefined,
+    // Only a real channel edit needs a gateway restart. The WebUI card below
+    // writes `showReasoning` / `expandWorkTrace`, which the running server picks
+    // up lazily — listing just the channel prefixes keeps its banner honest.
+    CHANNEL_RESTART_PREFIXES,
     CHANNELS_REQUIRED_RULES,
   );
 
@@ -143,6 +212,39 @@ export default function ChannelsSettings({
 
   return (
     <div className="space-y-3">
+      {/* WebUI — the built-in surface. Listed first because it is what the
+          operator is looking at, and above the IM cards because its two
+          switches only describe this interface. */}
+      <ChannelCard name={t('settings.channels.webuiCard')} defaultOpen>
+        <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          {t('settings.channels.webuiHint')}
+        </p>
+        <div className="flex items-center justify-between">
+          <div>
+            <label className="text-sm">{t('settings.channels.showReasoning')}</label>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.channels.showReasoningDesc')}
+            </p>
+          </div>
+          <Toggle
+            checked={getField('showReasoning', config?.showReasoning !== false) as boolean}
+            onChange={(v) => setField('showReasoning', v)}
+          />
+        </div>
+        <div className="flex items-center justify-between">
+          <div>
+            <label className="text-sm">{t('settings.channels.expandWorkTrace')}</label>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.channels.expandWorkTraceDesc')}
+            </p>
+          </div>
+          <Toggle
+            checked={getField('expandWorkTrace', config?.expandWorkTrace !== false) as boolean}
+            onChange={(v) => setField('expandWorkTrace', v)}
+          />
+        </div>
+      </ChannelCard>
+
       {/* Feishu / Lark */}
       <ChannelCard name={t('settings.channels.feishu')}>
         <div className="flex items-center justify-between">
@@ -189,6 +291,13 @@ export default function ChannelsSettings({
                 onChange={(v) => setField('feishu.wsEnabled', v)}
               />
             </div>
+            <ReplyDetailToggles
+              channel="feishu"
+              config={feishu}
+              getField={getField}
+              setField={setField}
+              t={t}
+            />
           </>
         ) : null}
       </ChannelCard>
@@ -261,6 +370,13 @@ export default function ChannelsSettings({
                 { value: 'send', label: t('settings.channels.opt_send') },
               ]}
             />
+            <ReplyDetailToggles
+              channel="telegram"
+              config={telegram}
+              getField={getField}
+              setField={setField}
+              t={t}
+            />
           </>
         ) : null}
       </ChannelCard>
@@ -287,6 +403,13 @@ export default function ChannelsSettings({
               placeholder={
                 getField('wechat.botToken', String(wechat.botToken || '')) ? undefined : ''
               }
+            />
+            <ReplyDetailToggles
+              channel="wechat"
+              config={wechat}
+              getField={getField}
+              setField={setField}
+              t={t}
             />
           </>
         ) : null}
@@ -321,6 +444,13 @@ export default function ChannelsSettings({
               placeholder={
                 getField('qq.clientSecret', String(qq.clientSecret || '')) ? undefined : ''
               }
+            />
+            <ReplyDetailToggles
+              channel="qq"
+              config={qq}
+              getField={getField}
+              setField={setField}
+              t={t}
             />
           </>
         ) : null}

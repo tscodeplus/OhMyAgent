@@ -409,8 +409,8 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
         model: modelName,
         agentName,
         footerConfig: config.footer,
-        showToolCalls: config.showToolCalls,
-        showSkillCalls: config.showSkillCalls,
+        showToolCalls: config.feishu.showToolCalls !== false,
+        showSkillCalls: config.feishu.showSkillCalls !== false,
         logger,
       });
     },

@@ -5,7 +5,7 @@
 
 import type { Agent } from '../pi-mono/agent/agent.js';
 import type { AgentEvent } from '../pi-mono/agent/types.js';
-import type { ReplyDispatcher, Usage } from '../app/types.js';
+import type { ReplyDispatcher, TurnPhase, Usage } from '../app/types.js';
 import type { Logger } from 'pino';
 import { computeCacheHitRate } from '../channel/usage-summary.js';
 import { i18n } from '../i18n/index.js';
@@ -61,12 +61,41 @@ export class EventBridge {
    * created a message bubble before the skill text_delta arrives.
    */
   pendingSkillName?: string;
+  /**
+   * LLM round counter of the current run (1-based). pi-mono emits one
+   * `turn_start` per model round — a tool round ends the turn and opens the
+   * next one — so this is what the WebUI activity strip shows as "第 N 轮".
+   */
+  private round = 0;
+  /** Last phase published for this run (dedupe: a phase is state, not an event). */
+  private phase: TurnPhase | 'idle' = 'idle';
 
   constructor(
     private replyDispatcher: ReplyDispatcher,
     logger?: Logger,
   ) {
     this.logger = logger;
+  }
+
+  /**
+   * Publish a phase transition to the dispatcher.
+   *
+   * Transitions only: a consumer renders the phase as state (a label, a
+   * spinner, an elapsed clock), so re-publishing the same phase would move its
+   * `since` stamp and restart the animation on every delta.
+   */
+  private emitPhase(phase: TurnPhase, toolName?: string, force = false): void {
+    if (!force && this.phase === phase && !toolName) return;
+    this.phase = phase;
+    try {
+      this.replyDispatcher.onPhase?.(phase, {
+        round: this.round,
+        since: Date.now(),
+        ...(toolName ? { toolName } : {}),
+      });
+    } catch {
+      this.logger?.debug('Dispatcher onPhase failed — continuing');
+    }
   }
 
   /**
@@ -379,6 +408,8 @@ export class EventBridge {
           this.resetPlanFilter(); // Prevent <plan> state leakage across turns
           this.resetThinkFilter(); // ... and the same for unbalanced think tags
           this.terminalDispatched = false; // New run, new terminal signal allowed
+          this.round = 0;
+          this.phase = 'idle';
           await this.dispatchSafely(() => this.replyDispatcher.onStart());
           // Dispatch skill activation AFTER turn_start so the frontend has
           // already created the message bubble (beginTurn) before the
@@ -391,20 +422,35 @@ export class EventBridge {
           }
           break;
 
+        case 'turn_start':
+          // One model round begins. The phase opens as `reasoning` — the model
+          // is thinking until its first answer token — which is also what the
+          // activity strip shows between two tool rounds.
+          this.round += 1;
+          // Forced: the phase is usually still `reasoning` here, but the round
+          // counter is what tells the strip the previous tool round closed.
+          this.emitPhase('reasoning', undefined, true);
+          break;
+
         case 'message_update': {
           const sub = event.assistantMessageEvent;
           if (sub.type === 'text_delta') {
             const filtered = this.filterPlanDelta(this.filterThinkDelta(sub.delta));
             if (filtered) {
+              this.emitPhase('composing');
               this.replyDispatcher.onTextDelta(filtered);
             }
           } else if (sub.type === 'thinking_delta') {
+            this.emitPhase('reasoning');
             this.replyDispatcher.onReasoningDelta(sub.delta);
           }
           break;
         }
 
         case 'tool_execution_start':
+          // Phase first: the activity strip is the only place a WebUI reader sees
+          // this call at all, and it must say so the moment the call starts.
+          this.emitPhase('tool', event.toolName);
           this.replyDispatcher.onToolStart(event.toolName, event.args, event.toolCallId);
           break;
 
@@ -433,6 +479,27 @@ export class EventBridge {
             event.isError,
             event.toolCallId,
           );
+          // The tool round is over: the next model round follows immediately
+          // (the loop opens it with `turn_start`, but that can be seconds away
+          // on a slow provider). Publishing `reasoning` here means the strip
+          // never sits on a finished tool with no visible activity.
+          this.emitPhase('reasoning');
+          break;
+
+        case 'tool_execution_update':
+          // Partial output of a long-running tool (pi-mono's ToolUpdateSink).
+          // Best-effort: a channel without a progress line simply ignores it,
+          // and the dispatcher that shows it is responsible for throttling —
+          // this fires per chunk, not per second.
+          try {
+            this.replyDispatcher.onToolProgress?.(
+              event.toolName,
+              event.partialResult,
+              event.toolCallId,
+            );
+          } catch {
+            /* best-effort */
+          }
           break;
 
         case 'agent_end': {

@@ -18,5 +18,7 @@ export function resolveTelegramConfig(raw: TelegramConfig): TelegramConfig {
     streamMode: raw.streamMode ?? 'edit',
     textLimit: raw.textLimit ?? 4096,
     streamIntervalMs: raw.streamIntervalMs ?? 500,
+    showToolCalls: raw.showToolCalls !== false,
+    showSkillCalls: raw.showSkillCalls !== false,
   };
 }

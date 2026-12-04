@@ -262,6 +262,11 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
       ...(meta?.userQuestion ? { userQuestion: meta.userQuestion } : {}),
       ...(meta?.skill_activated ? { skill_activated: meta?.skill_activated } : {}),
       ...(meta?.error ? { error: meta.error } : {}),
+      // Turn summary written by the message persister: reasoning duration and
+      // tool count. The reasoning TEXT is deliberately absent — it is a
+      // live-only lane, so a reloaded conversation shows the collapsed line and
+      // the tool cards, never a stored thinking transcript.
+      ...(meta?.trace ? { trace: meta.trace } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(files.length > 0 ? { files } : {}),
     };
@@ -274,7 +279,15 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
     if (meta?.segments && Array.isArray(meta.segments) && meta.segments.length > 0) {
       const toolCallsById = new Map<string, Record<string, unknown>>();
       const toolCalls = meta?.tool_calls as
-        Array<{ id: string; name: string; arguments: Record<string, unknown> }> | undefined;
+        | Array<{
+            id: string;
+            name: string;
+            arguments: Record<string, unknown>;
+            /** Measured duration, persisted alongside the call (see the
+             *  message persister) so history can show it without tool_runs. */
+            durationMs?: number;
+          }>
+        | undefined;
       if (toolCalls) {
         for (const tc of toolCalls) {
           if (tc.id) toolCallsById.set(tc.id, tc as unknown as Record<string, unknown>);
@@ -314,6 +327,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
                 id: tc.id,
                 name: tc.name,
                 arguments: tc.arguments,
+                ...(typeof tc.durationMs === 'number' ? { durationMs: tc.durationMs } : {}),
                 // Historical tool calls completed for this response to exist
                 status: 'success',
               },

@@ -39,6 +39,8 @@ import type {
   MessageImage,
   MessageSegment,
   ToolCall,
+  TraceStep,
+  TurnTrace,
   UserQuestion,
 } from '../types/session';
 
@@ -121,6 +123,83 @@ const PROBE_MIN_INTERVAL_MS = 10_000;
 /** How long a settled session's stream state is kept while nobody views it. */
 const SETTLED_RETENTION_MS = 10 * 60_000;
 
+/**
+ * One tool call as the activity strip tracks it.
+ *
+ * `call` is the SAME object the message's `tool_calls` carry — status and
+ * output are mutated in one place. The rest is timing and progress.
+ */
+export interface ActivityTool {
+  call: ToolCall;
+  /** Epoch ms the gateway reported the call starting. */
+  startedAt: number;
+  /** Measured duration, set when the call ended. */
+  durationMs?: number;
+  /** Newest progress line from `tool_progress` (live only). */
+  progress?: string;
+}
+
+/**
+ * One thing the turn did, in the order it happened.
+ *
+ * The strip is a timeline, not two lanes: a turn reads "thinking → tool →
+ * thinking → tool", and concatenating all reasoning into one block (with all
+ * tools listed below it) misreported a model that reasoned *about* a tool
+ * result as one that thought once and then ran everything. Consecutive
+ * reasoning deltas merge into the entry they continue; one arriving after a
+ * tool opens a new entry.
+ */
+export type ActivityEntry =
+  | {
+      /**
+       * A skill activation is a step of the turn, not a card: it belongs in the
+       * timeline between two reasoning runs, in the order it was activated.
+       */
+      kind: 'skill';
+      name: string;
+      /** Epoch ms the activation was reported. */
+      startedAt: number;
+    }
+  | {
+      kind: 'reasoning';
+      /** Epoch ms of the first delta of this run. */
+      startedAt: number;
+      /** Epoch ms of the newest delta — `lastAt - startedAt` is its duration. */
+      lastAt: number;
+      text: string;
+    }
+  | { kind: 'tool'; tool: ActivityTool };
+
+/**
+ * What the agent is doing right now, as reported by the server's `phase`
+ * events (and rebuilt from them on a re-attach baseline).
+ *
+ * This is the state the running activity strip renders. It exists because a
+ * boolean "thinking" flag could only ever describe the start of a turn: the
+ * long silent windows that made a live turn look stopped — between two tool
+ * rounds, and while a tool itself ran — had no representation at all.
+ */
+export interface ChatActivity {
+  /** Current phase. `awaiting_user` is client-derived: an approval or question
+   *  card is on screen and the turn is paused until it is answered. */
+  phase: 'reasoning' | 'composing' | 'tool' | 'awaiting_user';
+  /** LLM round within the turn (1-based, 0 until the server reports one). */
+  round: number;
+  /** Epoch ms this phase started — the strip's per-phase clock. */
+  since: number;
+  /** Epoch ms the turn started — the strip's total clock. */
+  turnStartedAt: number;
+  /** Tool running in the `tool` phase, when the server named one. */
+  toolName?: string;
+  /**
+   * What the turn has done so far, oldest first: reasoning runs and tool calls
+   * interleaved exactly as they happened. Reasoning is a live-only lane — it is
+   * not the answer, it never joins the bubble's content, and it is never
+   * persisted.
+   */
+  entries: ActivityEntry[];
+}
+
 export interface ChatStreamSnapshot {
   /** Streaming-only bubbles: assistant drafts, tool cards, approval/question cards. */
   messages: Message[];
@@ -132,6 +211,8 @@ export interface ChatStreamSnapshot {
   retryStatus: string | null;
   /** A live SSE connection (POST or re-attach) is attached right now. */
   live: boolean;
+  /** Live agent activity of the running turn (null when nothing is running). */
+  activity: ChatActivity | null;
 }
 
 const EMPTY_SNAPSHOT: ChatStreamSnapshot = {
@@ -140,6 +221,7 @@ const EMPTY_SNAPSHOT: ChatStreamSnapshot = {
   thinking: false,
   retryStatus: null,
   live: false,
+  activity: null,
 };
 
 /** Parameters of one turn started from the chat input. */
@@ -262,6 +344,20 @@ class SessionStream {
   private retryStatusValue: string | null = null;
   private liveFlag = false;
 
+  // ── Live activity (the running trace strip) ──
+  /** Current phase, round and phase clock, or null while nothing runs. */
+  private activity: ChatActivity | null = null;
+  /**
+   * Ordered activity of the current turn (see {@link ActivityEntry}). Kept
+   * apart from the bubble's text accumulator because it is a different lane:
+   * text is the answer (persisted), this is the model's working (live only).
+   */
+  private activityEntries: ActivityEntry[] = [];
+  /** Epoch ms the current turn started — the strip's total elapsed clock. */
+  private turnStartedAt = 0;
+  /** Throttles activity-only notifications (reasoning arrives per token). */
+  private notifyTimer: ReturnType<typeof setTimeout> | null = null;
+
   // ── Current turn accumulator (previously ChatInput refs) ──
   private assistantId = '';
   /**
@@ -367,6 +463,7 @@ class SessionStream {
       thinking: this.thinkingFlag,
       retryStatus: this.retryStatusValue,
       live: this.liveFlag,
+      activity: this.activity,
     };
     this.cached = { revision: this.revision, snapshot };
     return snapshot;
@@ -409,6 +506,7 @@ class SessionStream {
     this.sendingFlag = true;
     this.thinkingFlag = false;
     this.retryStatusValue = null;
+    this.resetActivity();
     this.lastActivity = Date.now();
     if (!params.preserveContent) {
       // Regular send: the new user message clears the previous turn's bubbles
@@ -463,6 +561,7 @@ class SessionStream {
     this.steerBubble = true;
     this.sendingFlag = true;
     this.thinkingFlag = false;
+    this.resetActivity();
     this.notify();
   }
 
@@ -664,6 +763,10 @@ class SessionStream {
       clearTimeout(this.deltaTimer);
       this.deltaTimer = null;
     }
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
     const abort = this.abort;
     this.abort = null;
     this.liveFlag = false;
@@ -674,6 +777,10 @@ class SessionStream {
     if (this.resumeTimer) {
       clearTimeout(this.resumeTimer);
       this.resumeTimer = null;
+    }
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
     }
   }
 
@@ -890,6 +997,8 @@ class SessionStream {
     this.toolCalls = [];
     this.closedBubbles = [];
     this.runningTools.clear();
+    this.activity = null;
+    this.activityEntries = [];
   }
 
   private buildAssistantMessage(extra?: Partial<Message>): Message {
@@ -927,24 +1036,6 @@ class SessionStream {
   }
 
   /**
-   * Locate the tool card for `toolCallId`: on the live bubble, or on a bubble a
-   * pause card closed. `tool_call_end` for an approval-gated tool always lands
-   * after the split, so the live timeline alone is not enough.
-   */
-  private bubbleOwningTool(
-    toolCallId: string,
-  ): { timeline: AssistantTimeline; index: number; bubble?: ClosedBubble } | undefined {
-    const liveIndex = this.timeline.indexOfToolCall(toolCallId);
-    if (liveIndex >= 0) return { timeline: this.timeline, index: liveIndex };
-    for (let i = this.closedBubbles.length - 1; i >= 0; i -= 1) {
-      const bubble = this.closedBubbles[i]!;
-      const index = bubble.timeline.indexOfToolCall(toolCallId);
-      if (index >= 0) return { timeline: bubble.timeline, index, bubble };
-    }
-    return undefined;
-  }
-
-  /**
    * Flush pending text into the timeline, then publish the bubble. The flush is
    * what makes segment order independent of flush timing.
    */
@@ -954,6 +1045,109 @@ class SessionStream {
     this.ensureBubble();
     this.timeline.flushText();
     this.applyMessages([this.buildAssistantMessage({ content: this.timeline.cleaned })]);
+  }
+
+  // ── Live activity ──
+
+  /** Start a fresh activity record for a new turn (nothing is known yet). */
+  private resetActivity(): void {
+    this.activity = null;
+    this.activityEntries = [];
+    this.turnStartedAt = Date.now();
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+  }
+
+  /**
+   * Append reasoning, extending the run it belongs to.
+   *
+   * Consecutive deltas are one entry; a delta that arrives after a tool opens a
+   * new one — that is what turns the strip into a timeline instead of one
+   * concatenated block of thinking above a list of calls.
+   */
+  private appendReasoning(delta: string): void {
+    const now = Date.now();
+    const last = this.activityEntries[this.activityEntries.length - 1];
+    if (last?.kind === 'reasoning') {
+      last.text += delta;
+      last.lastAt = now;
+      return;
+    }
+    this.activityEntries.push({ kind: 'reasoning', startedAt: now, lastAt: now, text: delta });
+  }
+
+  /** The entry carrying a tool call, if any. */
+  private findToolEntry(toolCallId: string): ActivityTool | undefined {
+    for (let i = this.activityEntries.length - 1; i >= 0; i -= 1) {
+      const entry = this.activityEntries[i]!;
+      if (entry.kind === 'tool' && entry.tool.call.id === toolCallId) return entry.tool;
+    }
+    return undefined;
+  }
+
+  /**
+   * Replace the activity record with the current phase.
+   *
+   * Every field is explicit so the state stays a pure function of the events
+   * seen — that is what makes a replayed `resume` baseline render the same
+   * strip as the live stream did: the entry list comes from the reducer state
+   * the replay is rebuilding, never from whatever the previous render held.
+   */
+  private setActivity(patch: {
+    phase: ChatActivity['phase'];
+    round?: number;
+    since?: number;
+    toolName?: string;
+  }): void {
+    const prev = this.activity;
+    this.activity = {
+      phase: patch.phase,
+      round: patch.round ?? prev?.round ?? 0,
+      since: patch.since ?? Date.now(),
+      // A tool name belongs to the `tool` phase only: carrying it into
+      // `reasoning` would leave a stale "running bash" line under a model that
+      // already got its result back.
+      toolName: patch.toolName ?? (patch.phase === 'tool' ? prev?.toolName : undefined),
+      turnStartedAt: this.turnStartedAt,
+      entries: this.activityEntries,
+    };
+  }
+
+  /**
+   * The tool that is still executing, if any.
+   *
+   * Parallel tool calls make "the tool round ended" a per-call fact, not a
+   * per-turn one: the gateway publishes `reasoning` after EACH call finishes,
+   * and flipping the strip there would claim the agent went back to thinking
+   * while a sibling call is still running.
+   */
+  private runningTool(): ActivityTool | undefined {
+    for (const entry of this.activityEntries) {
+      if (entry.kind === 'tool' && entry.tool.call.status === 'running') return entry.tool;
+    }
+    return undefined;
+  }
+
+  /** Phase to report for the tool list as it stands now. */
+  private phaseForTools(): { phase: 'tool' | 'reasoning'; toolName?: string } {
+    const running = this.runningTool();
+    return running ? { phase: 'tool', toolName: running.call.name } : { phase: 'reasoning' };
+  }
+
+  /**
+   * Notify subscribers at most once per {@link DELTA_FLUSH_INTERVAL_MS}.
+   * Reasoning arrives per token and never touches a message, so it must not
+   * take the message path (which re-publishes the bubble and re-parses its
+   * markdown).
+   */
+  private notifyThrottled(): void {
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      this.notify();
+    }, DELTA_FLUSH_INTERVAL_MS);
   }
 
   // ── Reducer ──
@@ -969,6 +1163,10 @@ class SessionStream {
       case 'resume': {
         // Opening frame of a re-attach: replace state from the compacted log.
         this.resetForReplay();
+        // The baseline replays events but not the moment the turn started, so
+        // the strip's total clock comes from the frame itself.
+        const turnStartedAt =
+          typeof event.startedAt === 'number' && event.startedAt > 0 ? event.startedAt : Date.now();
         const replayedEvents = event.events ?? [];
         this.replaying = true;
         try {
@@ -978,12 +1176,23 @@ class SessionStream {
         } finally {
           this.replaying = false;
         }
+        // Applied AFTER the replay: a replayed `turn_start` stamps its own
+        // `Date.now()` (it is the start of a turn as far as a live stream
+        // knows), and the hub's frame is the authoritative clock — the strip
+        // must show the real elapsed time of a turn that began before we
+        // re-attached.
+        this.turnStartedAt = turnStartedAt;
+        if (this.activity) this.activity = { ...this.activity, turnStartedAt };
         const live = event.live === true;
         this.sendingFlag = live;
         this.liveFlag = live;
         if (!live) {
           this.thinkingFlag = false;
           this.retryStatusValue = null;
+          // Nothing is running: the replayed bubble carries the collapsed
+          // summary, so a settled baseline must not leave a live strip behind.
+          this.activity = null;
+          this.activityEntries = [];
         }
         this.notify();
         // The reducer's own turn-complete notification is suppressed while
@@ -1006,6 +1215,7 @@ class SessionStream {
         this.thinkingFlag = false;
         this.retryStatusValue = null;
         this.liveFlag = false;
+        this.activity = null;
         this.notify();
         if (wasSending) this.notifyTurnComplete();
         this.scheduleGc();
@@ -1022,6 +1232,9 @@ class SessionStream {
     switch (event.type) {
       case 'turn_start':
         this.thinkingFlag = true;
+        // A new agent run: its activity record starts empty, and its phase
+        // arrives with the first `phase` event (pi-mono's `turn_start`).
+        this.resetActivity();
         // Reuse the bubble eagerly created by beginSteerTurn.
         if (this.steerBubble) {
           this.steerBubble = false;
@@ -1042,12 +1255,19 @@ class SessionStream {
         this.retryStatusValue = null;
         const skillName = event.data || '';
         if (skillName) {
-          // beginFragment flushes the text streamed before the skill marker, so
-          // the marker lands after it instead of erasing it.
-          this.timeline.beginFragment({ type: 'skill', name: skillName });
-          this.emitAssistantUpdate();
+          // A step of the strip's timeline, like a tool call: no card goes into
+          // the bubble any more, and the settled summary replays it from the
+          // message's `skill_activated` metadata.
+          this.activityEntries.push({ kind: 'skill', name: skillName, startedAt: Date.now() });
+          if (this.activity) {
+            this.activity = { ...this.activity, entries: this.activityEntries };
+          } else {
+            // A skill can activate before the first phase event.
+            this.setActivity({ phase: 'reasoning' });
+          }
+          this.notify();
         } else {
-          // No card to publish — still surface the cleared flag (see turn_start).
+          // Nothing to record — still surface the cleared flag (see turn_start).
           this.notify();
         }
         break;
@@ -1092,11 +1312,20 @@ class SessionStream {
         };
         this.runningTools.set(tc.id, tc);
         this.toolCalls.push(tc);
-        // Closes the text run first: everything streamed before this call keeps
-        // its own segment above the card (also on a replayed baseline, where no
-        // throttled flush ever ran).
-        this.timeline.beginFragment({ type: 'tool_call', toolCall: tc });
-        this.emitAssistantUpdate();
+        // The strip's timeline is turn-scoped (the message's `tool_calls` are
+        // bubble-scoped: a pause card splits the bubble, never the turn).
+        this.activityEntries.push({
+          kind: 'tool',
+          tool: {
+            call: tc,
+            startedAt: typeof event.startedAt === 'number' ? event.startedAt : Date.now(),
+          },
+        });
+        // The strip is where a call is visible — live and settled. Nothing is
+        // appended to the bubble's timeline: no tool card is rendered there
+        // any more, so a `tool_call` segment would only be dropped at render.
+        this.setActivity({ phase: 'tool', toolName: tc.name });
+        this.notify();
         break;
       }
 
@@ -1106,28 +1335,38 @@ class SessionStream {
         if (existing && toolCallId) {
           existing.status = event.isError ? 'error' : 'success';
           existing.output = event.data ?? '';
+          if (typeof event.durationMs === 'number') existing.durationMs = event.durationMs;
           this.runningTools.delete(toolCallId);
-          const owner = this.bubbleOwningTool(toolCallId);
-          if (owner) {
-            // A clone forces the card to re-render with its final status.
-            owner.timeline.updateToolCall(owner.index, { ...existing });
-            // Immediately extract media from webui_send_media / computer_use
-            // (send_screenshot) output for inline display.
-            if (
-              (existing.name === 'webui_send_media' || existing.name === 'computer_use') &&
-              existing.status === 'success' &&
-              existing.output
-            ) {
-              const media = extractMediaSegment(existing.output);
-              if (media) owner.timeline.insertAfter(owner.index, media);
-            }
-            if (owner.bubble) {
-              // The card sits in a bubble a pause card already closed (the
-              // approval gated this very tool). Republish that bubble, or its
-              // card stays "running" for the rest of the conversation.
-              this.applyMessages([this.buildMessageFor(owner.bubble)]);
-              break;
-            }
+        }
+        if (toolCallId) {
+          const row = this.findToolEntry(toolCallId);
+          if (row) {
+            if (typeof event.durationMs === 'number') row.durationMs = event.durationMs;
+            // The running tool's progress line is stale the moment it ends.
+            row.progress = undefined;
+          }
+        }
+        // Back to the model's turn — but only when nothing else is still
+        // executing. Publishing this after the bookkeeping (not before it) is
+        // what keeps a parallel batch showing "running" until its last call
+        // returns; the old order announced `reasoning` after the first one.
+        this.setActivity(this.phaseForTools());
+
+        // No card to finish in the bubble — but a media-producing tool's
+        // output *is* bubble content, and it belongs where the call happened:
+        // appended to the current text run instead of after a card that no
+        // longer exists.
+        if (
+          existing &&
+          (existing.name === 'webui_send_media' || existing.name === 'computer_use') &&
+          existing.status === 'success' &&
+          existing.output
+        ) {
+          const media = extractMediaSegment(existing.output);
+          if (media) {
+            this.timeline.beginFragment(media);
+            this.emitAssistantUpdate();
+            break;
           }
         }
         // Nothing on the live bubble to publish: emitting here would open an
@@ -1156,6 +1395,10 @@ class SessionStream {
           approval: approvalData,
           created_at: new Date().toISOString(),
         };
+        // The turn is paused on a human decision. Client-derived (the approval
+        // sender publishes outside the dispatcher), and replayed identically
+        // from a reconnect baseline.
+        this.setActivity({ phase: 'awaiting_user' });
         this.approvalMessages.set(approvalData.approvalId, approvalMsg);
         this.applyMessages([approvalMsg]);
         break;
@@ -1177,6 +1420,9 @@ class SessionStream {
           this.approvalMessages.set(aid, resolved);
           this.applyMessages([resolved]);
         }
+        // The pause is over — the turn resumes on the gateway. If the gated
+        // tool is now executing, say so; otherwise the model is thinking again.
+        if (this.sendingFlag) this.setActivity(this.phaseForTools());
         break;
       }
 
@@ -1198,6 +1444,7 @@ class SessionStream {
           created_at: new Date().toISOString(),
         };
         this.questionMessages.set(questionData.requestId, questionMsg);
+        this.setActivity({ phase: 'awaiting_user' });
         this.applyMessages([questionMsg]);
         break;
       }
@@ -1217,6 +1464,7 @@ class SessionStream {
           this.questionMessages.set(qid, resolved);
           this.applyMessages([resolved]);
         }
+        if (this.sendingFlag) this.setActivity(this.phaseForTools());
         break;
       }
 
@@ -1236,9 +1484,63 @@ class SessionStream {
       }
 
       case 'thinking':
-        // Reasoning content is deliberately suppressed in the WebUI.
-        this.touchActivity();
+        // Reasoning is a live-only lane. It joins the activity timeline (the
+        // strip renders it streaming, in the position it happened) but never
+        // the bubble's content and never the database: history keeps only the
+        // measured durations.
+        this.appendReasoning(event.data || '');
+        if (this.activity && this.activity.phase === 'reasoning') {
+          // Same phase — only the text grew, so the phase clock must not move.
+          this.activity = { ...this.activity, entries: this.activityEntries };
+        } else {
+          this.setActivity({ phase: 'reasoning' });
+        }
+        this.thinkingFlag = false;
+        this.retryStatusValue = null;
+        this.notifyThrottled();
         break;
+
+      case 'phase': {
+        // Phase transitions are the whole point: they are what keeps the strip
+        // alive during the two windows that used to look frozen — a tool
+        // running, and the gap between a tool result and the next answer token.
+        const phase =
+          event.phase === 'tool' || event.phase === 'composing' ? event.phase : 'reasoning';
+        this.thinkingFlag = false;
+        this.retryStatusValue = null;
+        const round = typeof event.round === 'number' ? event.round : undefined;
+        const since = typeof event.since === 'number' ? event.since : undefined;
+        if (phase === 'reasoning' && this.runningTool()) {
+          // The gateway ends the tool ROUND per call; a parallel batch is still
+          // running. Keep showing the work, named by the call that remains.
+          this.setActivity({ ...this.phaseForTools(), round, since });
+        } else {
+          this.setActivity({
+            phase,
+            round,
+            since,
+            ...(typeof event.toolName === 'string' ? { toolName: event.toolName } : {}),
+          });
+        }
+        this.notify();
+        break;
+      }
+
+      case 'tool_progress': {
+        // One throttled line per running tool: where the tool is right now.
+        // Not a log — the row has room for a ticker, and the full output is
+        // kept on the call itself.
+        const id = event.toolCallId;
+        if (!id || typeof event.data !== 'string' || !event.data) break;
+        const row = this.findToolEntry(id);
+        if (!row) break;
+        row.progress = event.data;
+        // The row lives inside the activity object; a shallow clone keeps React
+        // seeing a new value when only progress changed (the phase did not).
+        if (this.activity) this.activity = { ...this.activity, entries: this.activityEntries };
+        this.notifyThrottled();
+        break;
+      }
 
       case 'done': {
         this.finishTurn(event);
@@ -1368,11 +1670,16 @@ class SessionStream {
     // add an empty bubble below the card.
     const hasOpenBubble =
       !!this.assistantId && (!this.timeline.isEmpty || this.toolCalls.length > 0);
+    // The collapsed summary row that takes over from the live activity strip.
+    // The server's numbers are used because the persisted row records the same
+    // ones — a client-side reconstruction would drift from history.
+    const trace = summarizeTurnTrace(event, footer);
     if (hasOpenBubble) {
       this.applyMessages([
         this.buildAssistantMessage({
           content: finalText,
           footer: footer || undefined,
+          trace,
           images: dedupedImages.length > 0 ? dedupedImages : undefined,
           files: dedupedFiles.length > 0 ? dedupedFiles : undefined,
           // Keep the original creation time so this bubble stays in its correct
@@ -1390,6 +1697,12 @@ class SessionStream {
       this.sendingFlag = false;
       this.thinkingFlag = false;
       this.liveFlag = false;
+      // The strip is gone: the bubble now carries the collapsed row, and the
+      // history row that replaces it holds the same record.
+      this.activity = null;
+      // The entries were display state for the strip; the persisted `trace`
+      // (steps + durations) is what the settled summary row renders from.
+      this.activityEntries = [];
       // A settled turn replayed from a live baseline is history for this
       // connection, not its end: the reopen handler decides what follows.
       if (!this.replaying) {
@@ -1414,6 +1727,8 @@ class SessionStream {
     this.sendingFlag = false;
     this.thinkingFlag = false;
     this.liveFlag = false;
+    this.activity = null;
+    this.activityEntries = [];
     if (!this.replaying) this.abortTransport();
 
     const errorText = event.error || '';
@@ -1442,6 +1757,42 @@ class SessionStream {
       this.scheduleGc();
     }
   }
+}
+
+/**
+ * The collapsed summary row of a finished turn, or undefined when the turn did
+ * no visible work (a one-shot answer has nothing to summarize).
+ *
+ * Comes from the `done` event's `trace`, which the server accumulates while the
+ * turn runs — the same record the message persister stores, so the live
+ * collapse and the reloaded history agree to the number.
+ */
+function summarizeTurnTrace(event: SSEEvent, footer?: MessageFooter): TurnTrace | undefined {
+  const raw = event.trace as
+    { reasoningMs?: unknown; toolCount?: unknown; steps?: unknown } | undefined;
+  const reasoningMs = typeof raw?.reasoningMs === 'number' ? raw.reasoningMs : 0;
+  const toolCount = typeof raw?.toolCount === 'number' ? raw.toolCount : 0;
+  if (reasoningMs <= 0 && toolCount <= 0) return undefined;
+  // Steps keep the settled summary in the order the turn ran (thinking → tool
+  // → thinking). Malformed entries are dropped rather than trusted: the list
+  // is rendered as-is and a bad one would throw at render time.
+  const steps = Array.isArray(raw?.steps)
+    ? raw.steps.flatMap((step): TraceStep[] => {
+        if (!step || typeof step !== 'object') return [];
+        const s = step as { type?: unknown; ms?: unknown; id?: unknown };
+        if (s.type === 'thinking' && typeof s.ms === 'number') {
+          return [{ type: 'thinking', ms: s.ms }];
+        }
+        if (s.type === 'tool' && typeof s.id === 'string') return [{ type: 'tool', id: s.id }];
+        return [];
+      })
+    : [];
+  return {
+    reasoningMs,
+    toolCount,
+    elapsedMs: footer?.elapsed ?? 0,
+    ...(steps.length > 0 ? { steps } : {}),
+  };
 }
 
 /** Pull an inline media segment out of a tool output's markdown link. */

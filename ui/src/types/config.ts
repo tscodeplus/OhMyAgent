@@ -1,8 +1,10 @@
 export interface AppConfig {
   logging: { level: string };
   uiLanguage: string;
-  showToolCalls: boolean;
-  showSkillCalls: boolean;
+  /** Stream the model's reasoning text into the WebUI activity strip. */
+  showReasoning: boolean;
+  /** Start a running turn's work strip expanded (it always folds when it ends). */
+  expandWorkTrace: boolean;
   footer: Record<string, boolean>;
   piAi: {
     provider: string;

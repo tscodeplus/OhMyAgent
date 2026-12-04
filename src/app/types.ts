@@ -109,9 +109,22 @@ export interface AppConfig {
     level: 'fatal' | 'error' | 'warn' | 'info' | 'debug' | 'trace';
   };
   uiLanguage: 'zh-CN' | 'en';
-  /** Show tool execution indicators in channel replies (🔧 name... / ✓ name). Default: true. */
-  showToolCalls: boolean;
-  showSkillCalls: boolean;
+  /**
+   * Stream the model's reasoning text to the WebUI's live activity strip.
+   * Default: true. Turning it off leaves the phase strip intact (a timed
+   * "thinking" row) — the setting is about the thought text, not about whether
+   * the user can see that the agent is working. Distinct from
+   * `footer.showReasoning`, which is the reasoning *strength* (自动→高).
+   */
+  showReasoning: boolean;
+  /**
+   * Start the running turn's work strip expanded. Default: true. Off keeps the
+   * strip to its one-line header while the turn runs — that header still names
+   * the running step (tool name + argument snippet, or the skill), so a folded
+   * strip never looks like a stalled turn. Either way the turn's work is folded
+   * into the collapsed summary row once it ends.
+   */
+  expandWorkTrace: boolean;
   feishu: {
     /** When false, the Feishu channel is disabled even if credentials are configured. Default: true. */
     enabled: boolean;
@@ -128,6 +141,10 @@ export interface AppConfig {
      *  Empty list = allow all. Also serves as the admin list for privileged
      *  slash commands (e.g. /permission). Mirrors Telegram/WeChat/QQ. */
     allowedUsers: string[];
+    /** Show 🔧 tool lines inside replies. Default: true. The WebUI ignores it. */
+    showToolCalls: boolean;
+    /** Show ⚡️ skill lines inside replies. Default: true. The WebUI ignores it. */
+    showSkillCalls: boolean;
   };
   piAi: {
     provider: string;
@@ -923,10 +940,34 @@ export interface Usage {
   cacheHitRate?: number;
 }
 
+/**
+ * What the agent is doing inside a turn, for live streaming surfaces.
+ *
+ * A phase is state, not a progress event: `reasoning` covers the model's
+ * thinking before (and between) tool rounds, `composing` is answer text
+ * streaming, `tool` is a tool executing. The WebUI renders it as a running
+ * activity strip — for a tool, that strip is where the call appears at all:
+ * the transcript itself carries no tool cards, live or settled.
+ */
+export type TurnPhase = 'reasoning' | 'composing' | 'tool';
+
 export interface ReplyDispatcher {
   onStart(): void | Promise<void>;
   onTextDelta(delta: string): void;
   onReasoningDelta(delta: string): void;
+  /**
+   * Live phase transition (OhMyAgent). Optional — channels without a live
+   * activity surface simply skip it. Fired only on transitions, so a consumer
+   * can render it as state instead of counting events.
+   */
+  onPhase?(phase: TurnPhase, meta: { round: number; since: number; toolName?: string }): void;
+  /**
+   * Partial result of the tool call in flight (OhMyAgent). Optional — only
+   * surfaces that show live progress implement it. Fired very frequently for a
+   * chatty tool, so a dispatcher must throttle; the payload is the pi-mono
+   * `AgentToolResult`, not a digest.
+   */
+  onToolProgress?(name: string, partial: unknown, toolCallId?: string): void;
   onToolStart(name: string, args: unknown, toolCallId?: string): void;
   onToolEnd(name: string, result: unknown, isError?: boolean, toolCallId?: string): void;
   /** Update the model name for footer display (for fallback tracking). */
@@ -940,7 +981,7 @@ export interface ReplyDispatcher {
    * is what it actually runs at.
    */
   setReasoningStrength?(strength: { policy: string; level: string }): void;
-  /** Skill activation notification (when showSkillCalls is enabled). */
+  /** Skill activation, rendered as a step of the turn's work summary. */
   onSkillActivated?(skillName: string): void;
   /**
    * Stream retry/fallback progress (OhMyAgent). Optional — channels without a

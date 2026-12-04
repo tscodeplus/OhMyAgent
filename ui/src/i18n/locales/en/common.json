@@ -64,6 +64,27 @@
       "reasoningLevelDefault": "Default"
     },
     "thinking": "Thinking",
+    "activity": {
+      "running": "Running",
+      "phaseReasoning": "Thinking",
+      "phaseComposing": "Writing the answer",
+      "phaseTool": "Running a tool",
+      "round": "Round {{round}}",
+      "toolRunning": "Running {{name}}",
+      "reasoningTitle": "Thought process",
+      "phaseAwaiting": "Waiting for you",
+      "awaitingHint": "Paused until you answer the card above"
+    },
+    "trace": {
+      "tools": "Tool calls: {{n}}",
+      "details": "Show what it did",
+      "toolMissing": "tool call (details unavailable)",
+      "thinkingOf": "thought {{duration}}",
+      "elapsedOf": "{{duration}} total",
+      "durationMs": "{{ms}} ms",
+      "durationS": "{{seconds}}s",
+      "skill": "skill"
+    },
     "streamRetryRetry": "Model {{failed}} failed temporarily, retrying (attempt {{attempt}}/{{max}})…",
     "streamRetryFallback": "Model {{failed}} failed, switching to {{model}}…",
     "backToBottom": "Back to bottom",
@@ -255,10 +276,6 @@
     "general": {
       "logLevel": "Log Level",
       "language": "Language",
-      "showToolCalls": "Show Tool Calls",
-      "showToolCallsDesc": "Display tool call process in conversation",
-      "showSkillCalls": "Show Skill Calls",
-      "showSkillCallsDesc": "Display skill activation notifications in conversation",
       "databasePath": "Database Path",
       "rateLimit": "Rate Limit (max concurrent)",
       "rateLimitWindow": "Rate Limit (window ms)",
@@ -634,7 +651,17 @@
       "qrReconfigureMessage": "Doing this will overwrite existing {{channel}} configuration. Continue?",
       "webhookUrl": "Webhook URL",
       "webhookSecret": "Webhook Secret",
-      "webhookSecretPlaceholder": "Secret token to verify Telegram webhook requests"
+      "webhookSecretPlaceholder": "Secret token to verify Telegram webhook requests",
+      "showToolCalls": "Show Tool Calls",
+      "showToolCallsDesc": "Show tool names and argument summaries inside replies (tool output is never included)",
+      "showSkillCalls": "Show Skill Calls",
+      "showSkillCallsDesc": "Show skill activation notices inside replies",
+      "webuiCard": "WebUI (built-in interface)",
+      "webuiHint": "These two only affect the built-in browser / desktop interface, not IM channels — each channel has its own switches in the cards below.",
+      "showReasoning": "Show Reasoning",
+      "showReasoningDesc": "Stream the model's thinking text into the activity strip; off keeps the timed thinking status, so a turn never looks stalled",
+      "expandWorkTrace": "Expand Work Process While Running",
+      "expandWorkTraceDesc": "Expand thinking and tool calls during a turn; off keeps one header line that still names the running step (e.g. web_search and its query), click to expand. The work always folds into one summary line when it ends"
     },
     "websearch": {
       "provider": "Search Provider",
@@ -1070,7 +1097,7 @@
       "unavailableTitle": "Judge service unavailable",
       "unavailableDesc": "The judge API is not available yet (an older server or the service being off); update the server before configuring.",
       "points": {
-                "memory-inject": {
+        "memory-inject": {
           "label": "Recalled-memory injection",
           "desc": "One verdict per ranked recalled memory; exclude only when confidently unrelated to this turn. The current pool is never judged; gray/timeout keeps everything."
         },

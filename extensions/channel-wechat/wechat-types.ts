@@ -11,6 +11,10 @@ export interface WechatConfig {
   textLimit: number;
   aesKey?: string;
   allowedUsers: string[];
+  /** Show tool lines inside replies (default true). */
+  showToolCalls?: boolean;
+  /** Show skill lines inside replies (default true). */
+  showSkillCalls?: boolean;
 }
 
 /** A single item inside an iLink message's item_list. */

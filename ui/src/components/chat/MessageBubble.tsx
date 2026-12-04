@@ -1,12 +1,13 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { AlertTriangle, Bot, User, Download, X, Zap } from 'lucide-react';
+import { AlertTriangle, Bot, User, Download, FileText, X, Zap } from 'lucide-react';
 import type { Message, MessageSegment, ToolCall, ChatProviderError } from '../../types/session';
 import ToolCallCard from './ToolCallCard';
 import ToolCallsGroup from './ToolCallsGroup';
 import ApprovalCard, { type ApprovalDecision } from './ApprovalCard';
 import UserQuestionCard from './UserQuestionCard';
 import HarnessImprovementCard from './HarnessImprovementCard';
+import { TraceSummaryLine } from './ActivityTrace';
 import { apiRequest, getToken } from '../../utils/api';
 import { isElectron, getElectronAPI } from '../../utils/env';
 import { useToast } from '../ui/Toast';
@@ -37,6 +38,40 @@ interface MessageBubbleProps {
 }
 
 /**
+ * Localize well-known English plan-template headers/keywords emitted by the
+ * model (the server-side team-mode prompt is English by design, but the
+ * `<plan>` block is shown verbatim to the user). Case-insensitive exact /
+ * word-boundary matching keeps this deterministic while tolerating model
+ * casing drift; unknown wording passes through.
+ */
+function localizePlanWording(inner: string, tr?: (key: string) => string): string {
+  if (!tr) return inner;
+  const rules: Array<[RegExp, string, string]> = [
+    [
+      /^### Subtask Decomposition.*$/im,
+      'planBlock.subtaskDecomposition',
+      `### ${tr('planBlock.subtaskDecomposition')}`,
+    ],
+    [
+      /^### Parallel Strategy.*$/im,
+      'planBlock.parallelStrategy',
+      `### ${tr('planBlock.parallelStrategy')}`,
+    ],
+    [/\bAll-parallel\b/gi, 'planBlock.allParallel', tr('planBlock.allParallel')],
+    [/\bSequential\b/gi, 'planBlock.sequential', tr('planBlock.sequential')],
+    [/\bMixed\b/gi, 'planBlock.mixed', tr('planBlock.mixed')],
+  ];
+  let out = inner;
+  for (const [re, key, to] of rules) {
+    if (to && to !== key) out = out.replace(re, to);
+  }
+  return out;
+}
+
+/** `<plan>` blocks still being written or literally truncated at the tail. */
+const PARTIAL_PLAN_TAGS = ['<p', '</p', '<pl', '</pl', '<pla', '</pla', '<plan', '</plan'];
+
+/**
  * Convert <plan>...</plan> tags emitted by the LLM into standard markdown
  * blockquotes so ReactMarkdown can parse them correctly.
  *
@@ -46,40 +81,13 @@ interface MessageBubbleProps {
  *
  * By converting to blockquote syntax with a header, the plan content renders
  * as a visually-distinct block with full markdown support (headings, lists,
- * code fences, etc.).
+ * code fences, etc.). A settled turn does not use this path: its plan is
+ * folded into the work summary (`extractPlans` + `stripPlanBlocks`).
  */
 function formatPlanBlocks(content: string, label: string, tr?: (key: string) => string): string {
   if (!content) return content;
-  // Localize well-known English plan-template headers/keywords emitted by
-  // the model (the server-side team-mode prompt is English by design, but
-  // the <plan> block is shown verbatim to the user). Case-insensitive
-  // exact / word-boundary matching keeps this deterministic while
-  // tolerating model casing drift; unknown wording passes through.
-  const localize = (inner: string): string => {
-    if (!tr) return inner;
-    const rules: Array<[RegExp, string, string]> = [
-      [
-        /^### Subtask Decomposition.*$/im,
-        'planBlock.subtaskDecomposition',
-        `### ${tr('planBlock.subtaskDecomposition')}`,
-      ],
-      [
-        /^### Parallel Strategy.*$/im,
-        'planBlock.parallelStrategy',
-        `### ${tr('planBlock.parallelStrategy')}`,
-      ],
-      [/\bAll-parallel\b/gi, 'planBlock.allParallel', tr('planBlock.allParallel')],
-      [/\bSequential\b/gi, 'planBlock.sequential', tr('planBlock.sequential')],
-      [/\bMixed\b/gi, 'planBlock.mixed', tr('planBlock.mixed')],
-    ];
-    let out = inner;
-    for (const [re, key, to] of rules) {
-      if (to && to !== key) out = out.replace(re, to);
-    }
-    return out;
-  };
   const renderPlan = (inner: string): string => {
-    const trimmed = localize(inner).trim();
+    const trimmed = localizePlanWording(inner, tr).trim();
     if (!trimmed) return '';
     const lines = trimmed
       .split('\n')
@@ -99,14 +107,45 @@ function formatPlanBlocks(content: string, label: string, tr?: (key: string) => 
   // Stray/unbalanced closing tags (no opener left) are noise.
   out = out.replace(/<\/plan>/g, '');
   // Dangling partial tag at the very end of a truncated stream: `<pla`, `</pla`…
-  const PARTIAL_TAGS = ['<p', '</p', '<pl', '</pl', '<pla', '</pla', '<plan', '</plan'];
-  for (const prefix of PARTIAL_TAGS) {
+  for (const prefix of PARTIAL_PLAN_TAGS) {
     if (out.endsWith(prefix)) {
       out = out.slice(0, -prefix.length);
       break;
     }
   }
   return out;
+}
+
+/**
+ * Pull the model's plan out of an answer, for a turn whose work summary has a
+ * place for it: the plan is *process*, not prose, so it belongs with the tool
+ * calls in the expandable row instead of in front of the answer.
+ *
+ * Returns the plan blocks as markdown (localized), one string each.
+ */
+function extractPlans(content: string, tr?: (key: string) => string): string[] {
+  if (!content || !content.includes('<plan>')) return [];
+  const plans: string[] = [];
+  const take = (inner: string): void => {
+    const md = localizePlanWording(inner, tr).trim();
+    if (md) plans.push(md);
+  };
+  const complete = /<plan>([\s\S]*?)<\/plan>/g;
+  let match: RegExpExecArray | null;
+  while ((match = complete.exec(content)) !== null) take(match[1] ?? '');
+  // Still streaming (or truncated): the tail is the plan so far.
+  const open = content.search(/<plan>(?![\s\S]*<\/plan>)/);
+  if (open >= 0) take(content.slice(open + '<plan>'.length));
+  return plans;
+}
+
+/** Remove `<plan>` blocks from answer text (a settled turn shows them in the summary). */
+function stripPlanBlocks(content: string): string {
+  if (!content || !content.includes('<plan>')) return content;
+  let out = content.replace(/<plan>[\s\S]*?<\/plan>/g, '');
+  out = out.replace(/<plan>[\s\S]*$/, '');
+  out = out.replace(/<\/plan>/g, '');
+  return out.trim();
 }
 
 /** Strip file/image reference markdown from user message content so raw
@@ -208,14 +247,48 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   /**
-   * Assistant text → markdown source for ReactMarkdown. `formatPlanBlocks`
-   * turns <plan> tags into blockquotes; `fixCjkEmphasis` rescues emphasis
+   * Settled turns fold their work into the summary row above the bubble: tool
+   * calls, the plan the model wrote, and the skill it activated. The transcript
+   * then reads as prose with one "work summary" line, instead of a wall of
+   * cards between every other sentence — and the live strip is what showed them
+   * while the turn actually ran. Rows written before the summary existed (and
+   * IM turns, which never write one) keep their inline cards: hiding them would
+   * delete the only record of what ran.
+   */
+  const folded = isAssistant && !!message.trace;
+  const foldedTools = folded ? (message.tool_calls ?? []) : [];
+  const foldedSkills = folded
+    ? Array.from(
+        new Set(
+          [
+            ...(message.segments ?? [])
+              .filter((seg) => seg.type === 'skill' && seg.name)
+              .map((seg) => seg.name as string),
+            ...(message.skill_activated ? [message.skill_activated] : []),
+          ].filter(Boolean),
+        ),
+      )
+    : [];
+  const visibleSegments = folded
+    ? (message.segments ?? []).filter((seg) => seg.type !== 'tool_call' && seg.type !== 'skill')
+    : message.segments;
+  const hasVisibleSegments = !!visibleSegments && visibleSegments.length > 0;
+  /** Nothing to put in the bubble itself (a tool-only row, once folded). */
+  const renderBubble = hasVisibleSegments || !!message.content.trim();
+
+  /**
+   * Assistant text → markdown source for ReactMarkdown. With a work summary,
+   * `<plan>` blocks are removed here and rendered inside the summary instead;
+   * without one they stay inline (a plan is the only trace of that turn's
+   * reasoning, so it must not be dropped). `fixCjkEmphasis` rescues emphasis
    * delimiters wedged between CJK letters and punctuation (`**“甲”**还是…`),
-   * which CommonMark's flanking rules otherwise render as literal `**`.
-   * Both are re-run on every streaming delta, so both must be idempotent.
+   * which CommonMark's flanking rules otherwise render as literal `**`. All of
+   * this is re-run on every streaming delta, so it must be idempotent.
    */
   const markdownSource = (text: string): string =>
-    fixCjkEmphasis(formatPlanBlocks(text, t('chat.taskPlan'), (key) => t(`chat.${key}`)));
+    folded
+      ? fixCjkEmphasis(stripPlanBlocks(text))
+      : fixCjkEmphasis(formatPlanBlocks(text, t('chat.taskPlan'), (key) => t(`chat.${key}`)));
 
   const handleDownload = useCallback(
     async (url: string, filename: string) => {
@@ -387,6 +460,28 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
     },
   };
 
+  // ── Plan folded into the work summary ──
+  // Extracted after `markdownComponents` exists: the plan is markdown too, and
+  // it renders inside the summary row with the same link/image/download rules
+  // as the bubble itself.
+  const plans = folded ? extractPlans(message.content, (key) => t(`chat.${key}`)) : [];
+  const planNode =
+    plans.length > 0 ? (
+      <div className="space-y-1">
+        <div className="flex items-center gap-1 text-xs font-medium text-neutral-400 dark:text-neutral-500">
+          <FileText size={11} className="shrink-0" />
+          {t('chat.taskPlan')}
+        </div>
+        {plans.map((plan, i) => (
+          <div key={`plan-${i}`} className="markdown-content">
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
+              {plan}
+            </ReactMarkdown>
+          </div>
+        ))}
+      </div>
+    ) : undefined;
+
   // NOTE: the old self-service file-serve approval flow (probe a 403
   // /api/files/serve response for { needsApproval, approvalId }, then POST
   // /api/files/approve-serve) is gone: approvals are now server-initiated
@@ -440,145 +535,164 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
 
       {/* Content */}
       <div className={`flex-1 min-w-0 ${isUser ? 'flex flex-col items-end' : ''}`}>
-        <div
-          className={`rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 text-sm leading-relaxed ${
-            isUser
-              ? 'bg-neutral-100 text-neutral-900 max-w-[85%] sm:max-w-[80%] dark:bg-neutral-800 dark:text-neutral-100'
-              : 'text-neutral-800 dark:text-neutral-200'
-          }`}
-        >
-          {isAssistant ? (
-            message.segments && message.segments.length > 0 ? (
-              // Render segments in chronological order so tool calls appear
-              // interleaved with text rather than all at the bottom.
-              <div className="space-y-2">
-                {buildSegmentGroups(message.segments).map((g, gi) => {
-                  if (g.type === 'toolGroup') {
-                    return <ToolCallsGroup key={g.toolCalls[0].id} toolCalls={g.toolCalls} />;
-                  }
-                  const seg = g.seg;
-                  const i = g.i;
-                  return seg.type === 'text' ? (
-                    <div key={i} className="markdown-content">
-                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
-                        {markdownSource(seg.content || '')}
-                      </ReactMarkdown>
-                    </div>
-                  ) : seg.type === 'tool_call' && seg.toolCall ? (
-                    <ToolCallCard key={seg.toolCall.id} toolCall={seg.toolCall} />
-                  ) : seg.type === 'skill' ? (
-                    <div
-                      key={`skill-${i}`}
-                      className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 py-2 text-sm"
-                    >
-                      <Zap size={14} className="text-amber-500 dark:text-amber-400 shrink-0" />
-                      <span className="text-neutral-700 dark:text-neutral-200">
-                        {t(
-                          `chat.${(seg.name || '').includes(' | ') ? 'skillMerged' : 'skillActivated'}`,
-                        )}
-                        ：<strong>{seg.name}</strong>
-                      </span>
-                    </div>
-                  ) : seg.type === 'guard' ? (
-                    // Tool-cycle guard notice: a steering message the loop
-                    // injected to stop a runaway model. Never persisted as a
-                    // chat row — it surfaces here, in the trace, with the raw
-                    // model-facing wording kept as the tooltip.
-                    <div
-                      key={`guard-${i}`}
-                      title={seg.text}
-                      className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
-                    >
-                      <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                      <span>
-                        {t(`guardKinds.${seg.kind || 'unknown'}`, {
-                          defaultValue: seg.text || t('guardKinds.unknown'),
-                        })}
-                      </span>
-                    </div>
-                  ) : seg.type === 'media' && seg.media ? (
-                    <div key={`media-${i}`} className="my-1">
-                      {seg.media.type === 'image' ? (
-                        <button
-                          onClick={() => setLightboxUrl(withAuthUrl(seg.media!.url))}
-                          className="block max-w-[240px] rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-800 hover:opacity-90 transition-opacity cursor-pointer"
+        {/* Collapsed summary of the work behind this reply. Above the bubble,
+            where the live activity strip was, and one line by default: the
+            reasoning text is live-only (never stored), so what survives a turn
+            is how long the model thought and how many tools it ran. */}
+        {isAssistant && message.trace && (
+          <TraceSummaryLine
+            trace={message.trace}
+            tools={foldedTools}
+            skills={foldedSkills}
+            plan={planNode}
+          />
+        )}
+        {renderBubble && (
+          <div
+            className={`rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 text-sm leading-relaxed ${
+              isUser
+                ? 'bg-neutral-100 text-neutral-900 max-w-[85%] sm:max-w-[80%] dark:bg-neutral-800 dark:text-neutral-100'
+                : 'text-neutral-800 dark:text-neutral-200'
+            }`}
+          >
+            {isAssistant ? (
+              hasVisibleSegments ? (
+                // Render segments in chronological order so tool calls appear
+                // interleaved with text rather than all at the bottom.
+                <div className="space-y-2">
+                  {buildSegmentGroups(visibleSegments ?? []).map((g, gi) => {
+                    if (g.type === 'toolGroup') {
+                      return <ToolCallsGroup key={g.toolCalls[0].id} toolCalls={g.toolCalls} />;
+                    }
+                    const seg = g.seg;
+                    const i = g.i;
+                    return seg.type === 'text' ? (
+                      <div key={i} className="markdown-content">
+                        <ReactMarkdown
+                          remarkPlugins={REMARK_PLUGINS}
+                          components={markdownComponents}
                         >
-                          <img
-                            src={withAuthUrl(seg.media.url)}
-                            alt={seg.media.alt || seg.media.name || 'Image'}
-                            className="w-full h-auto object-cover"
-                            loading="lazy"
-                          />
-                        </button>
-                      ) : seg.media.type === 'video' ? (
-                        <video
-                          src={withAuthUrl(seg.media.url)}
-                          controls
-                          className="max-w-full rounded-lg border border-neutral-200 dark:border-neutral-800"
-                          style={{ maxHeight: '300px' }}
-                        />
-                      ) : (
-                        <button
-                          onClick={() =>
-                            handleDownload(seg.media!.url, seg.media!.name || 'download')
-                          }
-                          className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors group"
-                        >
-                          <Download
-                            size={14}
-                            className="text-neutral-400 group-hover:text-neutral-600 dark:group-hover:text-neutral-300"
-                          />
-                          <span className="text-neutral-700 dark:text-neutral-300">
-                            {seg.media.name}
-                          </span>
-                          {seg.media.size != null && (
-                            <span className="text-neutral-400 dark:text-neutral-500 text-xs">
-                              {formatFileSize(seg.media.size)}
-                            </span>
+                          {markdownSource(seg.content || '')}
+                        </ReactMarkdown>
+                      </div>
+                    ) : seg.type === 'tool_call' && seg.toolCall ? (
+                      <ToolCallCard key={seg.toolCall.id} toolCall={seg.toolCall} />
+                    ) : seg.type === 'skill' ? (
+                      <div
+                        key={`skill-${i}`}
+                        className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 py-2 text-sm"
+                      >
+                        <Zap size={14} className="text-amber-500 dark:text-amber-400 shrink-0" />
+                        <span className="text-neutral-700 dark:text-neutral-200">
+                          {t(
+                            `chat.${(seg.name || '').includes(' | ') ? 'skillMerged' : 'skillActivated'}`,
                           )}
-                        </button>
-                      )}
-                    </div>
-                  ) : null;
-                })}
-              </div>
-            ) : (
-              // Legacy rendering: all text first, then tool cards at the bottom.
-              // Used for API-fetched history which doesn't have segments.
-              <>
-                <div className="markdown-content">
-                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
-                    {markdownSource(message.content)}
-                  </ReactMarkdown>
+                          ：<strong>{seg.name}</strong>
+                        </span>
+                      </div>
+                    ) : seg.type === 'guard' ? (
+                      // Tool-cycle guard notice: a steering message the loop
+                      // injected to stop a runaway model. Never persisted as a
+                      // chat row — it surfaces here, in the trace, with the raw
+                      // model-facing wording kept as the tooltip.
+                      <div
+                        key={`guard-${i}`}
+                        title={seg.text}
+                        className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
+                      >
+                        <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                        <span>
+                          {t(`guardKinds.${seg.kind || 'unknown'}`, {
+                            defaultValue: seg.text || t('guardKinds.unknown'),
+                          })}
+                        </span>
+                      </div>
+                    ) : seg.type === 'media' && seg.media ? (
+                      <div key={`media-${i}`} className="my-1">
+                        {seg.media.type === 'image' ? (
+                          <button
+                            onClick={() => setLightboxUrl(withAuthUrl(seg.media!.url))}
+                            className="block max-w-[240px] rounded-lg overflow-hidden border border-neutral-200 dark:border-neutral-800 hover:opacity-90 transition-opacity cursor-pointer"
+                          >
+                            <img
+                              src={withAuthUrl(seg.media.url)}
+                              alt={seg.media.alt || seg.media.name || 'Image'}
+                              className="w-full h-auto object-cover"
+                              loading="lazy"
+                            />
+                          </button>
+                        ) : seg.media.type === 'video' ? (
+                          <video
+                            src={withAuthUrl(seg.media.url)}
+                            controls
+                            className="max-w-full rounded-lg border border-neutral-200 dark:border-neutral-800"
+                            style={{ maxHeight: '300px' }}
+                          />
+                        ) : (
+                          <button
+                            onClick={() =>
+                              handleDownload(seg.media!.url, seg.media!.name || 'download')
+                            }
+                            className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-neutral-800 px-3 py-2 text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors group"
+                          >
+                            <Download
+                              size={14}
+                              className="text-neutral-400 group-hover:text-neutral-600 dark:group-hover:text-neutral-300"
+                            />
+                            <span className="text-neutral-700 dark:text-neutral-300">
+                              {seg.media.name}
+                            </span>
+                            {seg.media.size != null && (
+                              <span className="text-neutral-400 dark:text-neutral-500 text-xs">
+                                {formatFileSize(seg.media.size)}
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    ) : null;
+                  })}
                 </div>
-                {message.tool_calls && message.tool_calls.length > 0 && (
-                  <div className="mt-2 space-y-2 w-full">
-                    {message.tool_calls.length >= 2 ? (
-                      <ToolCallsGroup toolCalls={message.tool_calls} />
-                    ) : (
-                      <ToolCallCard
-                        key={message.tool_calls[0].id}
-                        toolCall={message.tool_calls[0]}
-                      />
-                    )}
+              ) : (
+                // Legacy rendering: all text first, then tool cards at the bottom.
+                // Used for API-fetched history which doesn't have segments.
+                <>
+                  <div className="markdown-content">
+                    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
+                      {markdownSource(message.content)}
+                    </ReactMarkdown>
                   </div>
-                )}
-              </>
-            )
-          ) : (
-            // User messages: render as plain text with preserved line breaks.
-            // ReactMarkdown would collapse single \n to spaces per the CommonMark
-            // spec, but users expect copy-pasted multi-line text to keep its
-            // line breaks (e.g. pasting from tmux/macOS into the chat input).
-            // break-words (overflow-wrap: break-word) prevents long unbroken
-            // strings like URLs with query params from overflowing the bubble.
-            // Strip file reference markdown so raw `[filename](url)` doesn't show
-            // alongside the download buttons rendered from the `files` array.
-            <div className="whitespace-pre-wrap break-words text-sm">
-              {stripFileRefs(message.content)}
-            </div>
-          )}
-        </div>
+                  {foldedTools.length === 0 &&
+                    message.tool_calls &&
+                    message.tool_calls.length > 0 && (
+                      <div className="mt-2 space-y-2 w-full">
+                        {message.tool_calls.length >= 2 ? (
+                          <ToolCallsGroup toolCalls={message.tool_calls} />
+                        ) : (
+                          <ToolCallCard
+                            key={message.tool_calls[0].id}
+                            toolCall={message.tool_calls[0]}
+                          />
+                        )}
+                      </div>
+                    )}
+                </>
+              )
+            ) : (
+              // User messages: render as plain text with preserved line breaks.
+              // ReactMarkdown would collapse single \n to spaces per the CommonMark
+              // spec, but users expect copy-pasted multi-line text to keep its
+              // line breaks (e.g. pasting from tmux/macOS into the chat input).
+              // break-words (overflow-wrap: break-word) prevents long unbroken
+              // strings like URLs with query params from overflowing the bubble.
+              // Strip file reference markdown so raw `[filename](url)` doesn't show
+              // alongside the download buttons rendered from the `files` array.
+              <div className="whitespace-pre-wrap break-words text-sm">
+                {stripFileRefs(message.content)}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* User-uploaded file attachments — render as download buttons */}
         {isUser && message.files && message.files.length > 0 && (

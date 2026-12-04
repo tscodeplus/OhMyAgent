@@ -9,12 +9,12 @@
  * approval cards streamed so far are simply lost.
  *
  * The hub owns one process-local record per live session turn and folds every
- * published SSE event into a **compacted baseline** (consecutive text deltas
- * merge into one event; reasoning deltas are dropped because the WebUI
- * suppresses them). A re-attaching client gets that baseline first, numbered
- * with a monotone `index`, and then the live tail — the same reconnect shape
- * deepseek-harness uses for its assistant streams: replace from a compact
- * baseline, continue densely, never restart the turn.
+ * published SSE event into a **compacted baseline** (consecutive deltas merge
+ * into one event — answer text and reasoning alike, each in its own run). A
+ * re-attaching client gets that baseline first, numbered with a monotone
+ * `index`, and then the live tail — the same reconnect shape deepseek-harness
+ * uses for its assistant streams: replace from a compact baseline, continue
+ * densely, never restart the turn.
  *
  * The log is bounded: once a turn's baseline exceeds {@link MAX_BASELINE_BYTES}
  * it stops buffering and reports `resume_unavailable`, so a runaway turn
@@ -92,11 +92,26 @@ export const FINISHED_RETENTION_MS = 120_000;
 /** Event types that end a turn. */
 const TERMINAL_TYPES = new Set(['done', 'error']);
 
-/** Delta types folded into a single accumulated event instead of one per token. */
-const MERGED_DELTA_TYPES = new Set(['text_delta']);
+/**
+ * Per-turn ceiling on buffered reasoning text. Reasoning is live-only (it is
+ * never persisted), so it is replayed solely to repair a connection that broke
+ * mid-turn — and a client that lost the first 256 KiB of a thinking trace has
+ * lost nothing it needs. Answer text is bounded separately by
+ * {@link MAX_BASELINE_BYTES}; this cap keeps a verbose reasoner from spending
+ * the whole baseline budget on text the user reads for a second and forgets.
+ */
+export const MAX_REASONING_BUFFER_BYTES = 256 * 1024;
 
-/** Delta types never buffered for replay (suppressed in the WebUI anyway). */
-const DROPPED_DELTA_TYPES = new Set(['thinking']);
+/** Delta types folded into a single accumulated event instead of one per token. */
+const MERGED_DELTA_TYPES = new Set(['text_delta', 'thinking']);
+
+/**
+ * Types where a newer frame of the SAME subject replaces the older one instead
+ * of appending. Progress is a snapshot of where a tool currently is, so a
+ * baseline replay needs only the newest line — buffering every tick of a
+ * long-running build would spend the baseline budget on stale text.
+ */
+const REPLACED_TYPES = new Set(['tool_progress']);
 
 interface SubscriberEntry {
   subscriber: ChatStreamSubscriber;
@@ -113,6 +128,8 @@ interface TurnState {
   events: ChatStreamEvent[];
   /** Approximate serialized size of {@link events}. */
   bytes: number;
+  /** Reasoning bytes buffered so far (see {@link MAX_REASONING_BUFFER_BYTES}). */
+  reasoningBytes: number;
   /** Set once the baseline outgrew {@link MAX_BASELINE_BYTES}. */
   overflowed: boolean;
   /** False after a terminal event. */
@@ -149,6 +166,7 @@ export class ChatStreamHub {
   private readonly maxBaselineBytes: number;
   private readonly maxSubscriberBufferBytes: number;
   private readonly finishedRetentionMs: number;
+  private readonly maxReasoningBufferBytes: number;
   private readonly logger?: { warn: (...args: unknown[]) => void };
 
   constructor(
@@ -156,12 +174,15 @@ export class ChatStreamHub {
       maxBaselineBytes?: number;
       maxSubscriberBufferBytes?: number;
       finishedRetentionMs?: number;
+      /** Ceiling on buffered reasoning per turn (see MAX_REASONING_BUFFER_BYTES). */
+      maxReasoningBufferBytes?: number;
       logger?: { warn: (...args: unknown[]) => void };
     } = {},
   ) {
     this.maxBaselineBytes = opts.maxBaselineBytes ?? MAX_BASELINE_BYTES;
     this.maxSubscriberBufferBytes = opts.maxSubscriberBufferBytes ?? MAX_SUBSCRIBER_BUFFER_BYTES;
     this.finishedRetentionMs = opts.finishedRetentionMs ?? FINISHED_RETENTION_MS;
+    this.maxReasoningBufferBytes = opts.maxReasoningBufferBytes ?? MAX_REASONING_BUFFER_BYTES;
     this.logger = opts.logger;
   }
 
@@ -185,6 +206,7 @@ export class ChatStreamHub {
       index: 0,
       events: [],
       bytes: 0,
+      reasoningBytes: 0,
       overflowed: false,
       live: true,
       subscribers: new Set(),
@@ -307,10 +329,25 @@ export class ChatStreamHub {
   /** Fold one event into the reconnect baseline, compacting where possible. */
   private fold(state: TurnState, event: ChatStreamEvent): void {
     if (state.overflowed) return;
-    if (DROPPED_DELTA_TYPES.has(event.type)) return;
+    // Reasoning is replayed to a client that lost the connection mid-turn, but
+    // it is live-only content: past the cap it stays live and stops being
+    // buffered, rather than evicting answer text from the baseline.
+    if (event.type === 'thinking' && state.reasoningBytes > this.maxReasoningBufferBytes) return;
 
     const last = state.events[state.events.length - 1];
     if (
+      REPLACED_TYPES.has(event.type) &&
+      last?.type === event.type &&
+      last['toolCallId'] === event['toolCallId']
+    ) {
+      // Replace, not append — but keep the size estimate honest: the baseline
+      // cap is a memory guarantee, and a replaced frame still occupies bytes.
+      // Falls through to the cap check below like every other path.
+      const replaced = typeof last.data === 'string' ? last.data.length : 0;
+      const next = typeof event.data === 'string' ? event.data.length : 0;
+      last.data = event.data;
+      state.bytes += next - replaced;
+    } else if (
       MERGED_DELTA_TYPES.has(event.type) &&
       last?.type === event.type &&
       typeof last.data === 'string' &&
@@ -319,10 +356,14 @@ export class ChatStreamHub {
       // Consecutive deltas are one growing string — one event, not thousands.
       last.data += event.data;
       state.bytes += event.data.length;
+      if (event.type === 'thinking') state.reasoningBytes += event.data.length;
     } else {
       // Store our own copy: the publisher may reuse/mutate its event object.
       state.events.push({ ...event });
       state.bytes += 32 + (typeof event.data === 'string' ? event.data.length : 0);
+      if (event.type === 'thinking' && typeof event.data === 'string') {
+        state.reasoningBytes += event.data.length;
+      }
     }
 
     if (state.bytes > this.maxBaselineBytes) {

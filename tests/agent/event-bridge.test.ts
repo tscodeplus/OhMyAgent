@@ -30,6 +30,8 @@ function createMockDispatcher(): ReplyDispatcher {
     onStart: vi.fn(),
     onTextDelta: vi.fn(),
     onReasoningDelta: vi.fn(),
+    onPhase: vi.fn(),
+    onToolProgress: vi.fn(),
     onToolStart: vi.fn(),
     onToolEnd: vi.fn(),
     setApprovalStatus: vi.fn(),
@@ -547,6 +549,94 @@ describe('EventBridge', () => {
     bridge.start(agent as any);
     await emitText('<think>hidden reasoning</think> visible answer');
     expect(emittedText()).toBe(' visible answer');
+  });
+
+  // ---------------------------------------------------- live activity phases
+  //
+  // A phase is what the WebUI activity strip renders. Its whole purpose is to
+  // keep the surface showing movement in the two windows the old boolean
+  // "thinking" flag could not describe: while a tool runs, and in the gap
+  // between a tool result and the next answer token.
+
+  function phases(): string[] {
+    return vi.mocked(dispatcher.onPhase!).mock.calls.map((c) => c[0]);
+  }
+
+  it('opens a round as reasoning and moves to composing on answer text', async () => {
+    bridge.start(agent as any);
+    await agent.emit({ type: 'agent_start' });
+    await agent.emit({ type: 'turn_start' });
+    await emitText('答案');
+
+    expect(phases()).toEqual(['reasoning', 'composing']);
+    // Round counter is published with the phase, not derived by the client.
+    expect(vi.mocked(dispatcher.onPhase!).mock.calls[0][1]).toMatchObject({ round: 1 });
+  });
+
+  it('reports a tool phase before the call itself', async () => {
+    // The phase is what the strip's header says while the tool runs; it is
+    // published before onToolStart so a 60s bash call never looks like a frozen
+    // conversation, not even in the window before its row appears.
+    bridge.start(agent as any);
+    await agent.emit({ type: 'agent_start' });
+    await agent.emit({ type: 'turn_start' });
+    await agent.emit({
+      type: 'tool_execution_start',
+      toolCallId: 't1',
+      toolName: 'shell',
+      args: { command: 'pnpm test' },
+    });
+    await agent.emit({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      toolName: 'shell',
+      result: 'ok',
+      isError: false,
+    });
+
+    expect(phases()).toEqual(['reasoning', 'tool', 'reasoning']);
+    expect(vi.mocked(dispatcher.onPhase!).mock.calls[1][1]).toMatchObject({
+      toolName: 'shell',
+      round: 1,
+    });
+  });
+
+  it('forwards a tool partial output as progress', async () => {
+    bridge.start(agent as any);
+    await agent.emit({ type: 'agent_start' });
+    await agent.emit({ type: 'turn_start' });
+    await agent.emit({
+      type: 'tool_execution_update',
+      toolCallId: 't1',
+      toolName: 'bash',
+      args: {},
+      partialResult: { content: [{ type: 'text', text: 'building…' }] },
+    });
+
+    expect(dispatcher.onToolProgress).toHaveBeenCalledWith('bash', expect.anything(), 't1');
+  });
+
+  it('counts model rounds across tool rounds', async () => {
+    bridge.start(agent as any);
+    await agent.emit({ type: 'agent_start' });
+    await agent.emit({ type: 'turn_start' });
+    await agent.emit({
+      type: 'tool_execution_start',
+      toolCallId: 't1',
+      toolName: 'shell',
+      args: {},
+    });
+    await agent.emit({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      toolName: 'shell',
+      result: 'ok',
+      isError: false,
+    });
+    await agent.emit({ type: 'turn_start' });
+
+    const rounds = vi.mocked(dispatcher.onPhase!).mock.calls.map((c) => c[1]?.round);
+    expect(rounds.at(-1)).toBe(2);
   });
 
   it('does not swallow the answer when a stray closing think tag arrives', async () => {

@@ -423,10 +423,17 @@ const configSchema = z.object({
     .default({}),
   uiLanguage: z.enum(['zh-CN', 'en']).default('en'),
   setupWizardDone: z.boolean().default(false),
-  showToolCalls: z.boolean().default(true),
-  showSkillCalls: z.boolean().default(true),
+  showReasoning: z.boolean().default(true),
+  /** Start a running turn's work strip expanded. Off keeps it folded to one
+   *  header line that still names the running step (tool + argument snippet).
+   *  Either way the strip collapses into the summary row once the turn ends. */
+  expandWorkTrace: z.boolean().default(true),
   feishu: z.object({
     enabled: z.boolean().default(true),
+    // Show tool / skill activity inside Feishu replies. The WebUI does not read
+    // these: its turn summary owns that surface.
+    showToolCalls: z.boolean().default(true),
+    showSkillCalls: z.boolean().default(true),
     appId: z.string().default(''),
     appSecret: z.string().default(''),
     botName: z.string().default(''),
@@ -744,6 +751,9 @@ const configSchema = z.object({
   telegram: z
     .object({
       enabled: z.boolean().default(false),
+      // Show tool / skill activity inside telegram replies (the WebUI ignores these).
+      showToolCalls: z.boolean().default(true),
+      showSkillCalls: z.boolean().default(true),
       botToken: z.string().min(1),
       botName: z.string().default(''),
       mode: z.enum(['polling', 'webhook']).default('polling'),
@@ -761,6 +771,9 @@ const configSchema = z.object({
   wechat: z
     .object({
       enabled: z.boolean().default(false),
+      // Show tool / skill activity inside wechat replies (the WebUI ignores these).
+      showToolCalls: z.boolean().default(true),
+      showSkillCalls: z.boolean().default(true),
       botToken: z.string().optional(),
       apiBase: z.string().default('https://ilinkai.weixin.qq.com'),
       cursorDir: z.string().default('./data/wechat'),
@@ -772,6 +785,9 @@ const configSchema = z.object({
   qq: z
     .object({
       enabled: z.boolean().default(false),
+      // Show tool / skill activity inside qq replies (the WebUI ignores these).
+      showToolCalls: z.boolean().default(true),
+      showSkillCalls: z.boolean().default(true),
       appId: z.string().min(1),
       clientSecret: z.string().min(1),
       sandbox: z.boolean().default(false),
@@ -1182,8 +1198,7 @@ function buildRawFromEnv(env: Record<string, string | undefined>): Record<string
     // Default only — an explicit `ui_language` in config.yaml takes precedence
     // over this (see the ui_language handling in applyEnvOverrides).
     uiLanguage: env.UI_LANGUAGE,
-    showToolCalls: envBool(env.SHOW_TOOL_CALLS, true),
-    showSkillCalls: envBool(env.SHOW_SKILL_CALLS, true),
+    expandWorkTrace: envBool(env.EXPAND_WORK_TRACE, true),
     feishu: {
       enabled: envBool(env.FEISHU_ENABLED, true),
       appId: env.FEISHU_APP_ID ?? '',
@@ -1714,11 +1729,8 @@ function applyEnvOverrides(
       raw.uiLanguage = envRaw.uiLanguage;
     }
   }
-  if (env.SHOW_TOOL_CALLS !== undefined) {
-    raw.showToolCalls = envRaw.showToolCalls;
-  }
-  if (env.SHOW_SKILL_CALLS !== undefined) {
-    raw.showSkillCalls = envRaw.showSkillCalls;
+  if (env.EXPAND_WORK_TRACE !== undefined) {
+    raw.expandWorkTrace = envRaw.expandWorkTrace;
   }
   if (
     env.FOOTER_SHOW_AGENT_NAME !== undefined ||

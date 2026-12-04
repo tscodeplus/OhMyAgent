@@ -248,8 +248,6 @@ export function setupMessageHandlers(
                   agentService,
                   logger,
                   replyTracker,
-                  live.showToolCalls,
-                  live.showSkillCalls,
                   live.footer,
                   live.tools.fileRead.allowedRoots,
                   live.tools.fileRead.deniedPatterns,
@@ -295,8 +293,6 @@ export function setupMessageHandlers(
             agentService,
             logger,
             replyTracker,
-            liveConfig.showToolCalls,
-            liveConfig.showSkillCalls,
             liveConfig.footer,
             liveConfig.tools.fileRead.allowedRoots,
             liveConfig.tools.fileRead.deniedPatterns,
@@ -369,8 +365,6 @@ async function executeAgent(
   agentService: AgentService,
   logger: Logger,
   replyTracker: ReplyTracker,
-  showToolCalls: boolean,
-  showSkillCalls: boolean,
   footerConfig?: FooterConfig,
   allowedRoots?: string[],
   deniedPatterns?: string[],
@@ -390,8 +384,8 @@ async function executeAgent(
     gateway,
     target,
     config,
-    showToolCalls,
-    showSkillCalls,
+    config.showToolCalls !== false,
+    config.showSkillCalls !== false,
     footerConfig,
   );
   dispatcher.setReplyTracker(replyTracker, openid);
@@ -433,8 +427,8 @@ async function executeAgent(
         gateway,
         target,
         config,
-        showToolCalls,
-        showSkillCalls,
+        config.showToolCalls !== false,
+        config.showSkillCalls !== false,
         footerConfig,
       );
       d.setReplyTracker(replyTracker, openid);

@@ -332,8 +332,8 @@ async function executeAgent(
 
   const options: WechatReplyDispatcherOptions = {
     chatId: senderId,
-    showToolCalls: live.showToolCalls,
-    showSkillCalls: live.showSkillCalls,
+    showToolCalls: config.showToolCalls !== false,
+    showSkillCalls: config.showSkillCalls !== false,
     footerConfig: live.footer,
     sendText: async (text: string) => {
       logger.info({ textLen: text.length }, 'WeChat dispatching final text');
@@ -457,8 +457,6 @@ async function executeAgent(
       replyDispatcherFactory: () => {
         let freshTypingTicket: string | undefined;
         return new WechatReplyDispatcher({
-          showToolCalls: live.showToolCalls,
-          showSkillCalls: live.showSkillCalls,
           footerConfig: live.footer,
           sendText: async (text: string) => {
             await sendChunkedText(

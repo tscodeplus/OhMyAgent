@@ -9,7 +9,7 @@
 import type { FastifyInstance } from 'fastify';
 import type Database from 'better-sqlite3';
 import type { AgentService } from '../../agent/agent-service.js';
-import type { ReplyDispatcher, Usage, FooterConfig } from '../types.js';
+import type { ReplyDispatcher, TurnPhase, Usage, FooterConfig } from '../types.js';
 import type { ProjectStore } from './project-store.js';
 import type { AgentManager } from '../../agent/agent-manager.js';
 import type { AppConfig } from '../../app/types.js';
@@ -94,6 +94,51 @@ async function persistCommandExchange(
 
 // ─── SSE-aware ReplyDispatcher ───
 
+/**
+ * Minimum gap between two progress frames of one tool call. A streaming tool
+ * emits a chunk per read; the activity strip shows one line, so anything above
+ * ~2 fps is re-render cost with no information gain.
+ */
+const PROGRESS_THROTTLE_MS = 500;
+
+/** Longest progress line forwarded to the strip (it renders one line). */
+const PROGRESS_MAX_CHARS = 200;
+
+/**
+ * One line of a tool's partial result, for the activity strip.
+ *
+ * Progress is a ticker, not a log: a `bash` call that echoes a build runs to
+ * hundreds of lines, and the useful one is the newest. The tail is kept (not
+ * the head) because that is where the tool currently is.
+ */
+function progressDigest(partial: unknown): string {
+  if (partial == null) return '';
+  let text = '';
+  if (typeof partial === 'string') {
+    text = partial;
+  } else if (typeof partial === 'object') {
+    const content = (partial as { content?: unknown }).content;
+    if (typeof content === 'string') {
+      text = content;
+    } else if (Array.isArray(content)) {
+      text = content
+        .map((part) =>
+          part && typeof part === 'object' && (part as { type?: string }).type === 'text'
+            ? String((part as { text?: unknown }).text ?? '')
+            : '',
+        )
+        .join('\n');
+    }
+  }
+  const line =
+    text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .at(-1) ?? '';
+  return line.length > PROGRESS_MAX_CHARS ? `…${line.slice(-PROGRESS_MAX_CHARS)}` : line;
+}
+
 interface SSECallback {
   (event: Record<string, unknown>): void;
 }
@@ -122,8 +167,42 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   private sessionId: string | undefined;
   /** Maps approvalId → messageId for updates on resolution. */
   private approvalMsgIds = new Map<string, string>();
-  private showSkillCalls: boolean;
-  showToolCalls: boolean; // public — read by agent-service for persistence gating
+  /**
+   * Whether the reasoning lane is streamed to this surface (`show_reasoning`).
+   * The phase strip is NOT affected: "the model is thinking" is a fact about
+   * the turn, while the thinking text itself is content the operator may not
+   * want on screen. Turning this off leaves a live, timed "思考中" row.
+   */
+  showReasoning: boolean;
+  /**
+   * What this turn did, for the collapsed summary row that replaces the live
+   * activity strip once the turn settles (and for the `trace` metadata the
+   * history renders from). Public and mutated in place: agent-service captures
+   * the reference at execute() start and the message persister reads it at
+   * agent_end.
+   *
+   * `steps` is what makes the settled summary readable in order — thinking,
+   * tool, thinking, tool — exactly like the live strip showed it. Reasoning
+   * text itself is deliberately NOT part of this record: the WebUI shows it
+   * live only, and the database never stores a thinking transcript.
+   */
+  readonly turnTrace = {
+    reasoningMs: 0,
+    toolCount: 0,
+    /** Tool call id → measured wall-clock duration. Keyed by id because the
+     *  persister pairs durations with persisted tool calls by id, not order. */
+    tools: new Map<string, number>(),
+    steps: [] as Array<{ type: 'thinking'; ms: number } | { type: 'tool'; id: string }>,
+  };
+  /** Start of the reasoning phase in progress (0 = not reasoning right now). */
+  private reasoningPhaseStart = 0;
+  /** Timestamp of the newest reasoning delta of that phase. */
+  private reasoningPhaseLast = 0;
+  /** Tool call id → start time, for the duration on the card/row. */
+  private toolStartedAt = new Map<string, number>();
+  /** Tool call id → last progress frame sent, for throttling + dedupe. */
+  private lastProgressAt = new Map<string, number>();
+  private lastProgressText = new Map<string, string>();
   private logger?: { warn: (...args: any[]) => void };
 
   constructor(
@@ -131,13 +210,12 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     footerConfig?: FooterConfig,
     db?: Database.Database,
     sessionId?: string,
-    showSkillCalls = true,
-    showToolCalls = true,
     logger?: { warn: (...args: any[]) => void },
     harnessRegistry?: Map<
       string,
       (result: import('../../harness/types.js').HarnessApprovalResult) => void
     >,
+    showReasoning = true,
   ) {
     this._harnessRegistry = harnessRegistry;
     this.callback = callback;
@@ -152,8 +230,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     };
     this.db = db;
     this.sessionId = sessionId;
-    this.showSkillCalls = showSkillCalls;
-    this.showToolCalls = showToolCalls;
+    this.showReasoning = showReasoning;
     this.logger = logger;
   }
 
@@ -179,10 +256,8 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     this.reasoning = strength;
   }
   onSkillActivated(skillName: string): void {
-    if (!this.showSkillCalls) return;
-    // Send as a dedicated skill_activated event so the frontend can render it
-    // as a card-style segment (like tool calls) and persist it in block-order
-    // metadata for survival across page refreshes.
+    // A dedicated event: the strip renders it as a step of the timeline, and the
+    // persister stores it so the settled summary keeps the activation.
     this.callback({ type: 'skill_activated', data: skillName });
   }
   onStreamRetry(info: {
@@ -316,23 +391,112 @@ class SSEReplyDispatcher implements ReplyDispatcher {
   }
 
   onReasoningDelta(delta: string): void {
+    // Time the reasoning lane regardless of whether it is displayed: the summary
+    // row reports how long the model actually spent thinking, which is the
+    // number a user reads when deciding whether the answer was considered or
+    // reflex.
+    const now = Date.now();
+    if (!this.reasoningPhaseStart) this.reasoningPhaseStart = now;
+    this.reasoningPhaseLast = now;
+    // `show_reasoning: false` keeps the phase strip (a timed "thinking" row) and
+    // drops the text — the measurement above still happens.
+    if (!this.showReasoning) return;
     this.callback({ type: 'thinking', data: delta });
   }
 
+  /**
+   * Close the reasoning phase being timed and fold it into {@link turnTrace}.
+   * Separate phases (thinking → tool → thinking again) are summed; the +1ms
+   * floor keeps a single-delta phase from measuring as zero.
+   */
+  private flushReasoningPhase(): void {
+    if (!this.reasoningPhaseStart) return;
+    const ms = Math.max(1, this.reasoningPhaseLast - this.reasoningPhaseStart);
+    this.turnTrace.reasoningMs += ms;
+    // Ordered step: the settled summary replays the turn as it happened
+    // (thinking → tool → thinking → …), so each phase is recorded where it
+    // falls rather than being summed into one number up front.
+    this.turnTrace.steps.push({ type: 'thinking', ms });
+    this.reasoningPhaseStart = 0;
+    this.reasoningPhaseLast = 0;
+  }
+
+  /**
+   * Live activity phase → SSE.
+   *
+   * The WebUI renders this as the running activity strip (spinner, phase label,
+   * elapsed clock). A phase is published unconditionally: a tool that runs for
+   * a minute must never look like a stopped conversation.
+   */
+  onPhase(phase: TurnPhase, meta: { round: number; since: number; toolName?: string }): void {
+    if (phase !== 'reasoning') this.flushReasoningPhase();
+    this.callback({
+      type: 'phase',
+      phase,
+      round: meta.round,
+      since: meta.since,
+      ...(meta.toolName ? { toolName: meta.toolName } : {}),
+    });
+  }
+
   onToolStart(name: string, args: unknown, toolCallId?: string): void {
-    if (!this.showToolCalls) return;
-    this.callback({ type: 'tool_call_start', toolName: name, data: args, toolCallId });
+    this.turnTrace.toolCount += 1;
+    const startedAt = Date.now();
+    if (toolCallId) {
+      this.toolStartedAt.set(toolCallId, startedAt);
+      this.turnTrace.steps.push({ type: 'tool', id: toolCallId });
+    }
+    this.callback({
+      type: 'tool_call_start',
+      toolName: name,
+      data: args,
+      toolCallId,
+      // Server clock: a replayed baseline must show the same durations the live
+      // stream did, so the client never measures them itself.
+      startedAt,
+    });
   }
 
   onToolEnd(name: string, result: unknown, isError?: boolean, toolCallId?: string): void {
-    if (!this.showToolCalls) return;
+    let durationMs: number | undefined;
+    if (toolCallId) {
+      const startedAt = this.toolStartedAt.get(toolCallId);
+      if (startedAt) {
+        durationMs = Math.max(0, Date.now() - startedAt);
+        this.turnTrace.tools.set(toolCallId, durationMs);
+      }
+      this.toolStartedAt.delete(toolCallId);
+      this.lastProgressAt.delete(toolCallId);
+      this.lastProgressText.delete(toolCallId);
+    }
     this.callback({
       type: 'tool_call_end',
       toolName: name,
       data: typeof result === 'string' ? result : JSON.stringify(result),
       isError: !!isError,
       toolCallId,
+      ...(durationMs !== undefined ? { durationMs } : {}),
     });
+  }
+
+  /**
+   * Partial tool output → one-line progress on the tool's row.
+   *
+   * Throttled to one frame per {@link PROGRESS_THROTTLE_MS} per call, and only
+   * when the digest actually changed: a streaming `bash` emits a chunk per pipe
+   * read, and forwarding each one would cost more than the whole answer.
+   */
+  onToolProgress(_name: string, partial: unknown, toolCallId?: string): void {
+    if (!toolCallId) return;
+    const text = progressDigest(partial);
+    if (!text) return;
+    if (this.lastProgressText.get(toolCallId) === text) return;
+    const now = Date.now();
+    const lastAt = this.lastProgressAt.get(toolCallId) ?? 0;
+    if (now - lastAt < PROGRESS_THROTTLE_MS) return;
+    this.lastProgressAt.set(toolCallId, now);
+    this.lastProgressText.set(toolCallId, text);
+    this.callback({ type: 'tool_progress', toolCallId, data: text });
   }
 
   /**
@@ -340,10 +504,19 @@ class SSEReplyDispatcher implements ReplyDispatcher {
    * Order: agentName · completed · elapsed · model · usage · cacheHitRate
    */
   onComplete(usage?: Usage): void {
+    this.flushReasoningPhase();
     const elapsed = this.startTime ? Date.now() - this.startTime : 0;
     debugLog('SSE onComplete → done', { elapsed });
     this.callback({
       type: 'done',
+      // Collapsed summary of the turn (counts, durations, ordered steps). The
+      // client renders it as a single line and the persister stores the same
+      // record, so a reload shows the same row instead of the whole trace.
+      trace: {
+        reasoningMs: this.turnTrace.reasoningMs,
+        toolCount: this.turnTrace.toolCount,
+        steps: this.turnTrace.steps,
+      },
       footer: {
         model: this.footerConfig.showModel ? this.model : undefined,
         agentName: this.footerConfig.showAgentName ? this.agentName : undefined,
@@ -420,10 +593,9 @@ export interface ChatRouteConfig {
   projectStore: ProjectStore;
   db?: Database.Database;
   getFooterConfig?: () => FooterConfig;
-  /** Lazy getter for showSkillCalls — reads current config so setting changes take effect immediately. */
-  getShowSkillCalls?: () => boolean;
-  /** Lazy getter for showToolCalls. */
-  getShowToolCalls?: () => boolean;
+  /** Lazy getter for showReasoning — whether the reasoning lane is streamed.
+   *  The activity strip's phase/timer is not affected. */
+  getShowReasoning?: () => boolean;
   agentManager?: AgentManager;
   /** Lazy getter for the app config — used to resolve the chat input's
    *  model override (provider/modelId ref → ModelInstance). */
@@ -819,10 +991,9 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
       cfg.getFooterConfig?.(),
       cfg.db,
       sessionId,
-      cfg.getShowSkillCalls?.(),
-      cfg.getShowToolCalls?.(),
       app.log,
       cfg.harnessApprovalRegistry,
+      cfg.getShowReasoning?.() ?? true,
     );
     if (agentName) {
       dispatcher.setAgentName(agentName);

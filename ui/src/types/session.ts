@@ -40,6 +40,11 @@ export interface Message {
   session_id: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
+  /** Collapsed summary of the work that produced this reply (durations and
+   *  counts only). Written by the server when the turn settles and rendered as
+   *  a one-line row above the bubble, replacing the live activity strip. The
+   *  reasoning text itself is never persisted. */
+  trace?: TurnTrace;
   tool_calls?: ToolCall[];
   /** Chronological timeline of text and tool calls within this message.
    *  When present, the UI renders segments in order (interleaved text and
@@ -150,4 +155,36 @@ export interface ToolCall {
   arguments: Record<string, unknown>;
   output?: string;
   status: 'running' | 'success' | 'error';
+  /** Wall-clock duration the call took. Measured by the gateway, so a replayed
+   *  stream and the persisted history agree on it. */
+  durationMs?: number;
 }
+
+/**
+ * One turn's work in two numbers.
+ *
+ * Live, the WebUI shows the full trace (reasoning text, tool rows, elapsed
+ * clock); once the turn settles only this record survives — a single line the
+ * user can read at a glance, and the reason a reloaded conversation still says
+ * "this answer took 12s of thinking and 4 tool calls" without storing a
+ * thinking transcript in the database.
+ */
+export interface TurnTrace {
+  /** Time spent streaming reasoning, summed over the turn's phases. */
+  reasoningMs: number;
+  /** Tool calls executed in the turn. */
+  toolCount: number;
+  /** Wall-clock length of the turn, when the footer reported one. */
+  elapsedMs?: number;
+  /**
+   * The turn's phases in the order they ran — what the expanded summary row
+   * replays. The reasoning TEXT is never part of this record (live only), so a
+   * thinking step carries its duration and nothing else.
+   */
+  steps?: TraceStep[];
+}
+
+export type TraceStep =
+  | { type: 'thinking'; ms: number }
+  /** `id` joins the step to a persisted call in the same message's `tool_calls`. */
+  | { type: 'tool'; id: string };

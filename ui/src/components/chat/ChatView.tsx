@@ -11,6 +11,7 @@ import { useToast } from '../ui/Toast';
 import MessageList from './MessageList';
 import ChatInput from './ChatInput';
 import { chatStreamStore } from '../../state/chat-stream-store';
+import { fetchConfig } from '../../utils/config-cache';
 import { useChatStream, useChatTurnComplete } from '../../state/useChatStream';
 
 import type { Session } from '../../types/session';
@@ -26,6 +27,26 @@ export default function ChatView() {
   // component unmounting (session switch, navigation, reload + re-attach).
   const stream = useChatStream(sessionId);
   const [refetchKey, setRefetchKey] = useState(0);
+  /**
+   * Whether a running turn's work strip starts expanded ("执行任务时展开工作过程").
+   * Read once per view from the shared config snapshot instead of streaming a
+   * setting into every SSE frame; the strip always folds when the turn ends, so
+   * a stale value can only affect the shape of a turn already in flight.
+   */
+  const [expandWorkTrace, setExpandWorkTrace] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    fetchConfig()
+      .then((cfg) => {
+        if (!cancelled) setExpandWorkTrace(cfg.expandWorkTrace !== false);
+      })
+      .catch(() => {
+        /* Keep the default (expanded): the strip is a live aid, not a gate. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Register/unregister with Desktop Bridge for remote tool execution.
   // The bridge runs in the Electron main process and needs to know which
@@ -196,6 +217,8 @@ export default function ChatView() {
             streamingMessages={stream.messages}
             isStreaming={stream.live}
             isThinking={stream.thinking}
+            activity={stream.activity}
+            expandWorkTrace={expandWorkTrace}
             retryStatus={stream.retryStatus}
             refetchKey={refetchKey}
             onRefetched={handleRefetched}

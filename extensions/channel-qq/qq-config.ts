@@ -14,5 +14,7 @@ export function resolveQQConfig(raw: Partial<QQConfig>): QQConfig {
     allowedGroups: raw.allowedGroups ?? [],
     streamMode: 'send' as const,
     textLimit: raw.textLimit ?? 2000,
+    showToolCalls: raw.showToolCalls !== false,
+    showSkillCalls: raw.showSkillCalls !== false,
   };
 }

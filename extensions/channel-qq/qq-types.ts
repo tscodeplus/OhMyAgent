@@ -26,6 +26,10 @@ export interface QQConfig {
   streamMode: 'send';
   /** Max characters per single message (~2000 recommended for QQ). */
   textLimit: number;
+  /** Show tool lines inside replies (default true). */
+  showToolCalls?: boolean;
+  /** Show skill lines inside replies (default true). */
+  showSkillCalls?: boolean;
 }
 
 // ---------------------------------------------------------------------------

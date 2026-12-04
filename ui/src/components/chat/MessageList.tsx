@@ -5,6 +5,8 @@ import { apiRequest } from '../../utils/api';
 import { toEpochMs } from '../../lib/utils';
 import { onChatScrollToTop } from '../../lib/chat-scroll';
 import MessageBubble from './MessageBubble';
+import ActivityTrace from './ActivityTrace';
+import type { ChatActivity } from '../../state/chat-stream-store';
 import type { Message } from '../../types/session';
 import Spinner from '../ui/Spinner';
 import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../../utils/chatMedia';
@@ -43,6 +45,12 @@ interface MessageListProps {
   isStreaming?: boolean;
   /** True while the gateway is thinking (turn_start received, no response yet). */
   isThinking?: boolean;
+  /** Live agent activity of the running turn — renders the activity strip in
+   *  place of the plain "thinking…" row. Null/undefined = nothing running. */
+  activity?: ChatActivity | null;
+  /** Start the running strip expanded (`expand_work_trace`); it always folds
+   *  into the collapsed summary once the turn ends. Defaults to expanded. */
+  expandWorkTrace?: boolean;
   /** Transient stream retry/fallback status line (null/undefined = hidden). */
   retryStatus?: string | null;
   /** Increment after each turn completes to refetch from API. */
@@ -131,6 +139,8 @@ export default function MessageList({
   streamingMessages: externalMessages,
   isStreaming,
   isThinking,
+  activity,
+  expandWorkTrace,
   retryStatus,
   refetchKey,
   onRefetched,
@@ -511,7 +521,7 @@ export default function MessageList({
     if (!isLoadingMoreRef.current && (forceFollow || autoFollowRef.current)) {
       scrollToBottom();
     }
-  }, [messages, externalMessages, isThinking, retryStatus, setFollowing, scrollToBottom]);
+  }, [messages, externalMessages, isThinking, activity, retryStatus, setFollowing, scrollToBottom]);
 
   // A caller that asked for a specific message (search hit, deep link) wants
   // that message on screen, not the bottom of the conversation — the auto
@@ -596,11 +606,15 @@ export default function MessageList({
         )}
 
         {/* Empty state */}
-        {!loading && displayMessages.length === 0 && !isThinking && !hideEmptyState && (
-          <div className="flex items-center justify-center h-full text-neutral-500 dark:text-neutral-400 text-sm">
-            {emptyStateText ?? t('chat.sendMessage')}
-          </div>
-        )}
+        {!loading &&
+          displayMessages.length === 0 &&
+          !isThinking &&
+          !activity &&
+          !hideEmptyState && (
+            <div className="flex items-center justify-center h-full text-neutral-500 dark:text-neutral-400 text-sm">
+              {emptyStateText ?? t('chat.sendMessage')}
+            </div>
+          )}
 
         <div className="max-w-3xl mx-auto space-y-4">
           {displayMessages.map((msg) => {
@@ -645,34 +659,40 @@ export default function MessageList({
               <span className="min-w-0">{retryStatus}</span>
             </div>
           )}
-          {/* Thinking indicator — shown in message flow like Feishu/Lark */}
-          {isThinking && (
-            <div className="flex gap-3">
-              <div className="shrink-0 flex h-7 w-7 items-center justify-center rounded-full bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M12 8V4H8" />
-                  <rect width="16" height="12" x="4" y="8" rx="2" />
-                  <path d="M2 14l2 2 3-3" />
-                </svg>
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 text-sm text-neutral-500 dark:text-neutral-400">
-                  {t('chat.thinking')}
-                  <span className="thinking-dot">.</span>
-                  <span className="thinking-dot">.</span>
-                  <span className="thinking-dot">.</span>
+          {/* Running activity strip — phase, reasoning lane, tool in flight,
+              elapsed clock. It supersedes the plain "thinking…" row, which
+              could only ever describe the first seconds of a turn. */}
+          {activity ? (
+            <ActivityTrace activity={activity} defaultExpanded={expandWorkTrace !== false} />
+          ) : (
+            isThinking && (
+              <div className="flex gap-3">
+                <div className="shrink-0 flex h-7 w-7 items-center justify-center rounded-full bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 8V4H8" />
+                    <rect width="16" height="12" x="4" y="8" rx="2" />
+                    <path d="M2 14l2 2 3-3" />
+                  </svg>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 text-sm text-neutral-500 dark:text-neutral-400">
+                    {t('chat.thinking')}
+                    <span className="thinking-dot">.</span>
+                    <span className="thinking-dot">.</span>
+                    <span className="thinking-dot">.</span>
+                  </div>
                 </div>
               </div>
-            </div>
+            )
           )}
         </div>
       </div>

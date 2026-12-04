@@ -64,6 +64,27 @@
       "reasoningLevelDefault": "默认强度"
     },
     "thinking": "思考中",
+    "activity": {
+      "running": "运行中",
+      "phaseReasoning": "思考中",
+      "phaseComposing": "撰写回答",
+      "phaseTool": "调用工具",
+      "round": "第 {{round}} 轮",
+      "toolRunning": "正在执行 {{name}}",
+      "reasoningTitle": "思考过程",
+      "phaseAwaiting": "等待你确认",
+      "awaitingHint": "已暂停，等你处理上方的确认卡片后继续"
+    },
+    "trace": {
+      "tools": "工具调用：{{n}} 次",
+      "details": "查看过程详情",
+      "toolMissing": "工具调用（详情缺失）",
+      "thinkingOf": "思考 {{duration}}",
+      "elapsedOf": "耗时 {{duration}}",
+      "durationMs": "{{ms}} 毫秒",
+      "durationS": "{{seconds}} 秒",
+      "skill": "技能"
+    },
     "streamRetryRetry": "模型 {{failed}} 暂时调用失败，正在重试（第 {{attempt}}/{{max}} 次）…",
     "streamRetryFallback": "模型 {{failed}} 调用失败，已切换到 {{model}}…",
     "backToBottom": "回到底部",
@@ -255,10 +276,6 @@
     "general": {
       "logLevel": "日志级别",
       "language": "界面语言",
-      "showToolCalls": "显示工具调用",
-      "showToolCallsDesc": "在对话中展示工具调用过程",
-      "showSkillCalls": "显示技能调用",
-      "showSkillCallsDesc": "在对话中展示技能激活通知",
       "databasePath": "数据库路径",
       "rateLimit": "速率限制 (最大并发)",
       "rateLimitWindow": "速率限制 (时间窗口 ms)",
@@ -634,7 +651,17 @@
       "qrReconfigureMessage": "扫码将覆盖现有{{channel}}配置，确定要继续吗？",
       "webhookUrl": "Webhook URL",
       "webhookSecret": "Webhook Secret",
-      "webhookSecretPlaceholder": "用于验证 Telegram 请求的 secret_token"
+      "webhookSecretPlaceholder": "用于验证 Telegram 请求的 secret_token",
+      "showToolCalls": "显示工具调用",
+      "showToolCallsDesc": "在回复中显示工具名与参数摘要（不显示工具输出）",
+      "showSkillCalls": "显示技能调用",
+      "showSkillCallsDesc": "在回复中显示技能激活通知",
+      "webuiCard": "WebUI（内置界面）",
+      "webuiHint": "下面两项只影响浏览器 / 桌面端的内置界面，与 IM 渠道无关；各渠道自己的显示开关在下方各自卡片里。",
+      "showReasoning": "显示思考过程",
+      "showReasoningDesc": "在运行轨迹条里实时展示模型的思考文本；关闭后仍保留「思考中」状态与计时，界面不会看起来像卡住",
+      "expandWorkTrace": "执行任务时展开工作过程",
+      "expandWorkTraceDesc": "执行期间展开思考与工具调用轨迹；关闭后只留一行标题，但会显示当前步骤（如 web_search 加搜索词），点一下仍可展开。任务结束一律折叠为一行摘要"
     },
     "websearch": {
       "provider": "搜索提供商",
@@ -1070,7 +1097,7 @@
       "unavailableTitle": "判断内核服务不可用",
       "unavailableDesc": "判断内核相关 API 尚未就绪（可能是服务端版本较旧或服务未开启）；更新服务端后即可配置。",
       "points": {
-                "memory-inject": {
+        "memory-inject": {
           "label": "记忆注入排除",
           "desc": "对已排序的召回记忆逐条判断，只在高度确信与本轮无关时排除；当前池不判定，灰区/超时全部保留。"
         },

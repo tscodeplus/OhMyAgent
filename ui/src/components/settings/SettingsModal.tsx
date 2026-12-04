@@ -329,9 +329,14 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
       for (const tabId of dirtyTabs) {
         const handle = tabHandles.current.get(tabId);
         if (handle?.isDirty()) {
+          // Ask *before* saving: a handle decides from its dirty fields, and
+          // save() refetches the config, which empties them. Judging afterwards
+          // would silently drop the "restart required" banner for any tab that
+          // scopes its restart answer to specific fields (channels, notes).
+          const restart = handle.needsRestart?.() ?? RESTART_REQUIRED_TABS.has(tabId);
           await handle.save({ silent: true });
           savedCount++;
-          if (handle.needsRestart?.() ?? RESTART_REQUIRED_TABS.has(tabId)) {
+          if (restart) {
             needsRestart = true;
             setRestartRequiredTabs((prev) => new Set([...prev, tabId]));
           }

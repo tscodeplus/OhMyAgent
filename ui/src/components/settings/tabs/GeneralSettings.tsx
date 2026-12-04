@@ -54,7 +54,6 @@ export default function GeneralSettings({
 
   const logging = (config.logging as Record<string, string>) || {};
   const footer = (config.footer as Record<string, boolean>) || {};
-  const showToolCalls = (config.showToolCalls as boolean) ?? true;
   const database = (config.database as Record<string, string>) || {};
   const rateLimit = (config.rateLimit as Record<string, number>) || {};
   const dbPath = database.path || '';
@@ -131,44 +130,6 @@ export default function GeneralSettings({
             label: v,
           }))}
         />
-      </SettingsCard>
-
-      {/* ── Show Tool Calls ── */}
-      <SettingsCard>
-        <div className="flex items-center justify-between">
-          <div>
-            <label className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-              {t('settings.general.showToolCalls')}
-            </label>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              {t('settings.general.showToolCallsDesc')}
-            </p>
-          </div>
-          <Toggle
-            checked={getField('showToolCalls', showToolCalls) as boolean}
-            onChange={(v) => setField('showToolCalls', v)}
-          />
-        </div>
-      </SettingsCard>
-
-      {/* ── Show Skill Calls ── */}
-      <SettingsCard>
-        <div className="flex items-center justify-between">
-          <div>
-            <label className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-              {t('settings.general.showSkillCalls')}
-            </label>
-            <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              {t('settings.general.showSkillCallsDesc')}
-            </p>
-          </div>
-          <Toggle
-            checked={
-              getField('showSkillCalls', (config.showSkillCalls as boolean) ?? true) as boolean
-            }
-            onChange={(v) => setField('showSkillCalls', v)}
-          />
-        </div>
       </SettingsCard>
 
       {/* ── Auto-archive ── */}

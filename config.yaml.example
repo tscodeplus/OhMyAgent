@@ -135,6 +135,8 @@ channels:
   #   # encrypt_key: ""
   #   # region: feishu                  # feishu (CN) | lark (international)
   #   # connection_mode: websocket      # websocket | webhook
+  #   # show_tool_calls: true           # 🔧 tool lines inside replies (per channel)
+  #   # show_skill_calls: true          # ⚡️ skill lines inside replies
 
   # telegram:
   #   enabled: true
@@ -150,6 +152,8 @@ channels:
   #   # stream_mode: edit               # edit | off
   #   # text_limit: 4096
   #   # stream_interval: 500
+  #   # show_tool_calls: true
+  #   # show_skill_calls: true
 
   # wechat:
   #   enabled: true
@@ -673,8 +677,11 @@ channels:
 #   show_cache_hit_rate: false
 
 # --- Display & I18n ---
-# show_tool_calls: true          # Show tool indicators in chat
 # show_skill_calls: true
+# show_reasoning: true            # Stream the model's reasoning text to the WebUI activity strip
+# expand_work_trace: true         # Expand the running work strip; when off it folds to one
+#                                 # line that still names the running tool/skill. Either way
+#                                 # the turn's work folds into one summary line when it ends.
 # ui_language: en                # en | zh-CN
 # log_level: info                # fatal | error | warn | info | debug | trace
 # setup_wizard_done: false       # Set by the WebUI first-run wizard

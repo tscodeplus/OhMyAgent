@@ -1,11 +1,17 @@
 /**
- * Assistant bubble timeline: the ordered text / tool / skill / media run of one
+ * Assistant bubble timeline: the ordered text / skill / media run of one
  * streamed turn.
+ *
+ * Tool calls are NOT part of it: the transcript carries no tool cards (live or
+ * settled), so a call is tracked by the activity strip and by the message's own
+ * `tool_calls` array. What remains here is the prose — plus the markers that
+ * punctuate it (a skill activation, media a tool produced), which must land in
+ * the position they happened.
  *
  * The WebUI renders a bubble from `segments` whenever they exist, and falls
  * back to `content` only for plain text. That makes the *order* load-bearing:
- * text streamed before a tool call must already sit in its own segment when the
- * tool segment is appended, or it silently disappears from the rendered bubble
+ * text streamed before a marker must already sit in its own segment when the
+ * marker is appended, or it silently disappears from the rendered bubble
  * (it is still in `content`, but `content` is not what gets rendered).
  *
  * Live streaming hid this for a long time because a throttled flush usually ran
@@ -15,7 +21,7 @@
  * fragment boundaries flush explicitly instead of relying on timing, and the
  * whole thing is pure so the fold can be tested (tests/ui) without a DOM.
  */
-import type { MessageSegment, ToolCall } from '../types/session';
+import type { MessageSegment } from '../types/session';
 
 /** Strip reasoning blocks from accumulated assistant text (WebUI suppresses them). */
 export function cleanAssistantText(raw: string): string {
@@ -79,29 +85,6 @@ export class AssistantTimeline {
     this.flushText();
     this.flushedLen = this.cleaned.length;
     this.segmentList.push(segment);
-  }
-
-  /**
-   * Find the segment carrying a tool call, newest first.
-   * @returns its index, or -1 when the call never started on this timeline.
-   */
-  indexOfToolCall(toolCallId: string): number {
-    for (let i = this.segmentList.length - 1; i >= 0; i -= 1) {
-      const seg = this.segmentList[i]!;
-      if (seg.type === 'tool_call' && seg.toolCall?.id === toolCallId) return i;
-    }
-    return -1;
-  }
-
-  /** Replace the tool call stored in a segment (a clone forces a re-render). */
-  updateToolCall(index: number, toolCall: ToolCall): void {
-    const seg = this.segmentList[index];
-    if (seg?.type === 'tool_call') seg.toolCall = toolCall;
-  }
-
-  /** Insert a segment immediately after a tool call's segment (inline media). */
-  insertAfter(index: number, segment: MessageSegment): void {
-    this.segmentList.splice(index + 1, 0, segment);
   }
 
   /** Drop everything for a new turn. */

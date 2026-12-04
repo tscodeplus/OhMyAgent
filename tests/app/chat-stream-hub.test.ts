@@ -76,9 +76,12 @@ describe('ChatStreamHub', () => {
   it('opens a re-attach with one compacted baseline instead of every delta', () => {
     const turn = hub.begin('s1');
     turn.publish({ type: 'turn_start' });
-    // Reasoning deltas are suppressed by the WebUI — they must not bloat the
-    // baseline, but they still reach live subscribers.
-    turn.publish({ type: 'thinking', data: 'pondering…' });
+    // Reasoning is replayed too (the activity strip rebuilds its reasoning lane
+    // from the baseline), but only as ONE merged run — never one event per
+    // token. A user who lost the connection mid-thought sees the thought.
+    for (const chunk of ['pondering', '… ', 'still']) {
+      turn.publish({ type: 'thinking', data: chunk });
+    }
     for (const chunk of ['a', 'b', 'c', 'd']) turn.publish({ type: 'text_delta', data: chunk });
     turn.publish({ type: 'tool_call_start', toolName: 'shell', toolCallId: 't1' });
 
@@ -87,14 +90,65 @@ describe('ChatStreamHub', () => {
 
     const resume = follower.frames[0]!;
     expect(resume.type).toBe('resume');
-    expect(resume.index).toBe(7);
+    expect(resume.index).toBe(9);
     expect(resume.live).toBe(true);
     const events = resume.events as ChatStreamEvent[];
-    expect(events.map((e) => e.type)).toEqual(['turn_start', 'text_delta', 'tool_call_start']);
-    // Consecutive deltas fold into one accumulated event.
-    expect(events[1]!.data).toBe('abcd');
+    expect(events.map((e) => e.type)).toEqual([
+      'turn_start',
+      'thinking',
+      'text_delta',
+      'tool_call_start',
+    ]);
+    // Consecutive deltas of one lane fold into a single accumulated event.
+    expect(events[1]!.data).toBe('pondering… still');
+    expect(events[2]!.data).toBe('abcd');
     // The stored baseline is a copy: a later delta must not rewrite it.
     expect(events[0]).not.toBe(undefined);
+  });
+
+  it("replaces a tool's progress frames instead of stacking them", () => {
+    // A replayed baseline must show where a running tool IS, not every tick it
+    // passed through — otherwise a 10-minute build spends the baseline budget
+    // on stale progress lines.
+    const turn = hub.begin('s1');
+    turn.publish({ type: 'turn_start' });
+    for (const line of ['step 1', 'step 2', 'step 3']) {
+      turn.publish({ type: 'tool_progress', toolCallId: 't1', data: line });
+    }
+    turn.publish({ type: 'tool_progress', toolCallId: 't2', data: 'other tool' });
+
+    const follower = collector();
+    hub.attach('s1', { write: follower.write });
+    const events = follower.frames[0]!.events as ChatStreamEvent[];
+    const progress = events.filter((e) => e.type === 'tool_progress');
+    expect(progress).toHaveLength(2);
+    expect(progress[0]).toMatchObject({ toolCallId: 't1', data: 'step 3' });
+    expect(progress[1]).toMatchObject({ toolCallId: 't2', data: 'other tool' });
+  });
+
+  it('stops buffering reasoning past its own cap but keeps streaming it live', () => {
+    const small = new ChatStreamHub({ maxReasoningBufferBytes: 8 });
+    const turn = small.begin('s1');
+    turn.publish({ type: 'turn_start' });
+    turn.publish({ type: 'thinking', data: '0123456789' });
+    turn.publish({ type: 'thinking', data: 'unbuffered' });
+    turn.publish({ type: 'text_delta', data: 'answer' });
+
+    const live = collector();
+    turn.subscribe({ write: live.write });
+    turn.publish({ type: 'thinking', data: 'live-only' });
+    // Live subscribers see reasoning even when the baseline stopped recording it.
+    expect(live.frames.map((f) => f.type)).toContain('thinking');
+
+    const follower = collector();
+    small.attach('s1', { write: follower.write });
+    const events = follower.frames[0]!.events as ChatStreamEvent[];
+    const reasoning = events.filter((e) => e.type === 'thinking');
+    // The overflowed delta never entered the baseline, and the answer text — the
+    // part a re-attaching client actually needs — is intact.
+    expect(reasoning.map((e) => e.data)).toEqual(['0123456789']);
+    expect(events.some((e) => e.type === 'text_delta' && e.data === 'answer')).toBe(true);
+    small.dispose();
   });
 
   it('answers idle for a session with no recorded turn', () => {

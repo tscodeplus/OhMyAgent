@@ -133,6 +133,291 @@ describe('chat stream store — thinking indicator', () => {
   });
 });
 
+describe('chat stream store — live activity strip', () => {
+  /** Tool rows of the strip, in the order they happened. */
+  const toolRows = (sessionId = 'session-1') =>
+    (chatStreamStore.snapshot(sessionId).activity?.entries ?? []).flatMap((entry) =>
+      entry.kind === 'tool' ? [entry.tool] : [],
+    );
+  /** Reasoning runs of the strip, concatenated (the timeline keeps them apart). */
+  const reasoningText = (sessionId = 'session-1') =>
+    (chatStreamStore.snapshot(sessionId).activity?.entries ?? [])
+      .flatMap((entry) => (entry.kind === 'reasoning' ? [entry.text] : []))
+      .join('');
+
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    chatStreamStore.reset();
+  });
+
+  it('moves through phases instead of going silent between rounds', () => {
+    // The old snapshot could only say "thinking", and cleared it on the first
+    // answer token. What made a live turn look stopped was the unmodelled
+    // middle: a tool running, and the gap after its result.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1, since: Date.now() });
+    expect(chatStreamStore.snapshot('session-1').activity).toMatchObject({
+      phase: 'reasoning',
+      round: 1,
+    });
+
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, toolName: 'shell' });
+    expect(chatStreamStore.snapshot('session-1').activity).toMatchObject({
+      phase: 'tool',
+      toolName: 'shell',
+    });
+
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 2 });
+    const after = chatStreamStore.snapshot('session-1').activity;
+    expect(after).toMatchObject({ phase: 'reasoning', round: 2 });
+    // A stale tool name must not survive into the next round's thinking.
+    expect(after?.toolName).toBeUndefined();
+  });
+
+  it('keeps reasoning in its own lane and out of the bubble content', () => {
+    vi.useFakeTimers();
+    try {
+      chatStreamStore.subscribe('session-1', () => {});
+      chatStreamStore.send('session-1', 'project-1', sendParams());
+      const send = mock.calls[0]!;
+      send.onEvent({ type: 'turn_start' });
+      send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+      send.onEvent({ type: 'thinking', data: '先看 ' });
+      send.onEvent({ type: 'thinking', data: 'chat-routes' });
+      vi.advanceTimersByTime(60);
+
+      expect(reasoningText()).toBe('先看 chat-routes');
+
+      send.onEvent({ type: 'text_delta', data: '答案' });
+      send.onEvent({ type: 'done', footer: {} });
+      const bubble = chatStreamStore
+        .snapshot('session-1')
+        .messages.find((m) => m.role === 'assistant');
+      // Reasoning is displayed, never merged: the answer is the answer.
+      expect(bubble?.content).toBe('答案');
+      expect(JSON.stringify(bubble)).not.toContain('chat-routes');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('collapses to the server-measured trace summary when the turn settles', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'thinking', data: 'pondering' });
+    send.onEvent({ type: 'text_delta', data: 'done' });
+    send.onEvent({
+      type: 'done',
+      trace: { reasoningMs: 12_400, toolCount: 3 },
+      footer: { elapsed: 41_000 },
+    });
+
+    const snapshot = chatStreamStore.snapshot('session-1');
+    // The strip is gone; the bubble now carries the one-line summary that
+    // survives into history.
+    expect(snapshot.activity).toBeNull();
+    const bubble = snapshot.messages.find((m) => m.role === 'assistant');
+    expect(bubble?.trace).toEqual({ reasoningMs: 12_400, toolCount: 3, elapsedMs: 41_000 });
+  });
+
+  it('keeps showing the work while a parallel batch still has a call running', () => {
+    // The gateway ends the tool ROUND per call: with two calls in flight, the
+    // first end published `reasoning`, so the strip claimed the agent had gone
+    // back to thinking while the second call was still executing.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'c1', data: {} });
+    send.onEvent({ type: 'tool_call_start', toolName: 'read', toolCallId: 'c2', data: {} });
+
+    send.onEvent({ type: 'tool_call_end', toolName: 'bash', toolCallId: 'c1', data: 'ok' });
+    expect(chatStreamStore.snapshot('session-1').activity).toMatchObject({
+      phase: 'tool',
+      toolName: 'read',
+    });
+
+    // A late `reasoning` phase for the same round must not win over the live
+    // call: the client knows more than the phase event does.
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('tool');
+
+    send.onEvent({ type: 'tool_call_end', toolName: 'read', toolCallId: 'c2', data: 'ok' });
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
+  });
+
+  it('collects the turn tool calls as rows with server-measured durations', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'bash',
+      toolCallId: 'call-1',
+      data: { command: 'pnpm test' },
+      startedAt: Date.now() - 12_000,
+    });
+    const running = toolRows()[0]!;
+    expect(running.call.name).toBe('bash');
+    expect(running.call.status).toBe('running');
+    expect(running.durationMs).toBeUndefined();
+
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'bash',
+      toolCallId: 'call-1',
+      data: 'ok',
+      durationMs: 12_400,
+    });
+    const done = toolRows()[0]!;
+    // The row and the card share one ToolCall object, so status/duration can
+    // never disagree between the strip and the bubble.
+    expect(done.durationMs).toBe(12_400);
+    expect(done.call.status).toBe('success');
+    expect(done.call.durationMs).toBe(12_400);
+  });
+
+  it('interleaves reasoning and tool calls in the order they happened', () => {
+    // The strip used to be two lanes: one concatenated block of thinking, then
+    // every tool call. A turn that reasoned *about* a tool result looked like it
+    // thought once and then ran everything. The timeline keeps the real order:
+    // thinking → tool → thinking → tool.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'thinking', data: '先看仓库' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, toolName: 'bash' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'c1', data: {} });
+    send.onEvent({ type: 'tool_call_end', toolCallId: 'c1', data: 'ok', durationMs: 10 });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 2 });
+    send.onEvent({ type: 'thinking', data: '再看测试' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 2, toolName: 'bash' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'c2', data: {} });
+
+    const entries = chatStreamStore.snapshot('session-1').activity!.entries;
+    const shape = entries.map((e) =>
+      e.kind === 'tool'
+        ? `tool:${e.tool.call.id}`
+        : e.kind === 'skill'
+          ? `k:${e.name}`
+          : `r:${e.text}`,
+    );
+    expect(shape).toEqual(['r:先看仓库', 'tool:c1', 'r:再看测试', 'tool:c2']);
+  });
+
+  it('records a skill activation as a step of the timeline, not a card', () => {
+    // The activation is process, like a tool call: it sits between the reasoning
+    // runs, in the order it fired, and the bubble stays prose.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'skill_activated', data: 'pdf' });
+    send.onEvent({ type: 'thinking', data: '看技能说明' });
+
+    const entries = chatStreamStore.snapshot('session-1').activity!.entries;
+    expect(entries.map((e) => e.kind)).toEqual(['skill', 'reasoning']);
+    expect(entries[0]).toMatchObject({ kind: 'skill', name: 'pdf' });
+    // No skill segment in the streaming bubble: it would render as a card.
+    const bubble = chatStreamStore
+      .snapshot('session-1')
+      .messages.find((m) => m.role === 'assistant');
+    expect(bubble?.segments?.some((s) => s.type === 'skill')).toBeFalsy();
+  });
+
+  it('opens no empty bubble for a tool-only round', () => {
+    // Tool cards are not part of the transcript any more, so a call with no
+    // answer text has nothing to put in a bubble — the strip is the surface.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'shell', toolCallId: 'call-9', data: '{}' });
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.role)).toEqual(['user']);
+    expect(toolRows()).toHaveLength(1);
+  });
+
+  it('keeps only the newest progress line on a running tool row', () => {
+    vi.useFakeTimers();
+    try {
+      chatStreamStore.subscribe('session-1', () => {});
+      chatStreamStore.send('session-1', 'project-1', sendParams());
+      const send = mock.calls[0]!;
+      send.onEvent({ type: 'turn_start' });
+      send.onEvent({
+        type: 'tool_call_start',
+        toolName: 'bash',
+        toolCallId: 'call-1',
+        data: { command: 'make' },
+      });
+      send.onEvent({ type: 'tool_progress', toolCallId: 'call-1', data: 'step 1' });
+      vi.advanceTimersByTime(60);
+      send.onEvent({ type: 'tool_progress', toolCallId: 'call-1', data: 'step 2' });
+      vi.advanceTimersByTime(60);
+
+      expect(toolRows()[0]!.progress).toBe('step 2');
+
+      send.onEvent({
+        type: 'tool_call_end',
+        toolName: 'bash',
+        toolCallId: 'call-1',
+        data: 'ok',
+        durationMs: 900,
+      });
+      // A finished tool has no progress line: it would read as still running.
+      expect(toolRows()[0]!.progress).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pauses the strip while an approval card waits for the user', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, toolName: 'bash' });
+    send.onEvent({ type: 'approval_required', approvalId: 'a1', command: 'rm -rf /tmp/x' });
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('awaiting_user');
+
+    send.onEvent({ type: 'approval_resolved', approvalId: 'a1', decision: 'approve_once' });
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
+  });
+
+  it('omits the summary row for a turn that did no visible work', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'text_delta', data: 'hi' });
+    send.onEvent({
+      type: 'done',
+      trace: { reasoningMs: 0, toolCount: 0 },
+      footer: { elapsed: 900 },
+    });
+
+    const bubble = chatStreamStore
+      .snapshot('session-1')
+      .messages.find((m) => m.role === 'assistant');
+    expect(bubble?.trace).toBeUndefined();
+  });
+});
+
 describe('chat stream store — pruning streamed bubbles against the snapshot', () => {
   beforeEach(() => {
     mock.calls.length = 0;
@@ -172,31 +457,57 @@ describe('chat stream store — pruning streamed bubbles against the snapshot', 
   });
 
   it('keeps a bubble whose tool calls are not in the snapshot yet', () => {
-    chatStreamStore.subscribe('session-1', () => {});
-    chatStreamStore.send('session-1', 'project-1', sendParams());
-    const send = mock.calls[0]!;
-    send.onEvent({ type: 'turn_start' });
-    send.onEvent({ type: 'tool_call_start', toolName: 'shell', toolCallId: 'call-2', data: '{}' });
+    // The turn streamed text and a call; the refetch (taken before that call was
+    // persisted) knows only an older answer. Pruning on "all my tool calls are
+    // already in the snapshot" would delete live work that is not there yet.
+    vi.useFakeTimers();
+    try {
+      chatStreamStore.subscribe('session-1', () => {});
+      chatStreamStore.send('session-1', 'project-1', sendParams());
+      const send = mock.calls[0]!;
+      send.onEvent({ type: 'turn_start' });
+      send.onEvent({ type: 'text_delta', data: '正在跑测试' });
+      vi.advanceTimersByTime(60);
+      send.onEvent({
+        type: 'tool_call_start',
+        toolName: 'shell',
+        toolCallId: 'call-2',
+        data: '{}',
+      });
 
-    chatStreamStore.pruneAfterRefetch('session-1', [
-      {
-        id: 'persisted-0',
-        session_id: 'session-1',
-        role: 'assistant',
-        content: 'an older answer',
-        created_at: '1793928500000.0',
-        tool_calls: [{ id: 'call-old', name: 'shell', arguments: {}, status: 'success' }],
-      },
-    ]);
+      chatStreamStore.pruneAfterRefetch('session-1', [
+        {
+          id: 'persisted-0',
+          session_id: 'session-1',
+          role: 'assistant',
+          content: 'an older answer',
+          created_at: '1793928500000.0',
+          tool_calls: [{ id: 'call-old', name: 'shell', arguments: {}, status: 'success' }],
+        },
+      ]);
 
-    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.role)).toEqual([
-      'user',
-      'assistant',
-    ]);
+      expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.role)).toEqual([
+        'user',
+        'assistant',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
 describe('chat stream store — a suspended page rebuilds its transport', () => {
+  /** Tool rows of the strip, in the order they happened. */
+  const toolRows = (sessionId = 'session-1') =>
+    (chatStreamStore.snapshot(sessionId).activity?.entries ?? []).flatMap((entry) =>
+      entry.kind === 'tool' ? [entry.tool] : [],
+    );
+  /** Reasoning runs of the strip, concatenated (the timeline keeps them apart). */
+  const reasoningText = (sessionId = 'session-1') =>
+    (chatStreamStore.snapshot(sessionId).activity?.entries ?? [])
+      .flatMap((entry) => (entry.kind === 'reasoning' ? [entry.text] : []))
+      .join('');
+
   beforeEach(() => {
     mock.calls.length = 0;
     mock.opens.length = 0;
@@ -243,6 +554,60 @@ describe('chat stream store — a suspended page rebuilds its transport', () => 
     const snapshot = chatStreamStore.snapshot('session-1');
     expect(snapshot.sending).toBe(true);
     expect(snapshot.messages.at(-1)?.content).toBe('前半段后半段');
+  });
+
+  it('rebuilds the activity strip from the baseline after a reconnect', () => {
+    // The strip is state, so a re-attach must land on the same picture the live
+    // stream had: phase, round, reasoning lane and the tool rows (with their
+    // measured durations) all ride in the hub's compacted log.
+    vi.useFakeTimers();
+    try {
+      const now = Date.now();
+      chatStreamStore.subscribe('session-1', () => {});
+      chatStreamStore.send('session-1', 'project-1', sendParams());
+      mock.calls[0]!.onEvent({ type: 'turn_start' });
+
+      chatStreamStore.handleWake('session-1', 'project-1', true);
+      vi.advanceTimersByTime(1_000);
+      mock.opens[0]!.onEvent({
+        type: 'resume',
+        live: true,
+        startedAt: now - 30_000,
+        events: [
+          { type: 'turn_start' },
+          { type: 'phase', phase: 'reasoning', round: 1, since: now - 30_000 },
+          { type: 'thinking', data: '先看 ' },
+          { type: 'thinking', data: 'chat-routes' },
+          {
+            type: 'tool_call_start',
+            toolName: 'bash',
+            toolCallId: 'c1',
+            data: { command: 'pnpm test' },
+            startedAt: now - 20_000,
+          },
+          {
+            type: 'tool_call_end',
+            toolName: 'bash',
+            toolCallId: 'c1',
+            data: 'ok',
+            durationMs: 12_000,
+          },
+          { type: 'phase', phase: 'reasoning', round: 2, since: now - 5_000 },
+        ],
+      });
+
+      const activity = chatStreamStore.snapshot('session-1').activity!;
+      expect(activity.phase).toBe('reasoning');
+      expect(activity.round).toBe(2);
+      expect(reasoningText()).toBe('先看 chat-routes');
+      expect(activity.turnStartedAt).toBe(now - 30_000);
+      const rows = toolRows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ durationMs: 12_000, startedAt: now - 20_000 });
+      expect(rows[0]!.call.status).toBe('success');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('asks for a history refetch when the turn ended while the page was away', () => {
@@ -371,9 +736,10 @@ describe('chat stream store — pause cards keep the timeline', () => {
     expect(messages[1]!.content).toBe('先删掉构建目录');
     expect(messages[3]!.content).toBe('已经清理完成');
 
-    // The tool card the approval gated lives on the CLOSED bubble and must
-    // still reach its final status instead of staying "running" forever.
-    const toolCall = messages[1]!.segments?.find((s) => s.type === 'tool_call')?.toolCall;
+    // The call the approval gated started on the CLOSED bubble. No card renders
+    // it any more, but the record must still reach its final status — that is
+    // what the settled summary row reads.
+    const toolCall = messages[1]!.tool_calls?.find((c) => c.id === 'call-1');
     expect(toolCall?.status).toBe('success');
   });
 

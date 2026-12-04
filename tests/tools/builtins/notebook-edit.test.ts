@@ -35,7 +35,6 @@ function createMockConfig(): AppConfig {
   return {
     logging: { level: 'info' },
     uiLanguage: 'en',
-    showToolCalls: true,
     feishu: {
       enabled: false,
       appId: '',

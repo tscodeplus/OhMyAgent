@@ -19,7 +19,6 @@ function createMockConfig(overrides?: Partial<AppConfig>): AppConfig {
   return {
     logging: { level: 'info' },
     uiLanguage: 'en',
-    showToolCalls: true,
     feishu: {
       enabled: false,
       appId: '',

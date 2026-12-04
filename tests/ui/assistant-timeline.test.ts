@@ -100,25 +100,6 @@ describe('AssistantTimeline', () => {
     expect(timeline.segments.map((s) => s.type)).toEqual(['text', 'skill']);
   });
 
-  it('inserts inline media directly after its tool card and updates the card', () => {
-    const timeline = new AssistantTimeline();
-    timeline.beginFragment({ type: 'tool_call', toolCall: toolCall('t1') });
-    const index = timeline.indexOfToolCall('t1');
-    expect(index).toBe(0);
-
-    timeline.updateToolCall(index, { ...toolCall('t1'), status: 'success' });
-    timeline.insertAfter(index, { type: 'media', media: { url: '/x.png', type: 'image' } });
-
-    expect(timeline.segments.map((s) => s.type)).toEqual(['tool_call', 'media']);
-    expect(timeline.segments[0]!.toolCall?.status).toBe('success');
-  });
-
-  it('reports a missing tool call instead of guessing a position', () => {
-    const timeline = new AssistantTimeline();
-    timeline.beginFragment({ type: 'tool_call', toolCall: toolCall('t1') });
-    expect(timeline.indexOfToolCall('nope')).toBe(-1);
-  });
-
   it('clears everything on reset', () => {
     const timeline = new AssistantTimeline();
     timeline.appendText('text');

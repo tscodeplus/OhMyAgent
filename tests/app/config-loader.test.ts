@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
+  jsConfigToYaml,
   loadYamlFile,
   yamlToAppConfigRaw as convertYamlToAppConfigRaw,
 } from '../../src/app/config-loader';
@@ -105,7 +106,64 @@ describe('yamlToAppConfigRaw', () => {
       verificationToken: '',
       encryptKey: '',
       wsEnabled: true,
+      // Per-channel reply detail: independent of the WebUI, defaults to shown.
+      showToolCalls: true,
+      showSkillCalls: true,
     });
+  });
+
+  it('maps per-channel show_tool_calls / show_skill_calls', () => {
+    // These gate the 🔧/⚡️ lines inside channel replies only; the WebUI's turn
+    // summary ignores them.
+    const raw = yamlToAppConfigRaw({
+      ...minimalYaml,
+      channels: {
+        ...minimalYaml.channels,
+        feishu: {
+          ...minimalYaml.channels.feishu,
+          show_tool_calls: false,
+          showSkillCalls: false,
+        },
+      },
+    });
+    expect(raw.feishu.showToolCalls).toBe(false);
+    expect(raw.feishu.showSkillCalls).toBe(false);
+  });
+
+  it('writes the per-channel reply flags back and reads them again (WebUI save round-trip)', () => {
+    // The settings page sends dotted camelCase paths (`feishu.showToolCalls`);
+    // the write side must not drop them, or the toggle looks applied and
+    // silently reverts on the next read.
+    const existing = { channels: { feishu: { app_id: 'cli_test', app_secret: 's' } } };
+    const yaml = jsConfigToYaml(
+      {
+        feishu: { showToolCalls: false, showSkillCalls: false },
+        telegram: { showToolCalls: false },
+        expandWorkTrace: false,
+      },
+      existing,
+    ) as Record<string, any>;
+
+    expect(yaml.channels.feishu.showToolCalls).toBe(false);
+    expect(yaml.channels.telegram.showToolCalls).toBe(false);
+    expect(yaml.expand_work_trace).toBe(false);
+
+    const roundTripped = yamlToAppConfigRaw({
+      ...minimalYaml,
+      channels: {
+        ...minimalYaml.channels,
+        ...yaml.channels,
+        // The loader only builds a channel section when it is usable, so give
+        // Telegram credentials before asserting on its flags.
+        telegram: { enabled: true, bot_token: '123:abc', ...yaml.channels.telegram },
+      },
+      ...(yaml.expand_work_trace !== undefined
+        ? { expand_work_trace: yaml.expand_work_trace }
+        : {}),
+    });
+    expect((roundTripped.feishu as Record<string, unknown>).showToolCalls).toBe(false);
+    expect((roundTripped.telegram as Record<string, unknown>).showToolCalls).toBe(false);
+    expect(roundTripped.expandWorkTrace).toBe(false);
   });
 
   it('sets wsEnabled false for webhook', () => {
@@ -481,23 +539,46 @@ describe('yamlToAppConfigRaw', () => {
     expect(raw.logging.level).toBe('debug');
   });
 
-  it('maps ui_language and show_tool_calls', () => {
+  it('maps ui_language', () => {
+    const raw = yamlToAppConfigRaw({ ...minimalYaml, ui_language: 'zh-CN' });
+    expect(raw.uiLanguage).toBe('zh-CN');
+  });
+
+  it('ignores the retired global show_tool_calls / show_skill_calls keys', () => {
+    // Both moved to the per-channel sections. An old config.yaml must keep
+    // booting rather than dying on a key nobody reads any more.
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,
-      ui_language: 'zh-CN',
       show_tool_calls: false,
+      show_skill_calls: false,
     });
-    expect(raw.uiLanguage).toBe('zh-CN');
-    expect(raw.showToolCalls).toBe(false);
+    expect(raw.showToolCalls).toBeUndefined();
+    expect(raw.showSkillCalls).toBeUndefined();
+    expect(raw.feishu.showToolCalls).toBe(true);
+  });
+
+  it('maps expand_work_trace, defaulting to on', () => {
+    // A running turn's strip starts unfolded; it folds when the turn ends either way.
+    expect(yamlToAppConfigRaw(minimalYaml).expandWorkTrace).toBe(true);
+    expect(yamlToAppConfigRaw({ ...minimalYaml, expand_work_trace: false }).expandWorkTrace).toBe(
+      false,
+    );
+  });
+
+  it('maps show_reasoning, defaulting to on', () => {
+    // The reasoning lane is streamed by default; the key exists so an operator
+    // can keep the timed "thinking" status without the model's thought text.
+    expect(yamlToAppConfigRaw(minimalYaml).showReasoning).toBe(true);
+    expect(yamlToAppConfigRaw({ ...minimalYaml, show_reasoning: false }).showReasoning).toBe(false);
   });
 
   it('converts string booleans in envBool fields', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,
-      show_tool_calls: 'false',
+      expand_work_trace: 'false',
       memory: { auto_recall: 'true' },
     });
-    expect(raw.showToolCalls).toBe(false);
+    expect(raw.expandWorkTrace).toBe(false);
     expect(raw.memory.autoRecall).toBe(true);
   });
 
@@ -508,7 +589,7 @@ describe('yamlToAppConfigRaw', () => {
     });
     expect(raw.logging.level).toBe('info');
     expect(raw.uiLanguage).toBe('en');
-    expect(raw.showToolCalls).toBe(true);
+    expect(raw.expandWorkTrace).toBe(true);
     expect(raw.database.path).toBe('~/.ohmyagent/data/app.db');
   });
 
@@ -590,16 +671,16 @@ describe('strict config parsing (fail-fast)', () => {
   it('accepts numeric strings for booleans ("true"/"1"/"false"/"0")', () => {
     const raw = yamlToAppConfigRaw({
       ...base,
-      show_tool_calls: 'false',
-      show_skill_calls: '1',
+      expand_work_trace: '1',
+      show_reasoning: '0',
     });
-    expect(raw.showToolCalls).toBe(false);
-    expect(raw.showSkillCalls).toBe(true);
+    expect(raw.expandWorkTrace).toBe(true);
+    expect(raw.showReasoning).toBe(false);
   });
 
   it('rejects unrecognized boolean values like "yes" instead of silently defaulting', () => {
-    expect(() => yamlToAppConfigRaw({ ...base, show_tool_calls: 'yes' })).toThrowError(
-      /show_tool_calls.*expected a boolean/,
+    expect(() => yamlToAppConfigRaw({ ...base, expand_work_trace: 'yes' })).toThrowError(
+      /expand_work_trace.*expected a boolean/,
     );
   });
 

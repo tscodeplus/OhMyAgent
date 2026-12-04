@@ -63,7 +63,6 @@ describe('telegram message handler', () => {
     };
     const api = {
       getConfig: () => ({
-        showToolCalls: true,
         footer: {},
         tools: { fileRead: { allowedRoots: [], deniedPatterns: [] } },
       }),
