@@ -20,6 +20,15 @@ import { devLog } from '../../utils/logger';
 import { useMediaQuery } from '../../utils/useMediaQuery';
 import { chatStreamStore } from '../../state/chat-stream-store';
 import { useChatSending } from '../../state/useChatStream';
+import {
+  clearComposer,
+  composerKey,
+  readComposer,
+  writeComposerSettings,
+  writeComposerText,
+  writeComposerUploads,
+  type ComposerUpload,
+} from '../../utils/chat-composer';
 import type { Message, MessageFile } from '../../types/session';
 
 interface SlashCommand {
@@ -45,7 +54,11 @@ interface ChatInputProps {
 
 interface FileUploadItem {
   id: string;
-  file: File;
+  /** The picked file. Absent for an attachment restored from storage — only an
+   *  already-uploaded one is persisted, and sending reuses its `path`. */
+  file?: File;
+  /** Display name, kept on the item so a restored upload needs no `File`. */
+  name: string;
   status: 'pending' | 'uploading' | 'done' | 'error';
   path?: string;
   size?: number;
@@ -99,7 +112,12 @@ export default function ChatInput({
   const { t } = useTranslation('common');
   const { openSettings } = useSettings();
   const location = useLocation();
-  const [input, setInput] = useState('');
+  // This composer's persisted record (utils/chat-composer): a phone that drops
+  // the page — lock screen, app switch, OOM reclaim — brings back the unsent
+  // text, the agent/model/reasoning picks and the uploaded attachments instead
+  // of an empty, defaulted composer.
+  const [initialComposer] = useState(() => readComposer(composerKey(projectId, sessionId)));
+  const [input, setInput] = useState(initialComposer.text);
 
   // Phones have no Shift key, and `enterKeyHint="send"` already labels the
   // on-screen return key "发送" — so the desktop hint is both misleading and
@@ -119,8 +137,17 @@ export default function ChatInput({
   // — React StrictMode runs them twice, which would double-upload files).
   const fileUploadsRef = useRef<FileUploadItem[]>([]);
 
-  // File upload state
-  const [fileUploads, setFileUploads] = useState<FileUploadItem[]>([]);
+  // File upload state — restored attachments come back as already-uploaded
+  // items (their server path is what a send needs).
+  const [fileUploads, setFileUploads] = useState<FileUploadItem[]>(() =>
+    initialComposer.uploads.map((u) => ({
+      id: uid(),
+      name: u.name,
+      path: u.path,
+      size: u.size,
+      status: 'done' as const,
+    })),
+  );
   fileUploadsRef.current = fileUploads;
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCounterRef = useRef(0);
@@ -128,21 +155,25 @@ export default function ChatInput({
   /** True while the native file-picker dialog is open (attachment button lit). */
   const [attachActive, setAttachActive] = useState(false);
 
-  // Per-session cache — preserves input text and file uploads when switching conversations
-  const inputCacheRef = useRef<Map<string, string>>(new Map());
-  const fileUploadsCacheRef = useRef<Map<string, FileUploadItem[]>>(new Map());
+  // The previous conversation id, so switching can restore the new one's
+  // persisted composer (text, selections, attachments) instead of carrying
+  // this one over.
   const prevSessionIdRef = useRef(sessionId);
 
   // ── Agent / Model selectors (right of the slash button) ──
   const [agents, setAgents] = useState<AgentOption[]>([]);
   const [projectAgentId, setProjectAgentId] = useState<string | null>(null);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(
+    initialComposer.settings.agentId,
+  );
+  const [selectedModel, setSelectedModel] = useState<string | null>(initialComposer.settings.model);
   const [modelGroups, setModelGroups] = useState<ModelGroup[]>([]);
   /** Per-turn reasoning level override (null = use the model's effective
    *  default). Kept across turns ("last level the user set"); cleared when the
    *  selected model can't do reasoning at all. */
-  const [selectedReasoningLevel, setSelectedReasoningLevel] = useState<string | null>(null);
+  const [selectedReasoningLevel, setSelectedReasoningLevel] = useState<string | null>(
+    initialComposer.settings.reasoningLevel,
+  );
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const selectorRef = useRef<HTMLDivElement>(null);
@@ -331,12 +362,24 @@ export default function ChatInput({
   // sessions the local selectors reset and this session's pins are restored;
   // entering a session from quick-start keeps the user's pre-session picks.
   const loadedSessionRef = useRef<string | null>(null);
+  /** Bumped when a conversation's restore settles — re-arms the mirror effect. */
+  const [restoreTick, setRestoreTick] = useState(0);
   useEffect(() => {
     const prevSession = prevSessionIdRef.current; // still the previous id here
-    if (prevSession !== null && prevSession !== sessionId) {
-      setSelectedModel(null);
-      setSelectedAgentId(null);
-      setSelectedReasoningLevel(null);
+    if (prevSession !== sessionId) {
+      // Seed from what this composer was left with. The gateway's session pins
+      // (queried below) live only as long as that process, so the local record
+      // is what survives a gateway restart — and it is all a pre-session
+      // (quick-start) composer has.
+      const saved = readComposer(composerKey(projectId, sessionId)).settings;
+      // A conversation entered from quick-start with nothing of its own
+      // inherits the picks the pre-session composer was left with.
+      const inherited = readComposer(composerKey(projectId)).settings;
+      const hasSaved = !!(saved.agentId || saved.model || saved.reasoningLevel);
+      const pick = sessionId && !hasSaved ? inherited : saved;
+      setSelectedAgentId(pick.agentId);
+      setSelectedModel(pick.model);
+      setSelectedReasoningLevel(pick.reasoningLevel);
     }
     loadedSessionRef.current = null;
     if (!projectId || !sessionId) return;
@@ -356,11 +399,14 @@ export default function ChatInput({
         if (data?.model) setSelectedModel((cur) => cur ?? data.model);
         if (data?.reasoningLevel) setSelectedReasoningLevel((cur) => cur ?? data.reasoningLevel);
         loadedSessionRef.current = sessionId;
+        setRestoreTick((t) => t + 1);
       })
       .catch(() => {
-        // Best-effort restore — a failed fetch just leaves the defaults, but
-        // still mark the session as loaded so user changes can be persisted.
+        // Best-effort restore — a failed fetch just leaves the persisted
+        // selections, but still mark the session as loaded so user changes can
+        // be persisted.
         loadedSessionRef.current = sessionId;
+        setRestoreTick((t) => t + 1);
       });
     return () => {
       cancelled = true;
@@ -372,8 +418,16 @@ export default function ChatInput({
   // Skipped until this session's restore has settled, so the reset+fetch
   // sequence above never writes the PREVIOUS session's values into the new one.
   useEffect(() => {
+    if (!projectId) return;
+    if (sessionId && loadedSessionRef.current !== sessionId) return;
+    // Local mirror first: it is what survives a reload, and a gateway restart
+    // (which drops the in-memory session pins) cannot take it away.
+    writeComposerSettings(composerKey(projectId, sessionId), {
+      agentId: selectedAgentId,
+      model: selectedModel,
+      reasoningLevel: selectedReasoningLevel,
+    });
     if (!sessionId) return;
-    if (loadedSessionRef.current !== sessionId) return;
     apiRequest(`/api/projects/${projectId}/chat/session-overrides`, {
       method: 'POST',
       body: JSON.stringify({
@@ -385,7 +439,15 @@ export default function ChatInput({
     }).catch(() => {
       /* Best-effort — the chat POST re-pins on the next turn anyway. */
     });
-  }, [projectId, sessionId, effectiveAgentId, selectedModel, selectedReasoningLevel]);
+  }, [
+    projectId,
+    sessionId,
+    selectedAgentId,
+    effectiveAgentId,
+    selectedModel,
+    selectedReasoningLevel,
+    restoreTick,
+  ]);
   const handleSelectReasoningLevel = useCallback(
     (level: string) => {
       // Choosing the model's own default clears the override — the 默认强度
@@ -521,41 +583,64 @@ export default function ChatInput({
     };
   }, []);
 
-  // Save/restore input and file uploads when sessionId changes
+  /**
+   * Write the composer's text: state for rendering, localStorage so the text
+   * outlives the page (see utils/chat-composer). Called on every user edit —
+   * not from an effect — so a programmatic restore can never overwrite another
+   * conversation's text during a session switch.
+   */
+  const setDraftText = useCallback(
+    (next: string) => {
+      setInput(next);
+      writeComposerText(composerKey(projectId, sessionId), next);
+    },
+    [projectId, sessionId],
+  );
+
+  /** Empty the composer after a send, and forget its text and attachments. */
+  const clearInput = useCallback(() => {
+    setInput('');
+    clearComposer(composerKey(projectId, sessionId));
+  }, [projectId, sessionId]);
+
+  // Save/restore the composer when the conversation changes.
   useEffect(() => {
-    const prev = prevSessionIdRef.current;
     const cur = sessionId;
-    if (prev !== cur) {
-      // Save current state for the previous session
-      if (prev) {
-        inputCacheRef.current.set(prev, input);
-        fileUploadsCacheRef.current.set(prev, fileUploads);
-      }
-      // Restore cached state for the new session (or empty)
-      const cachedInput = cur ? (inputCacheRef.current.get(cur) ?? '') : '';
-      const cachedUploads = cur ? (fileUploadsCacheRef.current.get(cur) ?? []) : [];
-      setInput(cachedInput);
-      setFileUploads(cachedUploads);
-      prevSessionIdRef.current = cur;
-    }
-  }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (prevSessionIdRef.current === cur) return;
+    prevSessionIdRef.current = cur;
+    const saved = readComposer(composerKey(projectId, cur));
+    setInput(saved.text);
+    setFileUploads(
+      saved.uploads.map((u) => ({
+        id: uid(),
+        name: u.name,
+        path: u.path,
+        size: u.size,
+        status: 'done' as const,
+      })),
+    );
+  }, [projectId, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Keep the per-session file uploads cache up to date on every change
+  /**
+   * Mirror the uploaded attachments. `composerKeyRef` fences the switch: on the
+   * render where the conversation changes, this effect still holds the previous
+   * conversation's items, and writing them under the new key would resurrect
+   * attachments in the wrong chat.
+   */
+  const composerKeyRef = useRef(composerKey(projectId, sessionId));
   useEffect(() => {
-    if (sessionId) {
-      fileUploadsCacheRef.current.set(sessionId, fileUploads);
+    const key = composerKey(projectId, sessionId);
+    if (composerKeyRef.current !== key) {
+      composerKeyRef.current = key;
+      return;
     }
-  }, [fileUploads, sessionId]);
-
-  // Keep the per-session input cache up to date on every keystroke.
-  // Complement to the session-switch effect above: ensures the cache is
-  // always current so switching back restores the exact typed text even if
-  // the session-switch effect's closure captured a stale value.
-  useEffect(() => {
-    if (sessionId) {
-      inputCacheRef.current.set(sessionId, input);
-    }
-  }, [input, sessionId]);
+    writeComposerUploads(
+      key,
+      fileUploads
+        .filter((u) => u.status === 'done' && u.path)
+        .map<ComposerUpload>((u) => ({ name: u.name, path: u.path!, size: u.size })),
+    );
+  }, [fileUploads, projectId, sessionId]);
 
   // Streaming state is session-scoped in the chat stream store, so switching
   // sessions no longer aborts anything or resets a shared state machine —
@@ -571,8 +656,10 @@ export default function ChatInput({
 
   /** Upload a single file to the server. */
   const uploadFile = useCallback(async (item: FileUploadItem): Promise<FileUploadItem> => {
+    const file = item.file;
+    if (!file) return { ...item, status: 'error', error: 'file unavailable' };
     const formData = new FormData();
-    formData.append('file', item.file, item.file.name);
+    formData.append('file', file, item.name);
     const token = getToken();
     try {
       const response = await fetch('/api/files/upload', {
@@ -601,6 +688,8 @@ export default function ChatInput({
       const items: FileUploadItem[] = Array.from(files).map((f) => ({
         id: uid(),
         file: f,
+        name: f.name,
+        size: f.size,
         status: 'pending' as const,
       }));
       setFileUploads((prev) => [...prev, ...items]);
@@ -665,13 +754,13 @@ export default function ChatInput({
       for (const f of uploads) {
         if (f.status !== 'done' || !f.path) continue;
         const serveUrl = `/api/files/serve?path=${encodeURIComponent(f.path)}`;
-        const isImage = /\.(png|jpg|jpeg|gif|webp|svg|bmp|ico)$/i.test(f.file.name);
+        const isImage = /\.(png|jpg|jpeg|gif|webp|svg|bmp|ico)$/i.test(f.name);
         if (isImage) {
-          refs += `\n![${f.file.name}](${serveUrl})`;
+          refs += `\n![${f.name}](${serveUrl})`;
         } else {
-          refs += `\n[${f.file.name}](${serveUrl})`;
+          refs += `\n[${f.name}](${serveUrl})`;
         }
-        files.push({ name: f.file.name, path: serveUrl, size: f.size ?? f.file.size });
+        files.push({ name: f.name, path: serveUrl, size: f.size });
       }
       return { refs, files };
     },
@@ -687,8 +776,8 @@ export default function ChatInput({
       const { refs: fileRefs, files: uploadedFiles } = buildFileRefs(doneUploads);
       const fullContent = (messageText.trim() + fileRefs).trim();
 
-      // Clear input and file uploads FIRST
-      setInput('');
+      // Clear input and file uploads FIRST (and forget the persisted draft)
+      clearInput();
       setFileUploads([]);
 
       const userMessage: Message = {
@@ -727,6 +816,7 @@ export default function ChatInput({
       sessionId,
       fileUploads,
       buildFileRefs,
+      clearInput,
       effectiveAgentId,
       selectedModel,
       selectedReasoningLevel,
@@ -751,7 +841,7 @@ export default function ChatInput({
       const doneUploads = fileUploads.filter((u) => u.status === 'done' && u.path);
       const { refs: fileRefs, files: uploadedFiles } = buildFileRefs(doneUploads);
       const fullContent = (messageText.trim() + fileRefs).trim();
-      setInput('');
+      clearInput();
       setFileUploads([]);
 
       const userMessage: Message = {
@@ -783,7 +873,7 @@ export default function ChatInput({
         // Steer is best-effort; the existing stream continues regardless
       }
     },
-    [projectId, sessionId, fileUploads, buildFileRefs],
+    [projectId, sessionId, fileUploads, buildFileRefs, clearInput],
   );
 
   /** Send a slash command while the agent is already running.
@@ -795,7 +885,7 @@ export default function ChatInput({
   const sendCommandViaSteer = useCallback(
     async (messageText: string) => {
       if (!messageText.trim() || !projectId || !sessionId) return;
-      setInput('');
+      clearInput();
       // Local echo of the command itself — the steer endpoint does not persist
       // command messages, so without this the user's input would vanish from
       // the conversation view.
@@ -838,7 +928,7 @@ export default function ChatInput({
         console.warn('[ChatInput] command via steer failed:', err);
       }
     },
-    [projectId, sessionId],
+    [projectId, sessionId, clearInput],
   );
 
   const handleSend = useCallback(() => {
@@ -851,7 +941,7 @@ export default function ChatInput({
       // No session yet — hand the text to the parent which creates a session
       // and navigates; the text is auto-sent as the first message afterwards.
       if (onQuickStart && text.trim()) {
-        setInput('');
+        clearInput();
         onQuickStart(text);
       }
       return;
@@ -876,6 +966,7 @@ export default function ChatInput({
     fileUploads,
     sessionId,
     onQuickStart,
+    clearInput,
   ]);
 
   // Auto-send initial message from navigation state (session was just created)
@@ -1043,7 +1134,7 @@ export default function ChatInput({
         : cur
           ? `/${cmd.id} ${cur}`
           : `/${cmd.id} `;
-      setInput(next);
+      setDraftText(next);
       setSlashOpen(false);
       setSlashHidden(true);
       setSlashIndex(0);
@@ -1056,7 +1147,7 @@ export default function ChatInput({
         }
       });
     },
-    [input],
+    [input, setDraftText],
   );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1213,10 +1304,10 @@ export default function ChatInput({
                   <path d="M12 2v20M2 12h20" />
                 </svg>
               )}
-              <span className="truncate max-w-[120px]">{item.file.name}</span>
+              <span className="truncate max-w-[120px]">{item.name}</span>
               {item.status === 'done' && (
                 <span className="text-neutral-400 shrink-0">
-                  ({formatFileSize(item.file.size)})
+                  ({formatFileSize(item.size ?? item.file?.size ?? 0)})
                 </span>
               )}
               {item.status === 'error' && (
@@ -1293,7 +1384,7 @@ export default function ChatInput({
             ref={textareaRef}
             value={input}
             onChange={(e) => {
-              setInput(e.target.value);
+              setDraftText(e.target.value);
               setSlashHidden(false);
             }}
             onKeyDown={handleKeyDown}
