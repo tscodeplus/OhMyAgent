@@ -8,9 +8,9 @@ import {
   type ReactNode,
 } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { X, CheckCircle, AlertCircle, Info } from 'lucide-react';
 import MarkdownTable from './MarkdownTable';
+import { REMARK_PLUGINS } from './markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 
 /** Module-level, so a re-render does not hand ReactMarkdown a new components object. */
@@ -149,7 +149,7 @@ function ToastItem({ toast, onRemove }: { toast: Toast; onRemove: () => void }) 
         <Icon size={18} className={`shrink-0 mt-0.5 ${ic}`} />
         {toast.markdown ? (
           <div className="text-sm flex-1 leading-snug text-neutral-900 dark:text-neutral-100 max-h-[55vh] overflow-y-auto break-words markdown-content">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
               {fixCjkEmphasis(toast.message)}
             </ReactMarkdown>
           </div>

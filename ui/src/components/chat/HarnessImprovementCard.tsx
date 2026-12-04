@@ -2,10 +2,10 @@ import { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, X, Edit3, EyeOff, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import Button from '../ui/Button';
 import Textarea from '../ui/Textarea';
 import MarkdownTable from '../ui/MarkdownTable';
+import { REMARK_PLUGINS } from '../ui/markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 
 /** Module-level, so a re-render does not hand ReactMarkdown a new components object. */
@@ -196,7 +196,7 @@ export default function HarnessImprovementCard({
         {/* Detail (markdown rendered) */}
         {proposal.detail && (
           <div className="text-sm text-neutral-600 dark:text-neutral-400 markdown-content prose prose-sm max-w-none dark:prose-invert">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
               {fixCjkEmphasis(proposal.detail)}
             </ReactMarkdown>
           </div>

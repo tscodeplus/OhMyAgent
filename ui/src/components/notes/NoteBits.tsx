@@ -15,12 +15,12 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import MarkdownCodeBlock from '../ui/MarkdownCodeBlock';
 import MarkdownTable from '../ui/MarkdownTable';
+import { REMARK_PLUGINS } from '../ui/markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import type { Note, NoteChannel, NoteSource } from './types';
 
@@ -219,7 +219,7 @@ export function NoteBody({ body }: { body: string }) {
   );
   return (
     <div className="markdown-content text-sm text-neutral-700 dark:text-neutral-300">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {fixCjkEmphasis(body)}
       </ReactMarkdown>
     </div>

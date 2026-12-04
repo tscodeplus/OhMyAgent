@@ -1,6 +1,5 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { AlertTriangle, Bot, User, Download, X, Zap } from 'lucide-react';
 import type { Message, MessageSegment, ToolCall, ChatProviderError } from '../../types/session';
 import ToolCallCard from './ToolCallCard';
@@ -13,6 +12,7 @@ import { isElectron, getElectronAPI } from '../../utils/env';
 import { useToast } from '../ui/Toast';
 import MarkdownCodeBlock from '../ui/MarkdownCodeBlock';
 import MarkdownTable from '../ui/MarkdownTable';
+import { REMARK_PLUGINS } from '../ui/markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
@@ -460,7 +460,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                   const i = g.i;
                   return seg.type === 'text' ? (
                     <div key={i} className="markdown-content">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
                         {markdownSource(seg.content || '')}
                       </ReactMarkdown>
                     </div>
@@ -547,7 +547,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               // Used for API-fetched history which doesn't have segments.
               <>
                 <div className="markdown-content">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                  <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
                     {markdownSource(message.content)}
                   </ReactMarkdown>
                 </div>
