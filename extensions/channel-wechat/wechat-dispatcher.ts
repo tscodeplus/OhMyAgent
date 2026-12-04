@@ -16,6 +16,7 @@
 
 import type { ReplyDispatcher, Usage, FooterConfig } from '../../src/app/types.js';
 import { StreamingMarkdownFilter } from './markdown-filter.js';
+import { fixCjkEmphasis } from '../../src/shared/markdown-cjk.js';
 import { summarizeToolInput } from '../../src/channel/tool-summary.js';
 import { formatUsageSummary, formatReasoningStrength } from '../../src/channel/usage-summary.js';
 import { i18n } from '../../src/i18n/index.js';
@@ -255,7 +256,9 @@ export class WechatReplyDispatcher implements ReplyDispatcher {
 
     // 3. Send final filtered text
     const filter = new StreamingMarkdownFilter();
-    let finalText = filter.feed(this.buffer) + filter.flush();
+    // CJK-quoted emphasis (`**“甲”**还是…`) needs the zero-width-space rescue
+    // before the renderer sees it — same transform as the WebUI and QQ.
+    let finalText = filter.feed(fixCjkEmphasis(this.buffer)) + filter.flush();
 
     const footerParts: string[] = [];
     if (this.footerConfig.showAgentName && this.agentName) footerParts.push(this.agentName);

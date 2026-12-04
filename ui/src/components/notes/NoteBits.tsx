@@ -21,6 +21,7 @@ import { cn } from '../../lib/utils';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import MarkdownCodeBlock from '../ui/MarkdownCodeBlock';
 import MarkdownTable from '../ui/MarkdownTable';
+import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import type { Note, NoteChannel, NoteSource } from './types';
 
 /**
@@ -219,7 +220,7 @@ export function NoteBody({ body }: { body: string }) {
   return (
     <div className="markdown-content text-sm text-neutral-700 dark:text-neutral-300">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {body}
+        {fixCjkEmphasis(body)}
       </ReactMarkdown>
     </div>
   );

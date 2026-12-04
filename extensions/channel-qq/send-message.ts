@@ -15,6 +15,7 @@ import type { QQGateway } from './qq-gateway.js';
 import type { QQConfig, QQKeyboard } from './qq-types.js';
 import { INLINE_MEDIA_REGEX } from './qq-types.js';
 import { buildApprovalKeyboard, parseApprovalCallback } from './qq-keyboard.js';
+import { fixCjkEmphasis } from '../../src/shared/markdown-cjk.js';
 import { i18n } from '../../src/i18n/index.js';
 
 // ---------------------------------------------------------------------------
@@ -222,7 +223,7 @@ export async function sendKeyboardMessage(
     content: stripMarkdown(markdown),
     msg_type: 2,
     msg_seq: nextMsgSeq(),
-    markdown: { content: markdown },
+    markdown: { content: fixCjkEmphasis(markdown) },
     keyboard,
   };
   if (replyToMessageId) {
@@ -358,7 +359,9 @@ async function sendSingleMessage(
     const body: Record<string, unknown> = {
       content: stripMarkdown(text),
       msg_type: 2,
-      markdown: { content: text },
+      // QQ renders the markdown client-side, so CJK-quoted emphasis
+      // (`**“甲”**还是…`) needs the same rescue the WebUI does.
+      markdown: { content: fixCjkEmphasis(text) },
       msg_seq: nextMsgSeq(),
     };
     await gateway.sendRestApi('POST', `/v2/groups/${target.groupOpenid}/messages`, body);
@@ -366,7 +369,7 @@ async function sendSingleMessage(
     const body: Record<string, unknown> = {
       content: stripMarkdown(text),
       msg_type: 2,
-      markdown: { content: text },
+      markdown: { content: fixCjkEmphasis(text) },
     };
     await gateway.sendRestApi('POST', `/v2/users/${target.openid}/messages`, body);
   } else {

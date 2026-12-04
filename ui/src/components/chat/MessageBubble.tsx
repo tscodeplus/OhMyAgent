@@ -13,6 +13,7 @@ import { isElectron, getElectronAPI } from '../../utils/env';
 import { useToast } from '../ui/Toast';
 import MarkdownCodeBlock from '../ui/MarkdownCodeBlock';
 import MarkdownTable from '../ui/MarkdownTable';
+import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
 
@@ -205,6 +206,16 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
   const { showToast } = useToast();
   const { t } = useTranslation('common');
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+
+  /**
+   * Assistant text → markdown source for ReactMarkdown. `formatPlanBlocks`
+   * turns <plan> tags into blockquotes; `fixCjkEmphasis` rescues emphasis
+   * delimiters wedged between CJK letters and punctuation (`**“甲”**还是…`),
+   * which CommonMark's flanking rules otherwise render as literal `**`.
+   * Both are re-run on every streaming delta, so both must be idempotent.
+   */
+  const markdownSource = (text: string): string =>
+    fixCjkEmphasis(formatPlanBlocks(text, t('chat.taskPlan'), (key) => t(`chat.${key}`)));
 
   const handleDownload = useCallback(
     async (url: string, filename: string) => {
@@ -450,9 +461,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                   return seg.type === 'text' ? (
                     <div key={i} className="markdown-content">
                       <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                        {formatPlanBlocks(seg.content || '', t('chat.taskPlan'), (k) =>
-                          t(`chat.${k}`),
-                        )}
+                        {markdownSource(seg.content || '')}
                       </ReactMarkdown>
                     </div>
                   ) : seg.type === 'tool_call' && seg.toolCall ? (
@@ -539,7 +548,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               <>
                 <div className="markdown-content">
                   <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                    {formatPlanBlocks(message.content, t('chat.taskPlan'), (k) => t(`chat.${k}`))}
+                    {markdownSource(message.content)}
                   </ReactMarkdown>
                 </div>
                 {message.tool_calls && message.tool_calls.length > 0 && (

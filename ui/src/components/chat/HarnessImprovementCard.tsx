@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import Button from '../ui/Button';
 import Textarea from '../ui/Textarea';
 import MarkdownTable from '../ui/MarkdownTable';
+import { fixCjkEmphasis } from '../../utils/markdownCjk';
 
 /** Module-level, so a re-render does not hand ReactMarkdown a new components object. */
 const markdownComponents = { table: MarkdownTable };
@@ -196,7 +197,7 @@ export default function HarnessImprovementCard({
         {proposal.detail && (
           <div className="text-sm text-neutral-600 dark:text-neutral-400 markdown-content prose prose-sm max-w-none dark:prose-invert">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-              {proposal.detail}
+              {fixCjkEmphasis(proposal.detail)}
             </ReactMarkdown>
           </div>
         )}

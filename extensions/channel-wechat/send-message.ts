@@ -13,6 +13,7 @@ import { MessageItemType, UploadMediaType } from './wechat-types.js';
 import { sendChunkedText, sendMessage } from './wechat-sender.js';
 import { uploadMedia } from './wechat-media.js';
 import { StreamingMarkdownFilter } from './markdown-filter.js';
+import { fixCjkEmphasis } from '../../src/shared/markdown-cjk.js';
 
 /**
  * Send a ReplyContent to a WeChat user.
@@ -38,10 +39,12 @@ export async function sendReply(
   config: WechatConfig,
   logger: Logger,
 ): Promise<void> {
-  // ── Text content (pass through StreamingMarkdownFilter) ──
+  // ── Text content (CJK emphasis rescue, then the structural filter) ──
   if (reply.text) {
     const filter = new StreamingMarkdownFilter();
-    const filtered = filter.feed(reply.text) + filter.flush();
+    // `**“甲”**还是…` renders its `**` literally in a CommonMark-style renderer;
+    // the zero-width-space rescue is the same one the WebUI and QQ apply.
+    const filtered = filter.feed(fixCjkEmphasis(reply.text)) + filter.flush();
     await sendChunkedText(
       apiBase,
       botToken,

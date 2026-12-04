@@ -11,6 +11,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { X, CheckCircle, AlertCircle, Info } from 'lucide-react';
 import MarkdownTable from './MarkdownTable';
+import { fixCjkEmphasis } from '../../utils/markdownCjk';
 
 /** Module-level, so a re-render does not hand ReactMarkdown a new components object. */
 const markdownComponents = { table: MarkdownTable };
@@ -149,7 +150,7 @@ function ToastItem({ toast, onRemove }: { toast: Toast; onRemove: () => void }) 
         {toast.markdown ? (
           <div className="text-sm flex-1 leading-snug text-neutral-900 dark:text-neutral-100 max-h-[55vh] overflow-y-auto break-words markdown-content">
             <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
-              {toast.message}
+              {fixCjkEmphasis(toast.message)}
             </ReactMarkdown>
           </div>
         ) : (

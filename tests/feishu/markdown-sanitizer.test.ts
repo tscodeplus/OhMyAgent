@@ -208,3 +208,21 @@ describe('fixFeishuBold (deprecated alias)', () => {
     expect(second).toBe(first);
   });
 });
+
+// ─── The WebUI/QQ emphasis bug, already covered here ───
+
+/**
+ * `你的账户是**“一般账户”还是“临时账户”**吗` renders its `**` literally in any
+ * CommonMark-compliant renderer (the opening marker is followed by a quote, the
+ * closing one is preceded by a quote). Feishu's sanitizer already inserted the
+ * ZWSPs that fix it — this pins that so the shared
+ * `src/shared/markdown-cjk.ts` pass is never mistaken for something Feishu
+ * still needs, or accidentally dropped from here.
+ */
+describe('fixFeishuMarkdown — CJK-quoted emphasis', () => {
+  it('rescues **“…”** inside a sentence', () => {
+    const out = fixFeishuMarkdown('你的账户是**“一般账户”还是“临时账户”**吗');
+    expect(out).toContain(boldInner('“一般账户”还是“临时账户”'));
+    expect(out).not.toContain('**“一般账户”');
+  });
+});
