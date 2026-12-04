@@ -163,7 +163,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.6.1: 5 files / 37 markers).
+   — the file list must match the inventory above (v1.8.0: 5 files / 37 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent
@@ -178,6 +178,14 @@ rewrites `.ts` import specifiers to `.js`. Normalize both sides first (strip the
 leaves the handful of files with real local edits.
 
 ## Version-specific notes
+
+- **v1.8.0** — `ai`'s OpenRouter image API was renamed (breaking): the former
+  `openrouter-images` (chat completions) is now `openrouter-chat-images`, and
+  `openrouter-images` means `POST <baseUrl>/images`. **Re-sync `providers/data` from the npm
+  package after this upgrade**, or image models point at the wrong API. `pi-mcp` added the
+  `./config-schema` export (backed by `@earendil-works/pi-schema`) and MCP `2026-07-28`
+  stateless support; the exact-match `@earendil-works/pi-mcp/config-schema` entries are in
+  `tsconfig.json` and `vitest.config.ts`. `cross-spawn` is 7.1.2 (GHSA-ghv9-86vm-4v8m).
 
 - **v1.7.0** — `ai` gained the `pi-image` API, image token pricing and
   `supportsReasoningReplay`; the classifier request layer moved into `api/json-request.ts`.

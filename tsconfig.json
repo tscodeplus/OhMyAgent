@@ -22,6 +22,7 @@
       "@earendil-works/pi-agent-core": ["./src/pi-mono/agent/index.ts"],
       "@earendil-works/pi-telemetry": ["./src/pi-mono/telemetry/index.ts"],
       "@earendil-works/pi-mcp": ["./src/pi-mono/mcp/index.ts"],
+      "@earendil-works/pi-mcp/config-schema": ["./src/pi-mono/mcp/config-schema.ts"],
       "@earendil-works/pi-mcp/oauth": ["./src/pi-mono/mcp/oauth/index.ts"],
       "@earendil-works/pi-mcp/testing": ["./src/pi-mono/mcp/testing/index.ts"]
     }
