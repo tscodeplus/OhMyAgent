@@ -272,7 +272,7 @@ describe('tool_call', () => {
 // Dynamic description (unlocked tools) — 方案B
 // ---------------------------------------------------------------------------
 
-describe('tool_search dynamic description', () => {
+describe('tool_search declaration stability', () => {
   function findSearch(bridge: AgentTool[]): AgentTool {
     return bridge.find((t) => t.name === TOOL_SEARCH_NAME)!;
   }
@@ -281,56 +281,103 @@ describe('tool_search dynamic description', () => {
     return bridge.find((t) => t.name === TOOL_CALL_NAME)!;
   }
 
-  it('keeps the original description byte-identical before any unlock', () => {
-    const search = findSearch(makeBridgeTools([realTool('computer_use')]));
-    expect(search.description).toContain('Search BEFORE using generic tools');
-    expect(search.description).not.toContain('Unlocked');
-    // 与静态时代逐字节一致(不破坏 prompt 缓存的关键)
-    expect(search.description).toContain('on-demand tools available: computer_use');
+  function resultText(result: { content: unknown[] }): string {
+    return (result.content[0]! as { type: 'text'; text: string }).text;
+  }
+
+  // Tool declarations are part of the provider prefix cache: one changed byte
+  // there was measured to drop a request from 7936 cached tokens to 0. The
+  // declaration therefore never renders per-turn state (unlocked list, remaining
+  // catalog, judge shortlist) — that state reaches the model through the
+  // transcript system message and through tool_search's own results.
+  it('never renders the catalog, unlock state or shortlist into the declaration', async () => {
+    const bridge = makeBridgeTools([realTool('computer_use'), realTool('memory_rebuild_persona')]);
+    const search = findSearch(bridge);
+    const before = search.description;
+
+    expect(before).not.toContain('computer_use');
+    expect(before).not.toContain('Unlocked');
+    expect(before).not.toContain('on-demand tools available');
+
+    await search.execute!(
+      '1',
+      { query: 'computer use', invoke: true, arguments: { repo: 'x' } },
+      undefined,
+      undefined,
+    );
+    expect(search.description).toBe(before);
   });
 
-  it('switches to "call directly" description after invoke unlocks a tool', async () => {
+  it('reports the unlock through the result instead of the declaration', async () => {
     const bridge = makeBridgeTools([realTool('computer_use')]);
     const search = findSearch(bridge);
+    const before = search.description;
     const result = await search.execute!(
       '1',
       { query: 'computer use', invoke: true, arguments: { repo: 'x' } },
       undefined,
       undefined,
     );
-    const text = (result.content[0]! as { type: 'text'; text: string }).text;
-    expect(text).toContain('[invoked computer_use]');
-
-    expect(search.description).toContain('Unlocked');
-    expect(search.description).toContain('computer_use');
-    expect(search.description).not.toContain('Search BEFORE');
+    expect(resultText(result)).toContain('[invoked computer_use]');
+    // The agent loop turns this into the `toolsAdded` transcript message that
+    // re-declares the tool.
+    expect(result.addedToolNames).toEqual(['computer_use']);
+    expect(search.description).toBe(before);
   });
 
-  it('lists remaining on-demand tools excluding the unlocked one', async () => {
+  it('keeps the declaration identical when several tools are unlocked in turn', async () => {
     const bridge = makeBridgeTools([realTool('computer_use'), realTool('memory_rebuild_persona')]);
     const search = findSearch(bridge);
+    const before = search.description;
     await search.execute!(
       '1',
       { query: 'computer use', invoke: true, arguments: { repo: 'x' } },
       undefined,
       undefined,
     );
-    // unlocked 工具出现在"直接调用"列表
-    expect(search.description).toContain('Unlocked — call directly');
-    // 未解锁工具仍列在 on-demand 目录里
-    expect(search.description).toContain('memory_rebuild_persona');
+    await search.execute!(
+      '2',
+      { query: 'memory rebuild persona', invoke: true, arguments: { repo: 'x' } },
+      undefined,
+      undefined,
+    );
+    expect(search.description).toBe(before);
+    // A later search still excludes the unlocked tool from the candidates.
+    const after = await search.execute!('3', { query: 'memory rebuild persona' });
+    expect(resultText(after)).toContain('UNLOCKED');
   });
 
-  it('reports no remaining tools when all are unlocked', async () => {
+  it('keeps the declaration identical when nothing is left to unlock', async () => {
     const bridge = makeBridgeTools([realTool('only_tool')]);
     const search = findSearch(bridge);
+    const before = search.description;
     await search.execute!(
       '1',
       { query: 'only_tool', invoke: true, arguments: { repo: 'x' } },
       undefined,
       undefined,
     );
-    expect(search.description).toContain('all on-demand tools are unlocked');
+    expect(search.description).toBe(before);
+  });
+
+  it('uses the same declaration whether tool search is activated or not', () => {
+    const activated = findSearch(makeBridgeTools([realTool('a')]));
+    const plain = findSearch(makeBridgeTools([realTool('a')], [], false));
+    expect(plain.description).toBe(activated.description);
+    expect(plain.description).toContain('Search available tools by name');
+  });
+
+  it('tool_call also registers the unlock without touching the declaration', async () => {
+    const bridge = makeBridgeTools([realTool('cron_create')]);
+    const search = findSearch(bridge);
+    const call = findCall(bridge);
+    const before = search.description;
+    const result = await call.execute('call1', {
+      name: 'cron_create',
+      arguments: { repo: 'a/b' },
+    });
+    expect(result.addedToolNames).toEqual(['cron_create']);
+    expect(search.description).toBe(before);
   });
 
   it('rejects re-invoking an already-unlocked tool via tool_search', async () => {
@@ -358,25 +405,6 @@ describe('tool_search dynamic description', () => {
     expect(text).toContain('UNLOCKED');
     expect(text).toContain('Call');
     expect(text).not.toContain('[invoked');
-  });
-
-  it('tool_call also registers the unlock', async () => {
-    const bridge = makeBridgeTools([realTool('cron_create')]);
-    const search = findSearch(bridge);
-    const call = findCall(bridge);
-    await call.execute('call1', {
-      name: 'cron_create',
-      arguments: { repo: 'a/b' },
-    });
-    expect(search.description).toContain('Unlocked');
-    expect(search.description).toContain('cron_create');
-  });
-
-  it('keeps the short static description when not activated', () => {
-    const search = findSearch(makeBridgeTools([realTool('a')], [], false));
-    expect(search.description).toBe(
-      'Search available tools by name using exact match, substring, or regex pattern.',
-    );
   });
 
   it('tool_describe notes when a tool is already unlocked', async () => {

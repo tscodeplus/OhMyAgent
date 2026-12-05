@@ -179,51 +179,32 @@ function alreadyUnlockedMessage(name: string): string {
 // tool_search
 // ---------------------------------------------------------------------------
 
-function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>): AgentTool {
-  // 基础描述:解锁前保持原字符串逐字节不变(不破坏 prompt 缓存);
-  // 一旦有工具被 tool_search/tool_call 解锁,提示模型直接按名调用。
-  // 每次被读(每轮请求序列化 tools 时)实时求值,见 createBridgeTools 中
-  // 共享的 unlockedNames 闭包。
-  const baseDescription = (): string => {
-    if (!deps.activated) {
-      return 'Search available tools by name using exact match, substring, or regex pattern.';
-    }
-    if (unlockedNames.size > 0) {
-      const unlocked = Array.from(unlockedNames).join(', ');
-      const remaining = Array.from(deps.deferredCatalog.keys()).filter(
-        (n) => !unlockedNames.has(n),
-      );
-      const remainingList =
-        remaining.length > 0 ? remaining.join(', ') : '(none — all on-demand tools are unlocked)';
-      return (
-        `**Unlocked — call directly, do not search**: ${unlocked}. ` +
-        `These tools are already in your tools list with full schemas; ` +
-        `call them by name instead of tool_search. ` +
-        `Remaining on-demand tools: ${remainingList}. ` +
-        `Search them with query=keywords, or invoke=true + arguments={...} ` +
-        `to call the best match in one step.`
-      );
-    }
-    return (
-      `**Search BEFORE using generic tools** — a specialized tool may already exist ` +
-      `for tasks like creating skills, generating images, etc. ` +
-      `${deps.deferredCatalog.size} on-demand tools available: ` +
-      `${Array.from(deps.deferredCatalog.keys()).join(', ')}. ` +
-      `Use query=keywords to search, or invoke=true + arguments={...} ` +
-      `to call the best match in one step. You can also call these tools ` +
-      `directly by name once you know them.`
-    );
-  };
+/**
+ * The tool_search declaration. Deliberately a CONSTANT: tool declarations are
+ * part of the provider prefix cache, and a one-character change to this string
+ * was measured to drop the whole request out of the cache (7936 → 0 cached
+ * tokens on an otherwise byte-identical payload). It used to be a getter that
+ * rendered the unlocked list, the remaining catalog and the judge shortlist —
+ * all per-turn state — so every unlock (and every preselect) paid for the whole
+ * conversation.
+ *
+ * The same facts reach the model without touching the declaration:
+ *   - an unlock appends a `toolsAdded` system message to the transcript (see
+ *     `unlockDeferredTools` in agent-loop), which also keeps the tool declared;
+ *   - tool_search's own result reports `unlocked` when the query hits one;
+ *   - the judge shortlist rides the search result (`suggested`).
+ */
+const TOOL_SEARCH_DESCRIPTION =
+  'Search available tools by name using exact match, substring, or regex pattern. ' +
+  'Use query=keywords to list matches, or invoke=true + arguments={...} to call the ' +
+  'best match in one step. A tool that is not in your tools list yet has to be ' +
+  'unlocked through tool_search first; once unlocked, call it directly by name.';
 
+function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>): AgentTool {
   return {
     name: TOOL_SEARCH_NAME,
     label: 'Tool Search',
-    get description(): string {
-      const base = baseDescription();
-      // 预选提示(judge 辅助的短名单)只加在这一层:不改变目录内容,
-      // 也不把任何工具变成已解锁——解锁仍是模型的显式动作。
-      return deps.suggestion ? `${deps.suggestion}\n${base}` : base;
-    },
+    description: TOOL_SEARCH_DESCRIPTION,
     parameters: ToolSearchParams,
     execute: async (toolCallId, rawParams, signal?, onUpdate?) => {
       const params = rawParams as ToolSearchArgs;
@@ -334,6 +315,10 @@ function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>):
         query,
         total_available: entries.length,
         matches,
+        // The judge shortlist used to be prepended to the tool declaration,
+        // which changed the cached prefix every turn; it is a hint about this
+        // request, so it belongs in the result.
+        ...(deps.suggestion ? { suggested: deps.suggestion } : {}),
         hint: SEARCH_HINT,
       });
     },

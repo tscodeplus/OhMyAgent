@@ -3,9 +3,11 @@
 // ---------------------------------------------------------------------------
 //
 // Recall is BM25 over the deferred candidates, precision is one noul per
-// candidate, and the answer is a hint inside the tool_search description — no
-// tool is unlocked, removed or reordered. Every judge here is the deterministic
-// mock tier (zero network, zero keys).
+// candidate, and the answer is a hint returned by tool_search — NOT part of the
+// tool declaration, which is cached on the provider side and was measured to
+// lose the entire conversation prefix when it changed. No tool is unlocked,
+// removed or reordered. Every judge here is the deterministic mock tier (zero
+// network, zero keys).
 
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -95,16 +97,23 @@ function toolSearchDescription(tools: AgentTool[]): string {
   return tools.find((t) => t.name === TOOL_SEARCH_NAME)?.description ?? '';
 }
 
-/** Today's description with the feature absent — the byte-equality baseline. */
-function todayDescription(names: string[]): string {
-  return (
-    `**Search BEFORE using generic tools** — a specialized tool may already exist ` +
-    `for tasks like creating skills, generating images, etc. ` +
-    `${names.length} on-demand tools available: ${names.join(', ')}. ` +
-    `Use query=keywords to search, or invoke=true + arguments={...} ` +
-    `to call the best match in one step. You can also call these tools ` +
-    `directly by name once you know them.`
-  );
+/**
+ * Run tool_search and return the text of its result.
+ *
+ * The shortlist is delivered here rather than in the declaration: a changed
+ * declaration invalidates the provider's cached prefix for the whole request.
+ */
+async function searchResultText(tools: AgentTool[], query: string): Promise<string> {
+  const search = tools.find((t) => t.name === TOOL_SEARCH_NAME)!;
+  const result = await search.execute!('1', { query }, undefined, undefined);
+  return (result.content[0]! as { type: 'text'; text: string }).text;
+}
+
+/** The declaration must stay free of catalog names and per-turn hints. */
+function expectDeclarationClean(tools: AgentTool[]): void {
+  const description = toolSearchDescription(tools);
+  expect(description).not.toContain('mcp__excel_tool');
+  expect(description).not.toContain(PRESELECT_SUGGESTION_PREFIX);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,9 +136,7 @@ describe('tool_search.preselect: off', () => {
     expect([...withNames.deferredCatalog.keys()]).toEqual([...baseline.deferredCatalog.keys()]);
     expect(withNames.preselectedTools).toEqual([]);
     expect(toolSearchDescription(withNames.tools)).toBe(toolSearchDescription(baseline.tools));
-    expect(toolSearchDescription(withNames.tools)).toBe(
-      todayDescription(['mcp__excel_tool__file', 'mcp__excel_tool__sheet', 'web_search']),
-    );
+    expectDeclarationClean(baseline.tools);
   });
 
   it('asks no judge and lists no candidates when the config is off', async () => {
@@ -205,10 +212,11 @@ describe('preselection with a judging engine', () => {
       expect(deferred.deferred).toBe(true);
     }
     expect(on.preselectedTools).toEqual(['mcp__excel_tool__file']);
-    expect(toolSearchDescription(on.tools)).toBe(
-      `${formatPreselectSuggestion(['mcp__excel_tool__file'])}\n` +
-        todayDescription(['mcp__excel_tool__file', 'mcp__excel_tool__sheet', 'web_search']),
-    );
+    expect(toolSearchDescription(on.tools)).toBe(toolSearchDescription(off.tools));
+    expectDeclarationClean(on.tools);
+    // The shortlist rides the search result instead.
+    const hinted = JSON.parse(await searchResultText(on.tools, 'excel')) as { suggested?: string };
+    expect(hinted.suggested).toBe(formatPreselectSuggestion(['mcp__excel_tool__file']));
   });
 
   it('caps the hint at 8 names while the judge sees up to 12 candidates', async () => {
@@ -239,9 +247,14 @@ describe('preselection with a judging engine', () => {
 
     const assembled = assembleTools(tools, config(), 200_000, undefined, result.names);
     expect(assembled.preselectedTools).toEqual(result.names);
-    expect(toolSearchDescription(assembled.tools).startsWith(PRESELECT_SUGGESTION_PREFIX)).toBe(
-      true,
-    );
+    expectDeclarationClean(assembled.tools);
+    const hinted = JSON.parse(await searchResultText(assembled.tools, 'excel')) as {
+      suggested?: string;
+    };
+    expect(hinted.suggested).toContain(PRESELECT_SUGGESTION_PREFIX);
+    // Only the capped shortlist (8 of 10) is hinted.
+    expect(hinted.suggested).toContain('mcp__excel_tool__op7');
+    expect(hinted.suggested).not.toContain('mcp__excel_tool__op8');
   });
 
   it('keeps a tool the judge is unsure about (P(unrelated) below the drop floor)', async () => {
@@ -353,9 +366,12 @@ describe('nonsense message', () => {
 
     const assembled = assembleTools(catalogTools(), config(), 200_000, undefined, result.names);
     expect(assembled.preselectedTools).toEqual([]);
-    expect(toolSearchDescription(assembled.tools)).toBe(
-      todayDescription(['mcp__excel_tool__file', 'mcp__excel_tool__sheet', 'web_search']),
-    );
+    expectDeclarationClean(assembled.tools);
+    // No hint in the result either.
+    const plain = JSON.parse(await searchResultText(assembled.tools, 'excel')) as {
+      suggested?: string;
+    };
+    expect(plain.suggested).toBeUndefined();
   });
 
   it('does not suggest anything for an empty catalog', async () => {
@@ -391,9 +407,7 @@ describe('tool_search.preselect: auto', () => {
       names,
     );
     expect(autoAssembly.preselectedTools).toEqual([]);
-    expect(toolSearchDescription(autoAssembly.tools)).toBe(
-      todayDescription(['mcp__excel_tool__file', 'mcp__excel_tool__sheet', 'web_search']),
-    );
+    expectDeclarationClean(autoAssembly.tools);
 
     const onAssembly = assembleTools(catalogTools(), config(), 200_000, undefined, names);
     expect(onAssembly.preselectedTools).toEqual(names);

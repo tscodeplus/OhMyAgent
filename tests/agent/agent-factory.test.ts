@@ -177,7 +177,7 @@ describe('AgentFactory', () => {
     expect(sp).not.toMatch(/shell[^\n]*\[deferred/);
   });
 
-  it('hints judged preselected tools in the tool_search description', () => {
+  it('hints judged preselected tools in the tool_search result, not its declaration', async () => {
     const preselectConfig: AppConfig = {
       ...makeMockConfig(),
       toolSearch: {
@@ -201,8 +201,14 @@ describe('AgentFactory', () => {
       turnContext: { preselectedToolNames: ['web_search', 'file_read'] },
     });
     const search = agent.state.tools.find((t: any) => t.name === 'tool_search')!;
-    expect(search.description).toContain('most likely relevant: `web_search`');
+    // The shortlist is per-turn state: putting it in the declaration would
+    // change the provider's cached prefix on every message.
+    expect(search.description).not.toContain('most likely relevant');
     expect(search.description).not.toContain('file_read');
+    const result = await search.execute('1', { query: 'search the web' }, undefined, undefined);
+    const text = (result.content[0] as { type: 'text'; text: string }).text;
+    expect(text).toContain('most likely relevant: `web_search`');
+    expect(text).not.toContain('file_read');
     // The hint is a hint: nothing was unlocked.
     expect(agent.state.tools.find((t: any) => t.name === 'web_search')!.deferred).toBe(true);
 
