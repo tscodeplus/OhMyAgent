@@ -241,10 +241,15 @@ export class PersonaStore {
 
     if (!hasAnyData && latestPreferences.length === 0) return '';
 
-    const lines: string[] = ['[当前用户画像 — 称呼以这里为准，忽略所有记忆和对话历史中的其他称呼]'];
+    // Model-facing block, so the labels are English like the rest of the prompt
+    // (the assembled system prompt has no CJK; the profile VALUES stay whatever
+    // language the user's memories are in).
+    const lines: string[] = [
+      '[current user profile — how to address the user, taken from here; ignore any other name in memories or history]',
+    ];
 
     if (latestPreferences.length > 0) {
-      lines.push('[最新用户偏好，优先于用户画像]');
+      lines.push('[latest preferences — these override the profile below]');
       for (const pref of latestPreferences) {
         lines.push(`- ${pref.content}`);
       }
@@ -257,10 +262,10 @@ export class PersonaStore {
     // Preferences: tools & languages on one line
     const prefParts: string[] = [];
     if (persona?.preferences.tools.length) {
-      prefParts.push(`常用工具: ${persona.preferences.tools.join(', ')}`);
+      prefParts.push(`tools: ${persona.preferences.tools.join(', ')}`);
     }
     if (persona?.preferences.languages.length) {
-      prefParts.push(`语言: ${persona.preferences.languages.join(', ')}`);
+      prefParts.push(`languages: ${persona.preferences.languages.join(', ')}`);
     }
     if (prefParts.length > 0) {
       lines.push(prefParts.join(' — '));
@@ -268,11 +273,11 @@ export class PersonaStore {
 
     // Workflows
     if (persona?.preferences.workflows.length) {
-      lines.push(`工作流: ${persona.preferences.workflows.join('，')}`);
+      lines.push(`workflows: ${persona.preferences.workflows.join(', ')}`);
     }
 
     if (persona?.preferences.communication) {
-      lines.push(`沟通: ${persona.preferences.communication}`);
+      lines.push(`communication: ${persona.preferences.communication}`);
     }
 
     // Skills: known & learning on one line
@@ -281,19 +286,19 @@ export class PersonaStore {
       skillParts.push(persona.skills.known.join(', '));
     }
     if (persona?.skills.learning.length) {
-      skillParts.push(`学习: ${persona.skills.learning.join(', ')}`);
+      skillParts.push(`learning: ${persona.skills.learning.join(', ')}`);
     }
     if (skillParts.length > 0) {
-      lines.push(`技能: ${skillParts.join(' — ')}`);
+      lines.push(`skills: ${skillParts.join(' — ')}`);
     }
 
     // Context: device & environment
     const ctxParts: string[] = [];
     if (persona?.context.device) {
-      ctxParts.push(`设备: ${persona.context.device}`);
+      ctxParts.push(`device: ${persona.context.device}`);
     }
     if (persona?.context.environment) {
-      ctxParts.push(`环境: ${persona.context.environment}`);
+      ctxParts.push(`environment: ${persona.context.environment}`);
     }
     if (ctxParts.length > 0) {
       lines.push(ctxParts.join(' | '));

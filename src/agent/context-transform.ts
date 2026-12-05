@@ -78,29 +78,26 @@ import { judgeMemoryInjection } from '../judge/decisions/memory-inject.js';
 import { judgeInjectionExclusions, type InjectionJudgeCandidate } from './injection-judge.js';
 import { getTurnTaskHint } from './agent-context.js';
 
-function formatCurrentDatePrefix(
-  lang?: string,
-  granularity: 'minute' | 'day' = 'minute',
-): string | null {
-  if (!lang) return null;
+/**
+ * The date/time nudge for the turn. Model-facing, so it is English like the
+ * assembled system prompt — it used to follow `uiLanguage`, which put a Chinese
+ * block in an otherwise English prompt.
+ */
+function formatCurrentDatePrefix(granularity: 'minute' | 'day' = 'minute'): string {
   const now = new Date();
-  if (granularity === 'day') {
-    if (lang === 'zh-CN') {
-      const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-      return `[当前日期: ${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 (${weekDays[now.getDay()]})]`;
-    }
-    return `[Current date: ${now.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}]`;
-  }
-  const time = now.toLocaleTimeString(lang === 'zh-CN' ? 'zh-CN' : 'en-US', {
+  const date = now.toLocaleDateString('en-US', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+  if (granularity === 'day') return `[Current date: ${date}]`;
+  const time = now.toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     timeZoneName: 'short',
   });
-  if (lang === 'zh-CN') {
-    const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    return `[当前时间: ${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 (${weekDays[now.getDay()]}) ${time}]`;
-  }
-  return `[Current time: ${now.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })} ${time}]`;
+  return `[Current time: ${date} ${time}]`;
 }
 
 const TIME_SENSITIVE_PATTERNS = [
@@ -162,10 +159,16 @@ const INJECTED_BLOCK_PREFIXES = [
   '[Current time',
   '[Current date',
   '---\nRelevant remembered information:',
+  // Legacy Chinese labels: old transcripts may still carry them.
   '---\n[任务进度]',
   '---\n[任务画布]',
   '[当前用户画像',
   '[最新用户偏好',
+  // Current English labels.
+  '---\n[task progress]',
+  '---\n[task canvas]',
+  '[current user profile',
+  '[latest preferences',
   // XML-wrapped injection blocks (pi-style structure)
   '<memory_context>',
   '<recent_conversation>',
@@ -726,7 +729,8 @@ export interface TransformOptions {
    * When set, the current date is prepended to each user message so the LLM
    * always knows today's date, even if the Agent was created in a prior session.
    */
-  dateLanguage?: string;
+  /** Inject the current date/time block (model-facing, English). */
+  injectDate?: boolean;
   /** Session key for scoped memory retrieval. */
   sessionKey?: string;
   /**
@@ -1460,7 +1464,7 @@ export function createTransformContext(options?: TransformOptions) {
 
   // Capture language for per-message date injection (per-instance config,
   // NOT session state — see module-level caches above for the hoisted ones)
-  const dateLanguage = options?.dateLanguage;
+  const injectDate = options?.injectDate === true;
   const cacheProfile = options?.cacheProfile ?? 'default';
   const prefixTokens = options?.staticContextTokens ?? 0;
   const injectionBudget = resolveInjectionBudget(options?.injectionBudget);
@@ -1504,14 +1508,13 @@ export function createTransformContext(options?: TransformOptions) {
 
     // Inject date/time into the turn's trailing block so the LLM knows today's
     // date. Precise time is only appended for clearly time-sensitive turns.
-    const datePrefix = formatCurrentDatePrefix(dateLanguage, dateGranularity);
-    if (datePrefix) {
+    if (injectDate) {
+      const datePrefix = formatCurrentDatePrefix(dateGranularity);
       const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
       if (lastUserMsg?.content) {
         appendTrailing('\n\n' + datePrefix);
         if (isTimeSensitiveRequest(getMessageText(lastUserMsg.content))) {
-          const preciseTime = formatCurrentDatePrefix(dateLanguage, 'minute');
-          if (preciseTime) appendTrailing('\n\n' + preciseTime);
+          appendTrailing('\n\n' + formatCurrentDatePrefix('minute'));
         }
       }
     }
@@ -1832,7 +1835,7 @@ export function createTransformContext(options?: TransformOptions) {
         } else {
           // Too many nodes — inject a concise count summary instead
           const max = options.mermaidCanvasConfig.maxNodesInContext;
-          const countHint = `\n\n<task_progress>\n[任务进度] 当前阶段: ${neutralizePromptTags(currentPhase)} (${completed}/${total} 完成, 显示最近 ${max}/${total} 步)\n</task_progress>`;
+          const countHint = `\n\n<task_progress>\n[task progress] phase: ${neutralizePromptTags(currentPhase)} (${completed}/${total} done, showing the latest ${max}/${total} steps)\n</task_progress>`;
           if (lastUserMsg) {
             appendTrailing(countHint);
             options.logger?.debug(
@@ -1926,7 +1929,10 @@ export function createTransformContext(options?: TransformOptions) {
     // prefix and may not render per-turn state (a changed declaration cost the
     // request its whole cache). Same facts, cache-safe channel: a trailing block.
     const unlockedToolNames = new Set<string>();
-    for (const message of result) {
+    // Skip the leading system message: it declares the session's INITIAL tool
+    // set (createInitialSystemMessage), so reading it would list every core tool
+    // as if it had been discovered. Only mid-transcript declarations are unlocks.
+    for (const message of result.slice(1)) {
       if ((message as any)?.role !== 'system') continue;
       for (const tool of (message as any).toolsAdded ?? []) {
         const name = String((tool as any)?.name ?? '').trim();
@@ -2136,7 +2142,7 @@ export function createTransformContext(options?: TransformOptions) {
               // early message is what a prefix cache anchors on (see the note
               // where `trailingBlocks` is declared).
               appendTrailing(
-                `\n\n<archived_tool_results>\n[已归档的早期工具结果 (使用 file_read 恢复)]\n${neutralizePromptTags(lines.join('\n'))}\n</archived_tool_results>`,
+                `\n\n<archived_tool_results>\n[archived earlier tool results — restore one with file_read]\n${neutralizePromptTags(lines.join('\n'))}\n</archived_tool_results>`,
               );
             }
           }

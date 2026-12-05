@@ -166,24 +166,24 @@ describe('createTransformContext', () => {
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 's1',
-      dateLanguage: 'zh-CN',
+      injectDate: true,
     });
     const result = await transform([{ role: 'user', content: 'hello' }]);
 
-    expect(trailing(result)[0].text).toMatch(/^\n\n\[当前日期:/);
-    expect(trailing(result)[0].text).not.toContain('当前时间');
+    expect(trailing(result)[0].text).toMatch(/^\n\n\[Current date:/);
+    expect(trailing(result)[0].text).not.toContain('Current time');
   });
 
   it('adds precise time for time-sensitive requests', async () => {
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 's1',
-      dateLanguage: 'zh-CN',
+      injectDate: true,
     });
     const result = await transform([{ role: 'user', content: '30分钟后提醒我开会' }]);
 
-    expect(trailing(result)[0].text).toMatch(/^\n\n\[当前日期:/);
-    expect(trailing(result)[1].text).toMatch(/^\n\n\[当前时间:/);
+    expect(trailing(result)[0].text).toMatch(/^\n\n\[Current date:/);
+    expect(trailing(result)[1].text).toMatch(/^\n\n\[Current time:/);
   });
 
   it('re-injects persona context when the stored persona changes for an existing session', async () => {
@@ -246,7 +246,7 @@ describe('createTransformContext', () => {
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 'memory-filter',
-      dateLanguage: 'zh-CN',
+      injectDate: true,
       autoRecall: true,
       autoRecallFrequency: 'every',
       memoryRetriever: memoryRetriever as any,
@@ -435,7 +435,7 @@ describe('createTransformContext', () => {
   });
 
   it('does not push injected hints into the live transcript array', async () => {
-    const transform = createTransformContext({ dateLanguage: 'zh-CN' });
+    const transform = createTransformContext({ injectDate: true });
     // pi-mono hands the transformer the very arrays agent.state.messages
     // holds, so anything appended here would survive into the next turn — the
     // date hint was re-appended (and persisted) once per turn.
@@ -444,7 +444,7 @@ describe('createTransformContext', () => {
 
     expect(content).toHaveLength(1);
     const injected = (result[result.length - 1] as any).content as Array<{ text?: string }>;
-    expect(injected.some((b) => (b.text ?? '').includes('[当前日期'))).toBe(true);
+    expect(injected.some((b) => (b.text ?? '').includes('[Current date'))).toBe(true);
   });
 });
 
@@ -649,7 +649,7 @@ describe('auto compression in transformContext (pi-style)', () => {
     const transform = createTransformContext({
       maxMessages: 100,
       sessionKey: 'test-writeback',
-      dateLanguage: 'zh-CN',
+      injectDate: true,
       compressConfig: {
         config: makeCompressConfig(),
         contextWindow: 5000,
@@ -761,6 +761,22 @@ describe('unlocked deferred tools', () => {
     // English, like the system prompt and the tool declarations around it.
     expect(block!.text).not.toMatch(/[\u4e00-\u9fff]/);
     expect(block!.injected).toBe(true);
+  });
+
+  it('does not treat the leading system message as an unlock', async () => {
+    const transform = createTransformContext({ maxMessages: 20 });
+    // pi-mono folds the session's initial tool set into the leading system
+    // message; those tools are core, not discovered.
+    const result = await transform([
+      {
+        role: 'system',
+        content: 'prompt',
+        toolsAdded: [toolCall('shell'), toolCall('file_read')],
+        timestamp: 0,
+      },
+      { role: 'user', content: 'hi', timestamp: 1 },
+    ]);
+    expect(trailingText(result)).not.toContain('<unlocked_tools>');
   });
 
   it('stays silent when nothing was unlocked', async () => {

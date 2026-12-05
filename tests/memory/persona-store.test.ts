@@ -176,14 +176,16 @@ describe('PersonaStore', () => {
   // -----------------------------------------------------------------------
 
   describe('toContextString()', () => {
-    it('returns a non-empty Chinese string under 500 characters', () => {
+    it('returns a non-empty English-labelled string under 500 characters', () => {
       store.save(makeFullPersona());
 
       const result = store.toContextString();
       expect(result).toBeTruthy();
       expect(result.length).toBeGreaterThan(0);
       expect(result.length).toBeLessThanOrEqual(500);
-      expect(result).toContain('用户画像');
+      // Model-facing: the labels are English like the assembled prompt. The
+      // persona VALUES keep whatever language the memories were written in.
+      expect(result).toContain('current user profile');
     });
 
     it('contains key persona information (tools, languages, skills)', () => {
@@ -194,7 +196,7 @@ describe('PersonaStore', () => {
       expect(result).toContain('zh-CN');
       expect(result).toContain('Android');
       expect(result).toContain('OnePlus');
-      expect(result).toContain('工作流');
+      expect(result).toContain('workflows');
       expect(result).toContain('Docker');
     });
 
@@ -250,12 +252,12 @@ describe('PersonaStore', () => {
 
       const result = store.toContextString();
 
-      expect(result).toContain('[最新用户偏好，优先于用户画像]');
+      expect(result).toContain('[latest preferences — these override the profile below]');
       expect(result).toContain('用户希望被称呼为老大');
       expect(result).not.toContain('用户希望被称呼为老板');
-      expect(result.indexOf('[最新用户偏好，优先于用户画像]')).toBeLessThan(
-        result.indexOf(persona.summary),
-      );
+      expect(
+        result.indexOf('[latest preferences — these override the profile below]'),
+      ).toBeLessThan(result.indexOf(persona.summary));
     });
 
     it('injects preferences updated after the stored persona as a priority overlay', () => {
@@ -286,7 +288,7 @@ describe('PersonaStore', () => {
 
       const result = store.toContextString();
 
-      expect(result).toContain('[最新用户偏好，优先于用户画像]');
+      expect(result).toContain('[latest preferences — these override the profile below]');
       expect(result).toContain('用户希望被称呼为Boss');
     });
 
@@ -301,8 +303,8 @@ describe('PersonaStore', () => {
 
       const result = store.toContextString();
 
-      expect(result).toContain('[当前用户画像');
-      expect(result).toContain('[最新用户偏好，优先于用户画像]');
+      expect(result).toContain('[current user profile');
+      expect(result).toContain('[latest preferences — these override the profile below]');
       expect(result).toContain('用户希望被称呼为老大');
     });
 
@@ -386,7 +388,7 @@ describe('PersonaStore', () => {
 
         const result = store.toContextString({ withProvenance: true });
 
-        expect(result).toContain('用户画像');
+        expect(result).toContain('current user profile');
         expect(result).not.toContain('画像来源');
         expect(result.length).toBeLessThanOrEqual(500);
       });

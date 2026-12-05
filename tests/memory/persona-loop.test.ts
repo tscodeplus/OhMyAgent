@@ -499,7 +499,7 @@ describe('persona loop (K4)', () => {
     it('degrades to the plain snippet when no provenance source is wired', () => {
       harness.store.save(personaWithLanguages(['TypeScript']));
       const text = harness.store.toContextString({ withProvenance: true });
-      expect(text).toContain('用户画像');
+      expect(text).toContain('current user profile');
       expect(text).not.toContain('画像来源');
     });
   });

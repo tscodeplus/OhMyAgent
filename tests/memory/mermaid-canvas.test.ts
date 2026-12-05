@@ -208,7 +208,7 @@ describe('MermaidCanvas', () => {
   // -----------------------------------------------------------------------
 
   describe('toContextSummary', () => {
-    it('返回非空中文字符串', () => {
+    it('returns a non-empty English-labelled string', () => {
       const canvas = new MermaidCanvas();
       canvas.addNode(makeRecord(1, 'shell', { summary: 'ls -la' }));
       canvas.addNode(makeRecord(2, 'file_read', { summary: 'config.yaml' }));
@@ -223,9 +223,9 @@ describe('MermaidCanvas', () => {
       expect(summary).toBeTruthy();
       expect(typeof summary).toBe('string');
 
-      // Should contain key sections
-      expect(summary).toContain('[任务进度]');
-      expect(summary).toContain('当前阶段');
+      // Should contain key sections (model-facing, so: English labels)
+      expect(summary).toContain('[task progress]');
+      expect(summary).toContain('phase:');
       expect(summary).toContain('node-001');
       expect(summary).toContain('node-003');
     });

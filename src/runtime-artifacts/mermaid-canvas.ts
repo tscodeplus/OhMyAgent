@@ -211,12 +211,12 @@ export class MermaidCanvas {
   }
 
   /**
-   * Generate a concise Chinese text summary of task progress, suitable for
-   * LLM context injection.
+   * Generate a concise text summary of task progress, suitable for LLM context
+   * injection. Model-facing, so the labels are English.
    *
    * Example output:
    * ```
-   * [任务进度] 当前阶段: 网络 (3/4 完成)
+   * [task progress] phase: network (3/4 done)
    * 执行: [✅ node-001: shell ls]
    * 分析: [❌ node-002: file_read]
    * 网络: [✅ node-003: http_request] [⬜ node-004: web_search]
@@ -241,7 +241,7 @@ export class MermaidCanvas {
     const completed = Array.from(this.nodes.values()).filter((n) => n.status !== 'running').length;
 
     const lines: string[] = [];
-    lines.push(`[任务进度] 当前阶段: ${currentPhase} (${completed}/${total} 完成)`);
+    lines.push(`[task progress] phase: ${currentPhase} (${completed}/${total} done)`);
 
     for (const [phase, nodes] of phaseGroups) {
       const parts = nodes.map((n) => {

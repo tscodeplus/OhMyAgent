@@ -1171,7 +1171,9 @@ export function createAgentFactory(
                   }
                 }
               : undefined,
-          dateLanguage: configRef.current.uiLanguage,
+          // Model-facing and English: the block used to follow uiLanguage, which
+          // put Chinese text into an otherwise English prompt.
+          injectDate: true,
           offloadConfig: configRef.current.memory.offloading,
           offloadStore: offloadStore,
           personaContextProvider: personaStore ? () => personaStore.toContextString() : undefined,
