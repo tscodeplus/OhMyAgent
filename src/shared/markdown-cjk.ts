@@ -152,60 +152,166 @@ function protectedRanges(src: string): Range[] {
 }
 
 /**
- * Insert zero-width spaces inside `*`/`**`/`***`/`~~` delimiter runs that
- * CommonMark would otherwise refuse to parse as emphasis because the marker is
- * wedged between a letter and punctuation.
- *
- * Returns the input unchanged (the same string instance) when nothing needed
- * fixing, so callers can re-run it on every streaming delta cheaply.
+ * A run of delimiter characters (`**`, `*`, `~~`, …) in the unprotected text.
  */
-export function fixCjkEmphasis(text: string): string {
-  if (!text || (!text.includes('*') && !text.includes('~~'))) return text;
+interface DelimiterRun {
+  start: number;
+  end: number;
+  char: string;
+  length: number;
+}
 
-  const ranges = protectedRanges(text);
-  const parts: string[] = [];
-  let cursor = 0;
-  let rangeStart = 0;
+/** CommonMark left-flanking: the run can open emphasis. */
+function leftFlanking(before: string, after: string): boolean {
+  if (isWhitespaceLike(after)) return false;
+  return !isPunctuation(after) || isWhitespaceLike(before) || isPunctuation(before);
+}
+
+/** CommonMark right-flanking: the run can close emphasis. */
+function rightFlanking(before: string, after: string): boolean {
+  if (isWhitespaceLike(before)) return false;
+  return !isPunctuation(before) || isWhitespaceLike(after) || isPunctuation(after);
+}
+
+function canOpen(text: string, run: DelimiterRun): boolean {
+  return leftFlanking(charBefore(text, run.start), charAfter(text, run.end));
+}
+
+function canClose(text: string, run: DelimiterRun): boolean {
+  return rightFlanking(charBefore(text, run.start), charAfter(text, run.end));
+}
+
+/** Runs that the emphasis rules can ever pair; `****`/`~~~` are rules or noise. */
+function isDelimiterRun(run: DelimiterRun): boolean {
+  return run.char === '*' ? run.length <= 3 : run.length === 2;
+}
+
+/** Every delimiter run outside code and links, in document order. */
+function collectRuns(text: string, ranges: readonly Range[]): DelimiterRun[] {
+  const runs: DelimiterRun[] = [];
+  let rangeCursor = 0;
   let i = 0;
-
   while (i < text.length) {
     const ch = text[i];
     if (ch !== '*' && ch !== '~') {
       i++;
       continue;
     }
+    while (rangeCursor < ranges.length && ranges[rangeCursor]![1] <= i) rangeCursor++;
+    const insideProtected = rangeCursor < ranges.length && i >= ranges[rangeCursor]![0];
+    let end = i;
+    while (text[end] === ch) end++;
+    const run: DelimiterRun = { start: i, end, char: ch, length: end - i };
+    if (!insideProtected && !isEscaped(text, i) && isDelimiterRun(run)) runs.push(run);
+    i = end;
+  }
+  return runs;
+}
 
-    let runEnd = i;
-    while (text[runEnd] === ch) runEnd++;
-    const runLength = runEnd - i;
-
-    while (rangeStart < ranges.length && ranges[rangeStart]![1] <= i) rangeStart++;
-    const insideProtected = rangeStart < ranges.length && i >= ranges[rangeStart]![0];
-
-    // `*` runs of 1–3 are emphasis/strong/strong-emphasis; `~~` is GFM
-    // strikethrough. Longer runs are thematic breaks or stray markers.
-    const isEmphasisRun = ch === '*' && runLength <= 3;
-    const isStrikeRun = ch === '~' && runLength === 2;
-    if (!insideProtected && !isEscaped(text, i) && (isEmphasisRun || isStrikeRun)) {
-      const before = charBefore(text, i);
-      const after = charAfter(text, runEnd);
-      // Opener glued to punctuation that follows it: the marker can never open.
-      if (isPunctuation(after) && !isWhitespaceLike(before) && !isPunctuation(before)) {
-        parts.push(text.slice(cursor, runEnd), ZWSP);
-        cursor = runEnd;
-      } else if (isPunctuation(before) && !isWhitespaceLike(after) && !isPunctuation(after)) {
-        // Closer glued to punctuation that precedes it: never a valid closer.
-        // Mutually exclusive with the branch above, which requires a
-        // non-punctuation character before the run.
-        parts.push(text.slice(cursor, i), ZWSP);
-        cursor = i;
+/**
+ * Split the runs into the ones the renderer pairs by itself and the leftovers.
+ *
+ * This is CommonMark's "process emphasis" in miniature: a run that can close
+ * consumes the nearest open run of the same marker and length. Everything a
+ * real parser would have paired is therefore known to render correctly and
+ * must not be touched — an earlier, context-free version of this module
+ * inserted a ZWSP after a perfectly good closing marker (`℃**，` looks exactly
+ * like an opener glued to punctuation) and shuffled the matching of the whole
+ * message.
+ */
+function splitRuns(text: string, runs: readonly DelimiterRun[]): DelimiterRun[] {
+  const open: DelimiterRun[] = [];
+  const leftovers: DelimiterRun[] = [];
+  for (const run of runs) {
+    if (canClose(text, run)) {
+      let match = -1;
+      for (let i = open.length - 1; i >= 0; i--) {
+        const candidate = open[i]!;
+        if (candidate.char === run.char && candidate.length === run.length) {
+          match = i;
+          break;
+        }
+      }
+      if (match !== -1) {
+        open.splice(match, 1);
+        continue;
       }
     }
+    if (canOpen(text, run)) {
+      open.push(run);
+      continue;
+    }
+    leftovers.push(run);
+  }
+  // Runs still waiting for a closer were never completed either.
+  leftovers.push(...open);
+  return leftovers.sort((a, b) => a.start - b.start);
+}
 
-    i = runEnd;
+/**
+ * Whether the two leftover runs plausibly belong together: something that
+ * looks like emphasis content sits between them, on one line. Keeps the repair
+ * away from decorative asterisks (`是 * 甲 * 还`) and from spanning a blank
+ * line.
+ */
+function looksLikePair(text: string, opener: DelimiterRun, closer: DelimiterRun): boolean {
+  const inner = text.slice(opener.end, closer.start);
+  if (!inner.trim()) return false;
+  if (/^\s|\s$/.test(inner)) return false;
+  return !/\n[ \t]*\n/.test(inner);
+}
+
+/**
+ * Insert zero-width spaces inside `*`/`**`/`***`/`~~` delimiter runs that
+ * CommonMark refuses to parse as emphasis because the marker is wedged between
+ * a letter and punctuation (`你的账户是**“一般账户”还是“临时账户”**`).
+ *
+ * A run only gets a ZWSP when the side it needs is actually blocked: an opener
+ * that is not left-flanking gets one after itself, a closer that is not
+ * right-flanking gets one before itself. U+200B is neither Unicode whitespace
+ * nor punctuation, so that side becomes flanking again, and it is invisible in
+ * the output. Markdown the renderer already formats is returned untouched, and
+ * the transform is idempotent, so it can re-run on every streaming delta.
+ *
+ * Fenced code blocks, inline code spans and link destinations are left alone.
+ */
+export function fixCjkEmphasis(text: string): string {
+  if (!text || (!text.includes('*') && !text.includes('~~'))) return text;
+
+  const ranges = protectedRanges(text);
+  const leftovers = splitRuns(text, collectRuns(text, ranges));
+  if (leftovers.length < 2) return text;
+
+  // Leftover runs of the same marker and length are the ones a tolerant
+  // renderer would pair up; take them in order.
+  const groups = new Map<string, DelimiterRun[]>();
+  for (const run of leftovers) {
+    const key = `${run.char}${run.length}`;
+    const group = groups.get(key);
+    if (group) group.push(run);
+    else groups.set(key, [run]);
   }
 
-  if (cursor === 0) return text;
+  const insertions: number[] = [];
+  for (const group of groups.values()) {
+    for (let i = 0; i + 1 < group.length; i += 2) {
+      const opener = group[i]!;
+      const closer = group[i + 1]!;
+      if (!looksLikePair(text, opener, closer)) continue;
+      if (!canOpen(text, opener)) insertions.push(opener.end);
+      if (!canClose(text, closer)) insertions.push(closer.start);
+    }
+  }
+  if (insertions.length === 0) return text;
+
+  insertions.sort((a, b) => a - b);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const at of insertions) {
+    if (at <= cursor) continue;
+    parts.push(text.slice(cursor, at), ZWSP);
+    cursor = at;
+  }
   parts.push(text.slice(cursor));
   return parts.join('');
 }

@@ -125,16 +125,85 @@ describe('fixCjkEmphasis', () => {
     expect(fixCjkEmphasis('')).toBe('');
   });
 
-  it('fixes a still-streaming partial answer the same way', () => {
-    // Opening delimiter arrived with its quoted content but no closer yet: the
-    // ZWSP is already in place, so the completed answer renders bold without a
-    // second, different rewrite.
+  it('waits for the closer instead of repairing half a span mid-stream', () => {
+    // A lone opening marker has no partner, so nothing is rewritten: an
+    // unclosed `**` cannot render as bold anyway, and re-texting the buffer on
+    // every streaming delta would only shift it around.
     const partial = '你的账户是**“一般账户';
-    expect(fixCjkEmphasis(partial)).toBe(`你的账户是**${ZWSP}“一般账户`);
-    // Once the closer arrives the right-hand side needs nothing: `”` before it
-    // and `？` after it already make it a valid closer.
-    const completed = `${partial}”**？`;
-    expect(fixCjkEmphasis(completed)).toBe(`你的账户是**${ZWSP}“一般账户”**？`);
+    expect(fixCjkEmphasis(partial)).toBe(partial);
+    // Once the closer arrives the pair exists and the repair lands in one step.
+    const completed = `${partial}”**吗`;
+    expect(fixCjkEmphasis(completed)).toBe(`你的账户是**${ZWSP}“一般账户”${ZWSP}**吗`);
     expect(formattingTypes(fixCjkEmphasis(completed))).toEqual(['strong']);
+  });
+});
+
+describe('fixCjkEmphasis — never disturbs markdown the renderer already formats', () => {
+  /**
+   * A real answer that an earlier, context-free version of this module broke:
+   * `℃**，` looks like an opener glued to punctuation but is a *valid closer*,
+   * so rewriting it shuffled the delimiter matching of the whole message —
+   * `**3~6℃**` stopped being bold and a stray `~~` pair appeared.
+   */
+  const WEATHER = [
+    '**北京和天津本周末天气**',
+    '',
+    '🏙️ **北京**',
+    '- **周六（12/5）**：小雨，**3~6℃**，东北风1级',
+    '- **周日（12/6）**：阴天，**0~3℃**；**傍晚可能转小雪**',
+    '',
+    '🌊 **天津**',
+    '- **周六（12/5）**：阴天，**2~5℃**，东北风2级',
+    '',
+    '⚠️ 提示：',
+    '1. 体感温度比实际低3~5℃，需要羽绒服；',
+  ].join('\n');
+
+  it('returns a message whose emphasis already parses byte-identical', () => {
+    expect(formattingTypes(WEATHER)).toHaveLength(10);
+    expect(fixCjkEmphasis(WEATHER)).toBe(WEATHER);
+  });
+
+  it('only ever adds formatting, never removes or reshapes it', () => {
+    // Differential check against the real parser over generated markup soup:
+    // whatever rendered before the fix must still render the same way after it.
+    const tokens = [
+      '**',
+      '*',
+      '***',
+      '~~',
+      '~',
+      'a',
+      '中文',
+      '，',
+      '“',
+      '”',
+      '℃',
+      '3',
+      ' ',
+      '\n',
+      '（',
+      '）',
+      '：',
+      '`x`',
+      '[a](b)',
+      '\\*',
+      '是',
+      '还',
+    ];
+    let seed = 0x2f6e2b1;
+    const rand = (n: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    for (let caseIndex = 0; caseIndex < 400; caseIndex++) {
+      const length = 1 + rand(10);
+      let doc = '';
+      for (let i = 0; i < length; i++) doc += tokens[rand(tokens.length)]!;
+      const before = formattingTypes(doc);
+      if (before.length === 0) continue;
+      const after = formattingTypes(fixCjkEmphasis(doc));
+      expect(after, `doc=${JSON.stringify(doc)}`).toEqual(expect.arrayContaining(before));
+    }
   });
 });
