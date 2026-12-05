@@ -514,12 +514,17 @@ function ProjectRow({
         </button>
       )}
 
-      {/* Hover actions */}
+      {/* Row actions. A phone has no hover, so a button revealed by hover is a
+          button that does not exist there — every space keeps its 新建会话 action
+          visible below `md`. On a pointer device the hover reveal stays: the row
+          otherwise carries a button for a space the operator is not reading. */}
       {!isRenaming && (
         <div
           className={cn(
             'ml-1 flex shrink-0 items-center gap-0.5 transition-opacity',
-            isSelected ? 'opacity-100' : 'opacity-0 group-hover/project:opacity-100',
+            isSelected
+              ? 'opacity-100'
+              : 'opacity-100 md:opacity-0 md:group-hover/project:opacity-100',
           )}
         >
           <button
