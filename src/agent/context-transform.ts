@@ -172,7 +172,11 @@ const INJECTED_BLOCK_PREFIXES = [
   '<persona>',
   '<task_progress>',
   '<archived_tool_results>',
+  '<unlocked_tools>',
 ];
+
+/** How many unlocked tool names the trailing block spells out before "+N more". */
+const MAX_UNLOCKED_TOOLS_IN_CONTEXT = 20;
 
 // Per-session cache signatures — bounded LRU so long-running gateways don't
 // accumulate an entry per session forever.
@@ -1911,6 +1915,38 @@ export function createTransformContext(options?: TransformOptions) {
           options?.logger?.debug('Persona injection failed — continuing without persona context');
         }
       }
+    }
+
+    // Deferred tools the transcript has already unlocked. The agent loop turns a
+    // tool result's `addedToolNames` into a system message carrying
+    // `toolsAdded`, so the transcript — not the turn's bridge closure, which is
+    // rebuilt every request — is what knows a tool is now callable by name.
+    //
+    // The tool_search declaration used to say this, but it is part of the cached
+    // prefix and may not render per-turn state (a changed declaration cost the
+    // request its whole cache). Same facts, cache-safe channel: a trailing block.
+    const unlockedToolNames = new Set<string>();
+    for (const message of result) {
+      if ((message as any)?.role !== 'system') continue;
+      for (const tool of (message as any).toolsAdded ?? []) {
+        const name = String((tool as any)?.name ?? '').trim();
+        if (name) unlockedToolNames.add(name);
+      }
+      for (const tool of (message as any).toolsRemoved ?? []) {
+        const name = String((tool as any)?.name ?? '').trim();
+        if (name) unlockedToolNames.delete(name);
+      }
+    }
+    if (unlockedToolNames.size > 0) {
+      const names = [...unlockedToolNames];
+      const listed = names.slice(0, MAX_UNLOCKED_TOOLS_IN_CONTEXT).join(', ');
+      const more =
+        names.length > MAX_UNLOCKED_TOOLS_IN_CONTEXT
+          ? ` (+${names.length - MAX_UNLOCKED_TOOLS_IN_CONTEXT} more)`
+          : '';
+      appendTrailing(
+        `\n\n<unlocked_tools>\n[已解锁，已在你的工具列表里，直接按名字调用，不必再 tool_search] ${listed}${more}\n</unlocked_tools>`,
+      );
     }
 
     // ── v9: Auto context compression (pi-style) ──

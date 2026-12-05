@@ -734,3 +734,69 @@ describe('auto compression in transformContext (pi-style)', () => {
     expect(trailing(second).some((b: any) => b.text?.includes('[任务画布]'))).toBe(true);
   });
 });
+
+describe('unlocked deferred tools', () => {
+  const toolCall = (name: string) => ({ name, label: name, description: name, parameters: {} });
+
+  it('lists the tools the transcript has unlocked in the trailing block', async () => {
+    const transform = createTransformContext({ maxMessages: 20 });
+    const result = await transform([
+      { role: 'system', content: 'prompt', timestamp: 1 },
+      { role: 'user', content: 'please rebuild my persona', timestamp: 2 },
+      {
+        role: 'system',
+        content: '',
+        toolsAdded: [toolCall('memory_rebuild_persona')],
+        timestamp: 3,
+      },
+      { role: 'user', content: 'thanks', timestamp: 4 },
+    ]);
+
+    const block = trailing(result).find((b: any) => b.text?.includes('<unlocked_tools>'));
+    expect(block).toBeTruthy();
+    expect(block!.text).toContain('memory_rebuild_persona');
+    // The nudge must live here, not in the tool_search declaration: the
+    // declaration is part of the cached prefix and may not change per turn.
+    expect(block!.text).toContain('tool_search');
+    expect(block!.injected).toBe(true);
+  });
+
+  it('stays silent when nothing was unlocked', async () => {
+    const transform = createTransformContext({ maxMessages: 20 });
+    const result = await transform([
+      { role: 'user', content: 'hi', timestamp: 1 },
+      { role: 'assistant', content: 'hello', timestamp: 2 },
+    ]);
+    expect(trailingText(result)).not.toContain('<unlocked_tools>');
+  });
+
+  it('honours a later removal and comes back after a re-add', async () => {
+    const transform = createTransformContext({ maxMessages: 20 });
+    const base = [
+      { role: 'user', content: 'hi', timestamp: 1 },
+      { role: 'system', content: '', toolsAdded: [toolCall('cron_create')], timestamp: 2 },
+    ];
+
+    const added = await transform(base);
+    expect(trailingText(added)).toContain('cron_create');
+
+    const removed = await transform([
+      ...base,
+      { role: 'system', content: '', toolsRemoved: [{ name: 'cron_create' }], timestamp: 3 },
+    ]);
+    expect(trailingText(removed)).not.toContain('<unlocked_tools>');
+  });
+
+  it('caps a long unlock list instead of growing without bound', async () => {
+    const transform = createTransformContext({ maxMessages: 20 });
+    const many = Array.from({ length: 25 }, (_, i) => toolCall(`tool_${i}`));
+    const result = await transform([
+      { role: 'user', content: 'hi', timestamp: 1 },
+      { role: 'system', content: '', toolsAdded: many, timestamp: 2 },
+    ]);
+    const text = trailingText(result);
+    expect(text).toContain('tool_19');
+    expect(text).not.toContain('tool_20');
+    expect(text).toContain('(+5 more)');
+  });
+});
