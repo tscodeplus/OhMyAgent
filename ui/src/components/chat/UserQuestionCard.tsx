@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { HelpCircle, Send } from 'lucide-react';
+import { CheckCircle2, HelpCircle, Send } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import Button from '../ui/Button';
 
@@ -26,6 +26,10 @@ export default function UserQuestionCard({
 }: UserQuestionCardProps) {
   const { t } = useTranslation('common');
   const [localStatus, setLocalStatus] = useState<'pending' | 'answered' | null>(null);
+  // The answer the user just gave, kept locally so an option click renders the
+  // chosen value right away instead of an empty placeholder until a refresh
+  // brings `initialAnswer` back from the server.
+  const [localAnswer, setLocalAnswer] = useState<string | null>(null);
   const [textInput, setTextInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -33,6 +37,7 @@ export default function UserQuestionCard({
 
   const handleOptionClick = async (value: string) => {
     setLocalStatus('answered');
+    setLocalAnswer(value);
     setSubmitting(true);
     try {
       await apiRequest(`/api/questions/${data.requestId}/answer`, {
@@ -52,6 +57,7 @@ export default function UserQuestionCard({
     if (!answer) return;
 
     setLocalStatus('answered');
+    setLocalAnswer(answer);
     setSubmitting(true);
     try {
       await apiRequest(`/api/questions/${data.requestId}/answer`, {
@@ -67,9 +73,16 @@ export default function UserQuestionCard({
   };
 
   if (status === 'answered') {
+    // Same neutral chrome as a tool-call row: an answered question is a receipt,
+    // and the green-tinted card it used to be sat at the visual weight of the
+    // pending prompt — louder than everything the transcript actually keeps.
     return (
-      <div className="rounded-lg border px-4 py-3 text-sm bg-success/10 border-success/30">
-        ✅ {t('chat.questionAnswered', '收到回答')}: {initialAnswer || '—'}
+      <div className="flex items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
+        <CheckCircle2 size={14} className="shrink-0 text-success" />
+        <span className="shrink-0 font-medium">{t('chat.questionAnswered', '收到回答')}</span>
+        <span className="min-w-0 break-words text-neutral-500 dark:text-neutral-400">
+          {initialAnswer || localAnswer || '—'}
+        </span>
       </div>
     );
   }

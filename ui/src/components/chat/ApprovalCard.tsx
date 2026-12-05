@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Shield, Check, Star, X } from 'lucide-react';
+import { Shield, Check, CheckCircle2, Star, X, XCircle } from 'lucide-react';
 import Button from '../ui/Button';
 import CopyIconButton from '../ui/CopyIconButton';
 
@@ -95,11 +95,29 @@ export default function ApprovalCard({
             t('chat.restartRejected', '服务重启，未完成的审批已自动拒绝')
           : t('chat.timeoutRejected', '超时已自动拒绝')
       : t('chat.rejected');
+    // A resolved request is a receipt, not a call to action: it uses the same
+    // neutral card chrome as a tool-call row, with only the status icon coloured.
+    // A success/danger tinted border at the same weight as the pending card read
+    // as one more thing demanding attention, wedged between the transcript's
+    // recessive tool rows.
     return (
-      <div
-        className={`rounded-lg border px-3 py-3 text-sm break-words sm:px-4 ${status === 'approved' ? 'bg-success/10 border-success/30' : 'bg-danger/10 border-danger/30'}`}
-      >
-        {status === 'approved' ? t('chat.approved') : rejectedLabel} — {toolLabel || toolName}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-700 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-200">
+        <span className="shrink-0">
+          {status === 'approved' ? (
+            <CheckCircle2 size={14} className="text-success" />
+          ) : (
+            <XCircle size={14} className="text-danger" />
+          )}
+        </span>
+        {/* No `shrink-0` on the label: the auto-reject reasons are full sentences,
+            and on a phone they have to wrap instead of pushing the tool name out
+            of the card. */}
+        <span className="min-w-0 break-words font-medium">
+          {status === 'approved' ? t('chat.approved') : rejectedLabel}
+        </span>
+        <span className="min-w-0 break-words text-neutral-500 dark:text-neutral-400">
+          {toolLabel || toolName}
+        </span>
       </div>
     );
   }
