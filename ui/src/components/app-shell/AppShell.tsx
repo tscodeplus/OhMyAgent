@@ -13,6 +13,7 @@ import {
   NotebookPen,
   Clock,
   ChevronDown,
+  MessageSquarePlus,
 } from 'lucide-react';
 import { useProject } from '../../contexts/ProjectContext';
 import { useSettings } from '../../contexts/SettingsContext';
@@ -20,6 +21,7 @@ import { useWebSocket } from '../../contexts/WebSocketContext';
 import { apiRequest, fetchProjectSession } from '../../utils/api';
 import { useDesktopPlatform } from '../../utils/desktop';
 import { titleScrollToTopHandlers } from '../../lib/chat-scroll';
+import { rememberNewSession } from '../../utils/session-cache';
 import { useToast } from '../ui/Toast';
 import ProjectList from './ProjectList';
 import InboxSidebar from '../inbox/InboxSidebar';
@@ -31,6 +33,7 @@ import DesktopCaption from './DesktopCaption';
 import { NotesProvider } from '../notes/NotesContext';
 import NotesFloatingBall from '../notes/NotesFloatingBall';
 import type { Project } from '../../types/project';
+import type { Session } from '../../types/session';
 
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 480;
@@ -68,7 +71,8 @@ export default function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
   const { projectId, sessionId } = useParams();
-  const { selectedProjectId, setSelectedProjectId } = useProject();
+  const { selectedProjectId, setSelectedProjectId, setSelectedSessionId, bumpSessionsRefreshKey } =
+    useProject();
   const { settingsOpen, settingsTab, settingsSubTab, setSettingsOpen } = useSettings();
   const { showToast } = useToast();
   const { subscribe } = useWebSocket();
@@ -383,6 +387,43 @@ export default function AppShell() {
       ? `${selectedProjectId} / ${pageTitle}`
       : pageTitle;
 
+  // Mobile top-bar "new chat" — creates a session in the space that is open
+  // (the same thing the sidebar's per-space + does) and lands on it. Only the
+  // phone bar carries the button: on desktop the title lives in the window
+  // caption strip, and the sidebar's own + already covers this.
+  const [creatingSession, setCreatingSession] = useState(false);
+  const handleNewSession = useCallback(async () => {
+    if (!projectId || creatingSession) return;
+    setCreatingSession(true);
+    try {
+      const s = await apiRequest<Session>(`/api/projects/${projectId}/sessions`, {
+        method: 'POST',
+        body: JSON.stringify({ baseTitle: t('chat.newSession') }),
+      });
+      setSelectedProjectId(projectId);
+      setSelectedSessionId(s.id);
+      // A phone drawer is torn down by this very navigation, so the new row has
+      // to reach the remembered first page, not just a refetch (see
+      // `rememberNewSession`).
+      rememberNewSession(projectId, s);
+      bumpSessionsRefreshKey();
+      navigate(`/p/${projectId}/s/${s.id}`);
+    } catch {
+      showToast(t('chat.createSessionError'), 'error');
+    } finally {
+      setCreatingSession(false);
+    }
+  }, [
+    projectId,
+    creatingSession,
+    t,
+    setSelectedProjectId,
+    setSelectedSessionId,
+    bumpSessionsRefreshKey,
+    navigate,
+    showToast,
+  ]);
+
   // Double-tap on the mobile top-bar title scrolls the conversation back to
   // its beginning (logic and rationale in `lib/chat-scroll.ts`).
 
@@ -650,6 +691,19 @@ export default function AppShell() {
               <span className="min-w-0 flex-1 truncate px-1 text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
                 {captionText}
               </span>
+            )}
+            {/* New chat, right-aligned on the title row: the transcript pages
+              are where a conversation exists to start another one from. */}
+            {isChatArea && projectId && (
+              <button
+                type="button"
+                onClick={handleNewSession}
+                disabled={creatingSession}
+                aria-label={t('sidebar.newSession')}
+                className="inline-flex h-9 w-9 shrink-0 touch-manipulation items-center justify-center rounded-lg text-neutral-600 transition-colors hover:bg-neutral-100 active:bg-neutral-100 disabled:opacity-40 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:active:bg-neutral-800"
+              >
+                <MessageSquarePlus className="h-4 w-4" strokeWidth={1.75} />
+              </button>
             )}
           </div>
           {/* `data-notes-column` is the conversation column, read by the notes review

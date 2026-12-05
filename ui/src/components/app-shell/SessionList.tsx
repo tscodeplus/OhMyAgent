@@ -8,7 +8,6 @@ import {
   primeSessionPage,
   readSessionPage,
   SESSION_CACHE_TTL_MS,
-  rememberNewSession,
   forgetSessions,
 } from '../../utils/session-cache';
 import { useOnRefreshKey } from '../../utils/useOnRefreshKey';
@@ -171,23 +170,6 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
     tipHideTimer.current = setTimeout(() => setTip(null), 120);
   }, []);
 
-  const handleNewSession = async () => {
-    try {
-      const baseTitle = t('chat.newSession');
-      const s = await apiRequest<Session>(`/api/projects/${projectId}/sessions`, {
-        method: 'POST',
-        body: JSON.stringify({ baseTitle }),
-      });
-      setSessions((prev) => [s, ...prev]);
-      // Keep the page a re-mounted list paints (phone drawer) in step, or the new
-      // chat vanishes the next time the tray is reopened.
-      rememberNewSession(projectId, s);
-      onSessionSelect(s.id);
-    } catch {
-      showToast(t('project.createError'), 'error');
-    }
-  };
-
   const handleDelete = (sid: string) => {
     setContextMenu(null);
     const session = sessions.find((s) => s.id === sid);
@@ -320,21 +302,9 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
         onCancel={() => setConfirmBatchDelete(false)}
       />
 
-      <div className="flex items-center px-2 pb-1">
-        <span className="flex-1 text-[11px] font-medium uppercase tracking-[0.04em] text-neutral-500/90 dark:text-neutral-400/80">
-          {t('sidebar.sessions')}
-        </span>
-        <button
-          type="button"
-          onClick={handleNewSession}
-          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
-          aria-label={t('sidebar.newSession')}
-          title={t('sidebar.newSession')}
-        >
-          <span className="text-sm leading-none">+</span>
-        </button>
-      </div>
-
+      {/* No "会话 / +" header row: the list sits directly under the space row,
+        and the space row itself carries the new-chat button (always visible
+        for the space being read). */}
       {selection.selecting && (
         <SelectionActionBar
           count={selection.count}
