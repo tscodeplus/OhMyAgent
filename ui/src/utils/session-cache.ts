@@ -1,4 +1,4 @@
-import type { SessionListPage } from '../types/session';
+import type { Session, SessionListPage } from '../types/session';
 import { readList, rememberList, forgetList, LIST_CACHE_TTL_MS } from './list-cache';
 
 /**
@@ -49,4 +49,40 @@ export function peekSessionPage(
 /** Forget a project's remembered page (its rows were deleted or replaced). */
 export function clearSessionPage(projectId: string): void {
   forgetList(keyFor(projectId));
+}
+
+/**
+ * Splice a row into the remembered page's head.
+ *
+ * The remembered page is the *first paint* of every re-mounted list (a phone's
+ * drawer is torn down on every navigation), so a page that was primed before a
+ * chat was created would keep painting the list without it — the new row only
+ * appeared once something forced a fetch, which the mount effect deliberately
+ * skips while the entry is younger than 15 s.
+ */
+export function rememberNewSession(projectId: string, session: Session): void {
+  const page = readList<SessionListPage>(keyFor(projectId))?.data;
+  if (!page || !Array.isArray(page.items)) return;
+  rememberList(keyFor(projectId), {
+    ...page,
+    items: [session, ...page.items.filter((row) => row.id !== session.id)],
+  });
+}
+
+/**
+ * Drop rows from the remembered page after a delete or archive.
+ *
+ * Same reason as `rememberNewSession`, mirrored: the deleted row stayed in the
+ * remembered page and came back on the next drawer open, looking like the delete
+ * had failed.
+ */
+export function forgetSessions(projectId: string, ids: Iterable<string>): void {
+  const gone = new Set(ids);
+  if (gone.size === 0) return;
+  const page = readList<SessionListPage>(keyFor(projectId))?.data;
+  if (!page || !Array.isArray(page.items)) return;
+  rememberList(keyFor(projectId), {
+    ...page,
+    items: page.items.filter((row) => !gone.has(row.id)),
+  });
 }

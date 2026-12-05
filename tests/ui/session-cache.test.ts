@@ -14,6 +14,8 @@ import {
   peekSessionPage,
   readSessionPage,
   clearSessionPage,
+  rememberNewSession,
+  forgetSessions,
   SESSION_CACHE_TTL_MS,
 } from '../../ui/src/utils/session-cache';
 import type { SessionListPage } from '../../ui/src/types/session';
@@ -86,5 +88,49 @@ describe('remembered session page', () => {
     primeSessionPage('p1', page);
     clearSessionPage('p1');
     expect(peekSessionPage('p1')).toBeUndefined();
+  });
+
+  // A chat created or deleted while the tray is torn down (a phone's drawer, which
+  // is unmounted on every navigation) has to reach the remembered page, or the
+  // next paint shows the list as it was: a deleted row comes back and a new one
+  // is missing until the 15 s re-fetch window lapses.
+  const chat = (id: string, title: string) => ({
+    id,
+    project_id: 'p1',
+    chat_id: 'webui:p1',
+    title,
+    created_at: 3,
+    updated_at: 3,
+  });
+
+  it('puts a freshly created chat at the head of the remembered page', () => {
+    primeSessionPage('p1', page);
+    rememberNewSession('p1', chat('s2', 'second'));
+
+    const read = peekSessionPage('p1');
+    expect(read?.items.map((s) => s.id)).toEqual(['s2', 's1']);
+    expect(read?.hasMore).toBe(true);
+  });
+
+  it('does not duplicate a chat it already remembered', () => {
+    primeSessionPage('p1', page);
+    rememberNewSession('p1', page.items[0]!);
+
+    expect(peekSessionPage('p1')?.items.map((s) => s.id)).toEqual(['s1']);
+  });
+
+  it('drops deleted chats from the remembered page', () => {
+    primeSessionPage('p1', { items: [chat('s1', 'a'), chat('s2', 'b')], hasMore: false });
+    forgetSessions('p1', ['s1']);
+
+    expect(peekSessionPage('p1')?.items.map((s) => s.id)).toEqual(['s2']);
+  });
+
+  it('leaves the page alone when nothing was remembered for that project', () => {
+    expect(() => {
+      rememberNewSession('unknown', chat('s9', 'new'));
+      forgetSessions('unknown', ['s9']);
+    }).not.toThrow();
+    expect(peekSessionPage('unknown')).toBeUndefined();
   });
 });

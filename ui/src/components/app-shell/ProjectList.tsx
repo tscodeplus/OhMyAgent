@@ -14,7 +14,8 @@ import {
   MoreHorizontal,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
-import { apiRequest, apiRequestShared } from '../../utils/api';
+import { apiRequest, apiRequestShared, fetchProjectSessions } from '../../utils/api';
+import { peekSessionPage, rememberNewSession } from '../../utils/session-cache';
 import { readList, rememberList } from '../../utils/list-cache';
 import { useOnRefreshKey } from '../../utils/useOnRefreshKey';
 import { useLongPress } from '../../utils/useLongPress';
@@ -35,6 +36,27 @@ interface ProjectListProps {
 /** One key: this list is a singleton, the second tray copy shares it. */
 const PROJECTS_KEY = 'projects';
 
+/**
+ * Which spaces are unfolded, remembered across the tray being torn down.
+ *
+ * The phone drawer mounts a *fresh* copy of this list every time it opens, so
+ * in-memory expansion was lost with it — the operator had to tap a space twice
+ * to see the chats a tap had just revealed. Persisting the set keeps every copy
+ * (and every later run) on the same disclosure state.
+ */
+const EXPANDED_KEY = 'oma-sidebar-expanded';
+
+function readExpanded(): Set<string> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(EXPANDED_KEY) || 'null');
+    return new Set(
+      Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [],
+    );
+  } catch {
+    return new Set<string>();
+  }
+}
+
 export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: ProjectListProps) {
   const { t } = useTranslation('common');
   const navigate = useNavigate();
@@ -49,7 +71,7 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
   const [rememberedOnMount] = useState(() => readList<Project[]>(PROJECTS_KEY));
   const [projects, setProjects] = useState<Project[]>(rememberedOnMount?.data ?? []);
   const [loading, setLoading] = useState(!rememberedOnMount);
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(readExpanded);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [contextMenu, setContextMenu] = useState<{ project: Project; x: number; y: number } | null>(
@@ -58,8 +80,8 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
 
-  // Ref to suppress auto-expand during user-initiated navigation
-  const userNavigating = useRef(false);
+  // The space the operator asked for last — see `openEmptySpace`.
+  const pendingProject = useRef<string | null>(null);
 
   const fetchProjects = useCallback(async (showSpinner = false) => {
     try {
@@ -95,22 +117,6 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
     void fetchProjects();
   });
 
-  // Auto-expand from URL param (direct navigation / page refresh only)
-  useEffect(() => {
-    if (userNavigating.current) {
-      userNavigating.current = false;
-      return;
-    }
-    if (projectId) {
-      setExpandedGroups((prev) => {
-        if (prev.has(projectId)) return prev;
-        const next = new Set(prev);
-        next.add(projectId);
-        return next;
-      });
-    }
-  }, [projectId]);
-
   // Close context menu
   useEffect(() => {
     if (!contextMenu) return;
@@ -134,21 +140,65 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
     });
   };
 
-  const handleSelectProject = (proj: Project) => {
-    const isCurrentProject = (projectId || selectedProjectId) === proj.id;
+  /** Add only — switching into a space must show its chats, not fold them away. */
+  const expandProject = (id: string) => {
+    setExpandedGroups((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  };
 
-    if (isCurrentProject) {
-      // Toggle expansion only — don't navigate (already here)
-      toggleExpanded(proj.id);
+  // Persist the disclosure state: the drawer copy is unmounted on every
+  // navigation, and a phone that lost it needed a second tap to see the chats the
+  // first tap had just revealed.
+  useEffect(() => {
+    try {
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expandedGroups]));
+    } catch {
+      /* private mode / quota — expansion is a nicety, not state of record */
+    }
+  }, [expandedGroups]);
+
+  // Auto-expand from URL param: a deep link, a page refresh, or a chat picked in
+  // the list must never land on a folded row.
+  useEffect(() => {
+    if (projectId) expandProject(projectId);
+    // `expandProject` only ever adds, so a row the operator folded by hand stays
+    // folded until the URL names it again.
+  }, [projectId]);
+
+  /**
+   * A space with no chats has nothing to list, so the welcome composer is the only
+   * useful destination — the one case where clicking a space navigates.
+   */
+  const openEmptySpace = async (pid: string) => {
+    // A remembered page that already shows chats settles it without a round trip.
+    if ((peekSessionPage(pid)?.items?.length ?? 0) > 0) return;
+    let hasChats: boolean;
+    try {
+      hasChats = (await fetchProjectSessions(pid, { limit: 1 })).items.length > 0;
+    } catch {
+      // Offline: the (empty) unfolded row is answer enough; don't move the pane.
       return;
     }
-
-    // Different project: toggle its expansion and navigate
-    userNavigating.current = true;
-    setSelectedProjectId(proj.id);
+    // A slower fetch must not yank the pane away from a space picked meanwhile.
+    if (pendingProject.current !== pid || hasChats) return;
+    setSelectedProjectId(pid);
     setSelectedSessionId(null);
+    navigate(`/p/${pid}`);
+  };
+
+  const handleSelectProject = (proj: Project) => {
+    // The row is the folder chevron for every space, current or not: a click
+    // folds the one that is open and unfolds the one that is folded. It never
+    // touches the open conversation, its URL or the sidebar selection — picking a
+    // row in the revealed list is what switches panes. Add-only expansion here
+    // meant a space that was not the one being read could never be folded again.
+    const wasExpanded = expandedGroups.has(proj.id);
     toggleExpanded(proj.id);
-    navigate(`/p/${proj.id}`);
+    if (wasExpanded) return;
+
+    // Unfolding a space that holds no chats: the welcome composer is the only
+    // thing worth showing, so this is the one case where a click navigates.
+    pendingProject.current = proj.id;
+    void openEmptySpace(proj.id);
   };
 
   const handleNewSession = async (e: React.MouseEvent, proj: Project) => {
@@ -161,6 +211,11 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
       });
       setSelectedProjectId(proj.id);
       setSelectedSessionId(s.id);
+      // The new chat is a row under this space — show the list it joined, and put
+      // it in the page a re-mounted list paints (the drawer is torn down by this
+      // very navigation, so a refetch alone would never reach it).
+      expandProject(proj.id);
+      rememberNewSession(proj.id, s);
       bumpSessionsRefreshKey();
       navigate(`/p/${proj.id}/s/${s.id}`);
     } catch {

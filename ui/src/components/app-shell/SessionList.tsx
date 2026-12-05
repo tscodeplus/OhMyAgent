@@ -4,7 +4,13 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Archive, Trash2 } from 'lucide-react';
 import { cn, formatRelativeTime } from '../../lib/utils';
 import { apiRequest, deleteSessions, fetchProjectSessions, setArchived } from '../../utils/api';
-import { primeSessionPage, readSessionPage, SESSION_CACHE_TTL_MS } from '../../utils/session-cache';
+import {
+  primeSessionPage,
+  readSessionPage,
+  SESSION_CACHE_TTL_MS,
+  rememberNewSession,
+  forgetSessions,
+} from '../../utils/session-cache';
 import { useOnRefreshKey } from '../../utils/useOnRefreshKey';
 import { describeSkippedDeletes } from '../../utils/deleteFeedback';
 import { useLongPress } from '../../utils/useLongPress';
@@ -173,6 +179,9 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
         body: JSON.stringify({ baseTitle }),
       });
       setSessions((prev) => [s, ...prev]);
+      // Keep the page a re-mounted list paints (phone drawer) in step, or the new
+      // chat vanishes the next time the tray is reopened.
+      rememberNewSession(projectId, s);
       onSessionSelect(s.id);
     } catch {
       showToast(t('project.createError'), 'error');
@@ -192,6 +201,9 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
       await apiRequest(`/api/projects/${projectId}/sessions/${s.id}`, { method: 'DELETE' });
       // The row leaving the list is the confirmation of a single delete.
       setSessions((prev) => prev.filter((ss) => ss.id !== s.id));
+      // …and it has to leave the remembered page too: that page is the first
+      // paint of the next drawer open, where a stale row reads as "delete failed".
+      forgetSessions(projectId, [s.id]);
       if (sessionId === s.id) navigate(`/p/${projectId}`);
     } catch (err: any) {
       showToast(err?.message || t('project.deleteError'), 'error');
@@ -243,6 +255,7 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
         await setArchived(ids, true);
         const moved = new Set(ids);
         setSessions((prev) => prev.filter((s) => !moved.has(s.id)));
+        forgetSessions(projectId, ids);
         selection.exit();
         onChanged?.();
         fetchSessions(false);
@@ -265,6 +278,7 @@ export default function SessionList({ projectId, onSessionSelect, onChanged }: S
         const res = await deleteSessions(ids);
         const removed = new Set(ids.filter((id) => !res.skipped.some((s) => s.id === id)));
         setSessions((prev) => prev.filter((s) => !removed.has(s.id)));
+        forgetSessions(projectId, removed);
         // Only the exceptions are worth saying: a deleted count the user just
         // watched happen adds nothing, but "2 个未删除" is news.
         const partial = describeSkippedDeletes(t, res.skipped);
