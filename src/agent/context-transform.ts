@@ -1944,8 +1944,10 @@ export function createTransformContext(options?: TransformOptions) {
         names.length > MAX_UNLOCKED_TOOLS_IN_CONTEXT
           ? ` (+${names.length - MAX_UNLOCKED_TOOLS_IN_CONTEXT} more)`
           : '';
+      // English, like the system prompt and the tool declarations themselves —
+      // the only Chinese-labelled blocks in this file predate that convention.
       appendTrailing(
-        `\n\n<unlocked_tools>\n[已解锁，已在你的工具列表里，直接按名字调用，不必再 tool_search] ${listed}${more}\n</unlocked_tools>`,
+        `\n\n<unlocked_tools>\n[already unlocked — these are in your tools list; call them by name, no need to search] ${listed}${more}\n</unlocked_tools>`,
       );
     }
 

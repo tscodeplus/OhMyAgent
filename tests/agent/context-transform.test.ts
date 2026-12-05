@@ -757,7 +757,9 @@ describe('unlocked deferred tools', () => {
     expect(block!.text).toContain('memory_rebuild_persona');
     // The nudge must live here, not in the tool_search declaration: the
     // declaration is part of the cached prefix and may not change per turn.
-    expect(block!.text).toContain('tool_search');
+    expect(block!.text).toContain('no need to search');
+    // English, like the system prompt and the tool declarations around it.
+    expect(block!.text).not.toMatch(/[\u4e00-\u9fff]/);
     expect(block!.injected).toBe(true);
   });
 
