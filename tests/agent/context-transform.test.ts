@@ -23,6 +23,25 @@ function makeMessage(role: string, index: number) {
   return { role, content: `msg-${index}`, timestamp: Date.now() + index };
 }
 
+/**
+ * Content blocks of the trailing injected message.
+ *
+ * Per-build context (date, memories, notes, canvas, persona, bridge reminder) is
+ * appended as ONE extra message after the transcript — never spliced into a
+ * transcript message, which would make the replayed history differ from what was
+ * sent and cost the provider's prefix cache the whole conversation.
+ */
+function trailing(result: any[]): any[] {
+  const last = result[result.length - 1];
+  return last?.injected === true && Array.isArray(last.content) ? last.content : [];
+}
+
+function trailingText(result: any[]): string {
+  return trailing(result)
+    .map((b: any) => b.text ?? '')
+    .join('');
+}
+
 describe('createTransformContext', () => {
   it('keeps all messages when fewer than maxMessages', async () => {
     const transform = createTransformContext({ maxMessages: 5 });
@@ -98,7 +117,7 @@ describe('createTransformContext', () => {
     expect(result).toHaveLength(0);
   });
 
-  it('appends persona context after the original user text block', async () => {
+  it('appends persona context as one trailing injected message', async () => {
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 's1',
@@ -106,10 +125,11 @@ describe('createTransformContext', () => {
     });
     const result = await transform([{ role: 'user', content: 'hello' }]);
 
-    expect(result[0].content).toEqual([
-      { type: 'text', text: 'hello' },
-      { type: 'text', text: '<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n' },
-    ]);
+    // The transcript message stays byte-identical: splicing into it is what
+    // broke the provider prefix cache from the next turn on.
+    expect(result[0].content).toBe('hello');
+    expect(result).toHaveLength(2);
+    expect(trailingText(result)).toBe('<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n');
   });
 
   it('appends persona context for DeepSeek cache profile', async () => {
@@ -123,10 +143,8 @@ describe('createTransformContext', () => {
     });
     const result = await transform([{ role: 'user', content: 'hello' }]);
 
-    expect(result[0].content).toEqual([
-      { type: 'text', text: 'hello' },
-      { type: 'text', text: '<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n' },
-    ]);
+    expect(result[0].content).toBe('hello');
+    expect(trailingText(result)).toBe('<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n');
   });
 
   it('skips repeated identical persona context for DeepSeek cache profile', async () => {
@@ -141,6 +159,7 @@ describe('createTransformContext', () => {
     const second = await transform([{ role: 'user', content: 'hello again' }]);
 
     expect(second[0].content).toBe('hello again');
+    expect(trailingText(second)).not.toContain('<persona>');
   });
 
   it('uses day-level date injection by default', async () => {
@@ -151,8 +170,8 @@ describe('createTransformContext', () => {
     });
     const result = await transform([{ role: 'user', content: 'hello' }]);
 
-    expect(result[0].content[1].text).toMatch(/^\n\n\[当前日期:/);
-    expect(result[0].content[1].text).not.toContain('当前时间');
+    expect(trailing(result)[0].text).toMatch(/^\n\n\[当前日期:/);
+    expect(trailing(result)[0].text).not.toContain('当前时间');
   });
 
   it('adds precise time for time-sensitive requests', async () => {
@@ -163,8 +182,8 @@ describe('createTransformContext', () => {
     });
     const result = await transform([{ role: 'user', content: '30分钟后提醒我开会' }]);
 
-    expect(result[0].content[1].text).toMatch(/^\n\n\[当前日期:/);
-    expect(result[0].content[2].text).toMatch(/^\n\n\[当前时间:/);
+    expect(trailing(result)[0].text).toMatch(/^\n\n\[当前日期:/);
+    expect(trailing(result)[1].text).toMatch(/^\n\n\[当前时间:/);
   });
 
   it('re-injects persona context when the stored persona changes for an existing session', async () => {
@@ -176,10 +195,8 @@ describe('createTransformContext', () => {
     });
 
     const first = await transform([{ role: 'user', content: '你好' }]);
-    expect(first[0].content).toEqual([
-      { type: 'text', text: '你好' },
-      { type: 'text', text: '<persona>\n[用户画像]\n用户喜欢被称呼为老板\n</persona>\n' },
-    ]);
+    expect(first[0].content).toBe('你好');
+    expect(trailingText(first)).toBe('<persona>\n[用户画像]\n用户喜欢被称呼为老板\n</persona>\n');
 
     const second = await transform([
       { role: 'user', content: '你好' },
@@ -194,10 +211,8 @@ describe('createTransformContext', () => {
       { role: 'assistant', content: '老板，你好' },
       { role: 'user', content: '再打个招呼' },
     ]);
-    expect(third[2].content).toEqual([
-      { type: 'text', text: '再打个招呼' },
-      { type: 'text', text: '<persona>\n[用户画像]\n用户喜欢被称呼为老大\n</persona>\n' },
-    ]);
+    expect(third[2].content).toBe('再打个招呼');
+    expect(trailingText(third)).toBe('<persona>\n[用户画像]\n用户喜欢被称呼为老大\n</persona>\n');
   });
 
   it('does not include persona text in memory retrieval queries', async () => {
@@ -245,7 +260,7 @@ describe('createTransformContext', () => {
         topK: 5,
       }),
     );
-    const memoryBlock = result[0].content.find((b: any) =>
+    const memoryBlock = trailing(result).find((b: any) =>
       b.text?.includes('Relevant remembered information'),
     );
     expect(memoryBlock.text).toContain('用户偏好使用中文交流');
@@ -270,7 +285,7 @@ describe('createTransformContext', () => {
     });
 
     const result = await transform([{ role: 'user', content: 'what do I like' }]);
-    const memoryBlock = result[0].content.find((b: any) =>
+    const memoryBlock = trailing(result).find((b: any) =>
       b.text?.includes('Relevant remembered information'),
     );
     expect(memoryBlock).toBeDefined();
@@ -297,9 +312,10 @@ describe('createTransformContext', () => {
     const second = await transform([{ role: 'user', content: '哈喽朋友你好' }]);
 
     expect(
-      first[0].content.some((b: any) => b.text?.includes('Relevant remembered information')),
+      trailing(first).some((b: any) => b.text?.includes('Relevant remembered information')),
     ).toBe(true);
     expect(second[0].content).toBe('哈喽朋友你好');
+    expect(trailingText(second)).not.toContain('Relevant remembered information');
   });
 
   it('uses maxRefsInContext and preserveInMessages for offload archive hints', async () => {
@@ -355,8 +371,7 @@ describe('createTransformContext', () => {
     ];
 
     const result = await transform(messages);
-    const firstUser = result.find((m: any) => m.role === 'user');
-    const hint = firstUser.content[0].text;
+    const hint = trailingText(result);
 
     expect(hint).toContain('node-002');
     expect(hint).toContain('node-003');
@@ -381,8 +396,8 @@ describe('createTransformContext', () => {
 
     const result = await transform([{ role: 'user', content: 'continue' }]);
 
-    expect(result[0].content).toEqual([
-      { type: 'text', text: 'continue' },
+    expect(result[0].content).toBe('continue');
+    expect(trailing(result)).toEqual([
       {
         type: 'text',
         text: '\n\n<task_progress>\n[任务画布]\n- node-001 done\n</task_progress>',
@@ -414,8 +429,9 @@ describe('createTransformContext', () => {
     const first = await transform([{ role: 'user', content: 'continue' }]);
     const second = await transform([{ role: 'user', content: 'hello' }]);
 
-    expect(first[0].content.some((b: any) => b.text?.includes('[任务画布]'))).toBe(true);
+    expect(trailing(first).some((b: any) => b.text?.includes('[任务画布]'))).toBe(true);
     expect(second[0].content).toBe('hello');
+    expect(trailingText(second)).not.toContain('[任务画布]');
   });
 
   it('does not push injected hints into the live transcript array', async () => {
@@ -715,6 +731,6 @@ describe('auto compression in transformContext (pi-style)', () => {
     // Second call has a user message — it must still inject the canvas
     // instead of being suppressed by the stale signature cache.
     const second = await transform([{ role: 'user', content: 'hello' }]);
-    expect(second[0].content.some((b: any) => b.text?.includes('[任务画布]'))).toBe(true);
+    expect(trailing(second).some((b: any) => b.text?.includes('[任务画布]'))).toBe(true);
   });
 });

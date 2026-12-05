@@ -1429,28 +1429,6 @@ function ensureContentBlocks(content: string | any[]): any[] {
 }
 
 /**
- * Check whether a date prefix has already been injected into the content blocks.
- */
-function hasDatePrefix(blocks: any[]): boolean {
-  return blocks.some(
-    (b: any) =>
-      b.type === 'text' &&
-      ((b.text ?? '').startsWith('[当前时间') ||
-        (b.text ?? '').startsWith('[当前日期') ||
-        (b.text ?? '').startsWith('[Current time') ||
-        (b.text ?? '').startsWith('[Current date')),
-  );
-}
-
-function hasPreciseTimePrefix(blocks: any[]): boolean {
-  return blocks.some(
-    (b: any) =>
-      b.type === 'text' &&
-      ((b.text ?? '').startsWith('[当前时间') || (b.text ?? '').startsWith('[Current time')),
-  );
-}
-
-/**
  * Messages kept for one request: the transcript trim every path shares. Exported
  * so the cold-session reload bounds itself with the same number — a reload with
  * its own cap was one conversation bounded twice, with the smaller bound
@@ -1489,6 +1467,23 @@ export function createTransformContext(options?: TransformOptions) {
     // Injection telemetry for this prompt build (plan §6 K0 item 3), emitted
     // once at the single exit below.
     const injection = newTurnInjection();
+    // Every per-turn block (date, memories, notes, canvas, bridge reminder,
+    // persona) is collected here and rendered as ONE trailing message at the
+    // exit, never spliced into a message the transcript will replay.
+    //
+    // Why it matters: provider prefix caches match the leading messages byte for
+    // byte (the gateway we use anchors a cache entry on `[system] + the first
+    // user message`; a divergence INSIDE that message drops the hit to 0, while
+    // a divergence at a message boundary keeps every leading message cached).
+    // Splicing into a user message therefore cost the whole conversation its
+    // cache from the next turn on — the injected blocks are never persisted, so
+    // the replayed message is always the bare text. A trailing message only
+    // moves the divergence to the end of the prompt.
+    const trailingBlocks: any[] = [];
+    const appendTrailing = (text: string | null | undefined): void => {
+      if (!text || text.trim().length === 0) return;
+      trailingBlocks.push({ type: 'text', text, injected: true });
+    };
     // The memory lane's candidates for this build. Retrieval happens here, but
     // admission is the shared allocation pass's job (plan §8 S5): the lane used
     // to append its block unconditionally, outside the per-turn budget.
@@ -1503,26 +1498,17 @@ export function createTransformContext(options?: TransformOptions) {
       signature: string | null;
     } = { candidates: [], latencyMs: 0, signature: null };
 
-    // Inject date/time into the last user message so the LLM knows today's
+    // Inject date/time into the turn's trailing block so the LLM knows today's
     // date. Precise time is only appended for clearly time-sensitive turns.
     const datePrefix = formatCurrentDatePrefix(dateLanguage, dateGranularity);
     if (datePrefix) {
       const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
       if (lastUserMsg?.content) {
-        const idx = result.lastIndexOf(lastUserMsg);
-        const blocks = ensureContentBlocks(lastUserMsg.content);
-        if (!hasDatePrefix(blocks)) {
-          blocks.push({ type: 'text', text: '\n\n' + datePrefix, injected: true } as any);
-        }
-        if (
-          !hasPreciseTimePrefix(blocks) &&
-          isTimeSensitiveRequest(getMessageText(lastUserMsg.content))
-        ) {
+        appendTrailing('\n\n' + datePrefix);
+        if (isTimeSensitiveRequest(getMessageText(lastUserMsg.content))) {
           const preciseTime = formatCurrentDatePrefix(dateLanguage, 'minute');
-          if (preciseTime)
-            blocks.push({ type: 'text', text: '\n\n' + preciseTime, injected: true } as any);
+          if (preciseTime) appendTrailing('\n\n' + preciseTime);
         }
-        result[idx] = { ...lastUserMsg, content: blocks };
       }
     }
 
@@ -1782,9 +1768,7 @@ export function createTransformContext(options?: TransformOptions) {
           deepseekMemorySignatureBySession.set(nsSessionKey, memoryLane.signature);
         }
         if (appendedBlocks.length > 0) {
-          const idx = result.lastIndexOf(lastUserMsg);
-          const blocks = ensureContentBlocks(lastUserMsg.content);
-          result[idx] = { ...lastUserMsg, content: [...blocks, ...appendedBlocks] };
+          for (const block of appendedBlocks) appendTrailing(block?.text);
         }
       }
     }
@@ -1824,12 +1808,7 @@ export function createTransformContext(options?: TransformOptions) {
           if (canvasText) {
             const canvasHint = `\n\n<task_progress>\n${canvasText}\n</task_progress>`;
             if (lastUserMsg) {
-              const idx = result.lastIndexOf(lastUserMsg);
-              const blocks = ensureContentBlocks(lastUserMsg.content);
-              result[idx] = {
-                ...lastUserMsg,
-                content: [...blocks, { type: 'text', text: canvasHint, injected: true } as any],
-              };
+              appendTrailing(canvasHint);
               options.logger?.debug(
                 {
                   sessionKey,
@@ -1851,12 +1830,7 @@ export function createTransformContext(options?: TransformOptions) {
           const max = options.mermaidCanvasConfig.maxNodesInContext;
           const countHint = `\n\n<task_progress>\n[任务进度] 当前阶段: ${neutralizePromptTags(currentPhase)} (${completed}/${total} 完成, 显示最近 ${max}/${total} 步)\n</task_progress>`;
           if (lastUserMsg) {
-            const idx = result.lastIndexOf(lastUserMsg);
-            const blocks = ensureContentBlocks(lastUserMsg.content);
-            result[idx] = {
-              ...lastUserMsg,
-              content: [...blocks, { type: 'text', text: countHint, injected: true } as any],
-            };
+            appendTrailing(countHint);
             options.logger?.debug(
               {
                 sessionKey,
@@ -1895,15 +1869,11 @@ export function createTransformContext(options?: TransformOptions) {
       if (reminderText) {
         const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
         if (lastUserMsg?.content) {
-          const idx = result.lastIndexOf(lastUserMsg);
-          const blocks = ensureContentBlocks(lastUserMsg.content);
           // Inject once per session — the reminder is static so repeated injection
           // would just waste context tokens.
           if (!desktopBridgeInjectedSessions.has(bridgeKey)) {
             desktopBridgeInjectedSessions.set(bridgeKey, true);
-            const bridgeBlock = { type: 'text' as const, text: `${reminderText}\n\n---\n` };
-            const nextBlocks = [...blocks, bridgeBlock];
-            result[idx] = { ...lastUserMsg, content: nextBlocks };
+            appendTrailing(`${reminderText}\n\n---\n`);
             options?.logger?.debug({ bridgeKey }, 'Desktop Bridge reminder injected into context');
           }
         }
@@ -1932,14 +1902,7 @@ export function createTransformContext(options?: TransformOptions) {
                 { personaText: personaText.slice(0, 120) },
                 'Persona injected into context',
               );
-              const idx = result.lastIndexOf(lastUserMsg);
-              const blocks = ensureContentBlocks(lastUserMsg.content);
-              const personaBlock = {
-                type: 'text' as const,
-                text: `<persona>\n${neutralizePromptTags(personaText)}\n</persona>\n`,
-              };
-              const nextBlocks = [...blocks, personaBlock];
-              result[idx] = { ...lastUserMsg, content: nextBlocks };
+              appendTrailing(`<persona>\n${neutralizePromptTags(personaText)}\n</persona>\n`);
               personaInjectedSessions.set(personaKey, true);
               personaTextBySession.set(personaKey, personaText);
             }
@@ -1958,8 +1921,14 @@ export function createTransformContext(options?: TransformOptions) {
     if (compressCfg?.config.enabled && sessionKey) {
       // The prefix (system prompt + tool schemas) is part of the request the
       // provider sizes, but is not part of `result` — leaving it out made the
-      // trigger fire thousands of tokens late on tool-heavy profiles.
-      const estimatedTokens = estimateTokensCached(result) + prefixTokens;
+      // trigger fire thousands of tokens late on tool-heavy profiles. The
+      // trailing injected block goes into the request too, so it is counted
+      // here as well (it is appended after this budget is checked).
+      const trailingTokens =
+        trailingBlocks.length > 0
+          ? estimateTokensForText(trailingBlocks.map((b: any) => String(b.text ?? '')).join(''))
+          : 0;
+      const estimatedTokens = estimateTokensCached(result) + prefixTokens + trailingTokens;
       const messageWindow = Math.max(1000, compressCfg.contextWindow - prefixTokens);
       const defaultThreshold = messageWindow - compressCfg.config.reserveTokens;
       const triggerThreshold =
@@ -2125,16 +2094,12 @@ export function createTransformContext(options?: TransformOptions) {
               return `${icon} [${r.nodeId}] ${r.summary || r.toolName} | ${sessionDir}/${r.refPath}`;
             });
             if (lines.length > 0) {
-              const hint = `\n\n<archived_tool_results>\n[已归档的早期工具结果 (使用 file_read 恢复)]\n${neutralizePromptTags(lines.join('\n'))}\n</archived_tool_results>`;
-              const firstUser = trimmed.find((m: any) => m.role === 'user');
-              if (firstUser) {
-                const idx = trimmed.indexOf(firstUser);
-                const blocks = ensureContentBlocks(firstUser.content);
-                trimmed[idx] = {
-                  ...firstUser,
-                  content: [{ type: 'text', text: hint, injected: true } as any, ...blocks],
-                };
-              }
+              // Trailing block, not a splice into the first user message: the
+              // early message is what a prefix cache anchors on (see the note
+              // where `trailingBlocks` is declared).
+              appendTrailing(
+                `\n\n<archived_tool_results>\n[已归档的早期工具结果 (使用 file_read 恢复)]\n${neutralizePromptTags(lines.join('\n'))}\n</archived_tool_results>`,
+              );
             }
           }
         } catch {
@@ -2150,6 +2115,20 @@ export function createTransformContext(options?: TransformOptions) {
     // Single exit: every lane above either recorded its block here or already
     // set `degraded`, so this is the one place the turn's facts are emitted.
     reportTurnInjection(injection, nsSessionKey, sessionKey);
+    // The turn's per-build context goes in ONE trailing user message: the leading
+    // messages stay byte-identical to the transcript, so the provider's prefix
+    // cache keeps every one of them. The transcript itself is never mutated.
+    if (trailingBlocks.length > 0) {
+      outbound = [
+        ...outbound,
+        {
+          role: 'user',
+          content: trailingBlocks,
+          injected: true,
+          timestamp: Date.now(),
+        } as any,
+      ];
+    }
     return outbound;
   };
 }

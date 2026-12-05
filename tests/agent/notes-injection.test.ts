@@ -33,7 +33,20 @@ import { createTestService } from '../notes/fixtures.js';
 import type { Note, NoteListQuery, NoteListResult } from '../../src/notes/types.js';
 import type { NotesService } from '../../src/notes/service-contract.js';
 
-/** The injected text blocks of the (single) user message. */
+/**
+ * Content of the trailing injected message.
+ *
+ * Per-build context is appended as ONE extra message after the transcript, not
+ * spliced into the user's message: the transcript is replayed next turn, so a
+ * splice makes the history differ from what was sent and costs the provider's
+ * prefix cache every leading message.
+ */
+function injectedContent(result: any[]): unknown {
+  const last = result[result.length - 1];
+  return last?.injected === true ? last.content : [];
+}
+
+/** The injected text blocks of the trailing message. */
 function textBlocks(content: unknown): string[] {
   if (typeof content === 'string') return [content];
   if (!Array.isArray(content)) return [];
@@ -80,7 +93,7 @@ describe('per-turn notes injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const block = notesBlock(result[0]!.content)!;
+    const block = notesBlock(injectedContent(result))!;
 
     expect(provider).toHaveBeenCalledWith(RECALL_QUERY);
     expect(block).toContain('</notes_context>');
@@ -104,7 +117,7 @@ describe('per-turn notes injection', () => {
     const result = await transform([{ role: 'user', content: NEUTRAL_QUERY }]);
 
     expect(provider).not.toHaveBeenCalled();
-    expect(joined(result[0]!.content)).not.toContain('<notes_context>');
+    expect(joined(injectedContent(result))).not.toContain('<notes_context>');
   });
 
   it('says which mode it is in, in words', async () => {
@@ -122,10 +135,10 @@ describe('per-turn notes injection', () => {
     });
 
     const recentBlock = notesBlock(
-      (await recent([{ role: 'user', content: RECALL_QUERY }]))[0]!.content,
+      injectedContent(await recent([{ role: 'user', content: RECALL_QUERY }])),
     )!;
     const matchedBlock = notesBlock(
-      (await matched([{ role: 'user', content: RECALL_QUERY }]))[0]!.content,
+      injectedContent(await matched([{ role: 'user', content: RECALL_QUERY }])),
     )!;
 
     expect(recentBlock).toContain('not search results');
@@ -142,7 +155,7 @@ describe('per-turn notes injection', () => {
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
 
-    expect(joined(result[0]!.content)).not.toContain('<notes_context>');
+    expect(joined(injectedContent(result))).not.toContain('<notes_context>');
   });
 
   it('leaves the turn untouched when the layer is off (no provider)', async () => {
@@ -152,7 +165,7 @@ describe('per-turn notes injection', () => {
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
 
     expect(result).toEqual([{ role: 'user', content: RECALL_QUERY }]);
-    expect(joined(result[0]!.content)).not.toContain('<notes_context>');
+    expect(joined(injectedContent(result))).not.toContain('<notes_context>');
   });
 
   it('keeps the turn intact when the notes provider throws', async () => {
@@ -169,7 +182,7 @@ describe('per-turn notes injection', () => {
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
 
     expect(result).toEqual([{ role: 'user', content: RECALL_QUERY }]);
-    expect(joined(result[0]!.content)).not.toContain('<notes_context>');
+    expect(joined(injectedContent(result))).not.toContain('<notes_context>');
     expect(logger.debug).toHaveBeenCalledWith(
       'Notes context injection failed — continuing without it',
     );
@@ -208,7 +221,7 @@ describe('per-turn notes injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const injected = textBlocks(result[0]!.content)
+    const injected = textBlocks(injectedContent(result))
       .filter((text) => /<(?:memory_context|recent_conversation|notes_context)>/.test(text))
       .join('\n');
 

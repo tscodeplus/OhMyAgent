@@ -29,6 +29,20 @@ import { openDatabase } from '../../src/memory/db.js';
 import { MessageRepository } from '../../src/memory/repositories/message-repository.js';
 import { estimateTokensForText } from '../../src/shared/token-estimate.js';
 
+/**
+ * Content of the trailing injected message.
+ *
+ * Per-build context (episodic excerpts, memories, notes, date, persona) is
+ * appended as ONE extra message after the transcript instead of being spliced
+ * into the user's message: the transcript is replayed on the next turn, so a
+ * splice makes the history differ from what was sent and costs the provider's
+ * prefix cache every leading message.
+ */
+function injectedContent(result: any[]): unknown {
+  const last = result[result.length - 1];
+  return last?.injected === true ? last.content : [];
+}
+
 /** The injected text blocks of the (single) user message. */
 function textBlocks(content: unknown): string[] {
   if (typeof content === 'string') return [content];
@@ -69,7 +83,7 @@ describe('per-turn episodic injection', () => {
     const result = await transform(messages);
 
     expect(result).toEqual([{ role: 'user', content: RECALL_QUERY }]);
-    expect(joined(result[0]!.content)).not.toContain('<recent_conversation>');
+    expect(joined(injectedContent(result))).not.toContain('<recent_conversation>');
   });
 
   it('injects at most 2 episodic excerpts, each within the char and token budget', async () => {
@@ -81,7 +95,7 @@ describe('per-turn episodic injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const content = result[0]!.content;
+    const content = injectedContent(result);
     const block = textBlocks(content).find((text) => text.includes('<recent_conversation>'))!;
 
     expect(provider).toHaveBeenCalledWith(RECALL_QUERY);
@@ -112,7 +126,7 @@ describe('per-turn episodic injection', () => {
     const result = await transform([{ role: 'user', content: NEUTRAL_QUERY }]);
 
     expect(provider).not.toHaveBeenCalled();
-    expect(joined(result[0]!.content)).not.toContain('<recent_conversation>');
+    expect(joined(injectedContent(result))).not.toContain('<recent_conversation>');
   });
 
   it('omits a block whose provider returns nothing', async () => {
@@ -123,7 +137,7 @@ describe('per-turn episodic injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const text = joined(result[0]!.content);
+    const text = joined(injectedContent(result));
 
     expect(text).not.toContain('<recent_conversation>');
   });
@@ -145,7 +159,7 @@ describe('per-turn episodic injection', () => {
     expect(logger.debug).toHaveBeenCalled();
   });
 
-  it('appends the episodic block, then persona after the user text', async () => {
+  it('appends the episodic block and persona to one trailing message, persona last', async () => {
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 'inject-block-order',
@@ -154,10 +168,11 @@ describe('per-turn episodic injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const text = joined(result[0]!.content);
+    const text = joined(injectedContent(result));
 
-    expect(text.startsWith(RECALL_QUERY)).toBe(true);
-    expect(text.indexOf('<recent_conversation>')).toBeGreaterThan(0);
+    // The user's own message is left byte-identical (it is replayed next turn).
+    expect(result[0]!.content).toBe(RECALL_QUERY);
+    expect(text).toContain('<recent_conversation>');
     // Persona is last by design: the current preference must override any stale
     // name or fact carried by the retrieved block above it.
     expect(text.indexOf('<persona>')).toBeGreaterThan(text.indexOf('</recent_conversation>'));
@@ -171,7 +186,7 @@ describe('per-turn episodic injection', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const injected = textBlocks(result[0]!.content)
+    const injected = textBlocks(injectedContent(result))
       .filter((text) => text.includes('<recent_conversation>'))
       .join('\n');
 
@@ -242,7 +257,7 @@ describe('episodic self-echo guard', () => {
     });
 
     const result = await transform([{ role: 'user', content: CURRENT_TURN_TEXT }]);
-    const block = textBlocks(result[0]!.content).find((text) =>
+    const block = textBlocks(injectedContent(result)).find((text) =>
       text.includes('<recent_conversation>'),
     )!;
 
@@ -283,7 +298,7 @@ describe('episodic self-echo guard', () => {
     });
 
     const result = await transform([{ role: 'user', content: CURRENT_TURN_TEXT }]);
-    const block = textBlocks(result[0]!.content).find((text) =>
+    const block = textBlocks(injectedContent(result)).find((text) =>
       text.includes('<recent_conversation>'),
     )!;
 
@@ -377,7 +392,7 @@ describe('per-turn injection instrumentation', () => {
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
     const details = injectedDetails();
 
-    expect(joined(result[0]!.content)).toContain('<recent_conversation>');
+    expect(joined(injectedContent(result))).toContain('<recent_conversation>');
     expect(details.messageIds).toEqual(['msg-0', 'msg-1']);
     expect(details.memoryIds).toEqual([]);
     expect(details.itemCounts).toEqual({ memories: 0, messages: 2, notes: 0 });
@@ -398,7 +413,7 @@ describe('per-turn injection instrumentation', () => {
     const result = await transform([{ role: 'user', content: NEUTRAL_QUERY }]);
     const details = injectedDetails();
 
-    expect(joined(result[0]!.content)).toContain('<memory_context>');
+    expect(joined(injectedContent(result))).toContain('<memory_context>');
     expect(details.memoryIds).toEqual(['mem-1']);
     expect(details.itemCounts).toEqual({ memories: 1, messages: 0, notes: 0 });
     expect(details.estimatedTokens.memories).toBeGreaterThan(0);
@@ -425,7 +440,7 @@ describe('per-turn injection instrumentation', () => {
     const details = injectedDetails();
 
     // The episodic lane still answered; only the memory lane degraded.
-    expect(joined(result[0]!.content)).toContain('<recent_conversation>');
+    expect(joined(injectedContent(result))).toContain('<recent_conversation>');
     expect(details.messageIds).toEqual(['msg-kept']);
     expect(details.itemCounts).toEqual({ memories: 0, messages: 1, notes: 0 });
     expect(details.status).toBe('degraded');
@@ -464,7 +479,9 @@ describe('per-turn injection instrumentation', () => {
     ]);
     const details = injectedDetails();
 
-    expect(result).toHaveLength(3);
+    // system + 2 trimmed transcript messages + the injected trailing message.
+    expect(result).toHaveLength(4);
+    expect(result[result.length - 1]!.injected).toBe(true);
     expect(details.itemCounts).toEqual({ memories: 1, messages: 1, notes: 0 });
     expect(details.memoryIds).toEqual(['mem-1']);
     expect(details.messageIds).toEqual(['msg-prev']);
@@ -745,7 +762,7 @@ describe('memory lane inside the shared injection budget (§8 S5)', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const text = joined(result[0]!.content);
+    const text = joined(injectedContent(result));
     const details = lastInjectionDetails();
 
     expect(text).toContain('<memory_context>');
@@ -768,7 +785,7 @@ describe('memory lane inside the shared injection budget (§8 S5)', () => {
       episodicContextProvider: () => EXCERPT,
     });
     const excerptBlock = textBlocks(
-      (await excerptOnly([{ role: 'user', content: RECALL_QUERY }]))[0]!.content,
+      injectedContent(await excerptOnly([{ role: 'user', content: RECALL_QUERY }])),
     ).find((block) => block.includes('<recent_conversation>'))!;
     const totalTokens = Math.ceil(estimateTokensForText(excerptBlock));
 
@@ -782,7 +799,7 @@ describe('memory lane inside the shared injection budget (§8 S5)', () => {
     });
 
     const result = await transform([{ role: 'user', content: RECALL_QUERY }]);
-    const text = joined(result[0]!.content);
+    const text = joined(injectedContent(result));
     const details = lastInjectionDetails();
 
     // The excerpt fits the pool, the (larger) memory block does not — before S5
@@ -804,7 +821,9 @@ describe('memory lane inside the shared injection budget (§8 S5)', () => {
       episodicContextProvider: () => EXCERPT,
     });
 
-    const text = joined((await transform([{ role: 'user', content: RECALL_QUERY }]))[0]!.content);
+    const text = joined(
+      injectedContent(await transform([{ role: 'user', content: RECALL_QUERY }])),
+    );
 
     expect(text).not.toContain('<memory_context>');
     expect(text).toContain('<recent_conversation>');

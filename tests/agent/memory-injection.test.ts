@@ -109,7 +109,20 @@ describe('Context transform', () => {
  * gating, the gray band and the fallback are exercised end to end.
  */
 
-/** The rendered `<memory_context>` block of the (single) user message. */
+/**
+ * Content of the trailing injected message.
+ *
+ * Per-build context is appended as ONE extra message after the transcript, not
+ * spliced into the user's message: the transcript is replayed next turn, so a
+ * splice makes the history differ from what was sent and costs the provider's
+ * prefix cache every leading message.
+ */
+function injectedContent(result: any[]): unknown {
+  const last = result[result.length - 1];
+  return last?.injected === true ? last.content : [];
+}
+
+/** The rendered `<memory_context>` block of the injected trailing message. */
 function memoryBlock(content: unknown): string {
   if (!Array.isArray(content)) return '';
   return content
@@ -292,8 +305,8 @@ describe('memory.inject through the context transform', () => {
       judgeGet: () => engine,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    expect(memoryBlock(baseline[0]!.content)).toContain(STYLE_MEMORY);
-    expect(memoryBlock(judged[0]!.content)).toBe(memoryBlock(baseline[0]!.content));
+    expect(memoryBlock(injectedContent(baseline))).toContain(STYLE_MEMORY);
+    expect(memoryBlock(injectedContent(judged))).toBe(memoryBlock(injectedContent(baseline)));
     // `off` never asks: no judge call, no ledger line.
     expect(calls).toHaveLength(0);
   });
@@ -320,7 +333,7 @@ describe('memory.inject through the context transform', () => {
       judgeGet: () => engine,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    const block = memoryBlock(result[0]!.content);
+    const block = memoryBlock(injectedContent(result));
     expect(block).not.toContain(OLD_TASK_MEMORY);
     expect(block).toContain(STYLE_MEMORY);
     expect(block).toContain(TOOLING_MEMORY);
@@ -348,7 +361,7 @@ describe('memory.inject through the context transform', () => {
       judgeGet: () => engine,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    const block = memoryBlock(result[0]!.content);
+    const block = memoryBlock(injectedContent(result));
     expect(block).toContain(OLD_TASK_MEMORY);
     expect(block).toContain(STYLE_MEMORY);
   });
@@ -372,7 +385,7 @@ describe('memory.inject through the context transform', () => {
       judgeGet: () => engine,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    const block = memoryBlock(result[0]!.content);
+    const block = memoryBlock(injectedContent(result));
     expect(block).toContain(OLD_TASK_MEMORY);
     expect(block).toContain(STYLE_MEMORY);
     expect(calls).toHaveLength(1);
@@ -399,7 +412,7 @@ describe('memory.inject through the context transform', () => {
       logger,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    const block = memoryBlock(result[0]!.content);
+    const block = memoryBlock(injectedContent(result));
     expect(block).toContain(OLD_TASK_MEMORY);
     expect(block).toContain(STYLE_MEMORY);
     expect(logger.warn).toHaveBeenCalled();
@@ -417,15 +430,15 @@ describe('memory.inject through the context transform', () => {
     const singleTokens = Math.ceil(
       estimateTokensForText(
         memoryBlock(
-          (
+          injectedContent(
             await createTransformContext({
               maxMessages: 5,
               sessionKey: 'inject-judge-cap-measure',
               agentId: 'agent-judge',
               injectionBudget: { totalTokens: 10_000 },
               memoryRetriever: snapshotRetriever([memories[1]!]).retriever,
-            })([{ role: 'user', content: QUICK_SORT_TS }])
-          )[0]!.content,
+            })([{ role: 'user', content: QUICK_SORT_TS }]),
+          ),
         ),
       ),
     );
@@ -446,7 +459,7 @@ describe('memory.inject through the context transform', () => {
       judgeGet: () => engine,
     })([{ role: 'user', content: QUICK_SORT_TS }]);
 
-    const block = memoryBlock(result[0]!.content);
+    const block = memoryBlock(injectedContent(result));
     // Removal happens before allocation, so the pool measures what actually
     // reaches the prompt — and it still holds.
     expect(estimateTokensForText(block)).toBeLessThanOrEqual(singleTokens);
@@ -476,13 +489,13 @@ describe('memory.inject through the context transform', () => {
     });
 
     const first = await transform([{ role: 'user', content: QUICK_SORT_TS }]);
-    expect(memoryBlock(first[0]!.content)).not.toContain(OLD_TASK_MEMORY);
+    expect(memoryBlock(injectedContent(first))).not.toContain(OLD_TASK_MEMORY);
 
     answers.m1 = { type: 'noul', probability: 0.05 };
     const second = await transform([{ role: 'user', content: QUICK_SORT_PY }]);
 
     // Same cached snapshot, different turn: the exclusion must not freeze.
-    expect(memoryBlock(second[0]!.content)).toContain(OLD_TASK_MEMORY);
+    expect(memoryBlock(injectedContent(second))).toContain(OLD_TASK_MEMORY);
     expect(retrieveGrouped).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(2);
 
