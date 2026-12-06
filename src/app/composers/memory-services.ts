@@ -313,6 +313,10 @@ export async function createMemoryServices(
     embeddingBreaker,
     decayConfig: { halfLifeDays: config.memory.decayHalfLifeDays },
     defaultMinScore: config.memory.recallMinScore,
+    // `memory.recallTopK` used to be parsed, saved and then ignored: the
+    // retriever fell back to a hard-coded 3, so the settings knob had no effect
+    // on anything. It is the default topK a caller that names none gets.
+    defaultTopK: config.memory.recallTopK,
     queryEmbeddingTimeoutMs: config.memory.queryEmbeddingTimeoutMs,
     plannerConfig,
     recallConfig,
@@ -428,6 +432,25 @@ export async function createMemoryServices(
     // `notes.logRetentionDays` knob, which is why it can be edited without a restart.
     hygieneConfig.tempRetentionDays = c.memory.hygiene.retentionDays;
     hygieneConfig.notesLogRetentionDays = c.notes?.logRetentionDays ?? 90;
+    // Recall tuning: the retriever reads these off itself on every call, so a
+    // save has to push them in — constructor-only values meant `recallTopK`,
+    // `recallMinScore`, `decayHalfLifeDays` and `recall.*` were applied only by
+    // a restart, while the settings tab showed the new numbers.
+    memoryRetriever.updateRecallDefaults({
+      topK: c.memory.recallTopK,
+      minScore: c.memory.recallMinScore,
+      decayConfig: { halfLifeDays: c.memory.decayHalfLifeDays },
+      queryEmbeddingTimeoutMs: c.memory.queryEmbeddingTimeoutMs,
+      searchConcurrency: c.performance?.embeddingApiConcurrency ?? 8,
+      recallConfig: {
+        prefilterMultiplier: c.memory.recall.prefilterMultiplier,
+        prefilterMin: c.memory.recall.prefilterMin,
+        mergeCandidateMultiplier: c.memory.recall.mergeCandidateMultiplier,
+        maxCharsPerMemory: c.memory.recall.maxCharsPerMemory,
+        maxTotalRecallChars: c.memory.recall.maxTotalRecallChars,
+        crossSessionWeight: c.memory.recall.crossSessionWeight,
+      },
+    });
     logger.info(
       {
         primary: auxModelConfig.modelRef,

@@ -48,10 +48,39 @@ export function invalidateConfigCache(): void {
 }
 
 /**
+ * One-shot subscribers told about a successful config write.
+ *
+ * A component that renders a setting (not a form that edits it) reads the value
+ * once and then holds it in state: `expandWorkTrace` did exactly that, so the
+ * switch in Settings had no effect on the already-mounted chat until the page
+ * was reloaded — the settings modal is an overlay, which means the chat is
+ * never remounted by saving it. Neither a reload signal nor a fresh mount can be
+ * relied on, so the write announces itself here.
+ */
+type ConfigUpdatedListener = () => void;
+const updatedListeners = new Set<ConfigUpdatedListener>();
+
+/** Subscribe to config writes made from this page. Returns an unsubscribe. */
+export function onConfigUpdated(listener: ConfigUpdatedListener): () => void {
+  updatedListeners.add(listener);
+  return () => {
+    updatedListeners.delete(listener);
+  };
+}
+
+/**
  * `PUT /api/config` with the dot-notation body the settings page already uses,
- * invalidating the snapshot so the writer's own follow-up read sees the write.
+ * invalidating the snapshot so the writer's own follow-up read sees the write
+ * and telling every mounted reader that the document changed.
  */
 export async function putConfig(payload: Record<string, unknown>): Promise<void> {
   await apiRequest('/api/config', { method: 'PUT', body: JSON.stringify(payload) });
   invalidateConfigCache();
+  for (const listener of [...updatedListeners]) {
+    try {
+      listener();
+    } catch {
+      // A reader that throws must not fail the write it is reacting to.
+    }
+  }
 }

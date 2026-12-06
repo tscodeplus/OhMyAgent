@@ -11,7 +11,7 @@ import { useToast } from '../ui/Toast';
 import MessageList from './MessageList';
 import ChatInput from './ChatInput';
 import { chatStreamStore } from '../../state/chat-stream-store';
-import { fetchConfig } from '../../utils/config-cache';
+import { fetchConfig, onConfigUpdated } from '../../utils/config-cache';
 import { useChatStream, useChatTurnComplete } from '../../state/useChatStream';
 
 import type { Session } from '../../types/session';
@@ -29,22 +29,31 @@ export default function ChatView() {
   const [refetchKey, setRefetchKey] = useState(0);
   /**
    * Whether a running turn's work strip starts expanded ("执行任务时展开工作过程").
-   * Read once per view from the shared config snapshot instead of streaming a
-   * setting into every SSE frame; the strip always folds when the turn ends, so
-   * a stale value can only affect the shape of a turn already in flight.
+   * Read from the shared config snapshot instead of streaming a setting into
+   * every SSE frame, and re-read whenever this page writes the config — the
+   * settings modal renders OVER this view, so saving a switch never remounts it
+   * and a read-once value would keep expanding a switched-off strip until a full
+   * page reload.
    */
   const [expandWorkTrace, setExpandWorkTrace] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    fetchConfig()
-      .then((cfg) => {
-        if (!cancelled) setExpandWorkTrace(cfg.expandWorkTrace !== false);
-      })
-      .catch(() => {
-        /* Keep the default (expanded): the strip is a live aid, not a gate. */
-      });
+    const read = () => {
+      fetchConfig()
+        .then((cfg) => {
+          if (!cancelled) setExpandWorkTrace(cfg.expandWorkTrace !== false);
+        })
+        .catch(() => {
+          /* Keep the default (expanded): the strip is a live aid, not a gate. */
+        });
+    };
+    read();
+    // `putConfig` invalidates the shared snapshot, so this read is a real fetch
+    // of the document that was just written.
+    const unsubscribe = onConfigUpdated(read);
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, []);
 

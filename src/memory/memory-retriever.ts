@@ -225,6 +225,8 @@ export interface MemoryRetrieverOptions {
   decayConfig?: Partial<DecayConfig>;
   /** Minimum similarity score for recall (default 0.01). */
   defaultMinScore?: number;
+  /** Memories returned when the caller names no `topK` (default 3). */
+  defaultTopK?: number;
   /** Max embeddings before falling back to full scan (default 5000). */
   fullScanMaxEmbeddings?: number;
   /** Timeout for embedding API calls in ms (default 10_000). */
@@ -245,13 +247,14 @@ export class MemoryRetriever {
   private readonly db: Database.Database;
   private readonly expansionConfig: LLMExpansionConfig | undefined;
   private readonly embeddingBreaker: CircuitBreaker | undefined;
-  private readonly decayConfig: Partial<DecayConfig> | undefined;
-  private readonly defaultMinScore: number;
+  private decayConfig: Partial<DecayConfig> | undefined;
+  private defaultMinScore: number;
+  private defaultTopK: number;
   private readonly fullScanMaxEmbeddings: number;
-  private readonly queryEmbeddingTimeoutMs: number;
+  private queryEmbeddingTimeoutMs: number;
   private readonly plannerConfig: PlannerConfig;
-  private readonly recallConfig: RecallConfig;
-  private readonly searchConcurrency: number;
+  private recallConfig: RecallConfig;
+  private searchConcurrency: number;
   private queryCache: QueryResultCache;
   /**
    * Short-TTL cache for retrieveGrouped() results. retrieveGrouped bypasses
@@ -275,6 +278,7 @@ export class MemoryRetriever {
     this.embeddingBreaker = options.embeddingBreaker;
     this.decayConfig = options.decayConfig;
     this.defaultMinScore = options.defaultMinScore ?? DEFAULT_MIN_SCORE;
+    this.defaultTopK = options.defaultTopK ?? DEFAULT_TOP_K;
     this.fullScanMaxEmbeddings = options.fullScanMaxEmbeddings ?? DEFAULT_FULL_SCAN_MAX_EMBEDDINGS;
     this.queryEmbeddingTimeoutMs = options.queryEmbeddingTimeoutMs ?? 10_000;
     this.plannerConfig = options.plannerConfig ?? DEFAULT_PLANNER_CONFIG;
@@ -472,6 +476,43 @@ export class MemoryRetriever {
 
   clearCache(): void {
     this.queryCache?.clear();
+    this.groupedCache.clear();
+  }
+
+  /**
+   * Apply the recall knobs that came from `config.yaml`.
+   *
+   * These are read off the object on every retrieval, so a settings save has to
+   * push them in here: they used to be constructor-only, which meant
+   * `memory.recallTopK` / `recallMinScore` / `decayHalfLifeDays` / `recall.*`
+   * looked saved in the settings tab while recall kept running with whatever the
+   * process booted with (a restart was the only way to apply them).
+   *
+   * The caches are keyed by the old numbers, so they cannot survive the change.
+   */
+  updateRecallDefaults(patch: {
+    topK?: number;
+    minScore?: number;
+    decayConfig?: Partial<DecayConfig>;
+    queryEmbeddingTimeoutMs?: number;
+    recallConfig?: RecallConfig;
+    searchConcurrency?: number;
+  }): void {
+    if (typeof patch.topK === 'number' && Number.isFinite(patch.topK) && patch.topK > 0) {
+      this.defaultTopK = Math.floor(patch.topK);
+    }
+    if (typeof patch.minScore === 'number' && Number.isFinite(patch.minScore)) {
+      this.defaultMinScore = patch.minScore;
+    }
+    if (patch.decayConfig) this.decayConfig = patch.decayConfig;
+    if (typeof patch.queryEmbeddingTimeoutMs === 'number' && patch.queryEmbeddingTimeoutMs > 0) {
+      this.queryEmbeddingTimeoutMs = patch.queryEmbeddingTimeoutMs;
+    }
+    if (patch.recallConfig) this.recallConfig = patch.recallConfig;
+    if (typeof patch.searchConcurrency === 'number' && patch.searchConcurrency > 0) {
+      this.searchConcurrency = patch.searchConcurrency;
+    }
+    this.clearCache();
   }
 
   private async vectorSearch(
@@ -483,7 +524,7 @@ export class MemoryRetriever {
       const queryEmbedding = await this.getQueryEmbedding(options.query);
       if (!queryEmbedding) return [];
 
-      const limit = this.prefilterLimit(options.topK ?? DEFAULT_TOP_K);
+      const limit = this.prefilterLimit(options.topK ?? this.defaultTopK);
       const candidateIds = this.candidateSelector.selectIds(policy);
       const embeddingCount =
         typeof this.embeddingRepository.count === 'function' ? this.embeddingRepository.count() : 0;
@@ -531,7 +572,7 @@ export class MemoryRetriever {
       const expanded = expandQuery(options.query);
       if (!expanded.ftsQuery) return [];
 
-      const limit = this.prefilterLimit(options.topK ?? DEFAULT_TOP_K);
+      const limit = this.prefilterLimit(options.topK ?? this.defaultTopK);
       const textScope = options.textScope ?? options.scope;
 
       // Prefer jieba FTS for Chinese text recall, fall back to original FTS5
@@ -610,7 +651,7 @@ export class MemoryRetriever {
         LIMIT ?
       `,
         )
-        .all(...terms, this.prefilterLimit(options.topK ?? DEFAULT_TOP_K)) as Array<{
+        .all(...terms, this.prefilterLimit(options.topK ?? this.defaultTopK)) as Array<{
         memoryId: string;
         score: number;
       }>;
@@ -949,7 +990,7 @@ export class MemoryRetriever {
 
   private resolveDefaults(options: RetrievalOptions) {
     return {
-      topK: options.topK ?? DEFAULT_TOP_K,
+      topK: options.topK ?? this.defaultTopK,
       minScore: options.minScore ?? this.defaultMinScore,
     };
   }
@@ -1009,7 +1050,7 @@ export class MemoryRetriever {
       poolWeights: { current: 1.2, shared: 1.0, otherShared: 0.8 },
     });
 
-    const topK = options.topK ?? DEFAULT_TOP_K;
+    const topK = options.topK ?? this.defaultTopK;
     const pools: Array<{ pool: MemoryPool; weight: number }> = [
       { pool: 'current', weight: policy.poolWeights?.current ?? 1.2 },
       { pool: 'shared', weight: policy.poolWeights?.shared ?? 1.0 },

@@ -1017,12 +1017,22 @@ class SessionStream {
    * A pause card ends a trace segment: everything before it is summarised on
    * the bubble above, so the strip below must not keep displaying it. The turn's
    * clock deliberately keeps running — the turn has not ended, it is waiting.
+   *
+   * A call that is STILL RUNNING is the exception, and the reason this filter
+   * exists: an approval-gated tool publishes `tool_call_start` BEFORE the card
+   * and actually executes after it (approval runs inside the tool's prepare
+   * step), so clearing its row left the strip with no row at all for the whole
+   * execution — the header fell back to `思考中`, `tool_progress` lines were
+   * dropped by `findToolEntry`, and `phaseForTools()` claimed the model had gone
+   * back to thinking while `bash` was running for two minutes.
    */
   private resetActivitySegment(): void {
-    this.activityEntries = [];
+    this.activityEntries = this.activityEntries.filter(
+      (entry) => entry.kind === 'tool' && entry.tool.call.status === 'running',
+    );
     this.phaseBeforeJudge = undefined;
     if (this.activity) {
-      this.activity = { ...this.activity, entries: [] };
+      this.activity = { ...this.activity, entries: this.activityEntries };
     }
   }
 
@@ -1594,6 +1604,15 @@ class SessionStream {
         if (this.activity && this.activity.phase === 'reasoning') {
           // Same phase — only the text grew, so the phase clock must not move.
           this.activity = { ...this.activity, entries: this.activityEntries };
+        } else if (this.runningTool()) {
+          // A parallel batch: reasoning must not claim the strip while a call is
+          // still executing (the `phase` handler applies the same rule — this
+          // one did not, so a stray delta flipped the header back to `思考中`).
+          this.setActivity({
+            ...this.phaseForTools(),
+            round: this.activity?.round,
+            since: this.activity?.since,
+          });
         } else {
           this.setActivity({ phase: 'reasoning' });
         }

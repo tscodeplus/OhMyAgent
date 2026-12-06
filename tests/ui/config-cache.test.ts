@@ -96,6 +96,26 @@ describe('config cache', () => {
     expect(putInit.body).toBe(JSON.stringify({ uiLanguage: 'en' }));
   });
 
+  it('tells mounted readers about a write, and stops when they unsubscribe', async () => {
+    // A component that renders a setting holds the value in state; the settings
+    // modal is an overlay, so saving it never remounts the view behind it. A
+    // write that announced itself nowhere left `expandWorkTrace` switched off in
+    // config.yaml and still expanded in the chat until a full page reload.
+    const cache = await loadCache();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    const seen: number[] = [];
+    const unsubscribe = cache.onConfigUpdated(() => seen.push(1));
+    await cache.putConfig({ expandWorkTrace: false });
+    expect(seen).toHaveLength(1);
+
+    unsubscribe();
+    await cache.putConfig({ expandWorkTrace: true });
+    expect(seen).toHaveLength(1);
+  });
+
   it('refetches on demand', async () => {
     const cache = await loadCache();
     fetchMock

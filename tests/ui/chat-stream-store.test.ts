@@ -256,6 +256,26 @@ describe('chat stream store — live activity strip', () => {
     expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
   });
 
+  it('lets a reasoning delta not steal the phase from a running call', () => {
+    // The `phase` handler already refused to believe `reasoning` while a call was
+    // in flight; the `thinking` handler did not, so one delta arriving during a
+    // parallel batch flipped the header back to 思考中 while a tool still ran.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, since: 5_000, toolName: 'bash' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'c1', data: {} });
+    const beforeDelta = chatStreamStore.snapshot('session-1').activity!.since;
+    send.onEvent({ type: 'thinking', data: '顺便想一下' });
+
+    const activity = chatStreamStore.snapshot('session-1').activity!;
+    expect(activity.phase).toBe('tool');
+    expect(activity.toolName).toBe('bash');
+    // The phase clock still belongs to the call that opened it.
+    expect(activity.since).toBe(beforeDelta);
+  });
+
   it('collects the turn tool calls as rows with server-measured durations', () => {
     chatStreamStore.subscribe('session-1', () => {});
     chatStreamStore.send('session-1', 'project-1', sendParams());
@@ -357,10 +377,66 @@ describe('chat stream store — live activity strip', () => {
       .messages.find((m) => m.role === 'assistant' && m.trace);
     expect(above?.trace).toMatchObject({ reasoningMs: 900, toolCount: 1 });
 
-    // The strip restarted: no steps, but the turn is still running.
+    // The strip restarted: the reasoning run that led to the card is gone (the
+    // bubble above now carries it), but the call the card is FOR is still
+    // executing after the user answers — `tool_call_start` arrived before the
+    // card and no second one will ever arrive, so its row has to stay or the
+    // strip shows nothing at all while it runs.
     const activity = chatStreamStore.snapshot('session-1').activity!;
-    expect(activity.entries).toEqual([]);
+    expect(
+      activity.entries.map((e) => (e.kind === 'tool' ? `tool:${e.tool.call.id}` : e.kind)),
+    ).toEqual(['tool:c1']);
     expect(activity.phase).toBe('awaiting_user');
+  });
+
+  it('keeps the gated tool visible while it executes after the approval', () => {
+    // The bug this pins: `approval_required` cleared the whole segment, so the
+    // approved call had no row and `phaseForTools()` saw no running tool — the
+    // strip claimed `reasoning` (header: 思考中) for the entire execution of the
+    // very command the user had just approved, and its progress lines were
+    // dropped by `findToolEntry`.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'thinking', data: '跑一下测试' });
+    send.onEvent({ type: 'phase', phase: 'tool', round: 1, toolName: 'shell' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'shell',
+      toolCallId: 'c1',
+      data: { command: 'pnpm test' },
+    });
+    send.onEvent({
+      type: 'approval_required',
+      approvalId: 'a1',
+      command: 'pnpm test',
+      risk: 'high',
+    });
+    send.onEvent({ type: 'approval_resolved', approvalId: 'a1', decision: 'approve_once' });
+
+    const activity = chatStreamStore.snapshot('session-1').activity!;
+    expect(activity.phase).toBe('tool');
+    expect(activity.toolName).toBe('shell');
+    const row = toolRows()[0]!;
+    expect(row.call.name).toBe('shell');
+    expect(row.call.status).toBe('running');
+
+    // Progress and the measured duration still reach that row.
+    send.onEvent({ type: 'tool_progress', toolCallId: 'c1', data: 'running 42 tests' });
+    expect(toolRows()[0]!.progress).toBe('running 42 tests');
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'shell',
+      toolCallId: 'c1',
+      data: 'ok',
+      durationMs: 90_000,
+    });
+    expect(toolRows()[0]!.durationMs).toBe(90_000);
+    // Only now is the model back in charge.
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
   });
 
   it('shows the judge as a phase, a row, and hands the strip back where it was', () => {

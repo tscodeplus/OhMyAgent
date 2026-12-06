@@ -38,6 +38,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ActivityEntry, ChatActivity } from '../../state/chat-stream-store';
+import { describeCurrentStep } from '../../state/activity-step';
 import type { ToolCall, TurnTrace } from '../../types/session';
 import { describeToolCall, formatToolDuration } from '../../utils/toolLabel';
 import ToolCallCard from './ToolCallCard';
@@ -194,6 +195,12 @@ interface ActivityTraceProps {
 export default function ActivityTrace({ activity, defaultExpanded = true }: ActivityTraceProps) {
   const { t } = useTranslation('common');
   const [expanded, setExpanded] = useState(defaultExpanded);
+  // The switch is a live setting now: saving it in Settings must reach a strip
+  // that is already mounted (the value used to be read once per view, so a
+  // switched-off setting kept expanding until the page was reloaded).
+  useEffect(() => {
+    setExpanded(defaultExpanded);
+  }, [defaultExpanded]);
   const [now, setNow] = useState(() => Date.now());
   // Sticky-bottom inside the reasoning box: the user reading further up must
   // not be yanked down by every token, the same rule the chat list follows.
@@ -294,33 +301,10 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
    * Tool, skill and judge only: a reasoning step is already covered by the phase
    * label, and repeating "thinking" twice costs the width the tool label needs.
    */
-  const lastTool = lastEntry?.kind === 'tool' ? lastEntry.tool : null;
-  // A finished tool is only "current" while the server still says the turn is
-  // in a tool phase; once the model is reasoning/composing again, the phase
-  // label is the honest answer and a stale call would be noise.
-  const toolIsCurrent =
-    !!lastTool && (lastTool.call.status === 'running' || activity.phase === 'tool');
-  const currentStep: { kind: 'tool' | 'skill' | 'judge'; title: string; label?: string } | null =
-    lastTool && toolIsCurrent
-      ? {
-          kind: 'tool',
-          title: lastTool.call.name,
-          label: describeToolCall(lastTool.call.name, lastTool.call.arguments),
-        }
-      : lastEntry?.kind === 'skill'
-        ? { kind: 'skill', title: lastEntry.name }
-        : lastEntry?.kind === 'judge' && activity.phase === 'judging'
-          ? { kind: 'judge', title: t('chat.activity.judgeRunning', { name: lastEntry.pointId }) }
-          : showCurrentJudge
-            ? {
-                kind: 'judge',
-                title: t('chat.activity.judgeRunning', {
-                  name: activity.judgePoint ?? '',
-                }),
-              }
-            : showCurrentTool
-              ? { kind: 'tool', title: String(activity.toolName) }
-              : null;
+  // Decided outside the component (see `activity-step.ts`): the running call
+  // wins over everything appended after it, and a tool phase without a usable
+  // newest row still names its tool instead of falling back to "调用工具".
+  const currentStep = describeCurrentStep(activity);
 
   return (
     <div className="rounded-t-xl border-x border-t border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
@@ -354,9 +338,13 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
               <Wrench size={11} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
             )}
             <span className="shrink-0 font-medium text-neutral-700 dark:text-neutral-200">
-              {currentStep.title}
+              {currentStep.kind === 'judge'
+                ? t('chat.activity.judgeRunning', { name: currentStep.pointId })
+                : currentStep.title}
             </span>
-            {currentStep.label && <span className="min-w-0 truncate">{currentStep.label}</span>}
+            {currentStep.kind === 'tool' && currentStep.label && (
+              <span className="min-w-0 truncate">{currentStep.label}</span>
+            )}
           </span>
         ) : (
           <>

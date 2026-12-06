@@ -259,6 +259,32 @@ describe('MemoryRetriever', () => {
       const results = await retriever.retrieve({ query: 'test', topK: 2 });
       expect(results).toHaveLength(2);
     });
+
+    it('defaults to the configured recallTopK and follows a hot reload', async () => {
+      // `memory.recallTopK` was parsed, saved and shown in the settings tab while
+      // the retriever fell back to a hard-coded 3 — the knob did nothing. It is
+      // the default for callers that name no topK, and a settings save must reach
+      // a retriever that is already running (constructor-only values needed a
+      // restart).
+      const memories = Array.from({ length: 5 }, (_, i) =>
+        createMockMemory({ id: `mem-${i}`, content: `Content ${i}` }),
+      );
+      const retriever = new MemoryRetriever({
+        memoryRepository: createMockMemoryRepository(memories) as any,
+        embeddingRepository: createMockEmbeddingRepository(
+          memories.map((m) => ({ memory_id: m.id, score: 0.9 - memories.indexOf(m) * 0.1 })),
+        ) as any,
+        embeddingClient: createMockEmbeddingClient() as any,
+        embeddingCacheRepo: createMockEmbeddingCacheRepo(),
+        db: createMockDb(),
+        defaultTopK: 2,
+      });
+
+      await expect(retriever.retrieve({ query: 'test' })).resolves.toHaveLength(2);
+
+      retriever.updateRecallDefaults({ topK: 4 });
+      await expect(retriever.retrieve({ query: 'test' })).resolves.toHaveLength(4);
+    });
   });
 
   describe('minScore filters results', () => {
