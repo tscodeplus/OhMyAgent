@@ -52,6 +52,8 @@ export interface ToolExecutionContext {
       tool: string,
       args: unknown,
       timeoutMs: number,
+      /** Aborts the call and asks the desktop to kill the process. */
+      signal?: AbortSignal,
     ): Promise<{ ok: boolean; data?: unknown; error?: string }>;
   };
 }

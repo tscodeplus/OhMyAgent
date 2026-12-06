@@ -383,6 +383,75 @@ describe('desktop bridge result shaping', () => {
   });
 });
 
+describe('desktop bridge outcome mapping', () => {
+  const bridged = (data: Record<string, unknown>, ok = true) => {
+    const callTool = vi.fn().mockResolvedValue({ ok, data });
+    const def = createShellToolDefinition({ timeoutMs: 60_000 });
+    return (args: Record<string, unknown> = { command: 'x' }, signal?: AbortSignal) =>
+      def.execute(args, makeCtx({ desktopBridge: { callTool }, sessionId: 's1', signal }));
+  };
+
+  it('words a remote timeout exactly like a local one', async () => {
+    const run = bridged({ content: '', exitCode: 1, timedOut: true, cancelled: false });
+    const text = resultText(await run({ command: 'slow', timeout_ms: 120_000 }));
+
+    // Same key, same limit, and the clamp disclosure when the request was cut.
+    expect(text).toMatch(/timed out|超时/i);
+    expect(text).toMatch(/120s/);
+  });
+
+  it('words a remote cancellation as a cancellation, not a timeout', async () => {
+    const run = bridged({ content: '', exitCode: null, cancelled: true, timedOut: false });
+    const text = resultText(await run());
+    expect(text).toMatch(/cancel|取消/i);
+    expect(text).not.toMatch(/timed out|超时/i);
+  });
+
+  it('reports a remote non-zero exit through the same exit wording', async () => {
+    const run = bridged({ content: 'boom', exitCode: 2, signal: null });
+    const result = await run();
+    const text = resultText(result);
+    expect(result.isError).toBe(true);
+    expect(text).toContain('boom');
+    // `describeExit` says "exit code 2"; a bare "Shell error:" does not.
+    expect(text).toMatch(/exit code 2/);
+  });
+
+  it('names the signal when the remote process was killed', async () => {
+    const run = bridged({ content: '', exitCode: null, signal: 'SIGKILL' });
+    const text = resultText(await run());
+    expect(text).toMatch(/SIGKILL/);
+  });
+
+  it('turns an aborted bridge call into a cancellation', async () => {
+    const controller = new AbortController();
+    const callTool = vi.fn(() => {
+      controller.abort();
+      return Promise.reject(
+        Object.assign(new Error('cancelled'), { name: 'BridgeCallCancelledError' }),
+      );
+    });
+    const def = createShellToolDefinition({ timeoutMs: 60_000 });
+    const result = await def.execute(
+      { command: 'long' },
+      makeCtx({ desktopBridge: { callTool }, sessionId: 's1', signal: controller.signal }),
+    );
+    expect(resultText(result)).toMatch(/cancel|取消/i);
+  });
+
+  it('points at the desktop spill file when the remote output overflowed', async () => {
+    const run = bridged({
+      content: 'preview',
+      exitCode: 0,
+      truncated: true,
+      spillPath: 'C:/Users/x/AppData/Local/Temp/oma-shell-1.log',
+    });
+    const result = await run();
+    expect(resultText(result)).toContain('/Temp/oma-shell-1.log');
+    expect(result.metadata?.fullOutputPath).toBe('C:/Users/x/AppData/Local/Temp/oma-shell-1.log');
+  });
+});
+
 describe('desktop bridge forwarding', () => {
   it('gives the bridge the timeout the call asked for, not a flat 60s', async () => {
     const callTool = vi.fn().mockResolvedValue({ ok: true, data: { content: 'done' } });

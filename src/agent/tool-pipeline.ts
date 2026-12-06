@@ -301,8 +301,8 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
         // Inject desktop bridge if one is registered for this session
         if (bridgeRegistry && opts.sessionId && bridgeRegistry.hasBridge(opts.sessionId)) {
           overrides.desktopBridge = {
-            callTool: (tool: string, args: unknown, timeoutMs: number) =>
-              bridgeRegistry.callTool(opts.sessionId!, tool, args, timeoutMs),
+            callTool: (tool: string, args: unknown, timeoutMs: number, signal?: AbortSignal) =>
+              bridgeRegistry.callTool(opts.sessionId!, tool, args, timeoutMs, signal),
           };
         }
 

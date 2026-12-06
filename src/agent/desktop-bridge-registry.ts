@@ -30,6 +30,24 @@ interface PendingCall {
   resolve: (value: ToolCallResult) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** Which connection answered this call — cleanup is per connection. */
+  connectionId: string;
+  /** Detach the abort listener once the call settles. */
+  detach?: () => void;
+}
+
+/**
+ * The call was cancelled before the desktop answered (`/stop`).
+ *
+ * Distinct from a timeout: the tool layer words the two differently, and only
+ * one of them means "a process may still be running on the user's machine"
+ * (it is not — the desktop kills it on the cancel frame).
+ */
+export class BridgeCallCancelledError extends Error {
+  constructor(callId: string) {
+    super(`Tool call ${callId} was cancelled`);
+    this.name = 'BridgeCallCancelledError';
+  }
 }
 
 interface BridgeConnection {
@@ -98,12 +116,12 @@ export class DesktopBridgeRegistry {
       }
     }
 
-    // Reject all pending calls for this connection
+    // Reject only the calls this connection owed an answer for: with two
+    // desktops connected, dropping one used to fail the other one's calls too.
     for (const [callId, pending] of this.pendingCalls.entries()) {
-      // We could track which connection owns each call, but since one
-      // desktop typically has one connection it's simpler to just clean
-      // everything. Revisit if multi-connection per desktop becomes a thing.
+      if (pending.connectionId !== connectionId) continue;
       clearTimeout(pending.timer);
+      pending.detach?.();
       pending.reject(new Error('Desktop bridge disconnected'));
       this.pendingCalls.delete(callId);
     }
@@ -152,6 +170,7 @@ export class DesktopBridgeRegistry {
     tool: string,
     args: unknown,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<ToolCallResult> {
     const connectionId = this.sessionMap.get(sessionId);
     if (!connectionId) {
@@ -169,12 +188,46 @@ export class DesktopBridgeRegistry {
     const effectiveTimeout = timeoutMs ?? this.toolTimeoutMs;
 
     return new Promise<ToolCallResult>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // Settle once, whichever happens first: the desktop answers, the timer
+      // expires, or the turn is stopped.
+      let settled = false;
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
         this.pendingCalls.delete(callId);
-        reject(new Error(`Tool call ${callId} timed out after ${effectiveTimeout}ms`));
+        clearTimeout(timer);
+        pending?.detach?.();
+        fn();
+      };
+
+      const timer = setTimeout(() => {
+        settle(() =>
+          reject(new Error(`Tool call ${callId} timed out after ${effectiveTimeout}ms`)),
+        );
       }, effectiveTimeout);
 
-      this.pendingCalls.set(callId, { resolve, reject, timer });
+      const pending: PendingCall = { resolve, reject, timer, connectionId };
+
+      // `/stop` must reach the desktop: otherwise the command keeps running on
+      // the user's machine while the gateway has already moved on.
+      if (signal) {
+        const onAbort = (): void => {
+          try {
+            conn.ws.send(JSON.stringify({ type: 'cancel', id: callId }));
+          } catch {
+            // Connection already gone; the close handler cleans up.
+          }
+          settle(() => reject(new BridgeCallCancelledError(callId)));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+        pending.detach = () => signal.removeEventListener('abort', onAbort);
+      }
+
+      this.pendingCalls.set(callId, pending);
 
       try {
         conn.ws.send(
@@ -186,9 +239,7 @@ export class DesktopBridgeRegistry {
           }),
         );
       } catch (err: any) {
-        clearTimeout(timer);
-        this.pendingCalls.delete(callId);
-        reject(new Error(`Failed to send tool call: ${err.message}`));
+        settle(() => reject(new Error(`Failed to send tool call: ${err.message}`)));
       }
     });
   }
@@ -230,6 +281,7 @@ export class DesktopBridgeRegistry {
         if (!pending) break; // already timed out or resolved
 
         clearTimeout(pending.timer);
+        pending.detach?.();
         this.pendingCalls.delete(callId);
 
         const result: ToolCallResult = {

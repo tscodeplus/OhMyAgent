@@ -9,6 +9,8 @@
 // watchdog is willing to wait.
 // ---------------------------------------------------------------------------
 
+import { i18n } from '../../../i18n/index.js';
+
 /** Shortest timeout a call may ask for — below this the spawn itself dominates. */
 export const MIN_CALL_TIMEOUT_MS = 1_000;
 
@@ -71,4 +73,27 @@ export function resolveCallTimeout(
   if (applied === undefined) return { ms: defaultMs, clamped: false };
   const requestedMs = Math.round(requested as number);
   return { ms: applied, requestedMs, clamped: applied !== requestedMs };
+}
+
+/**
+ * The model-facing text for a call that hit its limit.
+ *
+ * One implementation for both execution paths: the local child and the
+ * desktop-bridged child must report the same thing, or the model learns two
+ * different stories from the same failure.
+ */
+export function timeoutNotice(call: ResolvedCallTimeout): string {
+  const applied = formatTimeoutSeconds(call.ms);
+  let text = i18n.t('tools-builtins:shell.timedOut', { seconds: applied });
+  // Say so when the request was overridden: otherwise the model has to infer
+  // from a timeout it did not choose that its own number was cut.
+  if (call.clamped && call.requestedMs !== undefined) {
+    text +=
+      ' ' +
+      i18n.t('tools-builtins:shell.timeoutClamped', {
+        requested: formatTimeoutSeconds(call.requestedMs),
+        applied,
+      });
+  }
+  return text;
 }

@@ -6,9 +6,9 @@ import { describeExit } from './shell/exit-status.js';
 import { limitOutputHeadTail } from './shell/limit-output.js';
 import {
   DEFAULT_MAX_CALL_TIMEOUT_MS,
-  formatTimeoutSeconds,
   MIN_CALL_TIMEOUT_MS,
   resolveCallTimeout,
+  timeoutNotice,
 } from './shell/timeout.js';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 
@@ -164,23 +164,12 @@ export function createShellTool(options: ShellToolOptions = {}) {
         let timedOut = false;
         let aborted = false;
 
-        /** Timeout actually applied — the number the model never used to see. */
-        const limitSeconds = formatTimeoutSeconds(callTimeoutMs);
-
-        const timedOutResult = () => {
-          let text = i18n.t('tools-builtins:shell.timedOut', { seconds: limitSeconds });
-          // Say so when the request was overridden: otherwise the model has to
-          // infer from a timeout it did not choose that its own number was cut.
-          if (call.clamped && call.requestedMs !== undefined) {
-            text +=
-              ' ' +
-              i18n.t('tools-builtins:shell.timeoutClamped', {
-                requested: formatTimeoutSeconds(call.requestedMs),
-                applied: limitSeconds,
-              });
-          }
-          return { content: [{ type: 'text' as const, text }], isError: true };
-        };
+        // The wording (and the clamp disclosure) lives in `shell/timeout.ts` so
+        // the desktop path says exactly the same thing.
+        const timedOutResult = () => ({
+          content: [{ type: 'text' as const, text: timeoutNotice(call) }],
+          isError: true,
+        });
         // `/stop` is not a timeout and must not claim a duration.
         const cancelledResult = () => ({
           content: [{ type: 'text' as const, text: i18n.t('tools-builtins:shell.cancelled') }],

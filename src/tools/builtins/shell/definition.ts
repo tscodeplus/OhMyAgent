@@ -14,7 +14,9 @@ import {
   DEFAULT_MAX_CALL_TIMEOUT_MS,
   formatTimeoutSeconds,
   resolveCallTimeout,
+  timeoutNotice,
 } from './timeout.js';
+import { describeExit } from './exit-status.js';
 
 // ── Types ──
 
@@ -22,6 +24,20 @@ interface ShellToolParams {
   command: string;
   description?: string;
   timeout_ms?: number;
+}
+
+/**
+ * What a current sidecar reports about a finished call. Older sidecars send
+ * only `{ content }` — every field here is optional for that reason.
+ */
+interface RemoteShellFacts {
+  content?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  truncated?: boolean;
+  spillPath?: string;
 }
 
 type ShellToolResult = {
@@ -139,13 +155,16 @@ export function createShellToolDefinition(
     ctx: { sessionId?: string },
     rawText: string,
     isError: boolean,
+    options: { skipSpill?: boolean } = {},
   ): { content: ToolResultContent[]; isError: boolean; metadata: Record<string, unknown> } => {
     const limited = limitOutputHeadTail(rawText, maxOutputLength);
     const metadata: Record<string, unknown> = limited.truncated
       ? { truncated: true, omittedChars: limited.omittedChars }
       : {};
     const content: ToolResultContent[] = [{ type: 'text', text: limited.text }];
-    if (limited.truncated) attachSpillLink(ctx, content, metadata, rawText);
+    // When the desktop already spilled the full text, this text is only a
+    // preview — a second spill here would just orphan a copy nobody reads.
+    if (limited.truncated && !options.skipSpill) attachSpillLink(ctx, content, metadata, rawText);
     return { content, isError, metadata };
   };
 
@@ -191,11 +210,13 @@ export function createShellToolDefinition(
     args: ShellToolParams,
     ctx: {
       sessionId?: string;
+      signal?: AbortSignal;
       desktopBridge?: {
         callTool: (
           tool: string,
           args: unknown,
           timeoutMs: number,
+          signal?: AbortSignal,
         ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
       };
     },
@@ -206,40 +227,78 @@ export function createShellToolDefinition(
     // decides how long a call may run. Without this the sidecar saw a key
     // nobody sends (`timeoutMs`) and used its own 60s for everything.
     const forwarded: ShellToolParams = { ...args, timeout_ms: call.ms };
+    const errorResult = (message: string) => ({
+      content: [{ type: 'text' as const, text: i18n.t('tools-builtins:shell.error', { message }) }],
+      isError: true,
+      metadata: {} as Record<string, unknown>,
+    });
     try {
       const result = await ctx.desktopBridge!.callTool(
         'shell',
         forwarded,
         call.ms + WATCHDOG_SETTLE_GRACE_MS,
+        ctx.signal,
       );
-      if (!result.ok) {
+      const facts = (result.data ?? {}) as RemoteShellFacts;
+      const raw = facts.content ?? (typeof result.data === 'string' ? result.data : '');
+
+      // The four endings are worded exactly like a local run's, so the model
+      // cannot learn two stories from the same failure.
+      if (facts.cancelled) {
         return {
-          content: [
-            {
-              type: 'text' as const,
-              text: i18n.t('tools-builtins:shell.error', {
-                message: result.error ?? 'desktop bridge reported a failure',
-              }),
-            },
-          ],
+          content: [{ type: 'text' as const, text: i18n.t('tools-builtins:shell.cancelled') }],
           isError: true,
           metadata: {} as Record<string, unknown>,
         };
       }
-      const data = result.data as { content?: string } | undefined;
-      return shapeRemoteOutput(ctx, data?.content ?? String(result.data ?? ''), false);
+      if (facts.timedOut) {
+        return {
+          content: [{ type: 'text' as const, text: timeoutNotice(call) }],
+          isError: true,
+          metadata: {} as Record<string, unknown>,
+        };
+      }
+      if (!result.ok && facts.exitCode === undefined) {
+        // An older sidecar reports only ok/error — keep its message verbatim.
+        return errorResult(result.error ?? 'desktop bridge reported a failure');
+      }
+      const failed = facts.exitCode !== undefined && facts.exitCode !== 0;
+      const shaped = shapeRemoteOutput(ctx, raw, failed, { skipSpill: Boolean(facts.spillPath) });
+      if (failed) {
+        const last = shaped.content[shaped.content.length - 1];
+        // The wire carries a signal *name*; `describeExit` only needs it when
+        // it is a real Node signal (it prints whatever it is given otherwise).
+        const exitText = describeExit(
+          facts.exitCode ?? null,
+          (facts.signal as NodeJS.Signals | null | undefined) ?? null,
+        );
+        if (last && last.type === 'text') {
+          last.text = i18n.t('tools-builtins:shell.error', {
+            message: raw.trim() ? `${raw}\n\n${exitText}` : exitText,
+          });
+        }
+      }
+      // A desktop overflow was written to a file on that machine; point the
+      // model at it the same way a local spill is pointed at.
+      if (facts.spillPath) {
+        const last = shaped.content[shaped.content.length - 1];
+        const notice = i18n.t('tools-builtins:shell.fullOutput', { path: facts.spillPath });
+        if (last && last.type === 'text') last.text = `${last.text}\n\n${notice}`;
+        else shaped.content.push({ type: 'text', text: notice });
+        shaped.metadata.fullOutputPath = facts.spillPath;
+      }
+      return shaped;
     } catch (err: unknown) {
+      // `/stop` rejects the pending call; it is a cancellation, not a failure.
+      if (err instanceof Error && err.name === 'BridgeCallCancelledError') {
+        return {
+          content: [{ type: 'text' as const, text: i18n.t('tools-builtins:shell.cancelled') }],
+          isError: true,
+          metadata: {} as Record<string, unknown>,
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: i18n.t('tools-builtins:shell.error', { message: `desktop bridge: ${message}` }),
-          },
-        ],
-        isError: true,
-        metadata: {} as Record<string, unknown>,
-      };
+      return errorResult(`desktop bridge: ${message}`);
     }
   };
 

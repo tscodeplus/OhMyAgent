@@ -6,7 +6,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
 import WebSocket from 'ws';
 
 import { getGatewayConfig } from './config.js';
@@ -38,7 +39,30 @@ interface ConfigMessage {
   deniedPatterns: string[];
 }
 
-type GatewayMessage = ToolCallMessage | ConfigMessage | { type: 'pong' };
+/** Gateway asks the desktop to stop a running call (/stop in the chat). */
+interface CancelMessage {
+  type: 'cancel';
+  id: string;
+}
+
+type GatewayMessage = ToolCallMessage | ConfigMessage | CancelMessage | { type: 'pong' };
+
+/**
+ * Facts about one finished shell call.
+ *
+ * The gateway — not this file — decides what the model reads, so a desktop run
+ * and a local run produce the same text. Every field is optional on the wire so
+ * an older gateway (which only reads `content`) keeps working.
+ */
+interface ShellFacts {
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  cancelled: boolean;
+  truncated: boolean;
+  /** Full output on disk when it exceeded the capture cap; paged by file_read. */
+  spillPath?: string;
+}
 
 type DesktopMessage =
   | { type: 'register'; sessionId: string; capabilities: string[] }
@@ -76,13 +100,47 @@ function isPathDenied(target: string, deniedPatterns: string[]): boolean {
   });
 }
 
-function executeFileRead(filePath: string): string {
+/**
+ * Read a file, optionally one page at a time.
+ *
+ * `offset`/`limit` are line numbers, matching the gateway's `file_read` so a
+ * spilled shell output can be walked the same way from either machine. Without
+ * this, the path a desktop overflow hands back would only ever yield its first
+ * 100k characters.
+ */
+export function readFilePage(filePath: string, args: Record<string, unknown> = {}): string {
+  return executeFileRead(filePath, args);
+}
+
+function executeFileRead(filePath: string, args: Record<string, unknown> = {}): string {
   const resolved = path.resolve(filePath);
   const content = fs.readFileSync(resolved, 'utf-8');
-  if (content.length > MAX_FILE_SIZE) {
-    return content.slice(0, MAX_FILE_SIZE) + `\n\n... (${content.length - MAX_FILE_SIZE} more characters)`;
+
+  const rawOffset = Number(args.offset);
+  const rawLimit = Number(args.limit);
+  const paged = Number.isFinite(rawOffset) || Number.isFinite(rawLimit);
+  if (!paged) {
+    if (content.length > MAX_FILE_SIZE) {
+      return (
+        content.slice(0, MAX_FILE_SIZE) +
+        `\n\n... (${content.length - MAX_FILE_SIZE} more characters)`
+      );
+    }
+    return content;
   }
-  return content;
+
+  const lines = content.split('\n');
+  const start = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 1;
+  const take = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : lines.length;
+  const page = lines.slice(start - 1, start - 1 + take);
+  if (page.length === 0) {
+    return `[offset ${start} is past the end of this file (${lines.length} lines)]`;
+  }
+  const end = start + page.length - 1;
+  const body = page.join('\n');
+  return end < lines.length
+    ? `${body}\n\n[lines ${start}-${end} of ${lines.length}; continue with offset=${end + 1}]`
+    : body;
 }
 
 function executeFileWrite(filePath: string, args: Record<string, unknown>): string {
@@ -108,15 +166,222 @@ export function resolveShellTimeoutMs(args: Record<string, unknown>): number {
   return Number.isFinite(requested) && requested > 0 ? requested : SHELL_TIMEOUT_MS;
 }
 
-export function executeShell(args: Record<string, unknown>): string {
+/** Sentinel the gateway turns into its own "no output" wording. */
+export const NO_OUTPUT = '(command completed with no output)';
+
+/** Characters kept in memory before an output spills to disk. */
+const CAPTURE_CAP = SHELL_MAX_BUFFER;
+
+/** Preview window on each side when the output spilled. */
+const PREVIEW_HEAD = 200_000;
+const PREVIEW_TAIL = 20_000;
+
+/** Delay between SIGTERM and SIGKILL when a call is ended. */
+const KILL_GRACE_MS = 5_000;
+
+/**
+ * Kill the child *and its grandchildren*.
+ *
+ * Mirrors `src/tools/builtins/shell-tool.ts` (which this tree cannot import —
+ * it builds from its own rootDir), including the reason for each branch:
+ * `detached` on POSIX puts the child in its own group so `kill(-pid)` reaches
+ * grandchildren; on Windows `shell: true` makes cmd.exe the parent, so killing
+ * it orphans the real command and `taskkill /T` (which walks the tree) has to
+ * run first. Keep the two in sync.
+ */
+function killTree(
+  child: { pid?: number; kill: (sig?: NodeJS.Signals) => boolean },
+  sig: NodeJS.Signals,
+): void {
+  if (process.platform === 'win32') {
+    if (child.pid) {
+      try {
+        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } catch {
+        // taskkill unavailable — fall back to the child itself.
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // Already gone.
+    }
+    return;
+  }
+  try {
+    if (child.pid) process.kill(-child.pid, sig);
+  } catch {
+    child.kill(sig);
+  }
+}
+
+/** Append-only capture that spills to a temp file once it exceeds the cap. */
+class OutputCapture {
+  private head: string[] = [];
+  private headChars = 0;
+  private tail = '';
+  private total = 0;
+  private fd: number | null = null;
+  private spillPath: string | undefined;
+
+  constructor(private readonly label: string) {}
+
+  push(chunk: string): void {
+    this.total += chunk.length;
+    if (this.fd !== null) {
+      fs.writeSync(this.fd, chunk);
+      this.tail = (this.tail + chunk).slice(-PREVIEW_TAIL);
+      return;
+    }
+    this.head.push(chunk);
+    this.headChars += chunk.length;
+    if (this.headChars > CAPTURE_CAP) this.startSpill();
+  }
+
+  private startSpill(): void {
+    try {
+      this.spillPath = path.join(os.tmpdir(), `oma-shell-${Date.now()}-${process.pid}.log`);
+      this.fd = fs.openSync(this.spillPath, 'w');
+      for (const chunk of this.head) fs.writeSync(this.fd, chunk);
+      this.tail = this.head.join('').slice(-PREVIEW_TAIL);
+      this.head = [];
+    } catch {
+      // No temp file: keep buffering in memory rather than losing output.
+      this.spillPath = undefined;
+      this.fd = null;
+    }
+  }
+
+  /** Total characters seen, spilled or not. */
+  get length(): number {
+    return this.total;
+  }
+
+  finish(): { content: string; truncated: boolean; spillPath?: string } {
+    if (this.fd !== null) {
+      const fd = this.fd;
+      this.fd = null;
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Nothing to salvage here.
+      }
+      // The head was streamed straight to the file, so re-read only what the
+      // preview needs — no second full copy in memory.
+      let preview = '';
+      try {
+        const buffer = Buffer.alloc(PREVIEW_HEAD);
+        const readFd = fs.openSync(this.spillPath!, 'r');
+        try {
+          const bytesRead = fs.readSync(readFd, buffer, 0, PREVIEW_HEAD, 0);
+          preview = buffer.subarray(0, bytesRead).toString('utf-8');
+        } finally {
+          fs.closeSync(readFd);
+        }
+      } catch {
+        preview = '';
+      }
+      const omitted = Math.max(this.total - preview.length - this.tail.length, 0);
+      return {
+        content: `${preview}\n\n[... ${omitted} characters omitted in the middle ...]\n\n${this.tail}`,
+        truncated: true,
+        spillPath: this.spillPath,
+      };
+    }
+    const text = this.head.join('') || NO_OUTPUT;
+    return { content: text, truncated: false };
+  }
+}
+
+/**
+ * Run one shell command, returning facts rather than a model-facing result.
+ *
+ * `execSync` blocked the whole sidecar (ping starved, `/stop` impossible) and
+ * ignored `timeout_ms`. This is the async replacement: it can be cancelled, it
+ * reports how the process died, and it does not hold the event loop.
+ */
+export function runShell(
+  args: Record<string, unknown>,
+  options: { signal?: AbortSignal } = {},
+): Promise<{ content: string; truncated: boolean; spillPath?: string } & ShellFacts> {
   const command = String(args.command ?? '');
-  const timeout = resolveShellTimeoutMs(args);
-  const result = execSync(command, {
-    timeout,
-    maxBuffer: SHELL_MAX_BUFFER,
-    encoding: 'utf-8',
+  const timeoutMs = resolveShellTimeoutMs(args);
+
+  return new Promise((resolve) => {
+    const stdout = new OutputCapture('stdout');
+    const stderr = new OutputCapture('stderr');
+    let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let settleTimer: NodeJS.Timeout | undefined;
+
+    const child = spawn(command, {
+      shell: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const finish = (exitCode: number | null, signal: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (settleTimer) clearTimeout(settleTimer);
+      options.signal?.removeEventListener('abort', onAbort);
+
+      const out = stdout.finish();
+      const err = stderr.finish();
+      const combined = [err.content === NO_OUTPUT ? '' : err.content, out.content]
+        .filter(Boolean)
+        .join('\n');
+      resolve({
+        content: combined || NO_OUTPUT,
+        truncated: out.truncated || err.truncated,
+        spillPath: out.spillPath ?? err.spillPath,
+        exitCode,
+        signal,
+        timedOut,
+        cancelled,
+      });
+    };
+
+    const escalate = (): void => {
+      if (killTimer) return;
+      killTimer = setTimeout(() => killTree(child, 'SIGKILL'), KILL_GRACE_MS);
+      // 'close' never fires if a grandchild still holds the pipes; settle anyway.
+      settleTimer = setTimeout(() => finish(null, 'SIGKILL'), KILL_GRACE_MS + 1_000);
+    };
+
+    const onAbort = (): void => {
+      cancelled = true;
+      killTree(child, 'SIGTERM');
+      escalate();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, 'SIGTERM');
+      escalate();
+    }, timeoutMs);
+
+    if (options.signal) {
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.stdout?.setEncoding('utf-8');
+    child.stderr?.setEncoding('utf-8');
+    child.stdout?.on('data', (chunk: string) => stdout.push(chunk));
+    child.stderr?.on('data', (chunk: string) => stderr.push(chunk));
+
+    child.on('error', (err: Error) => {
+      stdout.push(err.message);
+      finish(null, null);
+    });
+
+    child.on('close', (code, signal) => finish(code, signal));
   });
-  return result || '(command completed with no output)';
 }
 
 function executeTool(
@@ -128,13 +393,15 @@ function executeTool(
     let data: string;
     switch (tool) {
       case 'file_read':
-        data = executeFileRead(filePath);
+        data = executeFileRead(filePath, args);
         break;
       case 'file_write':
         data = executeFileWrite(filePath, args);
         break;
       case 'shell':
-        data = executeShell(args);
+        // Shell goes through the async runner (see DesktopBridge.handleMessage);
+        // reaching here means the call path bypassed it.
+        data = '';
         break;
       default:
         return { ok: false, error: `Unknown tool: ${tool}` };
@@ -164,6 +431,18 @@ export class DesktopBridge {
   private readonly maxReconnectAttempts = 5;
   private gatewayUrl = '';
   private token = '';
+
+  /** Abort hooks for running shell calls, keyed by gateway call id. */
+  private readonly inFlight = new Map<string, () => void>();
+  /** Calls waiting for a free slot (see `maxConcurrent`). */
+  private queue: Array<{ id: string; start: () => void }> = [];
+  private active = 0;
+  /**
+   * A desktop is somebody's actual machine. Two concurrent commands is enough
+   * for a turn that runs a couple in parallel, and bounded enough that a burst
+   * cannot make the whole desktop unresponsive. Everything else queues.
+   */
+  private readonly maxConcurrent = 2;
 
   constructor(options: { gatewayUrl: string; token: string; logger?: Console }) {
     this.gatewayUrl = options.gatewayUrl;
@@ -199,7 +478,11 @@ export class DesktopBridge {
   registerSession(sessionId: string): void {
     this.sessions.add(sessionId);
     if (this.status === 'connected' && this.ws) {
-      this.send({ type: 'register', sessionId, capabilities: ['file_read', 'file_write', 'shell'] });
+      this.send({
+        type: 'register',
+        sessionId,
+        capabilities: ['file_read', 'file_write', 'shell'],
+      });
     }
   }
 
@@ -213,6 +496,7 @@ export class DesktopBridge {
 
   /** Disconnect and clean up. */
   stop(): void {
+    this.cancelAll();
     this.clearTimers();
     if (this.ws) {
       // Unregister all sessions before closing
@@ -261,7 +545,11 @@ export class DesktopBridge {
 
       // Register all known sessions
       for (const sid of this.sessions) {
-        this.send({ type: 'register', sessionId: sid, capabilities: ['file_read', 'file_write', 'shell'] });
+        this.send({
+          type: 'register',
+          sessionId: sid,
+          capabilities: ['file_read', 'file_write', 'shell'],
+        });
       }
 
       // Start heartbeat
@@ -283,6 +571,9 @@ export class DesktopBridge {
       console.warn(`[DesktopBridge] WebSocket closed: ${code} ${reason?.toString() ?? ''}`);
       this.ws = null;
       this.status = 'disconnected';
+      // Nobody is listening for the results any more, and a command that
+      // outlives the connection would keep the desktop busy for nothing.
+      this.cancelAll();
       this.clearTimers();
       this.scheduleReconnect();
     });
@@ -301,17 +592,52 @@ export class DesktopBridge {
         if (filePath) {
           const resolved = path.resolve(filePath);
           if (!isPathAllowed(resolved, this.allowedRoots)) {
-            this.sendResult(msg.id, { ok: false, error: `Access denied: '${filePath}' is outside allowed roots` });
+            this.sendResult(msg.id, {
+              ok: false,
+              error: `Access denied: '${filePath}' is outside allowed roots`,
+            });
             return;
           }
           if (isPathDenied(resolved, this.deniedPatterns)) {
-            this.sendResult(msg.id, { ok: false, error: `Access denied: '${path.basename(filePath)}' matches denied pattern` });
+            this.sendResult(msg.id, {
+              ok: false,
+              error: `Access denied: '${path.basename(filePath)}' matches denied pattern`,
+            });
             return;
           }
         }
 
+        // Shell runs async so the sidecar keeps answering (ping, other calls,
+        // /stop); file tools stay synchronous — they are fast by nature.
+        if (msg.tool === 'shell') {
+          this.scheduleShell(msg.id, msg.args);
+          return;
+        }
+
         const result = executeTool(msg.tool, msg.args);
         this.sendResult(msg.id, result);
+        break;
+      }
+      case 'cancel': {
+        // Running: abort it. Queued: drop it and answer immediately — the
+        // gateway already gave up on this call.
+        const abort = this.inFlight.get(msg.id);
+        if (abort) {
+          abort();
+          break;
+        }
+        const queuedAt = this.queue.findIndex((item) => item.id === msg.id);
+        if (queuedAt >= 0) {
+          this.queue.splice(queuedAt, 1);
+          this.sendShellResult(msg.id, {
+            content: NO_OUTPUT,
+            truncated: false,
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            cancelled: true,
+          });
+        }
         break;
       }
       case 'config': {
@@ -327,6 +653,78 @@ export class DesktopBridge {
         break;
       }
     }
+  }
+
+  // -- Shell scheduling ------------------------------------------------------
+
+  /** Queue a shell call, honouring `maxConcurrent`. */
+  private scheduleShell(id: string, args: Record<string, unknown>): void {
+    const controller = new AbortController();
+    const start = (): void => {
+      this.inFlight.set(id, () => controller.abort());
+      void runShell(args, { signal: controller.signal })
+        .then((result) => this.sendShellResult(id, result))
+        .catch((err: Error) => {
+          this.sendResult(id, { ok: false, error: err.message });
+        })
+        .finally(() => {
+          this.inFlight.delete(id);
+          this.active--;
+          this.drainQueue();
+        });
+    };
+    this.queue.push({ id, start });
+    this.drainQueue();
+  }
+
+  private drainQueue(): void {
+    while (this.active < this.maxConcurrent) {
+      const next = this.queue.shift();
+      if (!next) return;
+      this.active++;
+      next.start();
+    }
+  }
+
+  /** Kill everything in flight (connection drop, app quit). */
+  private cancelAll(): void {
+    for (const abort of this.inFlight.values()) abort();
+    this.inFlight.clear();
+    this.queue = [];
+  }
+
+  /**
+   * Reply with the text *and* the facts.
+   *
+   * `ok` stays "the command succeeded" so an older gateway (which treats
+   * `ok:false` as a raw error and ignores the facts) keeps behaving exactly as
+   * before; the structured fields are what lets a current gateway word the
+   * result the same way it words a local one.
+   */
+  private sendShellResult(id: string, result: Awaited<ReturnType<typeof runShell>>): void {
+    const ok = !result.cancelled && !result.timedOut && result.exitCode === 0;
+    const data: Record<string, unknown> = {
+      content: result.content,
+      exitCode: result.exitCode,
+      signal: result.signal,
+      timedOut: result.timedOut,
+      cancelled: result.cancelled,
+      truncated: result.truncated,
+    };
+    if (result.spillPath) data.spillPath = result.spillPath;
+    this.send({
+      type: 'tool_result',
+      id,
+      ok,
+      data,
+      error: ok
+        ? undefined
+        : result.cancelled
+          ? 'cancelled'
+          : result.timedOut
+            ? 'timed out'
+            : `exit code ${result.exitCode ?? 'null'}`,
+    });
   }
 
   private send(msg: DesktopMessage): void {
@@ -370,7 +768,9 @@ export class DesktopBridge {
       return;
     }
     const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30_000);
-    console.warn(`[DesktopBridge] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts + 1}/${this.maxReconnectAttempts})`);
+    console.warn(
+      `[DesktopBridge] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts + 1}/${this.maxReconnectAttempts})`,
+    );
     this.reconnectTimer = setTimeout(() => this.connect(), delay);
   }
 }
@@ -394,7 +794,11 @@ export function syncBridgeFromConfig(): void {
   const cfg = getGatewayConfig();
   if (cfg.mode === 'remote' && cfg.remoteUrl) {
     const wsUrl = cfg.remoteUrl.replace(/^http/i, 'ws').replace(/\/$/, '') + '/desktop/bridge';
-    if (bridgeTarget && bridgeTarget.gatewayUrl === wsUrl && bridgeTarget.token === cfg.remoteToken) {
+    if (
+      bridgeTarget &&
+      bridgeTarget.gatewayUrl === wsUrl &&
+      bridgeTarget.token === cfg.remoteToken
+    ) {
       return; // already targeted
     }
     const b = ensureBridge();
