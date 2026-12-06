@@ -283,3 +283,33 @@ describe('launch directory is not a write boundary', () => {
     await rm(sibling, { recursive: true, force: true });
   });
 });
+
+describe('PathAccessPolicyImpl offload root', () => {
+  it('reads spilled tool output but cannot write to it', async () => {
+    const base = await mkdtemp(path.join(tmpdir(), 'oma-path-offload-'));
+    const offload = path.join(base, 'offload');
+    await mkdir(offload, { recursive: true });
+    await writeFile(path.join(offload, 'spill.md'), 'full output');
+
+    const policy = new PathAccessPolicyImpl({
+      readRoots: [path.join(base, 'workspace')],
+      writeRoots: [],
+      deniedPatterns: [],
+      autoInjectCwd: false,
+      autoInjectOffloadRoot: offload,
+    });
+
+    // Without the injection this read is denied and every `[Full output: …]`
+    // notice the shell tool hands back is a dead pointer.
+    expect(
+      policy.check({ path: path.join(offload, 'spill.md'), operation: 'read', scope: scope() })
+        .allowed,
+    ).toBe(true);
+    expect(
+      policy.check({ path: path.join(offload, 'spill.md'), operation: 'write', scope: scope() })
+        .allowed,
+    ).toBe(false);
+
+    await rm(base, { recursive: true, force: true });
+  });
+});

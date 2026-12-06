@@ -92,6 +92,20 @@ describe('image_to_text', () => {
   let tmpDir: string;
   let testImagePath: string;
 
+  /**
+   * Pre-warm pi-ai before the per-test budget starts.
+   *
+   * The tool imports `@earendil-works/pi-ai` dynamically on the model-lookup
+   * path, and that module carries the whole vendored provider/model registry:
+   * ~4s cold on an idle machine, and past the 10s per-test timeout when the
+   * suite runs in parallel. The import is the fixture's cost, not the test's, so
+   * it belongs in a hook with its own budget — otherwise this file randomly
+   * fails CI while passing in isolation.
+   */
+  beforeAll(async () => {
+    await import('@earendil-works/pi-ai');
+  }, 60_000);
+
   beforeAll(() => {
     // Create a minimal valid PNG (1x1 pixel) for testing
     tmpDir = mkdtempSync(join(tmpdir(), 'img-test-'));

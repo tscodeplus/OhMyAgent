@@ -1,17 +1,26 @@
 {
   "shell": {
-    "timedOut": "Error: Command timed out or was aborted",
+    "timedOut": "Command timed out and was terminated (the whole process group was killed — any background job started with & in this call is gone too).",
     "error": "Error: {{message}}",
     "noOutput": "(no output)",
     "truncated": "[Output truncated: {{count}} characters omitted]",
-    "streamTruncated": "[... {{count}} characters of output discarded in between ...]"
+    "streamTruncated": "[... {{count}} characters of output discarded in between ...]",
+    "headTailOmitted": "[... {{count}} characters omitted in the middle ...]",
+    "fullOutput": "[Full output: {{path}} — read it with file_read using offset/limit]",
+    "killedBySignal": "terminated by signal {{signal}}",
+    "exitCode": "exit code {{code}}",
+    "running": "Command still running… {{seconds}}s elapsed"
   },
   "fileRead": {
     "accessDenied": "Access denied: path is outside allowed directories",
     "notFound": "Error: File not found",
     "error": "Error reading file",
-    "tooLarge": "File too large to read ({{size}} bytes, limit {{limit}} bytes)",
-    "truncated": "[File truncated: {{count}} characters omitted]"
+    "tooLarge": "File too large to read ({{size}} bytes, limit {{limit}} bytes). Pass offset (1-based start line) and limit (max lines) to read a range.",
+    "truncated": "[File truncated: {{count}} characters omitted]",
+    "moreLines": "[Showing lines {{start}}–{{end}}; more follow — pass offset={{next}} to continue]",
+    "rangeFrom": "[Showing lines {{start}}–{{end}}]",
+    "pastEnd": "[The file ended before line {{offset}}: there is no such line. Use offset=1 to start over, or omit offset to read the whole file.]",
+    "longLine": "[Line {{line}} alone is {{chars}} characters, over the {{limit}}-character read limit: only its first {{limit}} characters are shown. Paging cannot reach the rest of that line (use the shell tool with grep/cut instead).]"
   },
   "fileSearch": {
     "noResults": "No files found matching \"{{pattern}}\" in {{path}}",

@@ -36,6 +36,16 @@ export interface PathAccessPolicyConfig extends PathPolicyConfig {
   agentHome?: string;
   /** Auto-inject this directory into read + write roots. */
   autoInjectMediaCache?: string;
+  /**
+   * Gateway-owned artifact root (the offload/spill directory), injected into
+   * the READ roots only.
+   *
+   * Tool output too large for the context is written there and the model is
+   * handed the absolute path; without this the `file_read` that path tells it
+   * to run is denied by the very path policy that produced the file. Read-only:
+   * the gateway writes spills, the model only reads them back.
+   */
+  autoInjectOffloadRoot?: string;
 }
 
 export class PathAccessPolicyImpl implements PathAccessPolicy {
@@ -156,6 +166,11 @@ function normalizeConfig(config: PathAccessPolicyConfig): {
     const cacheDir = normalizePath(config.autoInjectMediaCache);
     if (!resolvedReadRoots.includes(cacheDir)) resolvedReadRoots.push(cacheDir);
     if (!resolvedWriteRoots.includes(cacheDir)) resolvedWriteRoots.push(cacheDir);
+  }
+
+  if (config.autoInjectOffloadRoot) {
+    const offloadDir = normalizePath(config.autoInjectOffloadRoot);
+    if (!resolvedReadRoots.includes(offloadDir)) resolvedReadRoots.push(offloadDir);
   }
 
   return {

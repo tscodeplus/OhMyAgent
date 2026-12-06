@@ -61,7 +61,7 @@ import type { McpVisibilityConfig } from '../policy/mcp-visibility.js';
 import { matchesAnyToolPattern } from '../policy/tool-pattern.js';
 import type { Orchestrator } from '../orchestrator/orchestrator.js';
 import type { Logger } from 'pino';
-import { OffloadStore } from '../runtime-artifacts/offload-store.js';
+import { OffloadStore, resolveOffloadBaseDir } from '../runtime-artifacts/offload-store.js';
 import { summarizeToolResult } from '../memory/offload-summarizer.js';
 
 import { MermaidCanvas } from '../runtime-artifacts/mermaid-canvas.js';
@@ -961,7 +961,10 @@ export function createAgentFactory(
 
       // Initialize offloadStore for context offloading (P0)
       const offloadCfg = configRef.current.memory.offloading;
-      const offloadBaseDir = offloadCfg?.refDir || path.dirname(configRef.current.database.path);
+      const offloadBaseDir = resolveOffloadBaseDir(
+        offloadCfg?.refDir,
+        configRef.current.database.path,
+      );
       const offloadStore = offloadCfg?.enabled ? new OffloadStore(offloadBaseDir) : undefined;
 
       // Initialize Mermaid canvas for task graph tracking (P1)

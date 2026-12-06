@@ -270,12 +270,52 @@ async function handleComputerUseApproval(
   return undefined;
 }
 
+/**
+ * Compose the approval card's reason line: the model's description first, the
+ * policy reason after it.
+ *
+ * The description is model-authored and lands in a chat card, so it is trimmed
+ * and bounded — a 10KB "description" is a UI hazard, not information. The
+ * command itself stays a separate field: it is what the human must judge, and
+ * the model can describe `rm -rf` as "list files".
+ *
+ * Deliberately *not* the card title. Feishu/QQ derive the header from an i18n
+ * key by command prefix and the WebUI has its own heading — those are the only
+ * parts of the card the model cannot author. All five surfaces (Feishu,
+ * Telegram, WeChat, QQ, WebUI) already render this value as their "reason"
+ * field, right next to the verbatim command. Promoting model text to the title
+ * would let the subject write the line the human skims.
+ */
+const MAX_APPROVAL_DESCRIPTION_CHARS = 160;
+
+function approvalHeadline(
+  description: string | undefined,
+  reason: string | undefined,
+): string | undefined {
+  const headline = description
+    ?.trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_APPROVAL_DESCRIPTION_CHARS);
+  if (!headline) return reason;
+  return reason ? `${headline} — ${reason}` : headline;
+}
+
 async function handleShellApproval(
   deps: BeforeToolCallDeps,
   command: string,
   activeChatId: string,
   activeMessageId: string | undefined,
   activeDispatcher: ReplyDispatcher | undefined,
+  /**
+   * The model's own one-line description of what the command does.
+   *
+   * It rides on the approval's `reason`, never on `command`: the command string
+   * is the subject the risk assessor, the allowlist matcher and the decision
+   * record all key on, and a model-authored string must not be able to move any
+   * of those. It is display-only, and always shown *next to* the command — the
+   * model can describe `rm -rf` as "list files", so the command stays visible.
+   */
+  description?: string,
 ): Promise<BeforeToolCallResult | undefined> {
   const {
     approvalGate,
@@ -331,7 +371,11 @@ async function handleShellApproval(
       requestId,
       command,
       risk,
-      reason,
+      // Display only: the model's description as the headline, the policy
+      // reason (if any) appended after it. Bounded because it is model-authored
+      // and lands in a chat card — an unbounded string is a UI hazard, not
+      // information.
+      reason: approvalHeadline(description, reason),
       chatId: activeChatId,
       sessionId: sessionId ?? '',
     });
@@ -714,13 +758,14 @@ async function handleViaPolicyCenter(
 
   // Step 5: Requires approval → reuse existing approval UI send logic
   if (context.toolCall.name === 'shell') {
-    const shellArgs = context.args as { command?: string };
+    const shellArgs = context.args as { command?: string; description?: string };
     return handleShellApproval(
       deps,
       shellArgs?.command ?? '',
       activeChatId ?? '',
       activeMessageId,
       activeDispatcher,
+      shellArgs?.description,
     );
   }
 
@@ -885,7 +930,7 @@ export function createBeforeToolCall(deps: BeforeToolCallDeps) {
       );
     }
 
-    const args = context.args as { command?: string };
+    const args = context.args as { command?: string; description?: string };
     if (!args?.command) {
       return undefined;
     }
@@ -903,6 +948,7 @@ export function createBeforeToolCall(deps: BeforeToolCallDeps) {
       activeChatId ?? '',
       activeMessageId,
       activeDispatcher,
+      args.description,
     );
   };
 }

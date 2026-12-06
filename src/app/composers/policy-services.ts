@@ -3,14 +3,16 @@ import type { openDatabase } from '../../memory/db.js';
 import { ApprovalPolicyRepository } from '../../memory/repositories/approval-policy-repository.js';
 import { SQLiteApprovalGate } from '../../tools/approval-gate.js';
 import { ReplyApprovalRegistry } from '../../../extensions/channel-feishu/render/reply-approval-registry.js';
+import type { PathAccessPolicyConfig } from '../../policy/path-policy.js';
 import { PathAccessPolicyImpl } from '../../policy/path-policy.js';
 import { ShellExecutionPolicyImpl } from '../../policy/shell/evaluator.js';
 import { ToolVisibilityPolicyImpl } from '../../policy/tool-visibility.js';
 import { ApprovalResolutionPolicyImpl } from '../../policy/approval/resolution.js';
 import { AgentInheritancePolicyImpl } from '../../policy/inheritance/scope-merge.js';
 import { PolicyCenterImpl } from '../../policy/policy-center.js';
-import { getAgentHome, resolveAgentPath } from '../../shared/agent-home.js';
+import { getAgentHome } from '../../shared/agent-home.js';
 import { configEventBus } from '../config-event-bus.js';
+import { resolveArtifactRoots } from '../../policy/artifact-roots.js';
 
 export interface PolicyServices {
   policyRepository: ApprovalPolicyRepository;
@@ -39,10 +41,27 @@ export function effectiveShellExecMode(
   return execMode;
 }
 
-/** Attachment cache dir is a relative config value — anchor it like its writer does. */
-function mediaCacheRoot(config: AppConfig): string | undefined {
-  const cacheDir = config.multimodal?.attachments?.cacheDir;
-  return cacheDir ? resolveAgentPath(cacheDir) : undefined;
+/**
+ * Path-policy config for a given config snapshot, including the artifact roots.
+ *
+ * Exported so a test can build the *same* policy the gateway builds and assert
+ * that every artifact root is readable — the check that would have caught the
+ * offload root never being injected.
+ */
+export function buildPathPolicyConfig(config: AppConfig): PathAccessPolicyConfig {
+  const roots = resolveArtifactRoots(config);
+  const root = (id: 'offload' | 'media-cache') => roots.find((r) => r.id === id)?.path;
+  return {
+    readRoots: config.policy?.path?.readRoots ?? config.tools.fileRead.allowedRoots,
+    writeRoots: config.policy?.path?.writeRoots ?? [],
+    deniedPatterns: config.policy?.path?.deniedPatterns ?? config.tools.fileRead.deniedPatterns,
+    // cwd: readable only (launch dir is not a write boundary). agentHome: the
+    // explicit read+write root, from OHMYAGENT_HOME — see src/shared/agent-home.ts.
+    autoInjectCwd: true,
+    agentHome: getAgentHome(),
+    autoInjectMediaCache: root('media-cache'),
+    autoInjectOffloadRoot: root('offload'),
+  };
 }
 
 export function createPolicyServices(
@@ -65,16 +84,7 @@ export function createPolicyServices(
   approvalGate.createWhitelistPolicies(seedAllowlist);
 
   const replyApprovalRegistry = new ReplyApprovalRegistry();
-  const pathPolicy = new PathAccessPolicyImpl({
-    readRoots: config.policy?.path?.readRoots ?? config.tools.fileRead.allowedRoots,
-    writeRoots: config.policy?.path?.writeRoots ?? [],
-    deniedPatterns: config.policy?.path?.deniedPatterns ?? config.tools.fileRead.deniedPatterns,
-    // cwd: readable only (launch dir is not a write boundary). agentHome: the
-    // explicit read+write root, from OHMYAGENT_HOME — see src/shared/agent-home.ts.
-    autoInjectCwd: true,
-    agentHome: getAgentHome(),
-    autoInjectMediaCache: mediaCacheRoot(config),
-  });
+  const pathPolicy = new PathAccessPolicyImpl(buildPathPolicyConfig(config));
 
   const shellPolicy = new ShellExecutionPolicyImpl({ approvalGate });
   const toolVisibility = new ToolVisibilityPolicyImpl();
@@ -107,14 +117,7 @@ export function createPolicyServices(
     );
   });
   configEventBus.onReload((c) => {
-    pathPolicy.updateConfig({
-      readRoots: c.policy?.path?.readRoots ?? c.tools.fileRead.allowedRoots,
-      writeRoots: c.policy?.path?.writeRoots ?? [],
-      deniedPatterns: c.policy?.path?.deniedPatterns ?? c.tools.fileRead.deniedPatterns,
-      autoInjectCwd: true,
-      agentHome: getAgentHome(),
-      autoInjectMediaCache: mediaCacheRoot(c),
-    });
+    pathPolicy.updateConfig(buildPathPolicyConfig(c));
   });
 
   return {

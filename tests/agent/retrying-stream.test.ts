@@ -277,17 +277,20 @@ describe('createRetryingStreamFn — idle timeout', () => {
     const wrapped = createRetryingStreamFn(() => stream, {
       maxRetries: 1,
       baseDelayMs: 1,
-      idleTimeoutMs: 30,
+      // 12x headroom over the 25ms gaps on purpose: with a 30ms cap and 15ms
+      // gaps (2x) a single delayed timer under parallel load aborted the stream
+      // and turned this into an intermittent failure. What the test asserts is
+      // the *ratio* — deltas arriving under the cap keep the attempt alive.
+      idleTimeoutMs: 300,
     })(model, context, {});
 
     const consuming = collect(wrapped);
     stream.push(startEvent());
-    // Pause 15ms between deltas — under the 30ms idle cap every time.
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 25));
     stream.push(deltaEvent('a'));
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 25));
     stream.push(deltaEvent('b'));
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 25));
     stream.push(doneEvent());
     stream.end(makeMessage({ content: [{ type: 'text', text: 'ok' }] }));
 

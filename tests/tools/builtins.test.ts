@@ -20,14 +20,19 @@ describe('shell-tool', () => {
     expectToolResultContains(result, 'Error');
   });
 
-  it('truncates long output', async () => {
-    const tool = createShellTool({ maxOutputLength: 50 });
+  it('truncates long output but keeps the tail', async () => {
+    // 200, not 50: the omission notice counts inside the budget now, and in en
+    // it is ~47 characters — at 50 the notice alone exhausts the cap.
+    const tool = createShellTool({ maxOutputLength: 200 });
     const result = await tool.execute('call-1', {
-      command:
-        'python3 -c "print(\'a\' * 200)" || perl -e "print \'a\' x 200" || echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      // Head and tail are distinguishable, so a head-only truncation (which used
+      // to drop the verdict at the end of every long build log) fails here.
+      command: "node -e \"process.stdout.write('a'.repeat(196) + 'TAIL-MARKER')\"",
     });
-    expect(extractToolText(result).length).toBeLessThan(200);
-    expectToolResultContains(result, 'truncated');
+    const text = extractToolText(result);
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text).toContain('omitted');
+    expect(text).toContain('TAIL-MARKER');
   });
 });
 

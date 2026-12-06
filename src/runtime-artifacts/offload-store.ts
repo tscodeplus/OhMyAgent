@@ -29,6 +29,24 @@ export interface OffloadRecord {
 }
 
 /**
+ * Resolve the offload base directory: an explicit `refDir` wins, otherwise it
+ * sits next to the database.
+ *
+ * Every producer and consumer of a spill path must use this — the offload store
+ * that writes the file, the shell tool that hands the model its path, and the
+ * path policy that has to admit the read. A second copy of this formula that
+ * drifts silently turns every `[Full output: …]` notice into a dead pointer.
+ */
+export function resolveOffloadBaseDir(refDir: string | undefined, databasePath: string): string {
+  return path.resolve(refDir || path.dirname(databasePath));
+}
+
+/** The `{baseDir}/offload` root that holds per-session directories and spills. */
+export function resolveOffloadRoot(refDir: string | undefined, databasePath: string): string {
+  return path.resolve(resolveOffloadBaseDir(refDir, databasePath), 'offload');
+}
+
+/**
  * Persistent, synchronous file-based store for offloaded tool results.
  *
  * Directory layout:

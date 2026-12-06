@@ -1,17 +1,26 @@
 {
   "shell": {
-    "timedOut": "错误：命令执行超时或被中止",
+    "timedOut": "命令执行超时，已被终止（整个进程组一并杀掉：本次调用里用 `&` 起的后台任务也一起结束了）。",
     "error": "错误：{{message}}",
     "noOutput": "（无输出）",
     "truncated": "[输出已截断：省略了 {{count}} 个字符]",
-    "streamTruncated": "[...中间省略了 {{count}} 个字符...]"
+    "streamTruncated": "[...中间省略了 {{count}} 个字符...]",
+    "headTailOmitted": "[...中间省略了 {{count}} 个字符...]",
+    "fullOutput": "[完整输出：{{path}} — 用 file_read 配合 offset/limit 读取]",
+    "killedBySignal": "被信号 {{signal}} 终止",
+    "exitCode": "exit code {{code}}",
+    "running": "命令仍在执行… 已用时 {{seconds}} 秒"
   },
   "fileRead": {
     "accessDenied": "访问被拒绝：路径在允许目录之外",
     "notFound": "错误：文件未找到",
     "error": "读取文件时出错",
-    "tooLarge": "文件过大，无法读取（{{size}} 字节，上限 {{limit}} 字节）",
-    "truncated": "[文件已截断：省略了 {{count}} 个字符]"
+    "tooLarge": "文件过大，无法读取（{{size}} 字节，上限 {{limit}} 字节）。用 offset（起始行号，从 1 开始）和 limit（最多行数）读取指定范围。",
+    "truncated": "[文件已截断：省略了 {{count}} 个字符]",
+    "moreLines": "[已显示第 {{start}}–{{end}} 行，后面还有内容；用 offset={{next}} 继续读取]",
+    "rangeFrom": "[已显示第 {{start}}–{{end}} 行]",
+    "pastEnd": "[文件在第 {{offset}} 行之前就结束了：没有这一行。用 offset=1 从头读，或省略 offset 读全文。]",
+    "longLine": "[第 {{line}} 行自身有 {{chars}} 个字符，超过单次读取上限 {{limit}}：只显示前 {{limit}} 个字符。该行剩下的部分无法用分页读到（可用 shell 工具 grep/cut 截取）。]"
   },
   "fileSearch": {
     "noResults": "在 {{path}} 中未找到匹配 \"{{pattern}}\" 的文件",

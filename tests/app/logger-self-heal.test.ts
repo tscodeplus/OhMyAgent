@@ -4,7 +4,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLogger, resetLogger } from '../../src/app/logger';
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Wait for an async transport to catch up.
+ *
+ * Fixed sleeps were the flake: the pino worker thread flushes on its own
+ * schedule, so a loaded machine can take longer than any constant that is still
+ * fast on an idle one. Poll with a deadline instead, and fail with the real
+ * elapsed time.
+ */
+async function waitFor(check: () => boolean, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`condition not met within ${timeoutMs}ms`);
+}
 
 /**
  * Self-healing log transport tests.
@@ -34,16 +49,14 @@ describe('file-self-heal transport', () => {
 
   it('creates the log file on first write', async () => {
     createLogger().info('first line');
-    await sleep(600);
-    expect(existsSync(logFile)).toBe(true);
+    await waitFor(() => existsSync(logFile));
   });
 
   it('recreates the log file after it is deleted externally', async () => {
     const logger = createLogger();
 
     logger.info('line one');
-    await sleep(600);
-    expect(existsSync(logFile)).toBe(true);
+    await waitFor(() => existsSync(logFile));
 
     // Simulate the user deleting the log file while the server is running.
     rmSync(logFile, { force: true });
@@ -51,10 +64,9 @@ describe('file-self-heal transport', () => {
 
     // The next write must recreate the file (no restart needed).
     logger.info('line after delete');
-    await sleep(800);
-    expect(existsSync(logFile)).toBe(true);
-
     const { readFileSync } = await import('node:fs');
-    expect(readFileSync(logFile, 'utf8')).toContain('line after delete');
+    await waitFor(
+      () => existsSync(logFile) && readFileSync(logFile, 'utf8').includes('line after delete'),
+    );
   });
 });

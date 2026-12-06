@@ -1,0 +1,288 @@
+/**
+ * Shell output shaping + spill.
+ *
+ * Three contracts are pinned here, each one a bug that used to be invisible:
+ *   - a long output keeps its TAIL (the verdict of a build log), not only its head;
+ *   - the full text reaches disk and the model is told the absolute path;
+ *   - a per-call `timeout_ms` is clamped instead of trusted.
+ */
+
+import { describe, it, expect, afterAll } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import {
+  createShellToolDefinition,
+  shellOffloadFromConfig,
+} from '../../../src/tools/builtins/shell/definition.js';
+import { createShellTool } from '../../../src/tools/builtins/shell-tool.js';
+import {
+  clampCallTimeoutMs,
+  DEFAULT_MAX_CALL_TIMEOUT_MS,
+  MIN_CALL_TIMEOUT_MS,
+} from '../../../src/tools/builtins/shell/timeout.js';
+
+function makeCtx(overrides: Record<string, unknown> = {}) {
+  return { cwd: process.cwd(), services: {}, policyScope: {} as any, ...overrides } as any;
+}
+
+function resultText(result: { content: unknown[] }): string {
+  return (result.content as any[]).map((b: any) => b.text ?? '').join('');
+}
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'oma-shell-spill-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterAll(async () => {
+  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+/** A command whose output is long enough to be truncated at both ends. */
+const LONG_OUTPUT = "node -e \"process.stdout.write('a'.repeat(196) + 'TAIL-MARKER')\"";
+
+describe('shell output truncation', () => {
+  it('keeps head and tail, dropping only the middle', async () => {
+    // 200 rather than 50: the omission notice is itself ~47 characters in en,
+    // and it now counts inside the budget. At a 50-character cap the notice
+    // alone exhausts it (covered by the pathological-cap case below), which
+    // says nothing about head/tail behaviour.
+    const def = createShellToolDefinition({ maxOutputLength: 200 });
+    const result = await def.execute({ command: LONG_OUTPUT }, makeCtx());
+
+    const text = resultText(result);
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text).toContain('omitted');
+    // The tail is what a head-only truncation used to throw away.
+    expect(text).toContain('TAIL-MARKER');
+  });
+
+  it('does not spill when the output fits', async () => {
+    const baseDir = await makeTempDir();
+    const def = createShellToolDefinition({
+      maxOutputLength: 12_000,
+      offload: { enabled: true, baseDir },
+    });
+    const result = await def.execute({ command: 'echo small' }, makeCtx({ sessionId: 's1' }));
+
+    expect(resultText(result)).toContain('small');
+    expect((result.metadata ?? {}).fullOutputPath).toBeUndefined();
+    expect(existsSync(join(baseDir, 'offload'))).toBe(false);
+  });
+});
+
+describe('shell output spill', () => {
+  it('writes the full output to disk and hands the model an absolute path', async () => {
+    const baseDir = await makeTempDir();
+    const def = createShellToolDefinition({
+      maxOutputLength: 50,
+      offload: { enabled: true, baseDir },
+    });
+    const result = await def.execute({ command: LONG_OUTPUT }, makeCtx({ sessionId: 'sess-1' }));
+
+    const text = resultText(result);
+    const absPath = (result.metadata ?? {}).fullOutputPath as string;
+    expect(absPath).toBeTruthy();
+    expect(text).toContain(absPath);
+    // The path must be usable by file_read: absolute, under the offload root.
+    expect(absPath.startsWith(baseDir)).toBe(true);
+    expect(existsSync(absPath)).toBe(true);
+
+    // The spilled payload is the PRE-truncation text — the whole point is that
+    // the model can page back in what the context could not hold.
+    const spilled = await readFile(absPath, 'utf-8');
+    expect(spilled).toHaveLength(207);
+    expect(spilled).toContain('TAIL-MARKER');
+  });
+
+  it('never leaks the full text into metadata', async () => {
+    const baseDir = await makeTempDir();
+    const def = createShellToolDefinition({
+      maxOutputLength: 50,
+      offload: { enabled: true, baseDir },
+    });
+    const result = await def.execute({ command: LONG_OUTPUT }, makeCtx({ sessionId: 'sess-2' }));
+    // metadata is persisted and replayed on cold reload — a 200-char payload is
+    // tolerable, but the contract is that only the path survives.
+    expect(Object.keys(result.metadata ?? {})).not.toContain('fullOutput');
+    expect(JSON.stringify(result.metadata)).not.toContain('TAIL-MARKER');
+  });
+
+  it('keeps head + tail when spilling is disabled or the session is unknown', async () => {
+    const def = createShellToolDefinition({ maxOutputLength: 200 });
+    const result = await def.execute({ command: LONG_OUTPUT }, makeCtx());
+    expect(resultText(result)).toContain('TAIL-MARKER');
+    expect(result.metadata?.fullOutputPath).toBeUndefined();
+  });
+});
+
+describe('per-call timeout', () => {
+  it('clamps into [MIN, ceiling]', () => {
+    expect(clampCallTimeoutMs(5_000)).toBe(5_000);
+    expect(clampCallTimeoutMs(1)).toBe(MIN_CALL_TIMEOUT_MS);
+    expect(clampCallTimeoutMs(1e12)).toBe(DEFAULT_MAX_CALL_TIMEOUT_MS);
+    expect(clampCallTimeoutMs(120_000, 90_000)).toBe(90_000);
+    expect(clampCallTimeoutMs(undefined)).toBeUndefined();
+    expect(clampCallTimeoutMs('5000' as unknown as number)).toBeUndefined();
+    expect(clampCallTimeoutMs(Number.NaN)).toBeUndefined();
+  });
+
+  it('honours a longer per-call timeout than the default', async () => {
+    const def = createShellToolDefinition({ timeoutMs: 200 });
+    const start = Date.now();
+    const result = await def.execute(
+      // Sleeps past the 200ms default but well inside the requested 3s.
+      { command: 'node -e "setTimeout(() => {}, 1200)"', timeout_ms: 3_000 },
+      makeCtx(),
+    );
+    expect(Date.now() - start).toBeGreaterThan(900);
+    expect(resultText(result)).not.toMatch(/超时|timed out/i);
+  });
+
+  it('never kills a healthy command at the SIGKILL grace period', async () => {
+    // Regression: the SIGKILL escalation timer was armed at spawn, so every
+    // command outliving the 5s grace died with a non-zero exit and no
+    // diagnostic — a long build, an install, a test run. The grace may only
+    // follow a SIGTERM that the call timeout (or an abort) actually sent.
+    const legacy = createShellTool({ timeoutMs: 5_000, killGraceMs: 150 });
+    const started = Date.now();
+    const result = (await legacy.execute('t', {
+      command: 'node -e "setTimeout(() => {}, 700)"',
+    })) as {
+      isError?: boolean;
+      content: unknown;
+    };
+    expect(Date.now() - started).toBeGreaterThanOrEqual(600);
+    expect(result.isError).toBeFalsy();
+  });
+
+  it('still escalates when the timeout fires', async () => {
+    const legacy = createShellTool({ timeoutMs: 200, killGraceMs: 100 });
+    const started = Date.now();
+    const result = (await legacy.execute('t', {
+      command: 'node -e "setTimeout(() => {}, 5000)"',
+    })) as {
+      isError?: boolean;
+    };
+    expect(result.isError).toBe(true);
+    // SIGTERM at 200ms ends it; the escalation is a fallback, not the deadline.
+    expect(Date.now() - started).toBeLessThan(2_500);
+  });
+
+  it('declares the requested timeout to the turn watchdog', () => {
+    const def = createShellToolDefinition({ timeoutMs: 60_000 });
+    const budget = def.runtimeBudgetMs as (args: unknown) => number;
+    expect(budget({ timeout_ms: 300_000 })).toBe(305_000);
+    // Clamped before it reaches the watchdog.
+    expect(budget({ timeout_ms: 10_000_000 })).toBe(DEFAULT_MAX_CALL_TIMEOUT_MS + 5_000);
+    // No per-call value → the configured default plus settle grace.
+    expect(budget({})).toBe(65_000);
+  });
+});
+
+describe('shellOffloadFromConfig', () => {
+  it('is undefined when offloading is disabled', () => {
+    expect(shellOffloadFromConfig({ enabled: false, refDir: '' }, '/data/app.db')).toBeUndefined();
+    expect(shellOffloadFromConfig(undefined, '/data/app.db')).toBeUndefined();
+  });
+
+  it('falls back to the database directory, mirroring agent-factory', async () => {
+    const baseDir = await makeTempDir();
+    const databasePath = join(baseDir, 'data', 'app.db');
+    const resolved = shellOffloadFromConfig({ enabled: true, refDir: '' }, databasePath);
+    expect(resolved?.baseDir).toBe(resolve(join(baseDir, 'data')));
+  });
+
+  it('prefers an explicit refDir', async () => {
+    const baseDir = await makeTempDir();
+    const refDir = join(baseDir, 'spill-root');
+    const resolved = shellOffloadFromConfig(
+      { enabled: true, refDir },
+      join(baseDir, 'data', 'app.db'),
+    );
+    expect(resolved?.baseDir).toBe(resolve(refDir));
+  });
+});
+
+describe('signal deaths are named', () => {
+  it('names the signal instead of printing "exit code null"', async () => {
+    // `code` is null when a process is signaled; "exit code null" reads like a
+    // gateway bug. The branch is unit-tested rather than spawned: the shell
+    // converts a grandchild's signal death into an ordinary exit code, and a
+    // self-kill is not expressible portably (`$$` is literal under cmd.exe).
+    const { describeExit } = await import('../../../src/tools/builtins/shell/exit-status.js');
+    expect(describeExit(null, 'SIGKILL')).toMatch(/SIGKILL/);
+    expect(describeExit(null, 'SIGKILL')).not.toContain('null');
+    expect(describeExit(3, null)).toContain('3');
+  });
+});
+
+describe('progress while a command runs', () => {
+  it('reports elapsed time so a long silent command is not a frozen turn', async () => {
+    const def = createShellToolDefinition({ timeoutMs: 5_000, progressIntervalMs: 80 });
+    const updates: string[] = [];
+    await def.execute(
+      { command: 'node -e "setTimeout(() => {}, 400)"' },
+      makeCtx({ onProgress: (text: string) => updates.push(text) }),
+    );
+    // Without the heartbeat the channel sees nothing between start and end.
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.join('\n')).toMatch(/running|执行/);
+  });
+
+  it('stays quiet when the caller supplied no progress sink', async () => {
+    const def = createShellToolDefinition({ timeoutMs: 5_000, progressIntervalMs: 50 });
+    const result = await def.execute({ command: 'echo hi' }, makeCtx());
+    expect(resultText(result)).toContain('hi');
+  });
+});
+
+describe('a kill request always settles the call', () => {
+  // POSIX-only: the guard exists for the Windows `taskkill` fallback, and the
+  // way to beat a process-group SIGKILL on POSIX is to leave the group — which
+  // is exactly `detached`. Windows `taskkill /T` walks by parent pid, so the
+  // escape hatch this test relies on does not exist there.
+  it.skipIf(process.platform === 'win32')(
+    'returns after the grace period even when a pipe holder escapes the group',
+    async () => {
+      const legacy = createShellTool({ timeoutMs: 300, killGraceMs: 150 });
+      const started = Date.now();
+      const result = (await legacy.execute('t', {
+        // A detached child inherits stdout and survives the group kill, so
+        // 'close' never fires. Without the settle guard this hangs for 30s.
+        // The detached child holds stdout but leaves the group, so 'close'
+        // cannot fire until it exits (6s). The guard settles at grace + 1s, so
+        // "under 4s" proves the guard ran and "6s" bounds the leftover process.
+        command: `node -e "require('child_process').spawn('sleep',['6'],{detached:true,stdio:'inherit'}); setTimeout(()=>{},30000)"`,
+      })) as { isError?: boolean };
+      expect(result.isError).toBe(true);
+      expect(Date.now() - started).toBeLessThan(4_000);
+    },
+    20_000,
+  );
+});
+
+describe('output budget is the budget', () => {
+  it('keeps head + notice + tail inside maxChars', async () => {
+    const { limitOutputHeadTail } =
+      await import('../../../src/tools/builtins/shell/limit-output.js');
+    const text = 'H'.repeat(5_000) + 'TAIL-MARKER';
+    for (const budget of [200, 1_000, 4_000]) {
+      const limited = limitOutputHeadTail(text, budget);
+      // The omission notice used to be added on top of the budget.
+      expect(limited.text.length).toBeLessThanOrEqual(budget);
+      expect(limited.text).toContain('TAIL-MARKER');
+      expect(limited.omittedChars).toBeGreaterThan(0);
+    }
+
+    // The notice alone exceeds a tiny cap: still must not emit more than the cap.
+    const tiny = limitOutputHeadTail('x'.repeat(10_000), 12);
+    expect(tiny.text.length).toBeLessThanOrEqual(12);
+    expect(tiny.truncated).toBe(true);
+  });
+});

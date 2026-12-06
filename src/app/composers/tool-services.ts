@@ -14,7 +14,10 @@ import {
   createDefaultMemoryFilter,
 } from '../../tools/builtins/memory-store-tool.js';
 import { createSessionSummarizeTool } from '../../tools/builtins/session-summarize-tool.js';
-import { createShellToolDefinition } from '../../tools/builtins/shell/definition.js';
+import {
+  createShellToolDefinition,
+  shellOffloadFromConfig,
+} from '../../tools/builtins/shell/definition.js';
 import { createFileReadToolDefinition } from '../../tools/builtins/files/read-definition.js';
 import { createFileSearchToolDefinition } from '../../tools/builtins/files/search-definition.js';
 import { createMemoryRecallToolDefinition } from '../../tools/builtins/memory/recall-definition.js';
@@ -159,6 +162,7 @@ export function createToolServices(input: {
       createShellToolDefinition({
         timeoutMs: c.tools.defaultTimeoutMs,
         maxOutputLength: c.tools.maxOutputLength,
+        offload: shellOffloadFromConfig(c.memory.offloading, c.database.path),
       }),
     );
   });
@@ -213,6 +217,7 @@ export function registerV4ToolDefinitions(input: {
     createShellToolDefinition({
       timeoutMs: config.tools.defaultTimeoutMs,
       maxOutputLength: config.tools.maxOutputLength,
+      offload: shellOffloadFromConfig(config.memory.offloading, config.database.path),
     }),
   );
   toolPlatformRegistry.registerDefinition(createFileReadToolDefinition({ config, policyCenter }));

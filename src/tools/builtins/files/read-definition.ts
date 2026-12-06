@@ -8,9 +8,11 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import { shouldRouteToDesktopBridge } from '../../platform/tool-context.js';
 import { expandHomePath } from '../../../shared/path-utils.js';
+import { i18n } from '../../../i18n/index.js';
+import { MAX_READ_CHARS, isPagedRead, readFilePaged } from '../files/paged-read.js';
 import { createFileReadTool, type FileReadToolDeps } from '../file-read-tool.js';
 
-const MAX_FILE_SIZE = 100_000;
+const MAX_FILE_SIZE = MAX_READ_CHARS;
 
 export const fileReadToolCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -69,9 +71,23 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
 
       // When approval was already handled by v4 hooks, skip internal path check
       if (ctx.approvalAlreadyHandled) {
+        const {
+          path: rawPath,
+          offset,
+          limit,
+        } = args as {
+          path: string;
+          offset?: number;
+          limit?: number;
+        };
         try {
-          const rawPath = (args as { path: string }).path;
           const resolvedPath = path.resolve(expandHomePath(rawPath));
+          // Paged read: stream the range, no size ceiling — this is how the
+          // model reaches into a spilled shell output larger than 100KB.
+          if (isPagedRead({ offset, limit })) {
+            const paged = await readFilePaged(resolvedPath, { offset, limit });
+            return { content: [{ type: 'text' as const, text: paged.text }], isError: false };
+          }
           // Size pre-check via fd stat (symlink-safe — the path cannot be
           // swapped between check and read): reject oversized files before
           // reading so a multi-GB file is never pulled into memory, and bound
@@ -84,7 +100,10 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
                 content: [
                   {
                     type: 'text',
-                    text: `File too large to read (${stats.size} bytes, limit ${MAX_FILE_SIZE} bytes)`,
+                    text: i18n.t('tools-builtins:fileRead.tooLarge', {
+                      size: stats.size,
+                      limit: MAX_FILE_SIZE,
+                    }),
                   },
                 ],
                 isError: true,

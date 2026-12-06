@@ -5,11 +5,12 @@ import { Type } from 'typebox';
 import { i18n } from '../../i18n/index.js';
 import { isWithinRoot, allowedRootsWithFallback } from '../../shared/path-utils.js';
 import { isDeniedByPatterns } from '../../shared/glob.js';
+import { MAX_READ_CHARS, isPagedRead, readFilePaged } from './files/paged-read.js';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { PolicyCenter } from '../../policy/types.js';
 import type { AppConfig } from '../../app/types.js';
 
-const MAX_FILE_SIZE = 100_000; // 100K characters
+const MAX_FILE_SIZE = MAX_READ_CHARS; // 100K characters
 
 export interface FileReadToolOptions {
   /** Absolute directory paths that are allowed for reading. Empty falls back to [process.cwd()]. */
@@ -74,8 +75,25 @@ export function createFileReadTool(param?: FileReadToolDeps | FileReadToolOption
       'Read file contents. Use for ANY file — do not pre-check paths. The approval system handles restricted paths.',
     parameters: Type.Object({
       path: Type.String({ description: 'The file path to read' }),
+      offset: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          description:
+            'Line number to start from (1-based). Use to page through a file too large to read in one call.',
+        }),
+      ),
+      limit: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          description: 'Maximum number of lines to return. Omit to read to the end of the file.',
+        }),
+      ),
     }),
-    execute: async (_toolCallId: string, params: { path: string }, ctx?: any) => {
+    execute: async (
+      _toolCallId: string,
+      params: { path: string; offset?: number; limit?: number },
+      ctx?: any,
+    ) => {
       try {
         const rawPath = params.path;
 
@@ -145,12 +163,23 @@ export function createFileReadTool(param?: FileReadToolDeps | FileReadToolOption
 
         // ---- Read the file ----
         //
+        // A paged read (`offset`/`limit`) streams just the requested range, so
+        // it is the only way into an artifact larger than MAX_FILE_SIZE —
+        // including the ones this gateway itself spills to disk. The whole-file
+        // read keeps the size pre-check below.
+        if (isPagedRead(params)) {
+          const paged = await readFilePaged(resolvedPath, {
+            offset: params.offset,
+            limit: params.limit,
+          });
+          return { content: [{ type: 'text' as const, text: paged.text }] };
+        }
+
         // Size pre-check: stat the opened fd (symlink-safe — the path cannot
         // be swapped between check and read) and reject oversized files before
         // reading, so a multi-GB file is never pulled into memory. The fd read
         // is bounded to the stat'd size, capping memory even if the file grows
         // between stat and read.
-
         let handle: Awaited<ReturnType<typeof open>> | undefined;
         try {
           handle = await open(resolvedPath, 'r');

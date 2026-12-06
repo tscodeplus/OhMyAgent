@@ -206,3 +206,65 @@ describe('legacy fallback without a PolicyCenter', () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe('shell approval headline', () => {
+  function deps(present: ReturnType<typeof vi.fn>) {
+    const pendingApprovals = new PendingApprovalStore();
+    vi.spyOn(pendingApprovals, 'create').mockResolvedValue('approve_once');
+    return {
+      approvalGate: makeLegacyGate(),
+      approvalPort: {
+        getSession: () => ({ present, resolve: vi.fn(async () => undefined) }),
+      } as any,
+      approvalTimeoutMs: 30_000,
+      pendingApprovals,
+      sessionId: 'session-shell',
+      chatId: 'chat-shell',
+      resolvedSkillScope: { scope: 'global' as const, scopeKey: '' },
+      effectiveProfile: 'full',
+      shellMode: 'full' as const,
+      channel: 'feishu' as const,
+    };
+  }
+
+  it('shows the model description as the headline and keeps the command verbatim', async () => {
+    const present = vi.fn(async (_request: ApprovalPresentation) => 'msg-1');
+    const beforeToolCall = createBeforeToolCall(deps(present) as any);
+
+    await beforeToolCall({
+      toolCall: { name: 'shell' },
+      args: { command: 'rm -rf /tmp/build', description: '清理构建产物' },
+    });
+
+    const shown = present.mock.calls[0][0] as ApprovalPresentation;
+    // The command is what the human judges — the description must never
+    // replace it, because a model can misdescribe a destructive command.
+    expect(shown.command).toBe('rm -rf /tmp/build');
+    expect(shown.reason).toContain('清理构建产物');
+  });
+
+  it('bounds and flattens a model-authored description', async () => {
+    const present = vi.fn(async (_request: ApprovalPresentation) => 'msg-2');
+    const beforeToolCall = createBeforeToolCall(deps(present) as any);
+
+    await beforeToolCall({
+      toolCall: { name: 'shell' },
+      args: { command: 'echo hi', description: `${'x\n'.repeat(400)}` },
+    });
+
+    const reason = (present.mock.calls[0][0] as ApprovalPresentation).reason ?? '';
+    expect(reason.length).toBeLessThanOrEqual(161); // 160 + the em dash
+    expect(reason).not.toContain('\n');
+  });
+
+  it('leaves the reason untouched when the model gives no description', async () => {
+    const present = vi.fn(async (_request: ApprovalPresentation) => 'msg-3');
+    const beforeToolCall = createBeforeToolCall(deps(present) as any);
+
+    await beforeToolCall({ toolCall: { name: 'shell' }, args: { command: 'echo hi' } });
+
+    const shown = present.mock.calls[0][0] as ApprovalPresentation;
+    expect(shown.command).toBe('echo hi');
+    expect(shown.reason ?? '').not.toContain('undefined');
+  });
+});

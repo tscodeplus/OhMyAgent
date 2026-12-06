@@ -2,11 +2,28 @@ import { spawn, spawnSync } from 'child_process';
 import { StringDecoder } from 'string_decoder';
 import { Type } from 'typebox';
 import { i18n } from '../../i18n/index.js';
+import { describeExit } from './shell/exit-status.js';
+import { limitOutputHeadTail } from './shell/limit-output.js';
+import {
+  clampCallTimeoutMs,
+  DEFAULT_MAX_CALL_TIMEOUT_MS,
+  MIN_CALL_TIMEOUT_MS,
+} from './shell/timeout.js';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 
 export interface ShellToolOptions {
   timeoutMs?: number;
   maxOutputLength?: number;
+  /**
+   * Ceiling for a per-call `timeout_ms` (default 10 minutes, matching
+   * `DEFAULT_TOOL_RUNTIME_MS`). A call may ask for less, never more.
+   */
+  maxCallTimeoutMs?: number;
+  /**
+   * Delay between SIGTERM and SIGKILL when a call is ended (default 5s).
+   * Exposed so tests can exercise the escalation without waiting the real gap.
+   */
+  killGraceMs?: number;
 }
 
 /**
@@ -19,6 +36,9 @@ const STREAM_RETAIN_CHARS = 512 * 1024;
 
 /** Grace period between SIGTERM and SIGKILL on timeout/abort. */
 const KILL_GRACE_MS = 5000;
+
+/** Extra wait after SIGKILL before the call is settled even without 'close'. */
+const KILL_SETTLE_SLACK_MS = 1_000;
 
 /**
  * Bounded stream capture: retains the first and last `cap` characters and
@@ -86,16 +106,53 @@ class CappedStreamCapture {
 export function createShellTool(options: ShellToolOptions = {}) {
   const timeoutMs = options.timeoutMs ?? 60000;
   const maxOutputLength = options.maxOutputLength ?? 12000;
+  const maxCallTimeoutMs = options.maxCallTimeoutMs ?? DEFAULT_MAX_CALL_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+
+  /**
+   * Shape one output blob for the model. When the budget is exceeded the full
+   * text rides along in `details` so the v4 layer can spill it to disk and hand
+   * the model a path; the legacy path simply drops it.
+   */
+  const shapeOutput = (text: string) => {
+    const limited = limitOutputHeadTail(text, maxOutputLength);
+    return {
+      text: limited.text,
+      details: limited.truncated
+        ? { truncated: true, omittedChars: limited.omittedChars, fullOutput: text }
+        : undefined,
+    };
+  };
 
   return {
     name: 'shell',
     label: 'Shell',
     description:
-      'Execute a shell command. For file ops, scripts, packages, system inspection. Prefer file_read for file access.',
+      'Execute a shell command. For file ops, scripts, packages, system inspection. Prefer file_read for file access. ' +
+      'Each call starts its own process and waits for it: for anything longer than a few minutes, start it in the ' +
+      'background with its output redirected to a file (`nohup CMD > LOG 2>&1 < /dev/null &` on POSIX shells) and ' +
+      'then read LOG — a backgrounded child that inherits the output pipe keeps the call open until `timeout_ms` expires.',
     parameters: Type.Object({
       command: Type.String({ description: 'The shell command to execute' }),
+      description: Type.Optional(
+        Type.String({
+          description:
+            'One line in the user\u2019s language describing what this command DOES, for a human reading a progress log or an approval card (e.g. "List the log files older than a week"). Never repeat the command itself or its arguments.',
+        }),
+      ),
+      timeout_ms: Type.Optional(
+        Type.Integer({
+          minimum: MIN_CALL_TIMEOUT_MS,
+          description: `How long this command may run, in milliseconds. Defaults to the configured ${timeoutMs}. Clamped to ${MIN_CALL_TIMEOUT_MS}..${maxCallTimeoutMs}.`,
+        }),
+      ),
     }),
-    execute: async (_toolCallId: string, params: { command: string }, signal?: AbortSignal) => {
+    execute: async (
+      _toolCallId: string,
+      params: { command: string; description?: string; timeout_ms?: number },
+      signal?: AbortSignal,
+    ) => {
+      const callTimeoutMs = clampCallTimeoutMs(params.timeout_ms, maxCallTimeoutMs) ?? timeoutMs;
       return new Promise<any>((resolve) => {
         let settled = false;
 
@@ -161,13 +218,34 @@ export function createShellTool(options: ShellToolOptions = {}) {
         child.stdout!.on('data', (chunk: Buffer) => stdout.push(chunk));
         child.stderr!.on('data', (chunk: Buffer) => stderr.push(chunk));
 
-        // Hard timeout → SIGTERM, then SIGKILL after a grace period.
-        const killTimer = setTimeout(() => killTree('SIGKILL'), KILL_GRACE_MS);
-        killTimer.unref?.();
+        // Escalate to SIGKILL only *after* a SIGTERM went unanswered. Arming
+        // this at spawn (as it once was) SIGKILLs every healthy command that
+        // outlives the grace period — a 6-minute build died at 5s with a
+        // non-zero exit and no diagnostic. Only the call timeout, an abort or a
+        // spawn error may end a process that is still working.
+        let killTimer: NodeJS.Timeout | undefined;
+        let settleTimer: NodeJS.Timeout | undefined;
+        const escalateToSigkill = () => {
+          if (killTimer) return;
+          killTimer = setTimeout(() => killTree('SIGKILL'), killGraceMs);
+          killTimer.unref?.();
+          // Safety net: 'close' only fires once every holder of the stdio pipes
+          // is gone. On Windows the taskkill fallback above deliberately kills
+          // nothing but cmd.exe, so a grandchild can keep the pipes and the call
+          // would sit here until the exec timeout even after `/stop`. A kill
+          // request must always settle the turn.
+          settleTimer = setTimeout(() => {
+            stdout.end();
+            stderr.end();
+            finish(timedOutResult());
+          }, killGraceMs + KILL_SETTLE_SLACK_MS);
+          settleTimer.unref?.();
+        };
         const timeoutTimer = setTimeout(() => {
           timedOut = true;
           killTree('SIGTERM');
-        }, timeoutMs);
+          escalateToSigkill();
+        }, callTimeoutMs);
         timeoutTimer.unref?.();
 
         // Track explicit aborts (/stop) so we can report them like timeouts:
@@ -175,6 +253,7 @@ export function createShellTool(options: ShellToolOptions = {}) {
         const onAbort = () => {
           aborted = true;
           killTree('SIGTERM');
+          escalateToSigkill();
         };
         if (signal) {
           if (signal.aborted) onAbort();
@@ -186,6 +265,7 @@ export function createShellTool(options: ShellToolOptions = {}) {
           settled = true;
           clearTimeout(timeoutTimer);
           clearTimeout(killTimer);
+          clearTimeout(settleTimer);
           // A late abort on a shared run-level signal must not fire killTree
           // against an already-reaped child.
           signal?.removeEventListener('abort', onAbort);
@@ -209,7 +289,7 @@ export function createShellTool(options: ShellToolOptions = {}) {
           });
         });
 
-        child.on('close', (code) => {
+        child.on('close', (code, sig) => {
           stdout.end();
           stderr.end();
 
@@ -220,39 +300,32 @@ export function createShellTool(options: ShellToolOptions = {}) {
             return;
           }
           if (code !== 0) {
-            const output =
-              [stdout.text(), stderr.text()].filter(Boolean).join('\n') || `exit code ${code}`;
+            const rawOutput =
+              [stdout.text(), stderr.text()].filter(Boolean).join('\n') || describeExit(code, sig);
+            const shaped = shapeOutput(rawOutput);
             finish({
               content: [
                 {
                   type: 'text',
-                  text: i18n.t('tools-builtins:shell.error', {
-                    message: truncateOutput(output, maxOutputLength),
-                  }),
+                  text: i18n.t('tools-builtins:shell.error', { message: shaped.text }),
                 },
               ],
               isError: true,
+              details: shaped.details,
             });
             return;
           }
 
-          const output = stdout.text() || stderr.text() || i18n.t('tools-builtins:shell.noOutput');
+          const rawOutput =
+            stdout.text() || stderr.text() || i18n.t('tools-builtins:shell.noOutput');
+          const shaped = shapeOutput(rawOutput);
           finish({
-            content: [{ type: 'text', text: truncateOutput(output, maxOutputLength) }],
+            content: [{ type: 'text', text: shaped.text }],
             isError: false,
+            details: shaped.details,
           });
         });
       });
     },
   } as AgentTool<any>;
-}
-
-function truncateOutput(text: string, maxLength: number): string {
-  if (text.length <= maxLength) return text;
-  const remaining = text.length - maxLength;
-  return (
-    text.slice(0, maxLength) +
-    '\n\n' +
-    i18n.t('tools-builtins:shell.truncated', { count: remaining })
-  );
 }
