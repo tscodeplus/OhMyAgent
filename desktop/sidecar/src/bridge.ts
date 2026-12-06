@@ -94,9 +94,23 @@ function executeFileWrite(filePath: string, args: Record<string, unknown>): stri
   return `Successfully wrote ${Buffer.byteLength(content, 'utf-8')} bytes to ${resolved}`;
 }
 
-function executeShell(args: Record<string, unknown>): string {
+/**
+ * Timeout for one forwarded shell call.
+ *
+ * The gateway sends the *resolved* value as `timeout_ms` (it owns the clamp and
+ * the ceiling in `src/tools/builtins/shell/timeout.ts`, which this tree cannot
+ * import — it builds from its own rootDir). Reading `timeoutMs` here was a dead
+ * key nobody sent, so every desktop command silently used the 60s default no
+ * matter what the model asked for.
+ */
+export function resolveShellTimeoutMs(args: Record<string, unknown>): number {
+  const requested = Number(args.timeout_ms ?? args.timeoutMs);
+  return Number.isFinite(requested) && requested > 0 ? requested : SHELL_TIMEOUT_MS;
+}
+
+export function executeShell(args: Record<string, unknown>): string {
   const command = String(args.command ?? '');
-  const timeout = (args.timeoutMs as number) ?? SHELL_TIMEOUT_MS;
+  const timeout = resolveShellTimeoutMs(args);
   const result = execSync(command, {
     timeout,
     maxBuffer: SHELL_MAX_BUFFER,

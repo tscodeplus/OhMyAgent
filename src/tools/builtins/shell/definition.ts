@@ -9,7 +9,12 @@ import { OffloadStore, resolveOffloadBaseDir } from '../../../runtime-artifacts/
 import { startProgressHeartbeat } from '../../../shared/progress-heartbeat.js';
 import { i18n } from '../../../i18n/index.js';
 import { createShellTool, type ShellToolOptions } from '../shell-tool.js';
-import { DEFAULT_MAX_CALL_TIMEOUT_MS, resolveCallTimeout } from './timeout.js';
+import { limitOutputHeadTail } from './limit-output.js';
+import {
+  DEFAULT_MAX_CALL_TIMEOUT_MS,
+  formatTimeoutSeconds,
+  resolveCallTimeout,
+} from './timeout.js';
 
 // ── Types ──
 
@@ -89,10 +94,154 @@ export function createShellToolDefinition(
   const progressIntervalMs = options.progressIntervalMs ?? SHELL_PROGRESS_INTERVAL_MS;
   const commandTimeoutMs = options.timeoutMs ?? 60_000;
   const maxCallTimeoutMs = options.maxCallTimeoutMs ?? DEFAULT_MAX_CALL_TIMEOUT_MS;
+  const maxOutputLength = options.maxOutputLength ?? 12_000;
   // One store per definition; `OffloadStore` holds only a base directory.
   const offloadStore = options.offload?.enabled
     ? new OffloadStore(options.offload.baseDir)
     : undefined;
+
+  /**
+   * Point the model at the full text once the visible part was truncated.
+   *
+   * Shared by both execution paths: the local one spills from the legacy
+   * layer's `details.fullOutput`, the bridged one spills the remote text
+   * itself. `fullOutput` must never survive into `metadata` (that row is
+   * persisted and replayed) — it becomes a file `file_read` can page.
+   */
+  const attachSpillLink = (
+    ctx: { sessionId?: string },
+    content: ToolResultContent[],
+    metadata: Record<string, unknown>,
+    fullOutput: string,
+  ): void => {
+    if (!offloadStore || !ctx.sessionId) return;
+    try {
+      const { absPath } = offloadStore.writeSpill(ctx.sessionId, 'shell', fullOutput);
+      const last = content[content.length - 1];
+      if (last && last.type === 'text' && typeof last.text === 'string') {
+        last.text = `${last.text}\n\n${i18n.t('tools-builtins:shell.fullOutput', { path: absPath })}`;
+      } else {
+        content.push({
+          type: 'text',
+          text: i18n.t('tools-builtins:shell.fullOutput', { path: absPath }),
+        });
+      }
+      metadata.fullOutputPath = absPath;
+    } catch (err) {
+      // A failed spill must not lose the (already truncated) result: the model
+      // still has head + tail, it just cannot page the rest.
+      metadata.spillError = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  /** Same head/tail budget the local path applies, for text from the bridge. */
+  const shapeRemoteOutput = (
+    ctx: { sessionId?: string },
+    rawText: string,
+    isError: boolean,
+  ): { content: ToolResultContent[]; isError: boolean; metadata: Record<string, unknown> } => {
+    const limited = limitOutputHeadTail(rawText, maxOutputLength);
+    const metadata: Record<string, unknown> = limited.truncated
+      ? { truncated: true, omittedChars: limited.omittedChars }
+      : {};
+    const content: ToolResultContent[] = [{ type: 'text', text: limited.text }];
+    if (limited.truncated) attachSpillLink(ctx, content, metadata, rawText);
+    return { content, isError, metadata };
+  };
+
+  /** Progress tick text, identical for both paths. */
+  const progressText = (elapsedMs: number) =>
+    i18n.t('tools-builtins:shell.running', { seconds: formatTimeoutSeconds(elapsedMs) });
+
+  /** Run on the gateway. */
+  const runLocal = async (
+    args: ShellToolParams,
+    ctx: { sessionId?: string; signal?: AbortSignal },
+  ) => {
+    // Forward the run's abort signal so /stop kills the shell command instead
+    // of letting it run to the exec timeout.
+    const result = (await legacyTool.execute('', args, ctx.signal)) as ShellToolResult;
+
+    // `fullOutput` is the pre-truncation text the legacy layer kept on the
+    // side. It must never survive into `metadata` (that row is persisted and
+    // replayed); it becomes a file the model reads with `file_read`.
+    const fullOutput = result.details?.fullOutput;
+    const metadata: Record<string, unknown> = result.details ? { ...result.details } : {};
+    delete metadata.fullOutput;
+
+    const content = (result.content ?? []) as ToolResultContent[];
+    if (typeof fullOutput === 'string') attachSpillLink(ctx, content, metadata, fullOutput);
+
+    return {
+      content,
+      isError: result.isError ?? !result.content?.length,
+      metadata,
+    };
+  };
+
+  /**
+   * Run on the user's desktop machine through the bridge.
+   *
+   * The remote executor is deliberately thin: it returns text (and, later, exit
+   * facts), not a shaped result. Everything the model is allowed to see — the
+   * head/tail budget, the spill file, the error wording — is decided here, so
+   * the desktop path cannot drift from the local one by having its own copy.
+   */
+  const runBridged = async (
+    args: ShellToolParams,
+    ctx: {
+      sessionId?: string;
+      desktopBridge?: {
+        callTool: (
+          tool: string,
+          args: unknown,
+          timeoutMs: number,
+        ) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+      };
+    },
+  ) => {
+    const call = resolveCallTimeout(args.timeout_ms, commandTimeoutMs, maxCallTimeoutMs);
+    // Forward the *resolved* timeout: the sidecar builds from its own rootDir
+    // and cannot import our clamp, so the gateway is the single place that
+    // decides how long a call may run. Without this the sidecar saw a key
+    // nobody sends (`timeoutMs`) and used its own 60s for everything.
+    const forwarded: ShellToolParams = { ...args, timeout_ms: call.ms };
+    try {
+      const result = await ctx.desktopBridge!.callTool(
+        'shell',
+        forwarded,
+        call.ms + WATCHDOG_SETTLE_GRACE_MS,
+      );
+      if (!result.ok) {
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: i18n.t('tools-builtins:shell.error', {
+                message: result.error ?? 'desktop bridge reported a failure',
+              }),
+            },
+          ],
+          isError: true,
+          metadata: {} as Record<string, unknown>,
+        };
+      }
+      const data = result.data as { content?: string } | undefined;
+      return shapeRemoteOutput(ctx, data?.content ?? String(result.data ?? ''), false);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: i18n.t('tools-builtins:shell.error', { message: `desktop bridge: ${message}` }),
+          },
+        ],
+        isError: true,
+        metadata: {} as Record<string, unknown>,
+      };
+    }
+  };
 
   return {
     name: legacyTool.name,
@@ -110,98 +259,17 @@ export function createShellToolDefinition(
         maxCallTimeoutMs,
       ).ms + WATCHDOG_SETTLE_GRACE_MS,
     execute: async (args, ctx) => {
-      // Forward to desktop bridge if one is registered for this session
-      if (ctx.desktopBridge) {
-        // The bridge is the gateway's patience for a call executed on the
-        // user's machine, so it has to cover the timeout the call asked for.
-        // It used to be a flat 60s: the same `timeout_ms: 900000` ran 10
-        // minutes locally and died at 60s through the bridge, with the same
-        // "timed out" text either way.
-        const bridgeTimeoutMs =
-          resolveCallTimeout(
-            (args as ShellToolParams).timeout_ms,
-            commandTimeoutMs,
-            maxCallTimeoutMs,
-          ).ms + WATCHDOG_SETTLE_GRACE_MS;
-        try {
-          const result = await ctx.desktopBridge.callTool('shell', args, bridgeTimeoutMs);
-          if (result.ok) {
-            const data = result.data as { content?: string } | undefined;
-            return {
-              content: [
-                { type: 'text' as const, text: data?.content ?? String(result.data ?? '') },
-              ],
-              isError: false,
-              metadata: {} as Record<string, unknown>,
-            };
-          }
-          return {
-            content: [{ type: 'text' as const, text: `Shell error: ${result.error}` }],
-            isError: true,
-            metadata: {} as Record<string, unknown>,
-          };
-        } catch (err: unknown) {
-          const message = err instanceof Error ? err.message : String(err);
-          return {
-            content: [{ type: 'text' as const, text: `Desktop bridge error: ${message}` }],
-            isError: true,
-            metadata: {} as Record<string, unknown>,
-          };
-        }
-      }
-
-      // A silent command (build, install, test run) produces no output events,
-      // so without this the turn looks frozen for its whole duration — the same
-      // reason `spawn_agent` heartbeats. The watchdog is already satisfied by
-      // `runtimeBudgetMs`; this is for the human and for the channel UI.
-      const heartbeat = startProgressHeartbeat(
-        ctx.onProgress,
-        (elapsedMs) =>
-          i18n.t('tools-builtins:shell.running', { seconds: Math.round(elapsedMs / 1000) }),
-        progressIntervalMs,
-      );
-      // Forward the run's abort signal so /stop kills the shell command
-      // instead of letting it run to the exec timeout.
-      let result: ShellToolResult;
+      // One heartbeat for both paths: a command is equally silent to the user
+      // whether it runs here or on their desktop. It used to start only after
+      // the bridge branch, so a long bridged command showed nothing at all.
+      const heartbeat = startProgressHeartbeat(ctx.onProgress, progressText, progressIntervalMs);
       try {
-        result = await legacyTool.execute('', args as ShellToolParams, ctx.signal);
+        return ctx.desktopBridge
+          ? await runBridged(args as ShellToolParams, ctx)
+          : await runLocal(args as ShellToolParams, ctx);
       } finally {
         heartbeat.stop();
       }
-
-      // `fullOutput` is the pre-truncation text the legacy layer kept on the
-      // side. It must never survive into `metadata` (that row is persisted and
-      // replayed); it becomes a file the model reads with `file_read`.
-      const fullOutput = result.details?.fullOutput;
-      const metadata: Record<string, unknown> = result.details ? { ...result.details } : {};
-      delete metadata.fullOutput;
-
-      const content = (result.content ?? []) as ToolResultContent[];
-      if (typeof fullOutput === 'string' && offloadStore && ctx.sessionId) {
-        try {
-          const { absPath } = offloadStore.writeSpill(ctx.sessionId, 'shell', fullOutput);
-          const last = content[content.length - 1];
-          if (last && last.type === 'text' && typeof last.text === 'string') {
-            last.text = `${last.text}\n\n${i18n.t('tools-builtins:shell.fullOutput', { path: absPath })}`;
-          } else {
-            content.push({
-              type: 'text',
-              text: i18n.t('tools-builtins:shell.fullOutput', { path: absPath }),
-            });
-          }
-          metadata.fullOutputPath = absPath;
-        } catch (err) {
-          // A failed spill must not lose the (already truncated) result: the
-          // model still has head + tail, it just cannot page the rest.
-          metadata.spillError = err instanceof Error ? err.message : String(err);
-        }
-      }
-
-      return {
-        content,
-        isError: result.isError ?? !result.content?.length,
-        metadata,
-      };
     },
   };
 }

@@ -283,6 +283,106 @@ describe('signal deaths are named', () => {
   });
 });
 
+describe('desktop bridge result shaping', () => {
+  const bridged = (
+    data: { content?: string } | undefined,
+    onProgress?: (t: string) => void,
+    maxOutputLength?: number,
+  ) => {
+    const callTool = vi.fn().mockResolvedValue({ ok: true, data });
+    const def = createShellToolDefinition({ timeoutMs: 60_000, maxOutputLength });
+    return {
+      def,
+      callTool,
+      run: (args: Record<string, unknown> = { command: 'echo hi' }) =>
+        def.execute(
+          args,
+          makeCtx({ desktopBridge: { callTool }, onProgress, sessionId: 'sess-1' }),
+        ),
+    };
+  };
+
+  it('applies the same head/tail budget to text coming back from the desktop', async () => {
+    // 5000 chars through the bridge: before this the whole blob went into the
+    // model context verbatim (only the remote's 10MB maxBuffer bounded it).
+    // The marker sits in the tail region on purpose: the tail is what a
+    // head-only budget would have thrown away.
+    const raw = 'a'.repeat(4_900) + 'TAIL-MARKER' + 'b'.repeat(100);
+    const { run } = bridged({ content: raw }, undefined, 500);
+    const result = await run();
+    const text = resultText(result);
+
+    expect(text.length).toBeLessThan(1_000);
+    expect(text).toContain('omitted');
+    expect(text).toContain('TAIL-MARKER');
+    expect(result.isError).toBe(false);
+  });
+
+  it('spills the remote full text so file_read can page it', async () => {
+    const baseDir = await makeTempDir();
+    const raw = 'x'.repeat(5_000);
+    const callTool = vi.fn().mockResolvedValue({ ok: true, data: { content: raw } });
+    const def = createShellToolDefinition({
+      maxOutputLength: 400,
+      offload: { enabled: true, baseDir },
+    });
+
+    const result = await def.execute(
+      { command: 'cat big.log' },
+      makeCtx({ desktopBridge: { callTool }, sessionId: 'sess-bridge' }),
+    );
+
+    const absPath = (result.metadata ?? {}).fullOutputPath as string;
+    expect(absPath).toBeTruthy();
+    // Readable by file_read: absolute and under the offload root.
+    expect(absPath.startsWith(baseDir)).toBe(true);
+    expect(existsSync(absPath)).toBe(true);
+    expect(await readFile(absPath, 'utf-8')).toHaveLength(5_000);
+    expect(resultText(result)).toContain(absPath);
+    // The full text must never ride along in metadata.
+    expect(JSON.stringify(result.metadata)).not.toContain(raw);
+  });
+
+  it('reports a remote failure with the same wording as a local one', async () => {
+    const callTool = vi.fn().mockResolvedValue({ ok: false, error: 'ENOENT: no such file' });
+    const def = createShellToolDefinition({ timeoutMs: 60_000 });
+    const result = await def.execute(
+      { command: 'cat missing' },
+      makeCtx({ desktopBridge: { callTool }, sessionId: 's1' }),
+    );
+
+    const text = resultText(result);
+    expect(result.isError).toBe(true);
+    // Same locale key as the local failure path, not a bare English prefix.
+    expect(text).toMatch(/Error: ENOENT|错误：ENOENT/);
+    expect(text).not.toContain('Shell error:');
+  });
+
+  it('heartbeats while the desktop runs the command', async () => {
+    const ticks: string[] = [];
+    const callTool = vi.fn(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ ok: true, data: { content: 'ok' } }), 80),
+        ),
+    );
+    const def = createShellToolDefinition({ timeoutMs: 60_000, progressIntervalMs: 10 });
+
+    await def.execute(
+      { command: 'long-task' },
+      makeCtx({
+        desktopBridge: { callTool },
+        sessionId: 's1',
+        onProgress: (t: string) => ticks.push(t),
+      }),
+    );
+
+    // The heartbeat used to start only on the local path, so a bridged command
+    // showed nothing to the user for its whole duration.
+    expect(ticks.length).toBeGreaterThan(0);
+  });
+});
+
 describe('desktop bridge forwarding', () => {
   it('gives the bridge the timeout the call asked for, not a flat 60s', async () => {
     const callTool = vi.fn().mockResolvedValue({ ok: true, data: { content: 'done' } });
