@@ -69,7 +69,6 @@ function makeConfig(orchestratorEnabled: boolean): AppConfig {
     smart_agent_team: { enabled: false, max_children: 4 },
     orchestrator: {
       enabled: orchestratorEnabled,
-      allowGrandchildren: false,
       inheritApprovals: true,
       inheritAppApprovals: true,
     },

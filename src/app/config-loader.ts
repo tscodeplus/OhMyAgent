@@ -1301,7 +1301,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     orchestrator: root.orchestrator
       ? {
           enabled: yamlBool((root.orchestrator as YamlNode)?.enabled, true),
-          allowGrandchildren: yamlBool((root.orchestrator as YamlNode)?.allow_grandchildren, false),
           inheritApprovals: yamlBool((root.orchestrator as YamlNode)?.inherit_approvals, true),
           inheritAppApprovals: yamlBool(
             (root.orchestrator as YamlNode)?.inherit_app_approvals,

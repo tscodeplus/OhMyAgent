@@ -466,7 +466,6 @@ channels:
 # --- v4 Orchestrator (optional) ---
 # orchestrator:
 #   enabled: true
-#   allow_grandchildren: false
 #   inherit_approvals: true
 #   inherit_app_approvals: true
 

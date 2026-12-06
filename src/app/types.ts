@@ -450,7 +450,6 @@ export interface AppConfig {
   /** v4: Orchestrator configuration. */
   orchestrator?: {
     enabled?: boolean;
-    allowGrandchildren?: boolean;
     inheritApprovals?: boolean;
     inheritAppApprovals?: boolean;
   };

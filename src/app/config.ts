@@ -918,8 +918,6 @@ const configSchema = z.object({
        * flag and `smart_agent_team.enabled` only supply defaults.
        */
       enabled: z.boolean().default(true),
-      /** Unimplemented: grandchildren are not a thing in v4 (children get no spawn tools). */
-      allowGrandchildren: z.boolean().default(false),
       /** Copy the parent's remembered session approvals into a child's scope. */
       inheritApprovals: z.boolean().default(true),
       /** Same, for app-level approvals. */
