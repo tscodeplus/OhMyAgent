@@ -127,7 +127,9 @@ export function createSchedulers(input: {
   }
   if (jobConfigs.embedding_cache_trim !== false) {
     maintenanceScheduler.register(
-      createEmbeddingCacheTrimJob(db, config.memory.embeddingCacheMaxEntries),
+      // Getter, not a value: `memory.embeddingCacheMaxEntries` is hot-reloadable
+      // and this job is registered once for the life of the process.
+      createEmbeddingCacheTrimJob(db, () => currentAppConfig.memory.embeddingCacheMaxEntries),
     );
   }
   if (jobConfigs.provenance_backfill !== false) {
@@ -182,6 +184,13 @@ export function createSchedulers(input: {
     'MaintenanceScheduler initialized',
   );
 
+  // Live config for the long-lived jobs registered below (they are created once,
+  // at boot, and `config` is that boot snapshot).
+  let currentAppConfig = config;
+  configEventBus.onReload((c) => {
+    currentAppConfig = c;
+  });
+
   // ── DreamCycle (nightly maintenance orchestrator) ─────────────────────
   const dreamCycleConfig = config.memory?.dreamCycle ?? {
     enabled: true,
@@ -231,6 +240,21 @@ export function createSchedulers(input: {
     logger,
   });
   const cronService = new CronService(cronStore, cronScheduler, jobRunner);
+
+  // Dream-cycle knobs: DreamCycle reads `this.config.*` on every run, so mutating
+  // this object (rather than replacing the instance) applies hour/minute/timezone/
+  // grace/phase-timeout/batch sizes without a restart — the same pattern as the
+  // hygiene and merge configs. `enabled` is not read per run (it decides whether
+  // the timer is armed at all), so a flip is applied to the scheduler itself.
+  configEventBus.onReload((c) => {
+    const next = c.memory?.dreamCycle;
+    if (!next) return;
+    const wasEnabled = dreamCycleConfig.enabled;
+    Object.assign(dreamCycleConfig, next);
+    if (wasEnabled === dreamCycleConfig.enabled) return;
+    if (dreamCycleConfig.enabled) dreamCycle.start();
+    else void dreamCycle.stop();
+  });
 
   // Cron on/off + footer update on config reload
   configEventBus.onReload((c) => {

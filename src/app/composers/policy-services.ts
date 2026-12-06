@@ -89,7 +89,15 @@ export function createPolicyServices(
   const shellPolicy = new ShellExecutionPolicyImpl({ approvalGate });
   const toolVisibility = new ToolVisibilityPolicyImpl();
   const approvalResolution = new ApprovalResolutionPolicyImpl({ approvalGate });
-  const agentInheritance = new AgentInheritancePolicyImpl();
+  // `orchestrator.inherit_approvals` / `inherit_app_approvals` were saved and
+  // displayed but never read: the derivation copied the parent's remembered
+  // approvals unconditionally. Wired here (tighten-only; the defaults keep the
+  // old behaviour) and updated on reload so a save applies to the next spawn.
+  const inheritanceOptions = (c: AppConfig) => ({
+    inheritSessionApprovals: c.orchestrator?.inheritApprovals ?? true,
+    inheritAppApprovals: c.orchestrator?.inheritAppApprovals ?? true,
+  });
+  const agentInheritance = new AgentInheritancePolicyImpl(inheritanceOptions(config));
 
   const policyCenter = new PolicyCenterImpl({
     mode: config.policy?.mode ?? 'balanced',
@@ -118,6 +126,9 @@ export function createPolicyServices(
   });
   configEventBus.onReload((c) => {
     pathPolicy.updateConfig(buildPathPolicyConfig(c));
+  });
+  configEventBus.onReload((c) => {
+    agentInheritance.updateConfig(inheritanceOptions(c));
   });
 
   return {

@@ -11,8 +11,16 @@ const MAX_RESULTS = 100;
 
 /** @deprecated Use `createFileSearchToolDefinition` from `./files/search-definition.js` instead. */
 export function createFileSearchTool(options?: FileReadToolOptions) {
-  const allowedRoots = allowedRootsWithFallback(options?.allowedRoots);
-  const deniedPatterns = options?.deniedPatterns ?? [];
+  // Resolved per call: the access rules are a live setting (see
+  // FileReadToolOptions.resolveAccess) — a snapshot taken here would leave a
+  // newly allowed root refused until the process restarted.
+  const currentAccess = () => {
+    const live = options?.resolveAccess?.();
+    return {
+      allowedRoots: allowedRootsWithFallback(live?.allowedRoots ?? options?.allowedRoots),
+      deniedPatterns: [...(live?.deniedPatterns ?? options?.deniedPatterns ?? [])],
+    };
+  };
 
   return {
     name: 'file_search',
@@ -34,6 +42,7 @@ export function createFileSearchTool(options?: FileReadToolOptions) {
     ) => {
       const maxResults = params.maxResults ?? MAX_RESULTS;
       const pattern = globToRegExp(params.pattern);
+      const { allowedRoots, deniedPatterns } = currentAccess();
 
       try {
         const resolvedDir = resolve(params.directory);

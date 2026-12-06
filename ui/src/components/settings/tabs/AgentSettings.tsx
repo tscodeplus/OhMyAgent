@@ -271,17 +271,6 @@ export default function AgentSettings({
                   onChange={(v) => setField('orchestrator.enabled', v)}
                 />
               </div>
-              <Input
-                label={t('settings.policy.maxChildAgents')}
-                type="number"
-                value={
-                  getField(
-                    'orchestrator.maxChildAgents',
-                    String(orchestrator.maxChildAgents ?? ''),
-                  ) as string
-                }
-                onChange={(e) => setField('orchestrator.maxChildAgents', e.target.value)}
-              />
               <div className="flex items-center justify-between">
                 <label className="text-sm">{t('settings.policy.inheritApprovals')}</label>
                 <Toggle

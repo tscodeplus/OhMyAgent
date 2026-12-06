@@ -9,7 +9,39 @@ export interface AgentInheritancePolicy {
   deriveChildScope(parent: AgentPolicyScope, request: ChildAgentPolicyRequest): AgentPolicyScope;
 }
 
+/**
+ * `orchestrator.inherit_approvals` / `inherit_app_approvals`, wired.
+ *
+ * A child agent's scope is derived from its parent's, and it copied the parent's
+ * remembered approvals unconditionally — the two switches existed in
+ * `config.yaml` and in the settings tab but nothing read them. Turning one off
+ * gives the child FEWER remembered decisions (it asks again), so the switch can
+ * only tighten: it can never grant a child anything the parent did not have.
+ * Both default to `true`, which is exactly what the derivation did before they
+ * were wired, so an untouched config behaves byte-identically.
+ */
+export interface AgentInheritanceOptions {
+  /** Copy the parent's session approvals into the child scope. Default true. */
+  inheritSessionApprovals?: boolean;
+  /** Copy the parent's app-level approvals into the child scope. Default true. */
+  inheritAppApprovals?: boolean;
+}
+
 export class AgentInheritancePolicyImpl implements AgentInheritancePolicy {
+  private inheritSessionApprovals: boolean;
+  private inheritAppApprovals: boolean;
+
+  constructor(options: AgentInheritanceOptions = {}) {
+    this.inheritSessionApprovals = options.inheritSessionApprovals ?? true;
+    this.inheritAppApprovals = options.inheritAppApprovals ?? true;
+  }
+
+  /** Hot reload: the switches are read on every child spawn, not at construction. */
+  updateConfig(options: AgentInheritanceOptions): void {
+    this.inheritSessionApprovals = options.inheritSessionApprovals ?? true;
+    this.inheritAppApprovals = options.inheritAppApprovals ?? true;
+  }
+
   deriveChildScope(parent: AgentPolicyScope, request: ChildAgentPolicyRequest): AgentPolicyScope {
     // toolsProfile: take the stricter value
     const toolsProfile = this.stricterProfile(parent.toolsProfile, request.requestedToolsProfile);
@@ -39,8 +71,8 @@ export class AgentInheritancePolicyImpl implements AgentInheritancePolicy {
       writeRoots,
       deniedPatterns,
       shellExecMode,
-      sessionApprovals: [...parent.sessionApprovals],
-      appApprovals: [...parent.appApprovals],
+      sessionApprovals: this.inheritSessionApprovals ? [...parent.sessionApprovals] : [],
+      appApprovals: this.inheritAppApprovals ? [...parent.appApprovals] : [],
       readOnly,
       computerUseEnabled,
       policyMode: parent.policyMode,

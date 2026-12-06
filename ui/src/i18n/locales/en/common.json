@@ -493,7 +493,6 @@
       "recallFrequency": "Recall Frequency",
       "recallTopK": "Recall TopK",
       "minScore": "Min Score",
-      "maxCaptureChars": "Max Capture Chars",
       "summarizeInterval": "Summarize Interval",
       "decayHalfLife": "Decay Half-Life (days)",
       "outputLanguage": "Output Language",
@@ -690,7 +689,6 @@
       "timeoutAction": "Timeout Action",
       "orchestrator": "Orchestrator",
       "orchestratorEnabled": "Enable Orchestrator",
-      "maxChildAgents": "Max Child Agents",
       "inheritApprovals": "Inherit Approvals",
       "smartTeam": "Smart Agent Team",
       "smartTeamEnabled": "Enabled",
@@ -915,7 +913,6 @@
       "stt": "Speech to Text",
       "sttEnabled": "Enabled",
       "language": "Language",
-      "maxDuration": "Max Duration (s)",
       "opt_native_first": "Native First",
       "opt_bridge_only": "Bridge Only",
       "opt_native_only": "Native Only"

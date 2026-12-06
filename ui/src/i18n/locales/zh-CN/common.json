@@ -493,7 +493,6 @@
       "recallFrequency": "召回频率",
       "recallTopK": "召回 TopK",
       "minScore": "最小分数",
-      "maxCaptureChars": "最大捕获字符",
       "summarizeInterval": "摘要间隔 (消息数)",
       "decayHalfLife": "衰减半衰期 (天)",
       "outputLanguage": "输出语言",
@@ -690,7 +689,6 @@
       "timeoutAction": "超时动作",
       "orchestrator": "编排器",
       "orchestratorEnabled": "启用编排器",
-      "maxChildAgents": "最大子 Agent 数",
       "inheritApprovals": "继承审批",
       "smartTeam": "智能 Agent 团队",
       "smartTeamEnabled": "启用",
@@ -915,7 +913,6 @@
       "stt": "语音转文字 (STT)",
       "sttEnabled": "启用",
       "language": "语言",
-      "maxDuration": "最大时长 (秒)",
       "opt_native_first": "Native 优先",
       "opt_bridge_only": "仅桥接",
       "opt_native_only": "仅 Native"

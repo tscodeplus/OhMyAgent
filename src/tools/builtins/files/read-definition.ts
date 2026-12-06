@@ -30,9 +30,16 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
   // Create legacy tool WITHOUT policyCenter — path approval is handled by
   // the v4 before-tool-call + beforeExecute hooks (PolicyCenter.evaluateToolCall).
   // The legacy tool's internal policyCenter check would double-deny after approval.
+  // `getConfig` keeps the inline root/deny check live: it is a process-lived tool
+  // holding a startup snapshot otherwise, while the policy layer around it already
+  // applied the new roots.
   const legacyTool = createFileReadTool({
     allowedRoots: deps.config.tools.fileRead.allowedRoots,
     deniedPatterns: deps.config.tools.fileRead.deniedPatterns,
+    resolveAccess: () => {
+      const fileRead = (deps.getConfig?.() ?? deps.config).tools.fileRead;
+      return { allowedRoots: fileRead.allowedRoots, deniedPatterns: fileRead.deniedPatterns };
+    },
   });
 
   return {

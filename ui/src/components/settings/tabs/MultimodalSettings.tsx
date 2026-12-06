@@ -289,17 +289,6 @@ export default function MultimodalSettings({
           }
           onChange={(e) => setField('multimodal.stt.language', e.target.value)}
         />
-        <Input
-          label={t('settings.multimodal.maxDuration')}
-          type="number"
-          value={
-            getField(
-              'multimodal.stt.maxDurationSec',
-              String((mm.stt as Record<string, unknown>)?.maxDurationSec || 300),
-            ) as string
-          }
-          onChange={(e) => setField('multimodal.stt.maxDurationSec', e.target.value)}
-        />
       </AccordionItem>
 
       <AccordionItem title={t('settings.multimodal.attachments')}>

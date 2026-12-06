@@ -835,7 +835,11 @@ export function createAgentFactory(
           // Stage 3.5 spawn gate: when this agent has spawn disabled, the
           // pipeline removes spawn tools entirely — the catalog must not list
           // them either, or the model searches for tools that cannot exist.
-          const spawnGateOpen = agentConfig?.spawn?.enabled === true;
+          // `orchestrator.enabled: false` is the global kill switch the pipeline
+          // honours too, so it has to close the catalog here as well.
+          const spawnGateOpen =
+            configRef.current.orchestrator?.enabled !== false &&
+            agentConfig?.spawn?.enabled === true;
           const isDeferredHere = (t: any): boolean =>
             tsConfig.enabled !== 'off' &&
             isDeferrable(String(t.name)) &&

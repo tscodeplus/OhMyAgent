@@ -436,6 +436,14 @@ export async function createMemoryServices(
     // save has to push them in — constructor-only values meant `recallTopK`,
     // `recallMinScore`, `decayHalfLifeDays` and `recall.*` were applied only by
     // a restart, while the settings tab showed the new numbers.
+    // Embedding cache cap + breaker thresholds are construction-only by nature
+    // (SQLite cache table, three-state breaker), so they are pushed in here:
+    // otherwise both settings were saved, displayed and inert until a restart.
+    embeddingCacheRepo.setMaxEntries(c.memory.embeddingCacheMaxEntries);
+    embeddingBreaker.updateConfig({
+      failureThreshold: c.memory.embeddingCircuitBreaker.failureThreshold,
+      cooldownMs: c.memory.embeddingCircuitBreaker.cooldownSec * 1000,
+    });
     memoryRetriever.updateRecallDefaults({
       topK: c.memory.recallTopK,
       minScore: c.memory.recallMinScore,

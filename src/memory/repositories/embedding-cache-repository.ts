@@ -18,11 +18,22 @@ export interface EmbeddingCacheRepository {
 
 export class EmbeddingCacheRepo implements EmbeddingCacheRepository {
   private readonly db: Database.Database;
-  private readonly maxEntries: number;
+  private maxEntries: number;
 
   constructor(db: Database.Database, maxEntries: number = 10000) {
     this.db = db;
     this.maxEntries = maxEntries;
+  }
+
+  /**
+   * Hot reload of `memory.embeddingCacheMaxEntries`.
+   *
+   * The cap was captured at construction, so the settings field only took effect
+   * after a restart while the tab showed the new number — and the trim job, which
+   * carries its own copy, kept trimming to the boot value.
+   */
+  setMaxEntries(maxEntries: number): void {
+    if (Number.isFinite(maxEntries) && maxEntries > 0) this.maxEntries = maxEntries;
   }
 
   get(contentHash: string): EmbeddingCacheEntry | undefined {

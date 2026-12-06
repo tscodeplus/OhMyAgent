@@ -126,6 +126,26 @@ describe('EmbeddingCacheRepo', () => {
     }
     expect(smallRepo.count()).toBeLessThanOrEqual(3);
   });
+
+  it('follows memory.embeddingCacheMaxEntries on a hot reload', () => {
+    // The cap was construction-only, so the settings field was saved, displayed
+    // and inert until the process restarted.
+    const liveRepo = new EmbeddingCacheRepo(db, 100);
+    const add = (n: number) =>
+      liveRepo.set({
+        content_hash: `k${n}`,
+        embedding: Buffer.alloc(4),
+        model: 'm',
+        dimension: 1,
+        created_at: new Date(2020, 0, (n % 28) + 1).toISOString(),
+      });
+    for (let i = 0; i < 10; i++) add(i);
+    expect(liveRepo.count()).toBe(10);
+
+    liveRepo.setMaxEntries(4);
+    add(99);
+    expect(liveRepo.count()).toBeLessThanOrEqual(4);
+  });
 });
 
 // ---------------------------------------------------------------------------

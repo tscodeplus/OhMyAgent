@@ -111,12 +111,6 @@ export default function MemorySettings({
             value={getField('memory.recallMinScore', String(mem.recallMinScore ?? '')) as string}
             onChange={(e) => setField('memory.recallMinScore', e.target.value)}
           />
-          <Input
-            label={t('settings.memory.maxCaptureChars')}
-            type="number"
-            value={getField('memory.captureMaxChars', String(mem.captureMaxChars ?? '')) as string}
-            onChange={(e) => setField('memory.captureMaxChars', e.target.value)}
-          />
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
           <Input

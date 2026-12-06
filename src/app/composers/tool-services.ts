@@ -119,19 +119,16 @@ export function createToolServices(input: {
       maxOutputLength: config.tools.maxOutputLength,
     }),
   );
-  toolRegistry.register(createFileReadTool({ config, policyCenter }));
-  toolRegistry.register(
-    createFileSearchTool({
-      allowedRoots:
-        config.tools.fileRead.allowedRoots.length > 0
-          ? config.tools.fileRead.allowedRoots
-          : undefined,
-      deniedPatterns:
-        config.tools.fileRead.deniedPatterns.length > 0
-          ? config.tools.fileRead.deniedPatterns
-          : undefined,
-    }),
-  );
+  // `getConfig` / `resolveAccess` keep the file tools' own root + deny checks live:
+  // they outlive the config object they were built with, and `tools.fileRead` is a
+  // hot-reloaded section (pathPolicy and approvalGate already apply it immediately).
+  const liveConfig = () => servicesRef.current?.config ?? config;
+  const liveFileAccess = () => {
+    const fileRead = liveConfig().tools.fileRead;
+    return { allowedRoots: fileRead.allowedRoots, deniedPatterns: fileRead.deniedPatterns };
+  };
+  toolRegistry.register(createFileReadTool({ config, policyCenter, getConfig: liveConfig }));
+  toolRegistry.register(createFileSearchTool({ resolveAccess: liveFileAccess }));
 
   const memoryFilter = createDefaultMemoryFilter();
   toolRegistry.register(
@@ -220,18 +217,21 @@ export function registerV4ToolDefinitions(input: {
       offload: shellOffloadFromConfig(config.memory.offloading, config.database.path),
     }),
   );
-  toolPlatformRegistry.registerDefinition(createFileReadToolDefinition({ config, policyCenter }));
+  // Live access rules, same reason as `createToolServices`: `tools.fileRead` is a
+  // hot-reloaded section and these definitions are built once per process.
+  const liveFileAccess = () => {
+    const fileRead = currentAppConfig.tools.fileRead;
+    return { allowedRoots: fileRead.allowedRoots, deniedPatterns: fileRead.deniedPatterns };
+  };
   toolPlatformRegistry.registerDefinition(
-    createFileSearchToolDefinition({
-      allowedRoots:
-        config.tools.fileRead.allowedRoots.length > 0
-          ? config.tools.fileRead.allowedRoots
-          : undefined,
-      deniedPatterns:
-        config.tools.fileRead.deniedPatterns.length > 0
-          ? config.tools.fileRead.deniedPatterns
-          : undefined,
+    createFileReadToolDefinition({
+      config,
+      policyCenter,
+      getConfig: () => currentAppConfig,
     }),
+  );
+  toolPlatformRegistry.registerDefinition(
+    createFileSearchToolDefinition({ resolveAccess: liveFileAccess }),
   );
   toolPlatformRegistry.registerDefinition(
     createMemoryRecallToolDefinition({

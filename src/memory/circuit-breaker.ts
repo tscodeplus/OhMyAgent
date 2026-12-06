@@ -23,7 +23,7 @@ export class CircuitBreaker {
   private failureCount: number = 0;
   private openedAt: number = 0;
   private halfOpenProbeSent: boolean = false;
-  private readonly config: Required<CircuitBreakerConfig>;
+  private config: Required<CircuitBreakerConfig>;
 
   constructor(config: Partial<CircuitBreakerConfig> = {}) {
     this.config = {
@@ -31,6 +31,23 @@ export class CircuitBreaker {
       cooldownMs: config.cooldownMs ?? 30_000,
       nowFn: config.nowFn ?? (() => Date.now()),
     };
+  }
+
+  /**
+   * Hot reload of `memory.embeddingCircuitBreaker.*`.
+   *
+   * The thresholds were construction-only, so a settings save changed nothing
+   * until the process restarted (the tab showed the new numbers either way). The
+   * current state is deliberately kept: neither value says anything about whether
+   * the embedding API is currently failing. `nowFn` is a test seam, not config.
+   */
+  updateConfig(patch: { failureThreshold?: number; cooldownMs?: number }): void {
+    if (typeof patch.failureThreshold === 'number' && patch.failureThreshold >= 0) {
+      this.config.failureThreshold = patch.failureThreshold;
+    }
+    if (typeof patch.cooldownMs === 'number' && patch.cooldownMs >= 0) {
+      this.config.cooldownMs = patch.cooldownMs;
+    }
   }
 
   /**

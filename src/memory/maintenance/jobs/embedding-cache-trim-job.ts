@@ -3,14 +3,21 @@ import type { MaintenanceJob, MaintenanceJobResult } from '../maintenance-job.js
 
 export function createEmbeddingCacheTrimJob(
   db: Database.Database,
-  maxEntries: number = 10000,
+  /**
+   * Cap, or a getter for it. `memory.embeddingCacheMaxEntries` is hot-reloadable,
+   * so the job (created once, at boot) reads it per run instead of freezing the
+   * value it was built with.
+   */
+  maxEntries: number | (() => number) = 10000,
   intervalMs: number = 12 * 60 * 60 * 1000,
 ): MaintenanceJob {
+  const readMax = typeof maxEntries === 'function' ? maxEntries : () => maxEntries;
   return {
     name: 'embedding_cache_trim',
     enabled: true,
     intervalMs,
     async run({ dryRun }): Promise<MaintenanceJobResult> {
+      const maxEntries = readMax();
       const row = db.prepare('SELECT COUNT(*) as cnt FROM embedding_cache').get() as {
         cnt: number;
       };

@@ -157,4 +157,28 @@ describe('CircuitBreaker', () => {
     breakerWithClock.recordSuccess();
     expect(breakerWithClock.currentState).toBe('CLOSED');
   });
+
+  it('applies a hot-reloaded threshold and cooldown', () => {
+    // `memory.embeddingCircuitBreaker.*` was construction-only: the settings tab
+    // showed the new numbers while the breaker kept the boot values until a
+    // restart.
+    let fakeNow = 0;
+    const breaker = new CircuitBreaker({
+      failureThreshold: 3,
+      cooldownMs: 60_000,
+      nowFn: () => fakeNow,
+    });
+
+    breaker.recordFailure();
+    breaker.recordFailure();
+    expect(breaker.currentState).toBe('CLOSED'); // 2 < 3
+
+    breaker.updateConfig({ failureThreshold: 2, cooldownMs: 1_000 });
+    breaker.recordFailure(); // now over the reloaded threshold
+    expect(breaker.currentState).toBe('OPEN');
+    expect(breaker.allow()).toBe(false); // still inside the reloaded cooldown
+
+    fakeNow = 1_000;
+    expect(breaker.allow()).toBe(true);
+  });
 });

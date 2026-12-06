@@ -251,7 +251,13 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
   // Placed AFTER profile filtering so even advanced-profile agents must have
   // spawn.enabled explicitly set to true (P0: spawn.enabled gate).
   // Both spawn_agent and plan_and_spawn create child agents — gate them together.
-  const spawnEnabled = opts.agentConfig?.spawn?.enabled ?? false;
+  //
+  // `orchestrator.enabled: false` is the global kill switch, and the only hard one:
+  // team mode merely supplies the DEFAULT for agents that declare no `spawn` block,
+  // so an agent with `spawn: { enabled: true }` still spawned with it off. The
+  // settings toggle was inert before this.
+  const spawnGloballyDisabled = opts.config.orchestrator?.enabled === false;
+  const spawnEnabled = !spawnGloballyDisabled && (opts.agentConfig?.spawn?.enabled ?? false);
   if (!spawnEnabled) {
     tools = tools.filter((t: any) => t.name !== 'spawn_agent' && t.name !== 'plan_and_spawn');
   }

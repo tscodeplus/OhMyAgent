@@ -17,6 +17,17 @@ export interface FileReadToolOptions {
   allowedRoots?: string[];
   /** Glob patterns to deny. Supports * wildcard. */
   deniedPatterns?: string[];
+  /**
+   * Live access rules, resolved on every call.
+   *
+   * A tool instance lives for the whole process while `config.yaml` does not: the
+   * arrays passed to the constructor are a snapshot of whatever was loaded at
+   * boot, so `tools.fileRead.allowedRoots` / `deniedPatterns` edits needed a
+   * restart for this tool while the policy layer (pathPolicy, approvalGate)
+   * applied them immediately — the two halves of one check disagreed, and a
+   * newly added root was still refused by this inline test.
+   */
+  resolveAccess?: () => { allowedRoots?: readonly string[]; deniedPatterns?: readonly string[] };
 }
 
 /**
@@ -25,6 +36,12 @@ export interface FileReadToolOptions {
 export interface FileReadToolDeps {
   /** Application configuration (used for fileRead settings). */
   config: AppConfig;
+  /**
+   * Live config getter. Preferred over `config` (a startup snapshot): the
+   * tool reads its roots and deny patterns through it on every call, so a
+   * settings save applies without a restart.
+   */
+  getConfig?: () => AppConfig;
   /** v4 PolicyCenter for path access evaluation. When provided, replaces the inline path check. */
   policyCenter?: PolicyCenter;
 }
@@ -46,27 +63,35 @@ export function createFileReadTool(param?: FileReadToolDeps | FileReadToolOption
   // Detect which calling convention was used
   const isNewStyle = param !== undefined && 'config' in param;
 
-  // Pre-compute allowed roots and denied patterns from whichever form was passed
+  // Pre-compute the access rules from whichever form was passed. `resolveAccess`
+  // (and the v4 `getConfig`) re-read them per call — see FileReadToolOptions.
   const policyCenter: PolicyCenter | undefined = isNewStyle
     ? (param as FileReadToolDeps).policyCenter
     : undefined;
+  const staticOptions = isNewStyle ? undefined : ((param || {}) as FileReadToolOptions);
+  const newStyleDeps = isNewStyle ? (param as FileReadToolDeps) : undefined;
+  const resolveAccess =
+    staticOptions?.resolveAccess ??
+    (newStyleDeps?.getConfig
+      ? () => {
+          const fileRead = newStyleDeps.getConfig!().tools.fileRead;
+          return { allowedRoots: fileRead.allowedRoots, deniedPatterns: fileRead.deniedPatterns };
+        }
+      : undefined);
 
-  const deniedPatterns: string[] = [];
-  let configuredRoots: readonly string[] = [];
-
-  if (isNewStyle) {
-    const deps = param as FileReadToolDeps;
-    configuredRoots = deps.config.tools.fileRead.allowedRoots;
-    deniedPatterns.push(...deps.config.tools.fileRead.deniedPatterns);
-  } else {
-    const options = (param || {}) as FileReadToolOptions;
-    configuredRoots = options.allowedRoots ?? [];
-    if (options.deniedPatterns) {
-      deniedPatterns.push(...options.deniedPatterns);
-    }
-  }
-
-  const allowedRoots = allowedRootsWithFallback(configuredRoots);
+  const currentAccess = (): { allowedRoots: string[]; deniedPatterns: string[] } => {
+    const live = resolveAccess?.();
+    const configuredRoots = live?.allowedRoots ?? staticOptions?.allowedRoots ?? [];
+    const patterns =
+      live?.deniedPatterns ??
+      staticOptions?.deniedPatterns ??
+      newStyleDeps?.config.tools.fileRead.deniedPatterns ??
+      [];
+    return {
+      allowedRoots: [...allowedRootsWithFallback(configuredRoots)],
+      deniedPatterns: [...patterns],
+    };
+  };
 
   return {
     name: 'file_read',
@@ -96,6 +121,9 @@ export function createFileReadTool(param?: FileReadToolDeps | FileReadToolOption
     ) => {
       try {
         const rawPath = params.path;
+        // Resolved per call: a `tools.fileRead` edit applies to this instance
+        // without a restart (see FileReadToolOptions.resolveAccess).
+        const { allowedRoots, deniedPatterns } = currentAccess();
 
         // Resolve to absolute path (always expand ~)
         let resolvedPath: string;

@@ -155,7 +155,17 @@ export class DreamCycle {
 
   // ── Lifecycle ────────────────────────────────────────────────────────
 
+  /**
+   * Arm the nightly timer.
+   *
+   * Idempotent, and re-armable after `stop()`: the settings' `enabled` switch is
+   * hot-reloaded (see the scheduler composer), so a disable→enable sequence must
+   * be able to arm the timer again — `stop()` marks the instance destroyed, which
+   * used to be terminal.
+   */
   start(): void {
+    if (this.timer !== null) return;
+    this.destroyed = false;
     if (!this.config.enabled) {
       this.logger.info('DreamCycle disabled, skipping start');
       return;
