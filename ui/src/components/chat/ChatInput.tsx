@@ -19,7 +19,9 @@ import { useSettings } from '../../contexts/SettingsContext';
 import { devLog } from '../../utils/logger';
 import { useMediaQuery } from '../../utils/useMediaQuery';
 import { chatStreamStore } from '../../state/chat-stream-store';
+import type { ChatActivity } from '../../state/chat-stream-store';
 import { useChatSending } from '../../state/useChatStream';
+import ActivityDock from './ActivityDock';
 import {
   clearComposer,
   composerKey,
@@ -46,6 +48,25 @@ interface ChatInputProps {
   /** True when the session has no messages yet — renders the input centered
    *  (slightly below middle) instead of docked to the bottom. */
   centered?: boolean;
+  /**
+   * The running card sits directly above this composer, so the two must render
+   * as ONE rounded box: the card supplies the rounded top corners and the
+   * textarea squares its own, leaving the textarea's top border as the divider
+   * between them. Derived from `!centered && (activity || isThinking)` alone —
+   * no separate flag, so the two halves cannot disagree about the shape.
+   */
+  /**
+   * The running turn, rendered as the composer's top section.
+   *
+   * Owned here rather than by the view for one reason: only the composer knows
+   * what else lives inside its own box (the attachment chip row), and a card
+   * rendered outside it could end up above the chips — two boxes with a row of
+   * pills wedged between them, which is exactly the seam this design removes.
+   */
+  activity?: ChatActivity | null;
+  isThinking?: boolean;
+  /** `expand_work_trace`: start the strip expanded (the user can fold it). */
+  expandWorkTrace?: boolean;
   /** Called when the user sends a message while NO session exists yet:
    *  the gateway creates a session and navigates to it; the typed text is
    *  auto-sent as the first message via navigation state. */
@@ -107,6 +128,9 @@ export default function ChatInput({
   projectId,
   sessionId,
   centered,
+  activity,
+  isThinking,
+  expandWorkTrace,
   onQuickStart,
 }: ChatInputProps) {
   const { t } = useTranslation('common');
@@ -149,6 +173,14 @@ export default function ChatInput({
     })),
   );
   fileUploadsRef.current = fileUploads;
+  /**
+   * Whether the running card is part of this box right now.
+   *
+   * One value drives both the card's mount and the textarea's corner shape, so
+   * they can never disagree; a centred composer (brand-new conversation) shows
+   * neither.
+   */
+  const dockVisible = !centered && !!(activity || isThinking);
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1374,6 +1406,18 @@ export default function ChatInput({
             on the left it never reserved anything at all, so the last line
             already ran under the pills. The band is sized to the taller of the
             two control rows (h-7 = 28px at `bottom-1.5` → 34px) plus slack. */}
+        {/* The running turn, as the top of the input box: card above, textarea
+            below, the textarea's top border as the divider between them. The
+            card must stay the LAST thing before the textarea wrapper — the
+            corner shapes below assume they are adjacent. */}
+        {dockVisible && (
+          <ActivityDock
+            activity={activity}
+            isThinking={isThinking}
+            defaultExpanded={expandWorkTrace !== false}
+          />
+        )}
+
         {/* The input box itself — what the ball stands beside while this column is
             centred rather than docked. The welcome header above it is deliberately
             *not* part of the mark: measuring from the top of the header put the ball
@@ -1403,7 +1447,7 @@ export default function ChatInput({
             autoCorrect="off"
             autoCapitalize="off"
             spellCheck={false}
-            className="block w-full resize-none rounded-xl border border-neutral-300 bg-white px-3 pt-2.5 pb-[40px] text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none disabled:opacity-50 sm:px-4 sm:pt-3 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-100 dark:focus:border-neutral-600"
+            className={`block w-full resize-none ${dockVisible ? 'rounded-b-xl rounded-t-none' : 'rounded-xl'} border border-neutral-300 bg-white px-3 pt-2.5 pb-[40px] text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none disabled:opacity-50 sm:px-4 sm:pt-3 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-100 dark:focus:border-neutral-600`}
           />
 
           {/* Slash command palette — opens toward whichever side of the textarea

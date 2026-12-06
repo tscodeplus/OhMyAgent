@@ -218,7 +218,6 @@ export default function ChatView() {
             isStreaming={stream.live}
             isThinking={stream.thinking}
             activity={stream.activity}
-            expandWorkTrace={expandWorkTrace}
             retryStatus={stream.retryStatus}
             refetchKey={refetchKey}
             onRefetched={handleRefetched}
@@ -228,10 +227,15 @@ export default function ChatView() {
           />
         )}
       </div>
+      {/* The running turn is handed to the composer, which owns the box it is
+          now the top half of (see `ActivityDock`). */}
       <ChatInput
         projectId={projectId}
         sessionId={sessionId}
         centered={centeredNewSession}
+        activity={stream.activity}
+        isThinking={stream.thinking}
+        expandWorkTrace={expandWorkTrace}
         onQuickStart={handleQuickStart}
       />
     </div>

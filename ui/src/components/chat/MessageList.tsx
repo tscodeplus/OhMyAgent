@@ -5,7 +5,6 @@ import { apiRequest } from '../../utils/api';
 import { toEpochMs } from '../../lib/utils';
 import { onChatScrollToTop } from '../../lib/chat-scroll';
 import MessageBubble from './MessageBubble';
-import ActivityTrace from './ActivityTrace';
 import type { ChatActivity } from '../../state/chat-stream-store';
 import type { Message } from '../../types/session';
 import Spinner from '../ui/Spinner';
@@ -45,12 +44,11 @@ interface MessageListProps {
   isStreaming?: boolean;
   /** True while the gateway is thinking (turn_start received, no response yet). */
   isThinking?: boolean;
-  /** Live agent activity of the running turn — renders the activity strip in
-   *  place of the plain "thinking…" row. Null/undefined = nothing running. */
+  /** Live agent activity of the running turn. The transcript does not render it
+   *  — `ActivityDock` owns the strip, pinned above the composer — but an empty
+   *  conversation must not say "send a message" while a turn is running, and a
+   *  new step still needs the list to keep following the bottom. */
   activity?: ChatActivity | null;
-  /** Start the running strip expanded (`expand_work_trace`); it always folds
-   *  into the collapsed summary once the turn ends. Defaults to expanded. */
-  expandWorkTrace?: boolean;
   /** Transient stream retry/fallback status line (null/undefined = hidden). */
   retryStatus?: string | null;
   /** Increment after each turn completes to refetch from API. */
@@ -140,7 +138,6 @@ export default function MessageList({
   isStreaming,
   isThinking,
   activity,
-  expandWorkTrace,
   retryStatus,
   refetchKey,
   onRefetched,
@@ -659,41 +656,11 @@ export default function MessageList({
               <span className="min-w-0">{retryStatus}</span>
             </div>
           )}
-          {/* Running activity strip — phase, reasoning lane, tool in flight,
-              elapsed clock. It supersedes the plain "thinking…" row, which
-              could only ever describe the first seconds of a turn. */}
-          {activity ? (
-            <ActivityTrace activity={activity} defaultExpanded={expandWorkTrace !== false} />
-          ) : (
-            isThinking && (
-              <div className="flex gap-3">
-                <div className="shrink-0 flex h-7 w-7 items-center justify-center rounded-full bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
-                  <svg
-                    width="13"
-                    height="13"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.75"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M12 8V4H8" />
-                    <rect width="16" height="12" x="4" y="8" rx="2" />
-                    <path d="M2 14l2 2 3-3" />
-                  </svg>
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 text-sm text-neutral-500 dark:text-neutral-400">
-                    {t('chat.thinking')}
-                    <span className="thinking-dot">.</span>
-                    <span className="thinking-dot">.</span>
-                    <span className="thinking-dot">.</span>
-                  </div>
-                </div>
-              </div>
-            )
-          )}
+          {/* The running turn is NOT rendered here. It is docked above the
+              composer (`ActivityDock`): an expanded strip in the flow grew the
+              transcript by hundreds of pixels, pushed the input box below the
+              fold and scrolled a live block in and out of view. The settled
+              summary line still lives in each answer bubble. */}
         </div>
       </div>
     </div>

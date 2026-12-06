@@ -15,6 +15,13 @@
  * result as one that thought once and then ran everything. Reasoning is
  * live-only content: it never joins the answer and is never persisted, so the
  * settled summary keeps the order but only the durations.
+ *
+ * The strip is the composer's top section (see `ActivityDock`), not a row of the
+ * transcript: a long turn builds dozens of steps, and rendered in the flow it
+ * grew without bound and pushed the input off the screen. As the top of the
+ * input box its body is capped and scrollable, so the newest step is always one
+ * line from the input and the rest of the turn is a scroll away instead of on
+ * top of it.
  */
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -192,6 +199,11 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
   // not be yanked down by every token, the same rule the chat list follows.
   const reasoningRef = useRef<HTMLDivElement | null>(null);
   const followingRef = useRef(true);
+  // Same rule one level out, for the capped body: a new step appends below the
+  // fold, so a reader parked at the bottom follows it, and one who scrolled up
+  // inside the card keeps their position.
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const bodyFollowingRef = useRef(true);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -200,6 +212,14 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
 
   const entries: ActivityEntry[] = activity.entries ?? [];
   const lastEntry = entries[entries.length - 1];
+  // The body follows its own growth: a new row, or another token of the run
+  // being written.
+  const bodySignal = `${entries.length}:${lastEntry?.kind === 'reasoning' ? lastEntry.text.length : 0}`;
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el || !bodyFollowingRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [bodySignal]);
   // The run still being written is the last one, and only while the strip says
   // the model is thinking — a tool in between closes it.
   const activeReasoningKey =
@@ -216,6 +236,23 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
     const el = reasoningRef.current;
     if (!el) return;
     followingRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD_PX;
+  };
+
+  // Re-opening the card is a request for the live end of the timeline, so the
+  // follow is restored rather than inherited from a scroll the user made while
+  // it was folded.
+  useEffect(() => {
+    bodyFollowingRef.current = true;
+    const el = bodyRef.current;
+    if (!el || !expanded) return;
+    el.scrollTop = el.scrollHeight;
+  }, [expanded]);
+
+  const onBodyScroll = () => {
+    const el = bodyRef.current;
+    if (!el) return;
+    bodyFollowingRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD_PX;
   };
 
   const phaseLabel =
@@ -242,12 +279,19 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
     showCurrentTool || showCurrentJudge || activity.phase === 'awaiting_user' || entries.length > 0;
 
   /**
-   * What the agent is doing right now, for the one-line header of a collapsed
-   * strip (`expand_work_trace: false`, or the user folded it). Without it a
-   * folded strip only says "running · thinking", which is indistinguishable
-   * from a stuck turn — the newest step is the answer to "is it working?".
+   * What the agent is doing right now, for the card's one-line header — in both
+   * states.
    *
-   * Tool and skill only: a reasoning step is already covered by the phase
+   * The header used to name the newest step only when the card was folded, and
+   * fall back to the phase label (`思考中` / `判官决策中`) once expanded. That gave
+   * the same turn two different headlines depending on a click, and the expanded
+   * one was the less informative of the two: the tool that is actually holding
+   * the turn up was named only while the card was collapsed. The header now
+   * always answers "what is it doing?", and the phase label is only the fallback
+   * for the windows where no step is current yet (cold start, a finished call
+   * whose result the model is now thinking about).
+   *
+   * Tool, skill and judge only: a reasoning step is already covered by the phase
    * label, and repeating "thinking" twice costs the width the tool label needs.
    */
   const lastTool = lastEntry?.kind === 'tool' ? lastEntry.tool : null;
@@ -257,152 +301,153 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
   const toolIsCurrent =
     !!lastTool && (lastTool.call.status === 'running' || activity.phase === 'tool');
   const currentStep: { kind: 'tool' | 'skill' | 'judge'; title: string; label?: string } | null =
-    !expanded
-      ? lastTool && toolIsCurrent
-        ? {
-            kind: 'tool',
-            title: lastTool.call.name,
-            label: describeToolCall(lastTool.call.name, lastTool.call.arguments),
-          }
-        : lastEntry?.kind === 'skill'
-          ? { kind: 'skill', title: lastEntry.name }
-          : lastEntry?.kind === 'judge' && activity.phase === 'judging'
-            ? { kind: 'judge', title: t('chat.activity.judgeRunning', { name: lastEntry.pointId }) }
-            : showCurrentJudge
-              ? {
-                  kind: 'judge',
-                  title: t('chat.activity.judgeRunning', {
-                    name: activity.judgePoint ?? '',
-                  }),
-                }
-              : showCurrentTool
-                ? { kind: 'tool', title: String(activity.toolName) }
-                : null
-      : null;
+    lastTool && toolIsCurrent
+      ? {
+          kind: 'tool',
+          title: lastTool.call.name,
+          label: describeToolCall(lastTool.call.name, lastTool.call.arguments),
+        }
+      : lastEntry?.kind === 'skill'
+        ? { kind: 'skill', title: lastEntry.name }
+        : lastEntry?.kind === 'judge' && activity.phase === 'judging'
+          ? { kind: 'judge', title: t('chat.activity.judgeRunning', { name: lastEntry.pointId }) }
+          : showCurrentJudge
+            ? {
+                kind: 'judge',
+                title: t('chat.activity.judgeRunning', {
+                  name: activity.judgePoint ?? '',
+                }),
+              }
+            : showCurrentTool
+              ? { kind: 'tool', title: String(activity.toolName) }
+              : null;
 
   return (
-    <div className="flex gap-3">
-      <div className="shrink-0 flex h-7 w-7 items-center justify-center rounded-full bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400">
-        <Loader2 size={13} className="animate-spin" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
-          <button
-            onClick={() => setExpanded((v) => !v)}
-            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors"
-            aria-expanded={expanded}
-          >
-            {/* A pulsing dot, not another spinner: the avatar already spins, and
-                a second spinner would compete with it. */}
-            <span className="relative flex h-2 w-2 shrink-0">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/60" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-primary" />
-            </span>
-            <span className="shrink-0 font-medium">{t('chat.activity.running')}</span>
-            {/* A folded strip names the step that is running instead of the
-                phase and round count — `运行中 · web_search 2026成都…` answers
-                "is it doing anything?" in one line, which is the whole point of
-                leaving it folded. `expandWorkTrace: false` lands here too. */}
-            {currentStep ? (
-              <span className="flex min-w-0 items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
-                <span className="shrink-0">·</span>
-                {currentStep.kind === 'skill' ? (
-                  <Zap size={11} className="shrink-0 text-amber-500 dark:text-amber-400" />
-                ) : currentStep.kind === 'judge' ? (
-                  <Scale size={11} className="shrink-0 text-violet-500 dark:text-violet-400" />
-                ) : (
-                  <Wrench size={11} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
-                )}
-                <span className="shrink-0 font-medium text-neutral-700 dark:text-neutral-200">
-                  {currentStep.title}
-                </span>
-                {currentStep.label && <span className="min-w-0 truncate">{currentStep.label}</span>}
-              </span>
+    <div className="rounded-t-xl border-x border-t border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+      <button
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors"
+        aria-expanded={expanded}
+      >
+        {/* The spinner *inside* the card, not in an avatar beside it: an outer
+            circle indented the card's left border away from the composer's, so
+            the two boxes did not share a column. With it in the header the card
+            is exactly as wide as the input box and one spinner is the whole
+            liveness signal (the pulsing dot it replaced was there because the
+            avatar already spun). */}
+        <Loader2 size={13} className="shrink-0 animate-spin text-blue-500 dark:text-blue-400" />
+        <span className="shrink-0 font-medium">{t('chat.activity.running')}</span>
+        {/* The header names the newest step in both states — expanding the card
+            must not cost the user the headline (see `currentStep`). Folded it is
+            the whole answer to "is it doing anything?" in one line
+            (`运行中 · web_search 2026成都…`); expanded it is the quickest read of a
+            timeline that may be scrolled out of view. `expandWorkTrace: false`
+            lands on the folded rendering too. */}
+        {currentStep ? (
+          <span className="flex min-w-0 items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+            <span className="shrink-0">·</span>
+            {currentStep.kind === 'skill' ? (
+              <Zap size={11} className="shrink-0 text-amber-500 dark:text-amber-400" />
+            ) : currentStep.kind === 'judge' ? (
+              <Scale size={11} className="shrink-0 text-violet-500 dark:text-violet-400" />
             ) : (
-              <>
-                <span className="shrink-0 text-neutral-500 dark:text-neutral-400">
-                  · {phaseLabel}
-                </span>
-                {activity.round > 0 && (
-                  <span className="hidden sm:inline text-xs text-neutral-400 dark:text-neutral-500">
-                    · {t('chat.activity.round', { round: activity.round })}
-                  </span>
-                )}
-              </>
+              <Wrench size={11} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
             )}
-            <span className="ml-auto tabular-nums text-xs text-neutral-500 dark:text-neutral-400">
-              {formatClock(totalElapsed)}
+            <span className="shrink-0 font-medium text-neutral-700 dark:text-neutral-200">
+              {currentStep.title}
             </span>
-            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-          </button>
+            {currentStep.label && <span className="min-w-0 truncate">{currentStep.label}</span>}
+          </span>
+        ) : (
+          <>
+            <span className="shrink-0 text-neutral-500 dark:text-neutral-400">· {phaseLabel}</span>
+            {activity.round > 0 && (
+              <span className="hidden sm:inline text-xs text-neutral-400 dark:text-neutral-500">
+                · {t('chat.activity.round', { round: activity.round })}
+              </span>
+            )}
+          </>
+        )}
+        <span className="ml-auto tabular-nums text-xs text-neutral-500 dark:text-neutral-400">
+          {formatClock(totalElapsed)}
+        </span>
+        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </button>
 
-          {expanded && hasBody && (
-            <div className="border-t border-neutral-200 dark:border-neutral-800 px-3 py-2 space-y-2">
-              {showCurrentTool && (
-                <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
-                  <Wrench size={13} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
-                  <span className="truncate">
-                    {t('chat.activity.toolRunning', { name: activity.toolName })}
-                  </span>
-                  <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
-                </div>
-              )}
-              {showCurrentJudge && (
-                <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
-                  <Scale size={13} className="shrink-0 text-violet-500 dark:text-violet-400" />
-                  <span className="min-w-0 truncate">
-                    {t('chat.activity.judgeRunning', { name: activity.judgePoint ?? '' })}
-                  </span>
-                  <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
-                </div>
-              )}
-              {activity.phase === 'awaiting_user' && (
-                <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                  {t('chat.activity.awaitingHint')}
-                </div>
-              )}
-              {entries.map((entry) =>
-                entry.kind === 'skill' ? (
-                  <SkillRow key={`k-${entry.startedAt}-${entry.name}`} name={entry.name} />
-                ) : entry.kind === 'reasoning' ? (
-                  <ReasoningRun
-                    key={`r-${entry.startedAt}`}
-                    text={entry.text}
-                    elapsedMs={entry.lastAt - entry.startedAt}
-                    active={entry.startedAt === activeReasoningKey}
-                    bodyRef={entry.startedAt === activeReasoningKey ? reasoningRef : undefined}
-                    onScroll={
-                      entry.startedAt === activeReasoningKey ? onReasoningScroll : undefined
-                    }
-                  />
-                ) : entry.kind === 'judge' ? (
-                  <JudgeRow
-                    key={`j-${entry.startedAt}-${entry.pointId}`}
-                    pointId={entry.pointId}
-                    action={entry.action}
-                    source={entry.source}
-                    fallbackReason={entry.fallbackReason}
-                    durationMs={entry.durationMs}
-                    startedAt={entry.startedAt}
-                    now={now}
-                  />
-                ) : (
-                  <ToolRow
-                    key={entry.tool.call.id}
-                    toolCall={entry.tool.call}
-                    label={describeToolCall(entry.tool.call.name, entry.tool.call.arguments)}
-                    startedAt={entry.tool.startedAt}
-                    now={now}
-                    durationMs={entry.tool.durationMs}
-                    progress={entry.tool.progress}
-                    expandable
-                  />
-                ),
-              )}
+      {expanded && hasBody && (
+        /* Capped at a slice of the viewport, with a pixel ceiling for tall
+           desktop windows: an unfolded turn can have fifty steps, and an
+           uncapped body grew past the top of the screen and pushed the
+           composer off it. The cap is deliberately short — the dock is a glance
+           at the running turn, not a transcript: a few steps, the rest one
+           scroll away. The body scrolls rather than the card growing, so the
+           header (clock, fold toggle) never moves. */
+        <div
+          ref={bodyRef}
+          onScroll={onBodyScroll}
+          className="max-h-[min(30dvh,11rem)] overflow-y-auto overscroll-contain border-t border-neutral-200 dark:border-neutral-800 px-3 py-2 space-y-2"
+        >
+          {showCurrentTool && (
+            <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
+              <Wrench size={13} className="shrink-0 text-neutral-500 dark:text-neutral-400" />
+              <span className="truncate">
+                {t('chat.activity.toolRunning', { name: activity.toolName })}
+              </span>
+              <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
             </div>
           )}
+          {showCurrentJudge && (
+            <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
+              <Scale size={13} className="shrink-0 text-violet-500 dark:text-violet-400" />
+              <span className="min-w-0 truncate">
+                {t('chat.activity.judgeRunning', { name: activity.judgePoint ?? '' })}
+              </span>
+              <Loader2 size={12} className="shrink-0 animate-spin text-warning" />
+            </div>
+          )}
+          {activity.phase === 'awaiting_user' && (
+            <div className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('chat.activity.awaitingHint')}
+            </div>
+          )}
+          {entries.map((entry) =>
+            entry.kind === 'skill' ? (
+              <SkillRow key={`k-${entry.startedAt}-${entry.name}`} name={entry.name} />
+            ) : entry.kind === 'reasoning' ? (
+              <ReasoningRun
+                key={`r-${entry.startedAt}`}
+                text={entry.text}
+                elapsedMs={entry.lastAt - entry.startedAt}
+                active={entry.startedAt === activeReasoningKey}
+                bodyRef={entry.startedAt === activeReasoningKey ? reasoningRef : undefined}
+                onScroll={entry.startedAt === activeReasoningKey ? onReasoningScroll : undefined}
+              />
+            ) : entry.kind === 'judge' ? (
+              <JudgeRow
+                key={`j-${entry.startedAt}-${entry.pointId}`}
+                pointId={entry.pointId}
+                action={entry.action}
+                source={entry.source}
+                fallbackReason={entry.fallbackReason}
+                durationMs={entry.durationMs}
+                startedAt={entry.startedAt}
+                now={now}
+              />
+            ) : (
+              <ToolRow
+                key={entry.tool.call.id}
+                toolCall={entry.tool.call}
+                label={describeToolCall(entry.tool.call.name, entry.tool.call.arguments)}
+                startedAt={entry.tool.startedAt}
+                now={now}
+                durationMs={entry.tool.durationMs}
+                progress={entry.tool.progress}
+                expandable
+              />
+            ),
+          )}
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -528,7 +573,7 @@ function ReasoningRun({
       <div
         ref={bodyRef}
         onScroll={onScroll}
-        className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-neutral-500 dark:text-neutral-400"
+        className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-neutral-500 dark:text-neutral-400"
       >
         {reasoningTail(text)}
       </div>

@@ -668,7 +668,7 @@
       "showReasoning": "Show Reasoning",
       "showReasoningDesc": "Stream the model's thinking text into the activity strip; off keeps the timed thinking status, so a turn never looks stalled",
       "expandWorkTrace": "Expand Work Process While Running",
-      "expandWorkTraceDesc": "Expand thinking and tool calls during a turn; off keeps one header line that still names the running step (e.g. web_search and its query), click to expand. The work always folds into one summary line when it ends"
+      "expandWorkTraceDesc": "Expand thinking and tool calls during a turn; off keeps one header line that still names the running step (e.g. web_search and its query), click to expand. The card is docked above the input box and its body scrolls past a fixed height. The work always folds into one summary line when it ends"
     },
     "websearch": {
       "provider": "Search Provider",
