@@ -1,6 +1,8 @@
 {
   "shell": {
-    "timedOut": "Command timed out and was terminated (the whole process group was killed — any background job started with & in this call is gone too).",
+    "timedOut": "Command timed out after {{seconds}}s and was terminated (the whole process group was killed — any background job started with & in this call is gone too).",
+    "timeoutClamped": "The call asked for {{requested}}s; the limit that applied was {{applied}}s.",
+    "cancelled": "Command was cancelled and terminated (the whole process group was killed — any background job started with & in this call is gone too).",
     "error": "Error: {{message}}",
     "noOutput": "(no output)",
     "truncated": "[Output truncated: {{count}} characters omitted]",

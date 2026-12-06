@@ -5,9 +5,10 @@ import { i18n } from '../../i18n/index.js';
 import { describeExit } from './shell/exit-status.js';
 import { limitOutputHeadTail } from './shell/limit-output.js';
 import {
-  clampCallTimeoutMs,
   DEFAULT_MAX_CALL_TIMEOUT_MS,
+  formatTimeoutSeconds,
   MIN_CALL_TIMEOUT_MS,
+  resolveCallTimeout,
 } from './shell/timeout.js';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 
@@ -152,7 +153,8 @@ export function createShellTool(options: ShellToolOptions = {}) {
       params: { command: string; description?: string; timeout_ms?: number },
       signal?: AbortSignal,
     ) => {
-      const callTimeoutMs = clampCallTimeoutMs(params.timeout_ms, maxCallTimeoutMs) ?? timeoutMs;
+      const call = resolveCallTimeout(params.timeout_ms, timeoutMs, maxCallTimeoutMs);
+      const callTimeoutMs = call.ms;
       return new Promise<any>((resolve) => {
         let settled = false;
 
@@ -162,14 +164,34 @@ export function createShellTool(options: ShellToolOptions = {}) {
         let timedOut = false;
         let aborted = false;
 
-        const timedOutResult = () => ({
-          content: [{ type: 'text', text: i18n.t('tools-builtins:shell.timedOut') }],
+        /** Timeout actually applied — the number the model never used to see. */
+        const limitSeconds = formatTimeoutSeconds(callTimeoutMs);
+
+        const timedOutResult = () => {
+          let text = i18n.t('tools-builtins:shell.timedOut', { seconds: limitSeconds });
+          // Say so when the request was overridden: otherwise the model has to
+          // infer from a timeout it did not choose that its own number was cut.
+          if (call.clamped && call.requestedMs !== undefined) {
+            text +=
+              ' ' +
+              i18n.t('tools-builtins:shell.timeoutClamped', {
+                requested: formatTimeoutSeconds(call.requestedMs),
+                applied: limitSeconds,
+              });
+          }
+          return { content: [{ type: 'text' as const, text }], isError: true };
+        };
+        // `/stop` is not a timeout and must not claim a duration.
+        const cancelledResult = () => ({
+          content: [{ type: 'text' as const, text: i18n.t('tools-builtins:shell.cancelled') }],
           isError: true,
         });
+        /** Whichever end condition applies — aborts and timeouts share the kill path. */
+        const endedResult = () => (timedOut ? timedOutResult() : cancelledResult());
 
         // Already aborted before spawn → fail fast without spawning a child.
         if (signal?.aborted) {
-          return resolve(timedOutResult());
+          return resolve(cancelledResult());
         }
 
         // detached (POSIX) gives the child its own process group so we can
@@ -237,7 +259,7 @@ export function createShellTool(options: ShellToolOptions = {}) {
           settleTimer = setTimeout(() => {
             stdout.end();
             stderr.end();
-            finish(timedOutResult());
+            finish(endedResult());
           }, killGraceMs + KILL_SETTLE_SLACK_MS);
           settleTimer.unref?.();
         };
@@ -296,7 +318,7 @@ export function createShellTool(options: ShellToolOptions = {}) {
           // Aborted or failing commands must surface as an error so the agent
           // loop's failure tracking (tool-cycle guard) can see it.
           if (timedOut || aborted) {
-            finish(timedOutResult());
+            finish(endedResult());
             return;
           }
           if (code !== 0) {

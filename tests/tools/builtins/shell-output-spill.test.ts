@@ -7,7 +7,7 @@
  *   - a per-call `timeout_ms` is clamped instead of trusted.
  */
 
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,7 @@ import {
   clampCallTimeoutMs,
   DEFAULT_MAX_CALL_TIMEOUT_MS,
   MIN_CALL_TIMEOUT_MS,
+  resolveCallTimeout,
 } from '../../../src/tools/builtins/shell/timeout.js';
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
@@ -132,6 +133,66 @@ describe('per-call timeout', () => {
     expect(clampCallTimeoutMs(Number.NaN)).toBeUndefined();
   });
 
+  it('reports what the call asked for when it had to be overridden', () => {
+    // Asking for the exact value must not look like a clamp — the notice only
+    // appears when the model's number was actually changed.
+    expect(resolveCallTimeout(120_000, 60_000, 600_000)).toEqual({
+      ms: 120_000,
+      requestedMs: 120_000,
+      clamped: false,
+    });
+    // 15 minutes against the 10-minute ceiling: the model must be able to see
+    // that it asked for 900s and got 600s.
+    expect(resolveCallTimeout(900_000, 60_000, 600_000)).toEqual({
+      ms: 600_000,
+      requestedMs: 900_000,
+      clamped: true,
+    });
+    // No request → configured default, and nothing to report.
+    expect(resolveCallTimeout(undefined, 60_000, 600_000)).toEqual({
+      ms: 60_000,
+      clamped: false,
+    });
+  });
+
+  it('names the limit it applied, and the request it overrode', async () => {
+    // 1.5s ceiling via options (the ceiling itself is not configurable in
+    // production yet), 60s requested: the clamp flag must reach the model.
+    const def = createShellToolDefinition({
+      timeoutMs: 400,
+      maxCallTimeoutMs: 1_500,
+      killGraceMs: 50,
+    });
+    const result = await def.execute(
+      { command: 'node -e "setTimeout(() => {}, 10000)"', timeout_ms: 60_000 },
+      makeCtx(),
+    );
+
+    const text = resultText(result);
+    expect(result.isError).toBe(true);
+    // The applied limit, not the requested one — and not rounded up to "2s".
+    expect(text).toMatch(/1\.5s/);
+    // And an explicit statement that the request was overridden.
+    expect(text).toMatch(/60s/);
+  });
+
+  it('does not blame a timeout when the call was cancelled', async () => {
+    const def = createShellToolDefinition({ timeoutMs: 10_000 });
+    const controller = new AbortController();
+    const promise = def.execute(
+      { command: 'node -e "setTimeout(() => {}, 10000)"' },
+      makeCtx({ signal: controller.signal }),
+    );
+    setTimeout(() => controller.abort(), 100);
+
+    const result = await promise;
+    const text = resultText(result);
+    expect(result.isError).toBe(true);
+    // `/stop` is not a timeout: no duration may be claimed for it.
+    expect(text).not.toMatch(/timed out|超时/i);
+    expect(text).toMatch(/cancel|取消/i);
+  });
+
   it('honours a longer per-call timeout than the default', async () => {
     const def = createShellToolDefinition({ timeoutMs: 200 });
     const start = Date.now();
@@ -219,6 +280,36 @@ describe('signal deaths are named', () => {
     expect(describeExit(null, 'SIGKILL')).toMatch(/SIGKILL/);
     expect(describeExit(null, 'SIGKILL')).not.toContain('null');
     expect(describeExit(3, null)).toContain('3');
+  });
+});
+
+describe('desktop bridge forwarding', () => {
+  it('gives the bridge the timeout the call asked for, not a flat 60s', async () => {
+    const callTool = vi.fn().mockResolvedValue({ ok: true, data: { content: 'done' } });
+    const def = createShellToolDefinition({ timeoutMs: 60_000 });
+
+    await def.execute(
+      { command: 'echo hi', timeout_ms: 300_000 },
+      makeCtx({ desktopBridge: { callTool } }),
+    );
+
+    // The gateway's patience for the remote call must cover the child's own
+    // timeout: a flat 60s killed every long command on the desktop path while
+    // the identical call ran for 10 minutes locally.
+    expect(callTool).toHaveBeenCalledTimes(1);
+    const forwardedTimeout = callTool.mock.calls[0][2] as number;
+    expect(forwardedTimeout).toBeGreaterThanOrEqual(300_000);
+    // Still bounded by the same ceiling as the local path.
+    expect(forwardedTimeout).toBeLessThan(700_000);
+  });
+
+  it('falls back to the configured default when the call asks for nothing', async () => {
+    const callTool = vi.fn().mockResolvedValue({ ok: true, data: { content: 'done' } });
+    const def = createShellToolDefinition({ timeoutMs: 90_000 });
+    await def.execute({ command: 'echo hi' }, makeCtx({ desktopBridge: { callTool } }));
+    const forwardedTimeout = callTool.mock.calls[0][2] as number;
+    expect(forwardedTimeout).toBeGreaterThanOrEqual(90_000);
+    expect(forwardedTimeout).toBeLessThan(120_000);
   });
 });
 

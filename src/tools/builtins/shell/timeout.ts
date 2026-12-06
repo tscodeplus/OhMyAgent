@@ -30,3 +30,45 @@ export function clampCallTimeoutMs(
   const max = Math.max(ceilingMs, MIN_CALL_TIMEOUT_MS);
   return Math.min(Math.max(Math.round(requested), MIN_CALL_TIMEOUT_MS), max);
 }
+
+/**
+ * Human form of a timeout: whole seconds, or one decimal when it is not a
+ * whole number of seconds (a 1500ms request must not be reported as "2s").
+ */
+export function formatTimeoutSeconds(ms: number): string {
+  return ms % 1000 === 0 ? String(ms / 1000) : (ms / 1000).toFixed(1);
+}
+
+/** Outcome of resolving one call's timeout, including what was asked for. */
+export interface ResolvedCallTimeout {
+  /** Timeout actually applied to this call. */
+  ms: number;
+  /** Rounded value the call asked for; absent when it asked for none. */
+  requestedMs?: number;
+  /**
+   * True when the applied value differs from the request.
+   *
+   * The tool result reports this, because a call that asked for 15 minutes and
+   * silently got 10 cannot tell "my command hung" from "my request was capped"
+   * — it just sees a timeout at a time it did not choose.
+   */
+  clamped: boolean;
+}
+
+/**
+ * Resolve the effective timeout for one call.
+ *
+ * `clampCallTimeoutMs` answers "what number applies"; this adds "and what did
+ * the caller ask for", which is the part the result has to be able to say out
+ * loud.
+ */
+export function resolveCallTimeout(
+  requested: unknown,
+  defaultMs: number,
+  ceilingMs = DEFAULT_MAX_CALL_TIMEOUT_MS,
+): ResolvedCallTimeout {
+  const applied = clampCallTimeoutMs(requested, ceilingMs);
+  if (applied === undefined) return { ms: defaultMs, clamped: false };
+  const requestedMs = Math.round(requested as number);
+  return { ms: applied, requestedMs, clamped: applied !== requestedMs };
+}

@@ -29,7 +29,10 @@ describe('createShellToolDefinition signal handling', () => {
 
     // Aborted well before the 60s exec timeout
     expect(elapsed).toBeLessThan(10000);
-    expect(resultText(result)).toMatch(/超时|timed|abort/i);
+    // `/stop` is a cancellation, not a timeout: it must not claim a duration,
+    // and the model must not try to diagnose an expiry that never happened.
+    expect(resultText(result)).toMatch(/cancel|取消/i);
+    expect(resultText(result)).not.toMatch(/timed out|超时/i);
   });
 
   it('fails fast when the signal is already aborted before execution', async () => {
@@ -40,6 +43,7 @@ describe('createShellToolDefinition signal handling', () => {
       { command: 'node -e "setTimeout(() => {}, 30000)"' },
       makeCtx({ signal: controller.signal }),
     );
-    expect(resultText(result)).toMatch(/超时|timed|abort/i);
+    expect(resultText(result)).toMatch(/cancel|取消/i);
+    expect(resultText(result)).not.toMatch(/timed out|超时/i);
   });
 });

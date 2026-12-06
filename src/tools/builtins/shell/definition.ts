@@ -9,7 +9,7 @@ import { OffloadStore, resolveOffloadBaseDir } from '../../../runtime-artifacts/
 import { startProgressHeartbeat } from '../../../shared/progress-heartbeat.js';
 import { i18n } from '../../../i18n/index.js';
 import { createShellTool, type ShellToolOptions } from '../shell-tool.js';
-import { clampCallTimeoutMs, DEFAULT_MAX_CALL_TIMEOUT_MS } from './timeout.js';
+import { DEFAULT_MAX_CALL_TIMEOUT_MS, resolveCallTimeout } from './timeout.js';
 
 // ── Types ──
 
@@ -103,18 +103,28 @@ export function createShellToolDefinition(
     capability: shellToolCapability,
     // Argument-derived: a call that asks for 8 minutes must not be killed by a
     // watchdog still sized for the 60s default.
-    runtimeBudgetMs: (args) => {
-      const requested = clampCallTimeoutMs(
+    runtimeBudgetMs: (args) =>
+      resolveCallTimeout(
         (args as ShellToolParams | undefined)?.timeout_ms,
+        commandTimeoutMs,
         maxCallTimeoutMs,
-      );
-      return (requested ?? commandTimeoutMs) + WATCHDOG_SETTLE_GRACE_MS;
-    },
+      ).ms + WATCHDOG_SETTLE_GRACE_MS,
     execute: async (args, ctx) => {
       // Forward to desktop bridge if one is registered for this session
       if (ctx.desktopBridge) {
+        // The bridge is the gateway's patience for a call executed on the
+        // user's machine, so it has to cover the timeout the call asked for.
+        // It used to be a flat 60s: the same `timeout_ms: 900000` ran 10
+        // minutes locally and died at 60s through the bridge, with the same
+        // "timed out" text either way.
+        const bridgeTimeoutMs =
+          resolveCallTimeout(
+            (args as ShellToolParams).timeout_ms,
+            commandTimeoutMs,
+            maxCallTimeoutMs,
+          ).ms + WATCHDOG_SETTLE_GRACE_MS;
         try {
-          const result = await ctx.desktopBridge.callTool('shell', args, 60_000);
+          const result = await ctx.desktopBridge.callTool('shell', args, bridgeTimeoutMs);
           if (result.ok) {
             const data = result.data as { content?: string } | undefined;
             return {
