@@ -1086,6 +1086,12 @@
       "autopilotLastError": "上次审计失败（{{time}}）：{{error}}",
       "autopilotGrayDetail": "灰区明细：{{detail}}",
       "autopilotGrayDetailPartial": "灰区明细：{{detail}}（{{partial}} 次仅个别候选犹豫）",
+      "autopilotDiffered": "与无裁判行为不同 {{differed}} 次",
+      "worthALook": {
+        "mostly-unanswered": "一半以上的提问没有裁决（{{judged}}/{{total}}）。",
+        "never-differed": "{{total}} 次裁决全部与无裁判时的行为一致。",
+        "mostly-late": "一半以上的裁决在 {{seconds}} 秒之后才返回（{{slow}}/{{judged}}）。"
+      },
       "gateReason": {
         "samples": "样本 {{total}} < {{min}}",
         "comparable": "有效比较 {{comparable}} < {{min}}",

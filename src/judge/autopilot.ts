@@ -572,10 +572,15 @@ export interface AuditDecision {
   report: PointReport[];
 }
 
+/** Stable identifier for one ledger observation. The UI localizes by rule + params. */
+export type WorthALookRule = 'mostly-unanswered' | 'never-differed' | 'mostly-late';
+
 export interface WorthALookFlag {
-  rule: 'mostly-unanswered' | 'never-differed' | 'mostly-late';
-  /** English one-liner (same convention as GateReason.message). */
+  rule: WorthALookRule;
+  /** English one-liner (same convention as GateReason.message: logs + API). */
   message: string;
+  /** Numbers behind the flag, for `t('…worthALook.<rule>', params)` on the client. */
+  params: Record<string, number | string>;
 }
 
 /**
@@ -590,6 +595,7 @@ export function worthALook(pointId: string, stats: PointStats): WorthALookFlag[]
     flags.push({
       rule: 'mostly-unanswered',
       message: `No verdict for half the asks or more (${stats.judged}/${stats.total}).`,
+      params: { judged: stats.judged, total: stats.total },
     });
   }
   if (
@@ -600,12 +606,14 @@ export function worthALook(pointId: string, stats: PointStats): WorthALookFlag[]
     flags.push({
       rule: 'never-differed',
       message: `${stats.total} verdicts, none of them differed from the no-judge behaviour.`,
+      params: { total: stats.total },
     });
   }
   if (stats.judged >= WORTH_LOOK_MIN_JUDGED && stats.slow / stats.judged >= 0.5) {
     flags.push({
       rule: 'mostly-late',
       message: `Half the verdicts or more came back after ${SLOW_JUDGE_MS / 1000} s (${stats.slow}/${stats.judged}).`,
+      params: { seconds: SLOW_JUDGE_MS / 1000, slow: stats.slow, judged: stats.judged },
     });
   }
   return flags;

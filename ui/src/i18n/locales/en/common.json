@@ -1086,6 +1086,12 @@
       "autopilotLastError": "Last audit failed ({{time}}): {{error}}",
       "autopilotGrayDetail": "Gray keys: {{detail}}",
       "autopilotGrayDetailPartial": "Gray keys: {{detail}} ({{partial}} calls with one hedged candidate)",
+      "autopilotDiffered": "differed {{differed}}",
+      "worthALook": {
+        "mostly-unanswered": "No verdict for half the asks or more ({{judged}}/{{total}}).",
+        "never-differed": "{{total}} verdicts, none of them differed from the no-judge behaviour.",
+        "mostly-late": "Half the verdicts or more came back after {{seconds}} s ({{slow}}/{{judged}})."
+      },
       "gateReason": {
         "samples": "{{total}} samples < {{min}}",
         "comparable": "{{comparable}} comparable < {{min}}",

@@ -191,8 +191,9 @@ interface AutopilotPointReport {
     partialGray?: number;
   };
   decision: 'promote' | 'demote' | 'hold';
-  /** Server-computed "worth a look" flags (English; no client-side rules). */
-  worthALook?: Array<{ rule: string; message: string }>;
+  /** Server-computed "worth a look" flags. `message` is the server's English
+   *  one-liner (fallback); `rule` + `params` are what the UI localizes with. */
+  worthALook?: Array<{ rule: string; message: string; params?: Record<string, number | string> }>;
   /** Structured gate verdicts. No longer rendered: every code is a promotion
    *  gate, and promotion is inert. Kept in the type because the server sends it. */
   reasons: Array<{ code: string; message: string; params?: Record<string, number | string> }>;
@@ -2191,7 +2192,13 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                                 key={flag.rule}
                                 className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400"
                               >
-                                {flag.message}
+                                {/* Localized by rule code the way gate reasons are;
+                                    the server's English one-liner is only the
+                                    fallback for a rule this build does not know. */}
+                                {t(`settings.judge.worthALook.${flag.rule}`, {
+                                  ...flag.params,
+                                  defaultValue: flag.message,
+                                })}
                               </p>
                             ))}
                           </div>
@@ -2205,7 +2212,9 @@ export default function JudgeSettings({ registerActions, onDirtyChange }: JudgeS
                                       ),
                                       comparable: stats.comparable,
                                       samples: stats.total,
-                                    })} · differed ${stats.differed ?? 0}`
+                                    })} · ${t('settings.judge.autopilotDiffered', {
+                                      differed: stats.differed ?? 0,
+                                    })}`
                                   : t('settings.judge.autopilotSamples', {
                                       samples: stats.total,
                                       grayRate: stats.total

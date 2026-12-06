@@ -25,6 +25,7 @@ import {
   HIGH_RISK_POINTS,
   LOW_RISK_GATE,
   runAudit,
+  SLOW_JUDGE_MS,
   worthALook,
   windowStats,
   wilsonLowerBound,
@@ -601,6 +602,19 @@ describe('worthALook (mu 0.3.13 ledger rules)', () => {
     ]);
     expect(worthALook('p', stats({ total: 10, judged: 10, slow: 4 }))).toEqual([]);
     expect(worthALook('p', stats({ total: 10, judged: 9, slow: 9 }))).toEqual([]);
+  });
+
+  it('carries the numbers the UI needs to localize each rule', () => {
+    // The English `message` is only a fallback: the WebUI renders
+    // `settings.judge.worthALook.<rule>` with these params instead.
+    expect(worthALook('p', stats({ total: 124, judged: 11 }))[0]!.params).toEqual({
+      judged: 11,
+      total: 124,
+    });
+    const never = worthALook('p', stats({ total: 20, judged: 20, differed: 0 }))[0]!;
+    expect(never.params).toEqual({ total: 20 });
+    const late = worthALook('p', stats({ total: 10, judged: 10, slow: 5 }))[0]!;
+    expect(late.params).toEqual({ seconds: SLOW_JUDGE_MS / 1000, slow: 5, judged: 10 });
   });
 
   it('aggregateStats counts differed and slow from the ledger rows', () => {
