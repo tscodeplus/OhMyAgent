@@ -557,6 +557,27 @@ describe('yamlToAppConfigRaw', () => {
     expect(raw.feishu.showToolCalls).toBe(true);
   });
 
+  it('ignores the retired capture_max_chars / max_child_agents / max_duration_sec keys', () => {
+    // Three knobs nothing ever read: `memory.capture_max_chars` (captured text is
+    // bounded elsewhere), `orchestrator.max_child_agents` (a duplicate of
+    // `smart_agent_team.max_children`) and `multimodal.stt.max_duration_sec`
+    // (nothing probes audio duration). The keys are gone from the schema, so an
+    // existing config.yaml — including one already deployed — must keep booting
+    // instead of failing validation on a key the operator never wrote by hand.
+    const raw = yamlToAppConfigRaw({
+      ...minimalYaml,
+      memory: { capture_max_chars: 500 },
+      orchestrator: { enabled: true, max_child_agents: 8 },
+      multimodal: { stt: { enabled: true, max_duration_sec: 120 } },
+    });
+    expect(raw.memory['captureMaxChars']).toBeUndefined();
+    expect(raw.orchestrator['maxChildAgents']).toBeUndefined();
+    expect(raw.multimodal['stt']['maxDurationSec']).toBeUndefined();
+    // The neighbours in the same sections still map.
+    expect(raw.orchestrator['enabled']).toBe(true);
+    expect(raw.multimodal['stt']['enabled']).toBe(true);
+  });
+
   it('maps expand_work_trace, defaulting to on', () => {
     // A running turn's strip starts unfolded; it folds when the turn ends either way.
     expect(yamlToAppConfigRaw(minimalYaml).expandWorkTrace).toBe(true);

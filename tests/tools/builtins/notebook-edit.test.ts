@@ -70,7 +70,6 @@ function createMockConfig(): AppConfig {
       autoCapture: false,
       recallTopK: 3,
       recallMinScore: 0.01,
-      captureMaxChars: 500,
       summarizeInterval: 20,
       outputLanguage: 'Auto',
       decayHalfLifeDays: 0,

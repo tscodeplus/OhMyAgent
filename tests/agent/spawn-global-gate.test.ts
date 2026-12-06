@@ -60,7 +60,6 @@ function makeConfig(orchestratorEnabled: boolean): AppConfig {
       autoRecallFrequency: 'first',
       autoCapture: false,
       recallTopK: 3,
-      captureMaxChars: 500,
       summarizeInterval: 20,
       outputLanguage: 'Auto',
     },
@@ -70,7 +69,6 @@ function makeConfig(orchestratorEnabled: boolean): AppConfig {
     smart_agent_team: { enabled: false, max_children: 4 },
     orchestrator: {
       enabled: orchestratorEnabled,
-      maxChildAgents: 4,
       allowGrandchildren: false,
       inheritApprovals: true,
       inheritAppApprovals: true,

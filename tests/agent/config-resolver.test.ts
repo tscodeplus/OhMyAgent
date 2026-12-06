@@ -45,7 +45,6 @@ function makeBaseConfig(overrides?: BaseConfigOverrides): AppConfig {
       autoRecallFrequency: 'first',
       autoCapture: false,
       recallTopK: 3,
-      captureMaxChars: 500,
       summarizeInterval: 20,
       outputLanguage: 'Auto',
     },

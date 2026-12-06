@@ -226,7 +226,6 @@ function buildMemorySection(memCfg: YamlNode): Record<string, unknown> {
     autoCapture: yamlBool(memCfg?.auto_capture, false, 'memCfg?.auto_capture'),
     recallTopK: num(memCfg?.recall_top_k, 3, 'memCfg?.recall_top_k'),
     recallMinScore: num(memCfg?.recall_min_score, 0.01, 'memCfg?.recall_min_score'),
-    captureMaxChars: num(memCfg?.capture_max_chars, 500, 'memCfg?.capture_max_chars'),
     // Write-side capture gates (`memory.capture.durable_only`). Snake_case inner
     // key, declared snake_case in the config schema, so the YAML spelling is
     // what `AppConfig` carries — no camelCase mapping to drift from.
@@ -1302,7 +1301,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     orchestrator: root.orchestrator
       ? {
           enabled: yamlBool((root.orchestrator as YamlNode)?.enabled, true),
-          maxChildAgents: num((root.orchestrator as YamlNode)?.max_child_agents, 4),
           allowGrandchildren: yamlBool((root.orchestrator as YamlNode)?.allow_grandchildren, false),
           inheritApprovals: yamlBool((root.orchestrator as YamlNode)?.inherit_approvals, true),
           inheritAppApprovals: yamlBool(
@@ -1828,7 +1826,6 @@ export function jsConfigToYaml(
         };
         const o = yaml.orchestrator as Record<string, unknown>;
         if (orch.enabled !== undefined) o.enabled = orch.enabled;
-        if (orch.maxChildAgents !== undefined) o.max_child_agents = orch.maxChildAgents;
         if (orch.inheritApprovals !== undefined) o.inherit_approvals = orch.inheritApprovals;
         break;
       }
@@ -2010,7 +2007,6 @@ export function jsConfigToYaml(
           autoCapture: 'auto_capture',
           recallTopK: 'recall_top_k',
           recallMinScore: 'recall_min_score',
-          captureMaxChars: 'capture_max_chars',
           summarizeInterval: 'summarize_interval',
           outputLanguage: 'output_language',
           decayHalfLifeDays: 'decay_half_life_days',

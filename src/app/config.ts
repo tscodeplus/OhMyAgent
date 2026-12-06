@@ -534,14 +534,6 @@ const configSchema = z.object({
     autoCapture: z.boolean().default(false),
     recallTopK: z.coerce.number().int().positive().default(3),
     recallMinScore: z.coerce.number().min(0).default(0.01),
-    /**
-     * Deprecated: never read. Nothing truncates captured message text at this
-     * length — the write side is bounded by `memory.capture.durable_only` and the
-     * summarizer's own limits, and the read side by `memory.recall.maxCharsPerMemory`.
-     * The settings field is gone; the key is kept parsed so an existing
-     * config.yaml still validates (same treatment as `autoCapture` above).
-     */
-    captureMaxChars: z.coerce.number().int().positive().default(500),
     // Write-side capture quality (plan §3.2/§3.3). One switch for all three
     // gates: the shape gate, the durability check and the `memory.worth`
     // judgment. `false` restores the pre-plan behavior (every candidate is
@@ -926,14 +918,6 @@ const configSchema = z.object({
        * flag and `smart_agent_team.enabled` only supply defaults.
        */
       enabled: z.boolean().default(true),
-      /**
-       * Deprecated: never read. The child-agent concurrency cap is
-       * `smart_agent_team.max_children` (`agent.spawn.max_parallel` overrides it
-       * per agent), which is what the tool pipeline has always used — this key
-       * and its settings field only ever looked like a second, working knob.
-       * Kept parsed so an existing config.yaml still validates.
-       */
-      maxChildAgents: z.number().default(4),
       /** Unimplemented: grandchildren are not a thing in v4 (children get no spawn tools). */
       allowGrandchildren: z.boolean().default(false),
       /** Copy the parent's remembered session approvals into a child's scope. */
@@ -1034,13 +1018,6 @@ const configSchema = z.object({
           enabled: z.boolean().default(false),
           language: z.string().default('auto'),
           autoTranscribe: z.boolean().default(true),
-          /**
-           * Deprecated: never read. Nothing probes an audio file's duration
-           * before uploading it, so the only enforced bound is
-           * `maxFileSizeMb` below. Kept parsed so an existing config.yaml still
-           * validates.
-           */
-          maxDurationSec: z.number().int().positive().default(300),
           maxFileSizeMb: z.number().int().positive().default(25),
           providers: z
             .array(
@@ -1335,7 +1312,6 @@ function buildRawFromEnv(env: Record<string, string | undefined>): Record<string
       autoCapture: envBool(env.MEMORY_AUTO_CAPTURE, false),
       recallTopK: env.MEMORY_RECALL_TOP_K,
       recallMinScore: env.MEMORY_RECALL_MIN_SCORE,
-      captureMaxChars: env.MEMORY_CAPTURE_MAX_CHARS,
       summarizeInterval: env.MEMORY_SUMMARIZE_INTERVAL,
       outputLanguage: normalizeMemoryOutputLanguage(env.MEMORY_OUTPUT_LANGUAGE),
       decayHalfLifeDays: env.MEMORY_DECAY_HALF_LIFE_DAYS,
@@ -1621,7 +1597,6 @@ function applyEnvOverrides(
     { env: env.MEMORY_AUTO_CAPTURE, field: 'autoCapture' },
     { env: env.MEMORY_RECALL_TOP_K, field: 'recallTopK' },
     { env: env.MEMORY_RECALL_MIN_SCORE, field: 'recallMinScore' },
-    { env: env.MEMORY_CAPTURE_MAX_CHARS, field: 'captureMaxChars' },
     { env: env.MEMORY_SUMMARIZE_INTERVAL, field: 'summarizeInterval' },
     { env: env.MEMORY_OUTPUT_LANGUAGE, field: 'outputLanguage' },
     { env: env.MEMORY_DECAY_HALF_LIFE_DAYS, field: 'decayHalfLifeDays' },

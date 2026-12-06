@@ -256,7 +256,6 @@ describe('config', () => {
       autoCapture: false,
       recallTopK: 5,
       recallMinScore: 0.01,
-      captureMaxChars: 2000,
       summarizeInterval: 10,
       outputLanguage: 'zh-CN',
       decayHalfLifeDays: 0,

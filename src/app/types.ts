@@ -211,7 +211,6 @@ export interface AppConfig {
     recallTopK: number;
     /** Minimum retrieval score. Default 0.01 (RRF-scale). */
     recallMinScore: number;
-    captureMaxChars: number;
     /**
      * Write-side capture quality (plan §3.2/§3.3): one switch for the shape gate,
      * the durability check and the `memory.worth` judgment. `durable_only: false`
@@ -451,7 +450,6 @@ export interface AppConfig {
   /** v4: Orchestrator configuration. */
   orchestrator?: {
     enabled?: boolean;
-    maxChildAgents?: number;
     allowGrandchildren?: boolean;
     inheritApprovals?: boolean;
     inheritAppApprovals?: boolean;
@@ -517,7 +515,6 @@ export interface AppConfig {
       enabled?: boolean;
       language?: string;
       autoTranscribe?: boolean;
-      maxDurationSec?: number;
       maxFileSizeMb?: number;
       /** Providers in priority order (fallback chain). */
       providers?: Array<{

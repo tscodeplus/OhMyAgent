@@ -287,7 +287,6 @@ channels:
 #     durable_only: true           # false = write every summarizer candidate again
 #   # recall_top_k: 3
 #   # recall_min_score: 0.01
-#   # capture_max_chars: 500
 #   # No history-load knobs: a cold session resumes with what a warm session keeps,
 #   # bounded by the transcript trim and auto-compression (MAX_CONTEXT_MESSAGES).
 #   # decay_half_life_days: 30       # 0 disables temporal decay
@@ -467,7 +466,6 @@ channels:
 # --- v4 Orchestrator (optional) ---
 # orchestrator:
 #   enabled: true
-#   max_child_agents: 4
 #   allow_grandchildren: false
 #   inherit_approvals: true
 #   inherit_app_approvals: true
