@@ -1030,7 +1030,25 @@ fi
 echo "[4/7] Checking better-sqlite3..."
 export ANDROID_NDK_HOME="$PREFIX"
 export npm_config_nodedir="$PREFIX"
-if [ -n "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then echo "  Skipping rebuild (binary exists)"; else echo "  Rebuilding better-sqlite3..."; pnpm rebuild better-sqlite3 2>&1; fi
+# better-sqlite3 >= 13 is no longer in the repo's allowBuilds (its N-API
+# prebuilds cover every normal platform), but Termux is android-bionic — the
+# glibc linux-arm64 prebuild cannot dlopen there, so a source build into
+# build/Release is mandatory (binding.js prefers build/Release over prebuilds).
+# Direct node-gyp instead of `pnpm rebuild`, which would skip a package that
+# is not in the build allow-list.
+if [ -n "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
+  echo "  Skipping rebuild (binary exists)"
+else
+  echo "  Rebuilding better-sqlite3 from source (Termux needs a non-prebuilt binary)..."
+  pnpm add -D --ignore-scripts node-gyp >/dev/null 2>&1 || true
+  BSQLITE_PKG_DIR=$(find node_modules/.pnpm -maxdepth 1 -type d -name 'better-sqlite3@*' | head -1)/node_modules/better-sqlite3
+  (cd "$BSQLITE_PKG_DIR" && npx node-gyp rebuild --release) 2>&1 | tail -5
+  if [ -z "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
+    echo "  better-sqlite3 build FAILED"
+    exit 1
+  fi
+  echo "  better-sqlite3 built OK"
+fi
 
 # Step 6: Compile TypeScript + copy locales + copy extension resources
 echo "[5/7] Compiling TypeScript..."

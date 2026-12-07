@@ -584,11 +584,11 @@ function main() {
     copyPnpmPkg(pkgPath, STAGING_NM);
   }
 
-  // 5. Verify native addons are present (Node ABI — pnpm prebuilds on the
-  // build machine, matching the bundled Node runtime major version).
+  // 5. Verify native addons are present.
   // Note: sqlite-vec ships vec0.so/.dll/.dylib in a platform package;
-  // sharp ships .node in @img/sharp-<os>-<arch>; better-sqlite3 and nut-js
-  // keep .node in their main package.
+  // sharp ships .node in @img/sharp-<os>-<arch>; better-sqlite3 (v13+, N-API
+  // — ABI-independent, prebuilds/<platform>-<arch>.node) and nut-js keep
+  // .node in their main package.
   log('');
   log('Verifying native addons (Node ABI)...');
   for (const addonName of NATIVE_ADDONS) {
@@ -606,7 +606,7 @@ function main() {
     const nativeFiles = searchDirs.flatMap(findNativeFiles);
     if (nativeFiles.length === 0) {
       log(`  ✗ ${addonName}: no native files found in staging!`);
-      log('    (build machine Node major must match the bundled node runtime — see .node-version)');
+      log('    (check the package actually installed for this platform/arch)');
       process.exit(1);
     }
     log(`  ✓ ${addonName} (${nativeFiles.length} native file(s))`);

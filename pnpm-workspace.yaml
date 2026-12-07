@@ -4,9 +4,14 @@
 #   pnpm v10: reads `onlyBuiltDependencies` (array)
 #   pnpm v11: reads `allowBuilds` (map of {pkg: true/false}) — the array form is ignored
 # Both keys are kept for cross-version compatibility.
+#
+# better-sqlite3 is intentionally NOT listed: v13 ships N-API prebuilds inside
+# the npm package (no install script), and building from source needs a full
+# MSVC/Windows-SDK toolchain some dev machines don't have. Exception: Termux
+# (android bionic can't load the glibc prebuild) — deploy-termux.sh rebuilds it
+# from source explicitly after pnpm install.
 
 onlyBuiltDependencies:
-  - better-sqlite3
   - sqlite-vec
   - sqlite-vec-windows-x64
   - sqlite-vec-linux-x64
@@ -21,7 +26,6 @@ onlyBuiltDependencies:
   - electron
 
 allowBuilds:
-  better-sqlite3: true
   sqlite-vec: true
   sqlite-vec-windows-x64: true
   sqlite-vec-linux-x64: true
