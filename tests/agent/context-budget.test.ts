@@ -3,6 +3,7 @@ import {
   CONTEXT_MESSAGE_GUARDRAIL,
   CONTEXT_TOKEN_BUDGET_CAP,
   CONTEXT_TOKEN_BUDGET_MIN,
+  CONTEXT_TRIM_RESERVE_RATIO,
   currentTurnStart,
   planTrim,
   resolveContextBudget,
@@ -55,6 +56,47 @@ describe('resolveContextBudget', () => {
   it('falls back to the cap when the window is unknown', () => {
     expect(resolveContextBudget({}).tokens).toBe(CONTEXT_TOKEN_BUDGET_CAP);
     expect(resolveContextBudget({ contextWindow: 0 }).tokens).toBe(CONTEXT_TOKEN_BUDGET_CAP);
+  });
+
+  it('calibration restates the budget in honest-estimate space (review #P13)', () => {
+    // factor 1.2 = actual tokens run 20% over the estimate: the same real
+    // conversation is bigger than the budget believes, so the estimated-space
+    // budget shrinks by the factor.
+    const nominal = resolveContextBudget({
+      contextWindow: 60_000,
+      maxOutputTokens: 8_000,
+      staticContextTokens: 7_000,
+    });
+    const calibrated = resolveContextBudget({
+      contextWindow: 60_000,
+      maxOutputTokens: 8_000,
+      staticContextTokens: 7_000,
+      calibrationFactor: 1.2,
+    });
+    expect(calibrated.tokens).toBe(Math.round(45_000 / 1.2));
+    expect(calibrated.lowWaterTokens).toBe(
+      Math.round(calibrated.tokens * (1 - CONTEXT_TRIM_RESERVE_RATIO)),
+    );
+    expect(nominal.tokens).toBe(45_000);
+
+    // factor < 1 (actual runs under the estimate) grows the budget back
+    // toward the window ceiling but never past it.
+    const grown = resolveContextBudget({
+      contextWindow: 60_000,
+      maxOutputTokens: 8_000,
+      staticContextTokens: 7_000,
+      calibrationFactor: 0.8,
+    });
+    expect(grown.tokens).toBe(Math.min(45_000, Math.round(45_000 / 0.8)));
+  });
+
+  it('calibration cannot push a capped budget past the cap (review #P13)', () => {
+    const calibrated = resolveContextBudget({
+      contextWindow: 1_000_000,
+      maxOutputTokens: 32_000,
+      calibrationFactor: 0.7,
+    });
+    expect(calibrated.tokens).toBe(CONTEXT_TOKEN_BUDGET_CAP);
   });
 
   it('honours a keepRecentTokens override, clamped by the ceiling', () => {

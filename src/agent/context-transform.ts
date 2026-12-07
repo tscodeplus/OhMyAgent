@@ -1717,6 +1717,13 @@ export function createTransformContext(options?: TransformOptions) {
       options?.compressConfig?.config.reserveTokens ?? 0,
     ),
     staticContextTokens: prefixTokens,
+    // Review #P13: calibrate ONCE, here at the single source both the trim
+    // and the compression trigger derive from. The EMA lives in module state
+    // (token-calibration.ts), so a rebuilt runtime picks up the factor its
+    // predecessor learned; within one runtime it is frozen — a moving budget
+    // would re-pin the cache anchor per drift step. Do NOT also multiply the
+    // factor into a trigger comparison: that would calibrate twice.
+    calibrationFactor: sessionKey ? calibrationFactor(sessionKey) : 1,
   });
 
   return async (messages: any[], _signal?: AbortSignal): Promise<any[]> => {
@@ -2254,20 +2261,19 @@ export function createTransformContext(options?: TransformOptions) {
           ? Math.min(contextBudget.tokens + prefixTokens, 12000)
           : contextBudget.tokens + prefixTokens;
 
-      // P13: the estimate is a heuristic, so the trigger multiplies it by the
-      // per-session calibration factor learned from the provider's real usage
-      // (token-calibration.ts). ONLY the compression trigger is calibrated: the
-      // trim budget deliberately stays on the nominal estimate — it is resolved
-      // once per runtime and pins the cache anchor (context-budget.ts), and
-      // letting a moving average move it would re-pin on calibration drift,
-      // one full re-bill per drift step. Related: the synchronous
-      // `compressContext` keeps its own nominal-estimate threshold, so when a
-      // factor > 1 fires this trigger early, the sync call can still come back
-      // empty (no LLM cost) and real compression lands at the nominal
-      // threshold; only the prewarmed-pending path skips that internal check
-      // by construction (the prewarm band already validated it).
+      // P13: the estimate is a heuristic, so the BUDGET is calibrated by the
+      // per-session factor learned from the provider's real usage
+      // (token-calibration.ts) — applied once at resolveContextBudget above,
+      // which is the single source both this trigger and the trim derive
+      // from. Do not multiply the factor into the comparison here: the budget
+      // is already stated in honest-estimate space, and double calibration
+      // would square the correction. Related: the synchronous `compressContext`
+      // keeps its own nominal-estimate threshold, so when a factor > 1 fires
+      // this trigger early, the sync call can still come back empty (no LLM
+      // cost) and real compression lands at the nominal threshold; only the
+      // prewarmed-pending path skips that internal check by construction (the
+      // prewarm band already validated it).
       recordContextEstimate(sessionKey, estimatedTokens);
-      const calibratedEstimate = estimatedTokens * calibrationFactor(sessionKey);
       // The DeepSeek profile's keepRecent clamp is shared by the real trigger
       // and the prewarm so a pending summary's cut point matches what the sync
       // path would have produced.
@@ -2290,8 +2296,8 @@ export function createTransformContext(options?: TransformOptions) {
       // No pending / no in-flight start; a trigger while one is in flight falls
       // through to the synchronous path below.
       if (
-        calibratedEstimate > 0.8 * triggerThreshold &&
-        calibratedEstimate <= triggerThreshold &&
+        estimatedTokens > 0.8 * triggerThreshold &&
+        estimatedTokens <= triggerThreshold &&
         !judgedCompactActive &&
         !pendingCompressionBySession.has(nsSessionKey) &&
         !prewarmInFlightBySession.has(nsSessionKey)
@@ -2316,7 +2322,7 @@ export function createTransformContext(options?: TransformOptions) {
         });
       }
 
-      if (calibratedEstimate > triggerThreshold) {
+      if (estimatedTokens > triggerThreshold) {
         // Consume or discard the pending summary: an APPLIED one is spent, and
         // an invalid one (the transcript moved past its identity anchor — a
         // judged prune, another rewrite) must never be reused.

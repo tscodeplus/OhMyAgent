@@ -67,6 +67,22 @@ export interface ContextBudgetInput {
   staticContextTokens?: number;
   /** Explicit override (compress.keepRecentTokens) — still clamped to the cap. */
   keepRecentTokens?: number;
+  /**
+   * Token-estimate calibration (review #P13): the per-session EMA of actual
+   * provider tokens over estimated tokens (token-calibration.ts). The budget
+   * is stated in ESTIMATED tokens, so a factor of 1.2 (actual runs 20% over
+   * the estimate) means the estimate lies: the same real conversation is
+   * 20% bigger than the budget believes. Dividing the requested budget by the
+   * factor restates it in honest-estimate space — the trim and the
+   * compression trigger both derive from this single number, so calibration
+   * is applied EXACTLY ONCE here. Never multiply it into a threshold again.
+   *
+   * The factor is read once per runtime and frozen for its lifetime: a moving
+   * budget would re-pin the cache anchor on every drift step (one full
+   * re-bill each). Runtime rebuilds re-read the learned factor; a fresh
+   * session starts at 1 (no samples yet).
+   */
+  calibrationFactor?: number;
 }
 
 /**
@@ -81,8 +97,17 @@ export function resolveContextBudget(input: ContextBudgetInput = {}): ContextBud
   const output = input.maxOutputTokens && input.maxOutputTokens > 0 ? input.maxOutputTokens : 0;
   const staticTokens = Math.max(0, input.staticContextTokens ?? 0);
   const usable = window === undefined ? CONTEXT_TOKEN_BUDGET_CAP : window - output - staticTokens;
-  const requested =
+  const requestedBase =
     input.keepRecentTokens && input.keepRecentTokens > 0 ? input.keepRecentTokens : usable;
+  // Calibrate before the clamp so the cap still bounds a factor < 1: a
+  // 120k cap with factor 0.7 must not license 171k estimated tokens.
+  const factor =
+    input.calibrationFactor &&
+    Number.isFinite(input.calibrationFactor) &&
+    input.calibrationFactor > 0
+      ? input.calibrationFactor
+      : 1;
+  const requested = requestedBase / factor;
   // The ceiling is the window (never the cap alone) — a small model must not be
   // handed a budget larger than its own context — and the floor only applies
   // while it still fits under that ceiling.

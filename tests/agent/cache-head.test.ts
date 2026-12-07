@@ -11,6 +11,7 @@ import {
   computePrefixFingerprint,
   rememberPrefix,
   consumePrefixDirty,
+  consumeProviderMissAlert,
 } from '../../src/agent/cache-head.js';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 
@@ -325,5 +326,66 @@ describe('getCacheVerdictSnapshot', () => {
     expect(snapshot.verdicts['cold-start']).toBe(0);
     // mean of the one retained reading: 6000 / 6200
     expect(snapshot.avgCacheHitRate).toBe(96.8);
+  });
+});
+
+// provider-miss windowed alert (review 2026-12-07: provider-miss alert)
+
+describe('provider-miss windowed alert', () => {
+  beforeEach(() => {
+    forgetHead(SESSION);
+    forgetHead(`${SESSION}-streak`);
+  });
+
+  it('alerts on 2 misses inside the window, once per episode', () => {
+    const fp = computeHeadFingerprint(`${SESSION}-streak`, 'sys', [tool('shell')]);
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 }); // cold-start
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 }); // warm
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 }); // miss #1 — blip
+    expect(getCacheVerdictSnapshot().providerMissStreakSessions).toBe(0);
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBeUndefined();
+    // Warm between misses is the alternation pattern — the window keeps it.
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 }); // warm
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 }); // miss #2 — crossing
+    expect(getCacheVerdictSnapshot().providerMissStreakSessions).toBe(1);
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBe(2);
+    // Already alerted this episode: further misses stay silent.
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 }); // miss #3
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBeUndefined();
+  });
+
+  it('re-arms once the window has slid the misses out', () => {
+    const fp = computeHeadFingerprint(`${SESSION}-streak`, 'sys', [tool('shell')]);
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 }); // 2 misses — alert
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBe(2);
+    // Six clean turns slide both misses out of the window; count back to 0.
+    for (let i = 0; i < 6; i++) {
+      noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    }
+    expect(getCacheVerdictSnapshot().providerMissStreakSessions).toBe(0);
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBeUndefined();
+    // A fresh episode alerts again.
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    expect(consumeProviderMissAlert(`${SESSION}-streak`)).toBe(2);
+  });
+
+  it('forgetHead clears the window (evicted session starts clean)', () => {
+    const fp = computeHeadFingerprint(`${SESSION}-streak`, 'sys', [tool('shell')]);
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 500, input: 100 });
+    noteTurnCacheUsage(fp, { cacheRead: 0, input: 100 });
+    expect(getCacheVerdictSnapshot().providerMissStreakSessions).toBe(1);
+    forgetHead(`${SESSION}-streak`);
+    expect(getCacheVerdictSnapshot().providerMissStreakSessions).toBe(0);
   });
 });

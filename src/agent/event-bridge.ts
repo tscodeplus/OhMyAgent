@@ -11,7 +11,12 @@ import { computeCacheHitRate } from '../channel/usage-summary.js';
 import { i18n } from '../i18n/index.js';
 import { buildFriendlyErrorMessage, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
-import { getHeadFingerprint, noteTurnCacheUsage, consumePrefixDirty } from './cache-head.js';
+import {
+  getHeadFingerprint,
+  noteTurnCacheUsage,
+  consumePrefixDirty,
+  consumeProviderMissAlert,
+} from './cache-head.js';
 import { recordActualPromptTokens } from './token-calibration.js';
 
 /** Tags whose text must never reach the user verbatim. */
@@ -610,15 +615,25 @@ export class EventBridge {
                 'cache turn usage',
               );
               if (verdict === 'provider-miss') {
+                // One miss is a blip (a cold relay eviction); the alert fires
+                // only when the streak reaches PROVIDER_MISS_ALERT_STREAK —
+                // the provider is evicting this session turn after turn. The
+                // threshold crossing returns the streak exactly once, so the
+                // warn is a single line per episode, not one per turn.
+                const streak = head ? consumeProviderMissAlert(head.sessionId) : undefined;
                 this.logger?.warn(
                   {
                     sessionId: head?.sessionId,
                     head: head?.hash,
                     requestId,
+                    streak: streak ?? undefined,
+                    alert: streak !== undefined,
                     promptTokens: (src.input ?? 0) + (src.cacheRead ?? 0) + (src.cacheWrite ?? 0),
                     billedAtFullPrice: (src.input ?? 0) + (src.cacheRead ?? 0),
                   },
-                  'cache miss with an unchanged head — the provider dropped the prefix cache',
+                  streak !== undefined
+                    ? 'provider cache dropped repeatedly for this session — not fixable client-side'
+                    : 'cache miss with an unchanged head — the provider dropped the prefix cache',
                 );
               }
               if (verdict === 'prefix-changed') {

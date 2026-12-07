@@ -150,6 +150,22 @@ export function noteTurnCacheUsage(
     const oldest = lastReadingBySession.keys().next();
     if (!oldest.done) lastReadingBySession.delete(oldest.value);
   }
+  // Window bookkeeping for the provider-miss alert (see map docs): every
+  // verdict enters the window, the window slides, and the alert is armed
+  // again only once the misses have slid back out.
+  {
+    const window = providerMissWindowBySession.get(fingerprint.sessionId) ?? {
+      verdicts: [],
+      alerted: false,
+    };
+    window.verdicts.push(verdict);
+    if (window.verdicts.length > PROVIDER_MISS_WINDOW) window.verdicts.shift();
+    providerMissWindowBySession.set(fingerprint.sessionId, window);
+    if (providerMissWindowBySession.size > MAX_SESSIONS) {
+      const oldest = providerMissWindowBySession.keys().next();
+      if (!oldest.done) providerMissWindowBySession.delete(oldest.value);
+    }
+  }
   return verdict;
 }
 
@@ -186,7 +202,32 @@ export interface CacheVerdictSnapshot {
   verdicts: Record<TurnCacheVerdict, number>;
   /** Mean of the sessions' last `cacheHitRate` (0 when no readings). */
   avgCacheHitRate: number;
+  /** Sessions currently on a ≥2 consecutive `provider-miss` streak — the
+   *  provider dropped their cache twice or more in a row. Not fixable
+   *  client-side; surfaced so the operator sees it without log diving. */
+  providerMissStreakSessions: number;
 }
+
+/**
+ * Recent verdicts per session, for the provider-miss alert (review
+ * 2026-12-07). A strict streak cannot work: with the current classification a
+ * second consecutive zero-read is `warm` ("cold backend"), so `provider-miss`
+ * can never repeat back-to-back — a relay that re-caches between evictions
+ * produces miss/warm alternation, which is exactly the pattern worth
+ * alerting on. The signal is therefore MISSES WITHIN A WINDOW: ≥2 in the last
+ * {@link PROVIDER_MISS_WINDOW} readings means the provider is dropping this
+ * session's entry repeatedly. `warm` does not clear the window — it is what
+ * makes alternation visible; the window slides instead. Cleared with the
+ * rest of the session state in `forgetHead`.
+ */
+const PROVIDER_MISS_WINDOW = 6;
+const providerMissWindowBySession = new Map<
+  string,
+  { verdicts: TurnCacheVerdict[]; alerted: boolean }
+>();
+
+/** Misses within the window that count as an alert, not a blip. */
+export const PROVIDER_MISS_ALERT_STREAK = 2;
 
 /**
  * The verdict distribution the log and message metadata only hold per turn,
@@ -203,12 +244,41 @@ export function getCacheVerdictSnapshot(): CacheVerdictSnapshot {
     verdicts[reading.verdict] += 1;
     hitRateSum += reading.cacheHitRate;
   }
+  let providerMissStreakSessions = 0;
+  for (const window of providerMissWindowBySession.values()) {
+    if (countWindowMisses(window) >= PROVIDER_MISS_ALERT_STREAK) providerMissStreakSessions += 1;
+  }
   const sessions = lastReadingBySession.size;
   return {
     sessions,
     verdicts,
     avgCacheHitRate: sessions > 0 ? Number((hitRateSum / sessions).toFixed(1)) : 0,
+    providerMissStreakSessions,
   };
+}
+
+function countWindowMisses(window: { verdicts: TurnCacheVerdict[] }): number {
+  return window.verdicts.filter((v) => v === 'provider-miss').length;
+}
+
+/**
+ * Whether this turn just pushed the session to the alert threshold — the one
+ * moment an operator-facing warn line is worth writing. Returns the miss
+ * count the first time it reaches {@link PROVIDER_MISS_ALERT_STREAK}; later
+ * turns return undefined until the window has slid the misses out (count
+ * back to 0), which re-arms the alert for a new episode.
+ */
+export function consumeProviderMissAlert(sessionId: string): number | undefined {
+  const window = providerMissWindowBySession.get(sessionId);
+  if (!window) return undefined;
+  const misses = countWindowMisses(window);
+  if (misses >= PROVIDER_MISS_ALERT_STREAK) {
+    if (window.alerted) return undefined;
+    window.alerted = true;
+    return misses;
+  }
+  if (misses === 0 && window.alerted) window.alerted = false;
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +387,7 @@ export function forgetHead(sessionId: string, opts: { keepPrefix?: boolean } = {
   previousBySession.delete(sessionId);
   lastTurnBySession.delete(sessionId);
   lastReadingBySession.delete(sessionId);
+  providerMissWindowBySession.delete(sessionId);
   if (opts.keepPrefix) {
     // The dirty flag belongs to the OLD runtime's writes — a stale flag would
     // misclassify the rebuilt session's first reading, so it goes too.
