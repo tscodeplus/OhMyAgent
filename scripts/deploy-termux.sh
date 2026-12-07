@@ -1115,10 +1115,14 @@ exec svlogd -tt /data/data/com.termux/files/home/.ohmyagent/data/logs/
 LOGEOF
 chmod +x "$SERVICE_DIR/log/run"
 
-# Explicit svlogd limits (otherwise its defaults keep ~11 MB: s1000000 / n10).
-if [ ! -f "$SERVICE_DIR/log/config" ]; then
-  printf 's1000000\nn3\n' > "$SERVICE_DIR/log/config"
+# Explicit svlogd limits. svlogd reads `<logdir>/config`, where logdir is the
+# directory in the log/run script above (NOT the service's log/ directory):
+# without it svlogd keeps ~11 MB using its own defaults (s1000000 / n10).
+mkdir -p data/logs
+if [ ! -f data/logs/config ]; then
+  printf 's1000000\nn3\n' > data/logs/config
 fi
+rm -f "$SERVICE_DIR/log/config"  # inert leftover from an older installer
 
 # Ensure runtime directories exist
 mkdir -p data/logs

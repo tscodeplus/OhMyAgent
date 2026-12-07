@@ -190,21 +190,25 @@ OHMYAGENT_LOG_KEEP=3              # ≈15 MB total, oldest dropped
 ```
 
 The `svlogd` limits are written by the installer too — `service install` and
-`scripts/deploy-termux.sh` seed `log/config` with `s1000000` / `n3` when the file
-is absent, leaving a hand-tuned one alone. Without that file `svlogd` falls back
-to its own defaults (`s1000000` / `n10`, ≈11 MB); to pin different limits, write
-it yourself:
+`scripts/deploy-termux.sh` seed `data/logs/config` with `s1000000` / `n3` when
+the file is absent, leaving a hand-tuned one alone. **Location matters:**
+`svlogd` reads `<logdir>/config`, i.e. the directory named in the log/run script
+(`data/logs`), *not* the directory that script lives in — a `config` beside
+`log/run` is never read. Without the file `svlogd` falls back to its own
+defaults (`s1000000` / `n10`, ≈11 MB):
 
 ```bash
-mkdir -p "$PREFIX/var/service/ohmyagent/log"
-cat > "$PREFIX/var/service/ohmyagent/log/config" <<'EOF'
+cat > ~/.ohmyagent/data/logs/config <<'EOF'
 s1000000
 n3
 EOF
+SVDIR=$PREFIX/var/service sv hup ohmyagent/log   # re-read without a restart
 ```
 
 (`s` = max bytes per file, `n` = rotated generations kept; rotated files appear
-as `@<tai64n>...` next to `current`. `sv restart ohmyagent` after changing it.)
+as `@<tai64n>...` next to `current`. `n` is enforced *during rotation*: one old
+file is deleted per rotation, so a backlog left by an earlier unconfigured
+install drains over the following MBs rather than disappearing at once.)
 MCP server logs rotate on their own (5 MB → `<log>.1`) and need nothing here.
 
 Check the footprint with `du -sh ~/.ohmyagent/logs ~/.ohmyagent/data/logs`; adjust

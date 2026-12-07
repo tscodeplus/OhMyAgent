@@ -322,14 +322,20 @@ async function termuxService(action: 'install' | 'uninstall'): Promise<void> {
   const runScript = join(serviceDir, 'run');
   const logDir = join(serviceDir, 'log');
   const logScript = join(logDir, 'run');
-  // Without this file svlogd falls back to its own defaults (s1000000 / n10,
-  // ≈11 MB) — a separate copy of the pino log, which the app already bounds.
-  const logConfig = join(logDir, 'config');
+  // svlogd reads its configuration from `<logdir>/config`, where <logdir> is the
+  // directory handed to it in the log/run script — i.e. this project's
+  // data/logs, NOT the directory the log script lives in (man svlogd,
+  // "configuration": log/config). Putting it next to `log/run` leaves it inert.
+  const svlogdDir = join(PROJECT_DIR, 'data', 'logs');
+  const svlogdConfig = join(svlogdDir, 'config');
+  /** Older builds wrote the config beside `log/run`; svlogd never read it. */
+  const legacyConfig = join(logDir, 'config');
 
   if (action === 'install') {
     if (!checkDep('sv', 'termux-services: pkg install termux-services')) return;
     mkdirSync(serviceDir, { recursive: true });
     mkdirSync(logDir, { recursive: true });
+    mkdirSync(svlogdDir, { recursive: true });
 
     writeFileSync(
       runScript,
@@ -351,10 +357,18 @@ exec svlogd -tt ${PROJECT_DIR}/data/logs/
     );
     execSync(`chmod +x "${logScript}"`, { stdio: 'ignore' });
 
-    // Respect a hand-tuned config (the operator may have raised `n`): only
-    // seed the defaults when the file is absent.
-    if (!existsSync(logConfig)) {
-      writeFileSync(logConfig, `s${SVLOGD_MAX_BYTES}\nn${SVLOGD_GENERATIONS}\n`);
+    // Without this file svlogd falls back to its own defaults (s1000000 / n10,
+    // ≈11 MB) — a second copy of the log the app already bounds. A hand-tuned
+    // config (the operator may have raised `n`) is left alone.
+    if (!existsSync(svlogdConfig)) {
+      writeFileSync(svlogdConfig, `s${SVLOGD_MAX_BYTES}\nn${SVLOGD_GENERATIONS}\n`);
+    }
+    if (existsSync(legacyConfig)) {
+      try {
+        unlinkSync(legacyConfig);
+      } catch {
+        // Leave it; it is inert either way.
+      }
     }
 
     console.log(t('service.runitWrote', { path: serviceDir }));
@@ -378,7 +392,8 @@ exec svlogd -tt ${PROJECT_DIR}/data/logs/
     if (existsSync(runScript)) {
       try {
         unlinkSync(logScript);
-        if (existsSync(logConfig)) unlinkSync(logConfig);
+        if (existsSync(legacyConfig)) unlinkSync(legacyConfig);
+        if (existsSync(svlogdConfig)) unlinkSync(svlogdConfig);
         unlinkSync(runScript);
         rmdirSync(logDir);
         rmdirSync(serviceDir);
