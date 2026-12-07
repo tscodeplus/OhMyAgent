@@ -510,6 +510,103 @@ describe('MemoryWriter', () => {
       expect(memoryRepo.findById(second.id)!.agent_id).toBe('agent-b');
     });
 
+    it('judged contradicts on a preference supersedes the old row with the new wording', async () => {
+      // Deterministic vectors with a known cosine (0.866): high enough for the
+      // merge probe, below the near-exact cutoff so the judge is consulted.
+      const unit = (x: number, y: number): Float32Array => {
+        const n = Math.sqrt(x * x + y * y) || 1;
+        return new Float32Array([x / n, y / n]);
+      };
+      const vectors: Record<string, Float32Array> = {
+        '用户偏好使用 Edge TTS 配音': unit(1, 0),
+        '用户偏好使用 MiMo TTS 配音': unit(0.866, 0.5),
+      };
+      const client = {
+        isConfigured: () => true,
+        model: 'test',
+        embedOne: async (text: string) => vectors[text] ?? unit(0, 1),
+        embedBatch: async (texts: string[]) => texts.map((t) => vectors[t] ?? unit(0, 1)),
+      };
+      const judgeEngine = {
+        modeFor: () => 'active',
+        decideMany: async () => ({
+          source: 'judge',
+          mode: 'active',
+          outcome: { action: 'route', choice: 'contradicts' },
+        }),
+      };
+      const mergeConfig: MergeConfig = {
+        // The sqlite-vec distance for these two vectors is ~0.66 (not the raw
+        // cosine 0.866 — vec0's metric differs), so the thresholds are set to
+        // bracket that: the dedup probe fires and the judge (not the ≥0.95
+        // near-exact shortcut) decides the relation.
+        mergeThreshold: 0.5,
+        judgeGet: () => judgeEngine as unknown as JudgeEngine,
+        logger: {
+          info() {},
+          warn() {},
+          debug() {},
+        } as never,
+      };
+      const { writer } = createWriter(client as never, undefined, mergeConfig);
+
+      const old = await writer.write({
+        content: '用户偏好使用 Edge TTS 配音',
+        scope: 'user',
+        scopeKey: 'u1',
+        kind: 'preference',
+        dedupThreshold: 0,
+      });
+      const newer = await writer.write({
+        content: '用户偏好使用 MiMo TTS 配音',
+        scope: 'user',
+        scopeKey: 'u1',
+        kind: 'preference',
+        dedupThreshold: 0,
+      });
+
+      // Newest-wins: the judged conflict IS the arbitration for preferences.
+      expect(newer.isDuplicate).toBe(false);
+      expect(memoryRepo.findById(newer.id)?.status).toBe('active');
+      expect(memoryRepo.findById(newer.id)?.supersedes_id).toBe(old.id);
+      expect(memoryRepo.findById(old.id)?.status).toBe('superseded');
+      // The winner is clean — the dispute marker belongs to the loser's history.
+      const winnerMeta = memoryRepo.findById(newer.id)?.metadata;
+      expect(
+        winnerMeta === null || winnerMeta === undefined || !JSON.parse(winnerMeta).judge_dispute,
+      ).toBe(true);
+    });
+
+    it('keeps a new preference when the merge pipeline is unavailable (no data loss)', async () => {
+      const client = {
+        isConfigured: () => true,
+        model: 'test',
+        embedOne: async () => new Float32Array([1, 0]),
+        embedBatch: async (texts: string[]) => texts.map(() => new Float32Array([1, 0])),
+      };
+      const { writer } = createWriter(client as never);
+
+      const old = await writer.write({
+        content: '用户偏好飞书接收通知',
+        scope: 'user',
+        scopeKey: 'u1',
+        kind: 'preference',
+        dedupThreshold: 0,
+      });
+      const newer = await writer.write({
+        content: '用户偏好 QQ 接收通知',
+        scope: 'user',
+        scopeKey: 'u1',
+        kind: 'preference',
+        dedupThreshold: 0,
+      });
+
+      // No mergeConfig → no judge, no LLM merge: create both rows rather than
+      // drop the new candidate (the incremental window never replays it).
+      expect(memoryRepo.findById(newer.id)?.status).toBe('active');
+      expect(memoryRepo.findById(old.id)?.status).toBe('active');
+    });
+
     it('stores a new conflicting preference instead of semantic-deduping it', async () => {
       const { writer } = createWriter();
 

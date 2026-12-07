@@ -300,19 +300,19 @@ export function mergePartialPersona(base: UserPersona, partial: PartialPersona):
 
   if (partial.preferences) {
     if (partial.preferences.tools !== undefined)
-      result.preferences.tools = [...partial.preferences.tools];
+      result.preferences.tools = dedupe(partial.preferences.tools);
     if (partial.preferences.languages !== undefined)
-      result.preferences.languages = [...partial.preferences.languages];
+      result.preferences.languages = dedupe(partial.preferences.languages);
     if (partial.preferences.workflows !== undefined)
-      result.preferences.workflows = [...partial.preferences.workflows];
+      result.preferences.workflows = dedupe(partial.preferences.workflows);
     if (partial.preferences.communication !== undefined)
       result.preferences.communication = partial.preferences.communication;
   }
 
   if (partial.skills) {
-    if (partial.skills.known !== undefined) result.skills.known = [...partial.skills.known];
+    if (partial.skills.known !== undefined) result.skills.known = dedupe(partial.skills.known);
     if (partial.skills.learning !== undefined)
-      result.skills.learning = [...partial.skills.learning];
+      result.skills.learning = dedupe(partial.skills.learning);
   }
 
   if (partial.workHabits) {
@@ -320,27 +320,27 @@ export function mergePartialPersona(base: UserPersona, partial: PartialPersona):
     if (partial.workHabits.taskStyle !== undefined)
       result.workHabits.taskStyle = partial.workHabits.taskStyle;
     if (partial.workHabits.qualityPreferences !== undefined)
-      result.workHabits.qualityPreferences = [...partial.workHabits.qualityPreferences];
+      result.workHabits.qualityPreferences = dedupe(partial.workHabits.qualityPreferences);
   }
 
   if (partial.knowledgeDomains) {
     if (partial.knowledgeDomains.expert !== undefined)
-      result.knowledgeDomains.expert = [...partial.knowledgeDomains.expert];
+      result.knowledgeDomains.expert = dedupe(partial.knowledgeDomains.expert);
     if (partial.knowledgeDomains.proficient !== undefined)
-      result.knowledgeDomains.proficient = [...partial.knowledgeDomains.proficient];
+      result.knowledgeDomains.proficient = dedupe(partial.knowledgeDomains.proficient);
     if (partial.knowledgeDomains.interested !== undefined)
-      result.knowledgeDomains.interested = [...partial.knowledgeDomains.interested];
+      result.knowledgeDomains.interested = dedupe(partial.knowledgeDomains.interested);
   }
 
   if (partial.projectPreferences) {
     if (partial.projectPreferences.techStacks !== undefined)
-      result.projectPreferences.techStacks = [...partial.projectPreferences.techStacks];
+      result.projectPreferences.techStacks = dedupe(partial.projectPreferences.techStacks);
     if (partial.projectPreferences.projectTypes !== undefined)
-      result.projectPreferences.projectTypes = [...partial.projectPreferences.projectTypes];
+      result.projectPreferences.projectTypes = dedupe(partial.projectPreferences.projectTypes);
     if (partial.projectPreferences.deploymentTargets !== undefined)
-      result.projectPreferences.deploymentTargets = [
-        ...partial.projectPreferences.deploymentTargets,
-      ];
+      result.projectPreferences.deploymentTargets = dedupe(
+        partial.projectPreferences.deploymentTargets,
+      );
   }
 
   if (partial.context) {
@@ -370,4 +370,17 @@ export function mergePartialPersona(base: UserPersona, partial: PartialPersona):
 export function partialPersonaSchemaForPrompt(): string {
   const jsonSchema = zodToJsonSchema(partialPersonaJsonSchema, { target: 'openApi3' });
   return JSON.stringify(jsonSchema, null, 2);
+}
+
+/**
+ * Dedupe an LLM-returned list while preserving its order.
+ *
+ * The incremental distiller merges the model's output over the stored persona,
+ * and the model echoes the existing persona JSON back — over months of
+ * incremental updates the tools/workflows lists accumulated near-duplicates
+ * and stale entries verbatim (found on the Termux corpus). Dedupe is the
+ * mechanical half; the prompt's prune instruction is the judgmental half.
+ */
+function dedupe(values: string[]): string[] {
+  return [...new Set(values.map((v) => v.trim()).filter((v) => v.length > 0))];
 }

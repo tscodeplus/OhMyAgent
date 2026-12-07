@@ -326,12 +326,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: '我喜欢乒乓球',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'toolResult',
       content: 'ls output should be ignored',
@@ -369,12 +371,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: 'I like dragon fruit soda',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: 'Noted.',
@@ -409,12 +413,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       undefined,
       null,
       undefined,
+      ['msg-1', 'msg-2'],
     );
     expect(mockMemoryWriter.writePreference).toHaveBeenCalledWith(
       sessionId,
       'Al usuario le gusta la soda de fruta del dragón',
       undefined,
       null,
+      ['msg-1', 'msg-2'],
     );
   });
 
@@ -424,12 +430,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: 'I prefer concise answers.',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: 'Okay, I will keep it brief.',
@@ -463,6 +471,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       undefined,
       null,
       'agent-a',
+      ['msg-1', 'msg-2'],
     );
     // Preferences deliberately stay unattributed (user-level → shared pool).
     expect(mockMemoryWriter.writePreference).toHaveBeenCalledWith(
@@ -470,6 +479,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       'User prefers concise answers',
       undefined,
       null,
+      ['msg-1', 'msg-2'],
     );
   });
 
@@ -480,6 +490,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
     messageRepo.create({ id: 'msg-1', session_id: sessionId, role: 'user', content: '哈喽' });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: '哈喽，大Boss！',
@@ -517,12 +528,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: '以后称呼我为老板',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: '好的，老板。',
@@ -553,6 +566,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       '用户希望被称呼为"老板"',
       undefined,
       null,
+      ['msg-1', 'msg-2'],
     );
   });
 
@@ -562,12 +576,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: '叫我 Boss，然后看看 Excel 目录里有什么',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: '好的，Boss。目录下有 4 个文件。',
@@ -603,6 +619,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       '叫我 Boss',
       undefined,
       null,
+      ['msg-1', 'msg-2'],
     );
     // The episode records what was actually extracted, not what was refused.
     expect(episodeRepo.findBySessionId(sessionId)[0].key_points).toBe('["叫我 Boss"]');
@@ -614,12 +631,14 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
 
     messageRepo.create({
       id: 'msg-1',
+      created_at: 1790000000001,
       session_id: sessionId,
       role: 'user',
       content: '看看 Excel 目录里有什么',
     });
     messageRepo.create({
       id: 'msg-2',
+      created_at: 1790000000002,
       session_id: sessionId,
       role: 'assistant',
       content: '目录下有 4 个文件。',
@@ -650,6 +669,7 @@ describe('Strategy 2: LLM-driven summarize-session tool', () => {
       'E:\\Excel 目录下当前有 4 个 Excel 文件。',
       undefined,
       null,
+      ['msg-1', 'msg-2'],
     );
   });
 

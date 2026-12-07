@@ -11,8 +11,12 @@
  *                       consolidation phase)
  *   2. purge          — evict stale embedding cache entries
  *   3. hygiene        — expire old memories (delegates to MemoryHygiene)
- *   4. synthesize     — batch-merge highly similar memory pairs via vector KNN + LLM
- *   5. sceneCluster   — scene clustering (delegates to SceneClusterer)
+ *   4. audit          — replay the deterministic capture gates over the stock
+ *                       of active preferences; flags narration/volatile rows in
+ *                       metadata (`retro_audit`), never deletes (deterministic
+ *                       only — no LLM)
+ *   5. synthesize     — batch-merge highly similar memory pairs via vector KNN + LLM
+ *   6. sceneCluster   — scene clustering (delegates to SceneClusterer)
  *
  * Order rationale: maintenance phases are cheap and bounded, consolidation
  * phases make LLM calls and are the ones that run long. Ordering health before
@@ -31,7 +35,8 @@
  * `maintenance_runs` row, so each night advances a bounded slice of the backlog
  * (`synthesizeBatchSize` memories, `sceneClusterBatchSize` scopeKeys) and
  * continues where the previous night stopped — instead of redoing the head of
- * the backlog every night and never reaching the tail.
+ * the backlog every night and never reaching the tail. The `audit` phase is
+ * cursor-resumable the same way (`auditBatchSize` preferences per run).
  *
  * ## Grace window
  * If DreamCycle fires more than `windowGraceMinutes` past the scheduled
@@ -61,8 +66,11 @@ import type { SceneClusterer } from './scene-cluster.js';
 import type { MaintenanceRunRepository } from './maintenance/maintenance-run-repository.js';
 import { mergeMemory, appendMemoryDispute } from './memory-merge.js';
 import type { MergeConfig } from './memory-merge.js';
+import { isDurableShape } from './write/durable-shape.js';
+import { assessDurability } from './write/durability.js';
 import { generateId } from '../shared/ids.js';
 import { parseEpochMs } from '../shared/timestamp.js';
+import { errorForObservation, hashForObservation, memoryObservability } from './observability.js';
 
 /**
  * Phase names in execution order.
@@ -79,6 +87,11 @@ export const DREAMCYCLE_PHASE_NAMES = [
   'embed',
   'purge',
   'hygiene',
+  // Deterministic-only (no LLM): replays the capture gates over the stock of
+  // active preferences and flags narration/volatile rows. Placed before the
+  // consolidation phases so a flagged row is visible in the same run that
+  // would otherwise have merged it.
+  'audit',
   'synthesize',
   'sceneCluster',
 ] as const;
@@ -108,6 +121,34 @@ export interface DreamCycleConfig {
    * (covers dev machines / Termux devices that are off at the nightly fire
    * time; without catch-up the cycle can be missed forever). Default true. */
   catchUpOnStart: boolean;
+  /** Memories embedded per `embed` phase batch. Default 32. */
+  embedBatchSize?: number;
+  /** Active preferences re-checked per `audit` phase run. Default 50. */
+  auditBatchSize?: number;
+}
+
+/** Rows sent to `embedBatch` per API call in the embed phase. */
+const DEFAULT_EMBED_BATCH_SIZE = 32;
+/** Preferences re-run through the deterministic capture gates per audit run. */
+const DEFAULT_AUDIT_BATCH_SIZE = 50;
+
+/**
+ * Retro quality audit (plan: memory-system-review-2026-12-07 P2).
+ *
+ * The capture gates (`durable-shape` / `durability`) only saw rows written
+ * AFTER they landed — everything before accumulated unreviewed, and the Termux
+ * corpus proved the stock matters more than the flow (~31% of active
+ * preferences were one-off task narration). The audit phase replays the
+ * deterministic gates over the STOCK in cursor-resumable batches and FLAGS
+ * suspicious rows in metadata (`retro_audit`) — it never deletes, so a gate
+ * false-positive costs a review, not a memory. Gated rows stay out of nothing
+ * by themselves; the count and samples surface through the observability
+ * counter `memory.audit.flagged` and the doctor.
+ */
+interface AuditFlag {
+  gate: 'shape' | 'durability';
+  reason: string;
+  auditedAt: number;
 }
 
 // ── Phase result ─────────────────────────────────────────────────────────
@@ -328,6 +369,7 @@ export class DreamCycle {
         synthesize: { heavy: true, fn: (s, ctx) => this.synthesize(s, ctx) },
         sceneCluster: { heavy: true, fn: (s, ctx) => this.sceneCluster(s, ctx) },
         hygiene: { heavy: false, fn: async (s) => this.hygiene(s) },
+        audit: { heavy: false, fn: async (s, ctx) => this.audit(s, ctx) },
         embed: { heavy: true, fn: (s) => this.embed(s) },
         purge: { heavy: false, fn: async (s) => this.purge(s) },
       };
@@ -658,6 +700,85 @@ export class DreamCycle {
 
   // ── Phase 3: Hygiene ─────────────────────────────────────────────────
 
+  /**
+   * Replay the deterministic capture gates over the stock of active
+   * preferences, cursor-resumable like `synthesize`. Flag-only: a suspicious
+   * row gets a `retro_audit` entry in its metadata (gate + reason) — a human
+   * decides what to do with it, because a false-positive gate must never
+   * delete a real preference on its own.
+   */
+  private audit(signal: AbortSignal, ctx: PhaseContext): number {
+    const batchSize = Math.max(1, this.config.auditBatchSize || DEFAULT_AUDIT_BATCH_SIZE);
+    const previousCursor = Number(this.runRepo.getLastCursor(ctx.jobName, ctx.runId) ?? 0) || 0;
+
+    const selectBatch = (afterRowId: number, limit: number) =>
+      this.db
+        .prepare(
+          `SELECT m.rowid AS row_id, m.id, m.content, m.metadata
+             FROM memories m
+            WHERE m.status = 'active' AND m.kind = 'preference'
+              AND m.rowid > ?
+            ORDER BY m.rowid ASC
+            LIMIT ?`,
+        )
+        .all(afterRowId, limit) as Array<{
+        row_id: number;
+        id: string;
+        content: string;
+        metadata: string | null;
+      }>;
+
+    let rows = selectBatch(previousCursor, batchSize);
+    const wrapped = rows.length === 0 && previousCursor > 0;
+    if (wrapped) rows = selectBatch(0, batchSize);
+    if (rows.length === 0) return 0;
+
+    let flaggedCount = 0;
+    for (const row of rows) {
+      if (signal.aborted) break;
+      this.runRepo.setCursor(ctx.runId, String(row.row_id));
+
+      // Already flagged (or cleared) by a previous sweep — metadata is the
+      // marker, so re-auditing the same row never duplicates a flag.
+      if (hasRetroAudit(row.metadata)) continue;
+
+      let flag: AuditFlag | null = null;
+      if (!isDurableShape(row.content)) {
+        flag = { gate: 'shape', reason: 'third-person narration', auditedAt: Date.now() };
+      } else if (assessDurability(row.content) === 'volatile') {
+        flag = { gate: 'durability', reason: 'volatile', auditedAt: Date.now() };
+      }
+      if (!flag) continue;
+
+      try {
+        this.memoryRepo.update(row.id, {
+          metadata: appendRetroAudit(row.metadata, flag),
+        });
+        flaggedCount++;
+        memoryObservability.record('memory.audit.flagged', {
+          memoryId: row.id,
+          gate: flag.gate,
+          reason: flag.reason,
+          contentHash: hashForObservation(row.content),
+        });
+      } catch (err) {
+        this.logger.debug({ err, memoryId: row.id }, 'DreamCycle audit: flag write failed');
+      }
+    }
+
+    if (wrapped || rows.length < batchSize) {
+      this.runRepo.setCursor(ctx.runId, '0');
+    }
+
+    if (flaggedCount > 0) {
+      this.logger.info(
+        { flagged: flaggedCount, scanned: rows.length },
+        'DreamCycle audit: preferences flagged by the deterministic gates',
+      );
+    }
+    return flaggedCount;
+  }
+
   private hygiene(_signal: AbortSignal): number {
     const report = this.memoryHygiene.clean();
     if (report.error) {
@@ -668,37 +789,153 @@ export class DreamCycle {
 
   // ── Phase 1: Embed (health first) ───────────────────────────────────────────────────
 
+  /**
+   * Backfill missing embeddings for active memories.
+   *
+   * The old shape selected `LIMIT 20` rows and embedded them ONE PER API CALL,
+   * swallowing every failure — a balance-exhausted provider (402 → breaker
+   * OPEN) could starve the vector lane for months while the phase reported
+   * "success, 0 rows" every night, which is exactly what happened on the
+   * Termux deployment. Three changes:
+   *
+   * 1. whole backlog, `embedBatch` in chunks of `embedBatchSize` — a 280-row
+   *    backlog is one night's work instead of fourteen;
+   * 2. `memories.embedding_status` follows the row ('ok' on success, 'failed'
+   *    on a batch failure) so coverage is queryable without a JOIN;
+   * 3. when EVERY attempted batch fails, the phase THROWS — the run row is
+   *    marked failed and the error lands in /api/memory/pipeline/status and
+   *    the doctor's 24h degradation window, instead of vanishing into a
+   *    swallowed catch.
+   */
   private async embed(signal: AbortSignal): Promise<number> {
+    if (!this.embeddingClient.isConfigured()) {
+      this.logger.debug('DreamCycle embed: no embedding provider configured, skipping');
+      return 0;
+    }
+
     const rows = this.db
       .prepare(
         `SELECT m.id, m.content FROM memories m
          LEFT JOIN memory_embeddings me ON me.memory_id = m.id
          WHERE m.status = 'active' AND me.id IS NULL
-         LIMIT 20`,
+         ORDER BY m.rowid ASC`,
       )
       .all() as Array<{ id: string; content: string }>;
 
-    let count = 0;
-    for (const row of rows) {
+    if (rows.length === 0) {
+      // Coverage repair for rows whose vector exists but whose status column
+      // predates it (written before v13, or backfilled by the old phase that
+      // never updated the column).
+      return this.reconcileEmbeddingStatus();
+    }
+
+    const batchSize = Math.max(1, this.config.embedBatchSize || DEFAULT_EMBED_BATCH_SIZE);
+    let embedded = 0;
+    let attemptedBatches = 0;
+    let failedBatches = 0;
+    let lastError: unknown = undefined;
+
+    for (let offset = 0; offset < rows.length; offset += batchSize) {
       if (signal.aborted) break;
+      const chunk = rows.slice(offset, offset + batchSize);
+      attemptedBatches++;
       try {
-        const embedding = await this.embeddingClient.embedOne(row.content);
-        if (embedding) {
+        const embeddings = await this.embeddingClient.embedBatch(chunk.map((r) => r.content));
+        for (let i = 0; i < chunk.length; i++) {
+          const embedding = embeddings[i];
+          if (!embedding) continue;
           this.embeddingRepo.create({
             id: generateId(),
-            memory_id: row.id,
+            memory_id: chunk[i]!.id,
             embedding,
             model: this.embeddingClient.model,
             dimension: embedding.length,
           });
-          count++;
+          this.setEmbeddingStatus(chunk[i]!.id, 'ok');
+          embedded++;
         }
-      } catch {
-        // Skip individual failures
+      } catch (err) {
+        failedBatches++;
+        lastError = err;
+        for (const row of chunk) this.setEmbeddingStatus(row.id, 'failed');
+        memoryObservability.record('memory.embedding.failed', {
+          stage: 'dreamcycle_embed_batch',
+          batch: true,
+          rowCount: chunk.length,
+          error: errorForObservation(err),
+        });
+        this.logger.warn(
+          { err, rowCount: chunk.length },
+          'DreamCycle embed: batch failed — rows marked embedding_status=failed',
+        );
       }
     }
 
-    return count;
+    embedded += this.reconcileEmbeddingStatus();
+
+    // Every attempted batch failed → the phase is a FAILURE, not a quiet zero:
+    // a phase that "succeeds" with 0 rows is indistinguishable from "nothing to
+    // do" and hides a dead provider for months.
+    if (attemptedBatches > 0 && failedBatches === attemptedBatches) {
+      throw new Error(
+        `DreamCycle embed: all ${failedBatches} batch(es) failed: ${
+          lastError instanceof Error ? lastError.message : String(lastError)
+        }`,
+      );
+    }
+
+    return embedded;
+  }
+
+  /**
+   * One-UPDATE reconciliation of the status column for rows that HAVE a vector
+   * but whose `memories.embedding_status` is not 'ok' (pre-v13 rows never
+   * backfilled; rows embedded by the old phase that never touched the column).
+   * Cheap and idempotent.
+   */
+  private reconcileEmbeddingStatus(): number {
+    if (!this.embeddingStatusColumnExists()) return 0;
+    try {
+      const result = this.db
+        .prepare(
+          `UPDATE memories SET embedding_status = 'ok'
+           WHERE status = 'active' AND (embedding_status IS NULL OR embedding_status != 'ok')
+             AND EXISTS (SELECT 1 FROM memory_embeddings me WHERE me.memory_id = memories.id)`,
+        )
+        .run();
+      if (result.changes > 0) {
+        this.logger.info(
+          { rows: result.changes },
+          'DreamCycle embed: reconciled embedding_status for rows that already carry vectors',
+        );
+      }
+      return result.changes;
+    } catch (err) {
+      this.logger.debug({ err }, 'DreamCycle embed: embedding_status reconciliation failed');
+      return 0;
+    }
+  }
+
+  private embeddingStatusColumnCached: boolean | undefined;
+
+  private embeddingStatusColumnExists(): boolean {
+    if (this.embeddingStatusColumnCached === undefined) {
+      const columns = this.db.pragma('table_info(memories)') as Array<{ name: string }>;
+      this.embeddingStatusColumnCached = columns.some((c) => c.name === 'embedding_status');
+    }
+    return this.embeddingStatusColumnCached;
+  }
+
+  /** Best-effort status write; the vector itself is the source of truth. */
+  private setEmbeddingStatus(memoryId: string, status: 'ok' | 'failed'): void {
+    if (!this.embeddingStatusColumnExists()) return;
+    try {
+      this.db
+        .prepare('UPDATE memories SET embedding_status = ? WHERE id = ?')
+        .run(status, memoryId);
+    } catch (err) {
+      this.logger.debug({ err, memoryId }, 'DreamCycle embed: failed to set embedding_status');
+    }
   }
 
   // ── Phase 2: Purge ───────────────────────────────────────────────────
@@ -724,4 +961,37 @@ export class DreamCycle {
 
     return 0;
   }
+}
+
+// ── Retro-audit metadata helpers ───────────────────────────────────────────
+
+/**
+ * The audit marker lives under `metadata.retro_audit`. Reads it defensively:
+ * the column is free-form JSON and old rows may hold anything.
+ */
+function hasRetroAudit(metadataJson: string | null): boolean {
+  if (!metadataJson) return false;
+  try {
+    const meta = JSON.parse(metadataJson) as Record<string, unknown>;
+    return meta.retro_audit !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+function appendRetroAudit(metadataJson: string | null, flag: AuditFlag): string {
+  let meta: Record<string, unknown> = {};
+  try {
+    meta = metadataJson ? (JSON.parse(metadataJson) as Record<string, unknown>) : {};
+  } catch {
+    // Unparseable metadata: start a fresh object rather than fail the flag.
+  }
+  const history = Array.isArray(meta.retro_audit_history)
+    ? (meta.retro_audit_history as unknown[])
+    : [];
+  return JSON.stringify({
+    ...meta,
+    retro_audit: flag,
+    retro_audit_history: [...history, flag].slice(-5),
+  });
 }

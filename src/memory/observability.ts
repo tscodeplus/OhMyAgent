@@ -31,7 +31,14 @@ export type MemoryObservationEvent =
    * tells an operator whether `memory.capture.durable_only` did anything. It is
    * a filtering decision, not a fault — see INFORMATIONAL_EVENT_PREFIXES.
    */
-  | 'memory.durability.rejected';
+  | 'memory.durability.rejected'
+  /**
+   * DreamCycle `audit` flagged an active preference with a deterministic
+   * capture gate (shape/durability). Same family as `memory.durability.rejected`
+   * but for the STOCK rather than the flow: the row is flagged in metadata,
+   * never deleted — an informational event, not a degradation.
+   */
+  | 'memory.audit.flagged';
 
 /**
  * Events that record what happened to content — injected, or filtered out — not
@@ -50,7 +57,11 @@ export type MemoryObservationEvent =
  * (`memory.durability`), one edit kept WebUI, memory-doctor and pipeline metrics
  * in agreement.
  */
-export const INFORMATIONAL_EVENT_PREFIXES = ['memory.injection', 'memory.durability'] as const;
+export const INFORMATIONAL_EVENT_PREFIXES = [
+  'memory.injection',
+  'memory.durability',
+  'memory.audit',
+] as const;
 
 /** SQL predicate for "this row is a degradation event". */
 export const DEGRADATION_EVENT_SQL = INFORMATIONAL_EVENT_PREFIXES.map(

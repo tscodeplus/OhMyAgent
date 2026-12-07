@@ -701,6 +701,12 @@ const configSchema = z.object({
         // Run a catch-up cycle on startup when the last nightly run is >24h old
         // (covers machines that are off at the scheduled fire time).
         catchUpOnStart: z.boolean().default(true),
+        // Rows sent to `embedBatch` per API call in the embed phase. The old
+        // per-row `LIMIT 20` backfill needed 14 nights for a 280-row backlog.
+        embedBatchSize: z.coerce.number().int().positive().default(32),
+        // Active preferences re-run through the deterministic capture gates per
+        // audit phase run (cursor-resumable; flag-only, never deletes).
+        auditBatchSize: z.coerce.number().int().positive().default(50),
       })
       .default({}),
     // v9: Auto context compression

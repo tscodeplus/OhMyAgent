@@ -553,6 +553,8 @@ export async function createMemoryServices(
     personaDistiller,
     // Kernel M2 judged experience gate — engine read live via the lookup.
     () => currentJudgeEngine(),
+    // Durable attributes resolve their scope to the session's chat slot.
+    sessionRepository,
   );
 
   const offloadBaseDir = config.memory.offloading?.refDir || path.dirname(config.database.path);

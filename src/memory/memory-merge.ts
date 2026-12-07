@@ -244,15 +244,22 @@ export async function mergeMemory(
 
 export function parseMergedContent(response: string): string {
   const trimmed = response.trim();
+  // Models often wrap the JSON object in a ```json fence. The old parser fed the
+  // fenced text straight to JSON.parse, failed, and returned the WHOLE fence as
+  // "merged text" — a corrupted memory row was the only symptom (found verbatim
+  // in the Termux corpus). The summarizer has had `extractJsonFence` for the
+  // same reason; this is the merge path's copy of it.
+  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fence ? fence[1].trim() : trimmed;
   try {
-    const parsed = JSON.parse(trimmed) as { mergedContent?: unknown };
+    const parsed = JSON.parse(candidate) as { mergedContent?: unknown };
     if (typeof parsed.mergedContent === 'string') {
       return parsed.mergedContent.trim();
     }
   } catch {
     // Legacy plain-text merge output remains supported.
   }
-  return trimmed;
+  return candidate;
 }
 
 /**

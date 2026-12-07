@@ -91,6 +91,27 @@ const SECRET_PATTERNS: Array<{ pattern: RegExp; mask: string }> = [
     pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
     mask: '[secret:private-key]',
   },
+  // Contextual bare tokens. The leaked rows in the wild were NOT prefixed keys:
+  // a wallet private key was stored as 「用户拥有私钥：4GcygJFP…」 — a 43-char base58
+  // string no pattern above matches. The keyword makes these refutable (a user
+  // who says 私钥/private key right before a long opaque token is naming a
+  // secret), so the group-1 keyword is preserved and only the token is masked.
+  {
+    pattern:
+      /((?:用户(?:的)?|拥有|使用|的)?(?:钱包|账户)?(?:私钥|私匙)[：:\s"'']{0,4})([A-Za-z0-9_-]{32,64})/g,
+    mask: '$1[secret:private-key]',
+  },
+  {
+    pattern:
+      /((?:its |the )?(?:wallet |account )?private[ -]?key[：:\s"']{0,4})([A-Za-z0-9_-]{32,64})/gi,
+    mask: '$1[secret:private-key]',
+  },
+  // Seed phrase: 12/15/24 lowercase words right after the keyword.
+  {
+    pattern:
+      /((?:助记词|种子短语|recovery phrase|seed phrase|mnemonic)[：:\s"']{0,4})((?:[a-z]{3,12}[\s,]+){11,23}[a-z]{3,12})/gi,
+    mask: '$1[secret:mnemonic]',
+  },
 ];
 
 /**

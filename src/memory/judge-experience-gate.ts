@@ -53,6 +53,13 @@ export interface JudgeExperienceGateInput {
   channel: string | null;
   logger: Pick<Logger, 'debug' | 'info' | 'warn'>;
   agentId?: string | null;
+  /**
+   * Scope key for the persisted rows. Defaults to `sessionKey`; callers that
+   * resolve a stable conversation slot (`chat_id`) pass it here so judged
+   * captures land in the same row-set as the summarizer's other durable
+   * attributes instead of fragmenting per transcript.
+   */
+  scopeKey?: string;
 }
 
 export interface JudgeExperienceGateResult {
@@ -166,7 +173,7 @@ export async function judgeExperiences(
         await input.writer.write({
           content: candidate.text,
           scope: 'user',
-          scopeKey: input.sessionKey,
+          scopeKey: input.scopeKey ?? input.sessionKey,
           kind: detectCategory(candidate.text),
           sourceChannel: input.channel,
           agentId: input.agentId ?? undefined,

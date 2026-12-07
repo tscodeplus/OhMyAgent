@@ -142,6 +142,31 @@ describe('redactSecrets', () => {
     expect(redactSecrets('用户询问如何生成 API 密钥')).toBe('用户询问如何生成 API 密钥');
   });
 
+  it('masks a bare wallet private key introduced by a keyword (the Termux leak)', () => {
+    // Found verbatim in the Termux corpus: a 43-char base58 token no prefixed
+    // pattern matches. The keyword group stays readable, only the token goes.
+    expect(redactSecrets('用户拥有私钥：4GcygJFPVmmEZeNrEPZCUNCE1idmmR9SXAsdSJb1jzpn')).toBe(
+      '用户拥有私钥：[secret:private-key]',
+    );
+    expect(
+      redactSecrets('my wallet private key: 4GcygJFPVmmEZeNrEPZCUNCE1idmmR9SXAsdSJb1jzpn'),
+    ).toBe('my wallet private key: [secret:private-key]');
+  });
+
+  it('masks a seed phrase introduced by a keyword', () => {
+    expect(
+      redactSecrets(
+        '助记词: victory lift obey piece paint tear jealous shrimp frequent leg drum acid',
+      ),
+    ).toBe('助记词: [secret:mnemonic]');
+  });
+
+  it('does not mask ordinary numbers or ids after unrelated text', () => {
+    expect(redactSecrets('订单号 4GcygJFPVmmEZeNrEPZCUNCE1idmmR9SXAsdSJb1jzpn 已创建')).toBe(
+      '订单号 4GcygJFPVmmEZeNrEPZCUNCE1idmmR9SXAsdSJb1jzpn 已创建',
+    );
+  });
+
   it('reports whether a text carries a secret', () => {
     expect(containsSecret('sk-G373KTHTGrMYgwp7mUTQxRt25Tb5DL2yMKs10etTrKemLJAx')).toBe(true);
     expect(containsSecret('普通的一句话')).toBe(false);

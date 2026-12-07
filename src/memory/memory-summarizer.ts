@@ -17,6 +17,7 @@ import { generateId } from '../shared/ids.js';
 import type { MessageRepository } from './repositories/message-repository.js';
 import type { EpisodeRepository } from './repositories/episode-repository.js';
 import type { MemoryRepository } from './repositories/memory-repository.js';
+import type { SessionRepository } from './repositories/session-repository.js';
 import type { MemoryWriter } from './memory-writer.js';
 import { openCodeClientOptions } from '../utils/opencode-session.js';
 import {
@@ -120,7 +121,31 @@ export class MemorySummarizer {
     private readonly personaDistiller?: PersonaDistiller,
     /** Kernel M2 judged experience gate — reads the live engine via lookup. */
     private readonly judgeGet?: () => JudgeEngine | undefined,
+    /**
+     * Optional session repository, used to resolve the durable-user-attribute
+     * scope key to the session's `chat_id` — the conversation slot, which
+     * `/new` transcript rotation does not change. Without it the slot falls
+     * back to the raw session key: right for IM transports (the session id IS
+     * the chat handle) but per-transcript for WebUI-style uuid sessions, which
+     * fragmented one user's preferences across one row-set per conversation
+     * (found on the Termux corpus: same attributes under several session keys).
+     * Only preferences/facts use this; `writeSummary` stays session-keyed.
+     */
+    private readonly sessionRepo?: SessionRepository,
   ) {}
+
+  /**
+   * The scope key durable user attributes are written under: the session's
+   * `chat_id` (stable conversation slot) when a session row exists, else the
+   * session key itself.
+   */
+  private chatScopeKey(sessionKey: string): string {
+    try {
+      return this.sessionRepo?.findById(sessionKey)?.chat_id || sessionKey;
+    } catch {
+      return sessionKey;
+    }
+  }
 
   /**
    * Summarize a session — incrementally since the last episode,
@@ -157,10 +182,15 @@ export class MemorySummarizer {
       return;
     }
 
+    // Provenance: every memory this run writes (summary + durable attributes)
+    // is derived from this message window, so each gets one `memory_sources`
+    // row per window message. The window is bounded by `maxMessages`.
+    const sourceIds = newMessages.map((m) => m.id);
+
     if (this.llmConfig?.modelRef || this.llmConfig?.fallbackRefs?.length) {
-      await this.llmSummarize(sessionKey, newMessages, channel, opts?.agentId);
+      await this.llmSummarize(sessionKey, newMessages, channel, opts?.agentId, sourceIds);
     } else {
-      await this.ruleBasedSummarize(sessionKey, newMessages, channel, opts?.agentId);
+      await this.ruleBasedSummarize(sessionKey, newMessages, channel, opts?.agentId, sourceIds);
     }
 
     // P2: Fire-and-forget persona distillation
@@ -182,9 +212,10 @@ export class MemorySummarizer {
 
   private async llmSummarize(
     sessionKey: string,
-    messages: Array<{ role: string; content: string; created_at: string }>,
+    messages: Array<{ id: string; role: string; content: string; created_at: string }>,
     channel: string | null,
     agentId?: string | null,
+    sourceIds?: string[],
   ): Promise<void> {
     const transcript = messages.map((m) => `[${m.role}]: ${cleanContent(m.content)}`).join('\n');
 
@@ -274,6 +305,8 @@ Output ONLY valid JSON with this shape:
           writer: this.memoryWriter,
           channel,
           logger: this.logger,
+          // Durable attributes follow the chat slot, not the transcript id.
+          scopeKey: this.chatScopeKey(sessionKey),
         });
       } catch (err) {
         this.logger.debug({ err, sessionKey }, 'Judged experience gate skipped');
@@ -282,11 +315,21 @@ Output ONLY valid JSON with this shape:
       // Store summary as session-level memory.
       // Preferences below are intentionally NOT attributed: user-level facts
       // stay in the shared pool so every agent recalls them at full weight.
-      await this.memoryWriter.writeSummary(sessionKey, summary, undefined, channel, agentId);
+      await this.memoryWriter.writeSummary(
+        sessionKey,
+        summary,
+        undefined,
+        channel,
+        agentId,
+        sourceIds,
+      );
 
-      // Auto-capture durable user attributes
+      // Auto-capture durable user attributes. They are USER-level facts, so
+      // they key on the chat slot (`chat_id`), not the transcript: a `/new`
+      // rotation must not fragment one user's preferences across row-sets.
+      const prefScopeKey = this.chatScopeKey(sessionKey);
       for (const pref of durablePreferences) {
-        await this.memoryWriter.writePreference(sessionKey, pref, undefined, channel);
+        await this.memoryWriter.writePreference(prefScopeKey, pref, undefined, channel, sourceIds);
         this.logger.debug({ sessionKey, preference: pref, channel }, 'Auto-captured preference');
       }
 
@@ -302,7 +345,7 @@ Output ONLY valid JSON with this shape:
       );
     } catch (err) {
       this.logger.info({ err, sessionKey }, 'LLM summarization failed, falling back to rule-based');
-      await this.ruleBasedSummarize(sessionKey, messages, channel);
+      await this.ruleBasedSummarize(sessionKey, messages, channel, undefined, sourceIds);
     }
   }
 
@@ -416,9 +459,10 @@ Output ONLY valid JSON with this shape:
 
   private async ruleBasedSummarize(
     sessionKey: string,
-    messages: Array<{ role: string; content: string; created_at: string }>,
+    messages: Array<{ id: string; role: string; content: string; created_at: string }>,
     channel: string | null,
     agentId?: string | null,
+    sourceIds?: string[],
   ): Promise<void> {
     const userMessages = messages.filter((m) => m.role === 'user');
     const assistantMessages = messages.filter((m) => m.role === 'assistant');
@@ -462,6 +506,7 @@ Output ONLY valid JSON with this shape:
       kind: 'summary',
       sourceChannel: channel,
       agentId: agentId ?? undefined,
+      sourceMessageIds: sourceIds,
     });
 
     // Kernel M2: judged experience gate — same additive judged capture the

@@ -164,6 +164,10 @@ export class MemoryWriter {
     // Kernel M2 judged merge (`memory.merge` contradicts/unrelated): the new
     // row is created with the judged dispute marker.
     let metadataDispute = false;
+    /** Set by the merge branch when a judged `contradicts` on a preference
+     * decides the NEW wording wins: resolved against the created row below. */
+    let supersededExistingId: string | undefined;
+    let supersedeSimilarity = 0;
 
     // 1. Exact-match dedup: if same scopeKey+kind+content exists, update it
     const existing = this.memoryRepository.findExactMatch(
@@ -197,98 +201,119 @@ export class MemoryWriter {
           accessPolicy,
         );
         if (similar) {
-          if (kind === 'preference') {
-            const existing = this.memoryRepository.findById(similar.id);
-            if (existing?.content === options.content) {
-              return {
-                id: existing.id,
-                action: 'semantic_duplicate',
-                isDuplicate: true,
-                duplicateOf: existing.id,
-              };
-            }
-          } else {
-            // Try compiled-truth merge if configured
-            let judgedKeepBoth = false;
-            if (this.mergeConfig) {
-              try {
-                const existing = this.memoryRepository.findById(similar.id);
-                if (existing) {
-                  const result = await mergeMemory(
-                    existing,
-                    options.content,
-                    similar.score,
-                    this.mergeConfig,
-                  );
-                  if (result) {
-                    if ('judgedRelation' in result && result.judgedRelation === 'contradicts') {
-                      // Judged conflict: keep both records — mark the old one's
-                      // metadata (its content stays authoritative historically),
-                      // then continue to create the new record as-is.
-                      const newMeta = appendTimeline(existing.metadata, result.timelineEntry);
-                      this.memoryRepository.update(existing.id, {
-                        metadata: appendMemoryDispute(newMeta),
-                      });
-                      this.notifyMemoryChanged(existing.content, kind, options.scope, scopeKey);
-                      this.mergeConfig?.logger.info(
-                        { memoryId: existing.id, similarity: similar.score },
-                        'Judged merge: contradicts — dispute marker set, both records kept',
-                      );
-                      judgedKeepBoth = true;
-                    } else if (
-                      'judgedRelation' in result &&
-                      result.judgedRelation === 'unrelated'
-                    ) {
-                      judgedKeepBoth = true;
+          const existingRow = this.memoryRepository.findById(similar.id);
+          // Same content under a different wording never happens — an exact
+          // text match is a duplicate regardless of kind. (This fast path used
+          // to be preference-only.)
+          if (existingRow?.content === options.content) {
+            return {
+              id: existingRow.id,
+              action: 'semantic_duplicate',
+              isDuplicate: true,
+              duplicateOf: existingRow.id,
+            };
+          }
+
+          // Try compiled-truth merge if configured. Preferences now go through
+          // the SAME pipeline: a reworded duplicate used to fall straight to
+          // row creation (their only dedup was exact-equality), which is how
+          // reworded preference pairs accumulated in the corpus. With a judge
+          // on `memory.merge`, a contradicts verdict on a preference is the
+          // generalization of the topic-based resolver: the NEW wording wins
+          // and the old row is superseded, instead of both staying active.
+          let judgedKeepBoth = false;
+          if (this.mergeConfig) {
+            try {
+              if (existingRow) {
+                const result = await mergeMemory(
+                  existingRow,
+                  options.content,
+                  similar.score,
+                  this.mergeConfig,
+                );
+                if (result) {
+                  if ('judgedRelation' in result && result.judgedRelation === 'contradicts') {
+                    // Judged conflict. Non-preferences keep BOTH records —
+                    // the old one gets the dispute marker (its content stays
+                    // authoritative historically), then the new record is
+                    // created as-is. For a preference the verdict IS the
+                    // arbitration: the new (newer) wording supersedes the
+                    // old row after creation below.
+                    const newMeta = appendTimeline(existingRow.metadata, result.timelineEntry);
+                    this.memoryRepository.update(existingRow.id, {
+                      metadata: appendMemoryDispute(newMeta),
+                    });
+                    this.notifyMemoryChanged(existingRow.content, kind, options.scope, scopeKey);
+                    this.mergeConfig?.logger.info(
+                      { memoryId: existingRow.id, similarity: similar.score },
+                      'Judged merge: contradicts — dispute marker set, both records kept',
+                    );
+                    if (kind === 'preference') {
+                      supersededExistingId = existingRow.id;
+                      supersedeSimilarity = similar.score;
                     } else {
-                      // Merge succeeded — update existing memory
-                      const newMeta = appendTimeline(existing.metadata, result.timelineEntry);
-                      this.memoryRepository.update(existing.id, {
-                        content: result.mergedContent,
-                        metadata: newMeta,
-                      });
-                      // Content changed → terms + embedding must be recomputed,
-                      // otherwise retrieval scores the row against its old text.
-                      await this.refreshDerivedData(existing.id, result.mergedContent);
-                      this.notifyMemoryChanged(result.mergedContent, kind, options.scope, scopeKey);
-                      this.mergeConfig?.logger.info(
-                        { memoryId: existing.id, similarity: similar.score },
-                        'Memory merged via compiled truth',
-                      );
-                      return {
-                        id: existing.id,
-                        action: 'merged',
-                        isDuplicate: true,
-                        duplicateOf: existing.id,
-                        mergedInto: existing.id,
-                      };
+                      metadataDispute = true;
                     }
+                    judgedKeepBoth = true;
+                  } else if ('judgedRelation' in result && result.judgedRelation === 'unrelated') {
+                    judgedKeepBoth = true;
+                  } else {
+                    // Merge succeeded — update existing memory
+                    const newMeta = appendTimeline(existingRow.metadata, result.timelineEntry);
+                    this.memoryRepository.update(existingRow.id, {
+                      content: result.mergedContent,
+                      metadata: newMeta,
+                    });
+                    // Content changed → terms + embedding must be recomputed,
+                    // otherwise retrieval scores the row against its old text.
+                    await this.refreshDerivedData(existingRow.id, result.mergedContent);
+                    this.notifyMemoryChanged(result.mergedContent, kind, options.scope, scopeKey);
+                    this.mergeConfig?.logger.info(
+                      { memoryId: existingRow.id, similarity: similar.score },
+                      'Memory merged via compiled truth',
+                    );
+                    return {
+                      id: existingRow.id,
+                      action: 'merged',
+                      isDuplicate: true,
+                      duplicateOf: existingRow.id,
+                      mergedInto: existingRow.id,
+                    };
                   }
                 }
-              } catch (err) {
-                memoryObservability.record('memory.merge.failed', {
-                  duplicateOf: similar.id,
-                  contentHash: hashForObservation(options.content),
-                  scope: options.scope,
-                  kind,
-                  agentId: agentId ?? undefined,
-                  error: errorForObservation(err),
-                });
-                // Merge failed — fall through to normal dedup
               }
-            }
-            if (judgedKeepBoth) {
-              // Judged contradicts/unrelated: FALL THROUGH to record creation
-              // (step 3), tagging the new row with the judgedDispute metadata.
-              metadataDispute = true;
-            } else {
-              return {
-                id: similar.id,
-                action: 'semantic_duplicate',
-                isDuplicate: true,
+            } catch (err) {
+              memoryObservability.record('memory.merge.failed', {
                 duplicateOf: similar.id,
-              };
+                contentHash: hashForObservation(options.content),
+                scope: options.scope,
+                kind,
+                agentId: agentId ?? undefined,
+                error: errorForObservation(err),
+              });
+              // Merge failed — fall through to normal dedup
             }
+          }
+          if (judgedKeepBoth) {
+            // Judged contradicts/unrelated: FALL THROUGH to record creation
+            // (step 3), tagging the new row with the judgedDispute metadata
+            // (unless the preference branch already turned the verdict into
+            // a supersede). `supersededExistingId` is resolved after creation.
+            if (!supersededExistingId) metadataDispute = true;
+          } else if (kind === 'preference') {
+            // Merge unavailable or failed for a preference: keep BOTH rows —
+            // creation falls through below. The summarizer window is
+            // incremental, so dropping the candidate here loses the
+            // attribute forever; a near-duplicate row is something the
+            // conflict resolver, the audit phase and DreamCycle synthesize
+            // can still reconcile later.
+          } else {
+            return {
+              id: similar.id,
+              action: 'semantic_duplicate',
+              isDuplicate: true,
+              duplicateOf: similar.id,
+            };
           }
         }
       }
@@ -391,6 +416,28 @@ export class MemoryWriter {
       return { id: raced.id, action: 'exact_duplicate', isDuplicate: true, duplicateOf: raced.id };
     }
     const memory = outcome.created;
+
+    // Judged `contradicts` on a preference — resolve the arbitration now that
+    // the winner exists (see the merge branch above). The old row is kept as
+    // 'superseded' (history survives in the inactive pool, the dispute marker
+    // already set), and the resolver below still runs for known topics on top.
+    if (supersededExistingId) {
+      const supersededRow = this.memoryRepository.findById(supersededExistingId);
+      if (supersededRow && supersededRow.status === 'active') {
+        this.memoryRepository.supersede(supersededRow.id, memory.id);
+        this.notifyMemoryChanged(
+          supersededRow.content,
+          supersededRow.kind,
+          supersededRow.scope,
+          supersededRow.scope_key,
+          'update',
+        );
+        this.mergeConfig?.logger.info(
+          { supersededId: supersededRow.id, winnerId: memory.id, similarity: supersedeSimilarity },
+          'Judged merge: contradicts on a preference — the newer wording supersedes the old row',
+        );
+      }
+    }
 
     // NOTE: session summaries are incremental (each covers only the messages
     // since the last episode), so they are windows, not generations — none of
@@ -702,6 +749,7 @@ export class MemoryWriter {
     content: string,
     metadata?: Record<string, unknown>,
     sourceChannel?: string | null,
+    sourceMessageIds?: string[],
   ): Promise<WriteResult> {
     const kind = detectTopic(content) === 'generic' ? 'fact' : 'preference';
     return this.write({
@@ -710,6 +758,7 @@ export class MemoryWriter {
       scopeKey,
       kind,
       sourceChannel,
+      sourceMessageIds,
     });
   }
 
@@ -762,6 +811,7 @@ export class MemoryWriter {
     metadata?: Record<string, unknown>,
     sourceChannel?: string | null,
     agentId?: string | null,
+    sourceMessageIds?: string[],
   ): Promise<WriteResult> {
     return this.write({
       content,
@@ -770,6 +820,7 @@ export class MemoryWriter {
       kind: 'summary',
       sourceChannel,
       agentId: agentId ?? undefined,
+      sourceMessageIds,
     });
   }
 

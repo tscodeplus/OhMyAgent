@@ -155,7 +155,11 @@ function buildFullDistillExtra(_outputLanguage?: string): string {
 function buildIncrementalExtra(_outputLanguage?: string): string {
   return (
     'Note: This is an INCREMENTAL update. Return ONLY fields that changed. ' +
-    'Preserve reasonable existing persona values and only update based on new preferences.'
+    'Preserve reasonable existing persona values and only update based on new preferences. ' +
+    'Array fields (preferences.tools, preferences.workflows, skills.known, …) are REPLACED ' +
+    'by what you return, not appended: when a newer preference contradicts an existing ' +
+    'entry (a tool replaced by another, a workflow superseded), return the pruned list ' +
+    'WITHOUT the stale entry — lists must not only grow.'
   );
 }
 
