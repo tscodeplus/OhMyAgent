@@ -147,7 +147,12 @@ function ToolRow({
         </span>
       )}
       {statusIcon}
-      {expandable && (open ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+      {expandable &&
+        (open ? (
+          <ChevronDown size={12} className="shrink-0" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0" />
+        ))}
     </>
   );
 
@@ -356,10 +361,19 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
             )}
           </>
         )}
-        <span className="ml-auto tabular-nums text-xs text-neutral-500 dark:text-neutral-400">
+        <span className="ml-auto shrink-0 tabular-nums text-xs text-neutral-500 dark:text-neutral-400">
           {formatClock(totalElapsed)}
         </span>
-        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {/* `shrink-0`: the header's flexible child is the step label (it
+            truncates), so without this the fold arrow took its share of the
+            negative free space and a long `bash` command squeezed 14px of
+            chevron down to a few — the arrow shrank with the command length
+            instead of staying one size in every state. */}
+        {expanded ? (
+          <ChevronDown size={14} className="shrink-0" />
+        ) : (
+          <ChevronRight size={14} className="shrink-0" />
+        )}
       </button>
 
       {expanded && hasBody && (
@@ -640,7 +654,12 @@ export function TraceSummaryLine({
         <span className="min-w-0 truncate">
           {parts.length > 0 ? parts.join(' · ') : t('chat.trace.details')}
         </span>
-        {hasBody && (expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+        {hasBody &&
+          (expanded ? (
+            <ChevronDown size={12} className="shrink-0" />
+          ) : (
+            <ChevronRight size={12} className="shrink-0" />
+          ))}
       </button>
       {expanded && hasBody && (
         <div className="mt-1 space-y-1.5 border-l border-neutral-200 dark:border-neutral-800 pl-2 ml-1.5">
