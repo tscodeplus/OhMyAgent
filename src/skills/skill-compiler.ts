@@ -430,6 +430,21 @@ export function compileSkillContext(resolved: ResolvedSkill[]): CompiledSkillCon
   let toolsSurfaceStrict = false;
   const allPromptParts: string[] = [];
   const promptLayers: PromptLayer[] = [];
+  // REVIEW BOUNDARY (2026-12-07): a skill with `x-ohmyagent.toolsSurface:
+  // strict` narrows the tool DECLARATIONS and the tools-catalog layer on
+  // activation (Stage 3's strict branch) — neither is covered by
+  // `tools.systemPromptSkillLayerPlacement: 'trailing'` (which relocates only
+  // the prompt layers). Such a skill's turns would still rewrite the cached
+  // head. Stabilizing that surface (declare a superset, reject at execution,
+  // static catalog markers) was assessed as a P5-4-scale change, not a small
+  // one: Stage 3 has no execution-time gate today, and the intent-narrowing /
+  // MCP-visibility / approval interplay all need rework. Plain
+  // `allowed-tools:` WITHOUT strict surface is inert for the declaration
+  // surface (default-mode Stage 3 filters by profile only — verified: all
+  // in-tree skills declare allowed-tools, none set strict, and observed skill
+  // turns kept the tool array byte-identical), so they ARE covered by the
+  // relocation. Re-open the decision in
+  // MyDocs/CONTEXT_CACHE_REVIEW_2026-12-07.md §6/§7 before adding one.
   const allMemoryScopes: SkillMemoryScope[] = [];
   const approvalOverrides: Record<string, ApprovalOverride> = {};
 

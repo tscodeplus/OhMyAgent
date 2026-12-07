@@ -1363,3 +1363,51 @@ describe('replay fidelity after a cold rebuild (P6)', () => {
     forgetHead('replay-fidelity-2');
   });
 });
+
+// ── Skill layer placement: trailing rendering (review 2026-12-07 A/B) ──
+
+describe('skillLayersProvider (trailing placement)', () => {
+  it('renders the skill layers FIRST in the trailing block, before the date', async () => {
+    const transform = createTransformContext({
+      maxMessages: 20,
+      injectDate: true,
+      skillLayersProvider: () => 'RESEARCHER-INSTRUCTION-BODY',
+    });
+    const messages = [{ role: 'user', content: '研究一下 X' }];
+    const result = await transform(messages);
+
+    const text = trailingText(result);
+    expect(text).toContain('<active_skill>');
+    expect(text).toContain('RESEARCHER-INSTRUCTION-BODY');
+    // First: the skill instruction precedes the date in the trailing content.
+    const blocks = trailing(result).map((b: any) => String(b.text ?? ''));
+    const skillBlock = blocks.findIndex((t: string) => t.includes('RESEARCHER-INSTRUCTION'));
+    const dateBlock = blocks.findIndex((t: string) => t.includes('[Current date'));
+    expect(skillBlock).toBeGreaterThanOrEqual(0);
+    expect(dateBlock).toBeGreaterThanOrEqual(0);
+    expect(skillBlock).toBeLessThan(dateBlock);
+    // The transcript itself is untouched — leading messages byte-identical.
+    expect(result[0]!.content).toBe('研究一下 X');
+  });
+
+  it('appends nothing when the provider returns nothing (no skill turn)', async () => {
+    const transform = createTransformContext({
+      maxMessages: 20,
+      skillLayersProvider: () => undefined,
+    });
+    const result = await transform([{ role: 'user', content: 'hello' }]);
+    expect(trailingText(result)).not.toContain('<active_skill>');
+  });
+
+  it('survives a throwing provider (turn must not break)', async () => {
+    const transform = createTransformContext({
+      maxMessages: 20,
+      skillLayersProvider: () => {
+        throw new Error('boom');
+      },
+    });
+    const result = await transform([{ role: 'user', content: 'hello' }]);
+    expect(result).toHaveLength(1);
+    expect(trailingText(result)).not.toContain('<active_skill>');
+  });
+});

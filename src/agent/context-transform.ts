@@ -994,6 +994,15 @@ export interface TransformOptions {
    * (see the trailingBlocks note in the transform body).
    */
   reinforcementProvider?: () => string | undefined;
+  /**
+   * A/B (review 2026-12-07): the ACTIVE skill's prompt layers, rendered into
+   * the trailing block instead of the system prompt when
+   * `tools.systemPromptSkillLayerPlacement` is 'trailing'. Rendered FIRST in
+   * the trailing block — it is the turn's task instruction, ahead of the date
+   * and injected context. The caller owns per-turn identity (channel/WebUI
+   * turns rebuild the Agent, so the closure is always this turn's skill).
+   */
+  skillLayersProvider?: () => string | undefined;
   /** Config for Mermaid canvas task graph injection. */
   mermaidCanvasConfig?: {
     enabled: boolean;
@@ -1761,6 +1770,30 @@ export function createTransformContext(options?: TransformOptions) {
        */
       signature: string | null;
     } = { candidates: [], latencyMs: 0, signature: null };
+
+    // A/B: render the ACTIVE skill's prompt layers FIRST in the trailing
+    // block — it is the turn's task instruction, ahead of the date and the
+    // injected context lanes. Content comes pre-joined from the factory
+    // (assembly's '\n\n' join); neutralized like every other untrusted block.
+    if (options?.skillLayersProvider) {
+      try {
+        const skillLayers = options.skillLayersProvider();
+        if (skillLayers?.trim()) {
+          appendTrailing(
+            `<active_skill>\n${neutralizePromptTags(skillLayers.trim())}\n</active_skill>\n`,
+          );
+          options?.logger?.debug(
+            { sessionKey, chars: skillLayers.length },
+            'Skill layers rendered into trailing block (placement: trailing)',
+          );
+        }
+      } catch {
+        options?.logger?.debug(
+          { sessionKey },
+          'Skill layer rendering failed — continuing without it',
+        );
+      }
+    }
 
     // Inject date/time into the turn's trailing block so the LLM knows today's
     // date. Precise time is only appended for clearly time-sensitive turns.

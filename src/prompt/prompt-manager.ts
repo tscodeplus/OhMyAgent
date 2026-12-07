@@ -102,7 +102,17 @@ export class PromptManager {
    * prompt naturally produces a new key without explicit invalidation.
    */
   private assembleCacheKey(o: PromptAssemblyOptions): string | null {
-    if (o.activeSkillLayers && o.activeSkillLayers.length > 0) return null;
+    // Skill layers force a bypass only when they render into the system
+    // prompt: under 'trailing' they never reach assemble() output, so the
+    // system prompt is identical with or without them and the cached assembly
+    // (a hot path — one per agent build) can be reused across skill turns.
+    if (
+      o.activeSkillLayers &&
+      o.activeSkillLayers.length > 0 &&
+      o.skillLayerPlacement !== 'trailing'
+    ) {
+      return null;
+    }
     const lang = o.uiLanguage ?? this.deps.uiLanguage;
     const agentId = o.agentId ?? '';
     const override = agentId ? (this.agentOverrideCache.get(`agent:${agentId}:${lang}`) ?? '') : '';
@@ -199,9 +209,16 @@ export class PromptManager {
     }
 
     // Layer 1.6: Active skill prompt layers (injected from skill-compiler output)
-    if (options.activeSkillLayers && options.activeSkillLayers.length > 0) {
-      for (const layer of options.activeSkillLayers) {
-        layers.push(layer);
+    // A/B (review 2026-12-07): with skillLayerPlacement 'trailing' the caller
+    // renders these into the per-turn trailing block instead, so the system
+    // prompt — the cached head — stays byte-stable across skill turns
+    // (measured: a 22.6k-token conversation re-billed in full on the exit
+    // turn of a skill episode).
+    if (options.skillLayerPlacement !== 'trailing') {
+      if (options.activeSkillLayers && options.activeSkillLayers.length > 0) {
+        for (const layer of options.activeSkillLayers) {
+          layers.push(layer);
+        }
       }
     }
 

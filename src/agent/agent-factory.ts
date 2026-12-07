@@ -971,6 +971,10 @@ export function createAgentFactory(
           availableSkills,
           availableTools: availableTools && availableTools.length > 0 ? availableTools : undefined,
           activeSkillLayers: compiled?.promptLayers,
+          // A/B (review 2026-12-07): 'trailing' moves the skill layers out of
+          // the system prompt into the per-turn trailing block (transform),
+          // keeping the cached head byte-stable across skill turns.
+          skillLayerPlacement: configRef.current.tools.systemPromptSkillLayerPlacement,
           isChildAgent: options?.isChildAgent,
           childTaskDescription: options?.childTaskDescription,
           uiLanguage: configRef.current.uiLanguage,
@@ -1279,6 +1283,19 @@ export function createAgentFactory(
           // afterToolCall compliance check) is consumed by the first request
           // that runs after it — normally the next turn's first request, which
           // is exactly where the old create()-time injection landed.
+          // A/B (review 2026-12-07): with systemPromptSkillLayerPlacement
+          // 'trailing', the turn's compiled skill prompt layers render here —
+          // in the per-turn trailing block — instead of the system prompt, so
+          // the cached head stays byte-stable across skill activation/exit.
+          // The closure captures THIS create()'s compiled layers; channel and
+          // WebUI turns rebuild the Agent per turn, so it is always the
+          // current turn's skill. Mirrors the assembly's join (contents
+          // '\n\n'-joined); the transform wraps and neutralizes.
+          skillLayersProvider:
+            configRef.current.tools.systemPromptSkillLayerPlacement === 'trailing' &&
+            compiled?.promptLayers?.length
+              ? () => compiled!.promptLayers!.map((l) => l.content).join('\n\n')
+              : undefined,
           reinforcementProvider: sessionId
             ? () => {
                 const entry = reinforcementMessages.get(sessionId);

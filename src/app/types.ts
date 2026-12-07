@@ -188,6 +188,8 @@ export interface AppConfig {
     intentNarrowing?: 'off' | 'auto';
     /** Include skills/tools catalog layers in the system prompt (disable for providers without prompt caching). */
     systemPromptCatalogs: boolean;
+    /** Where active-skill prompt layers render: 'system' (default, current behavior) or 'trailing' (per-turn block, cache-stable head across skill turns). */
+    systemPromptSkillLayerPlacement?: 'system' | 'trailing';
     /** v2: Execution mode. Maps old strict->safe, balanced->balanced, relaxed->trusted. */
     shellExecMode: ExecMode;
     /** v2: Argument-aware allowlist. Format: "program" or "program:subcommand". */

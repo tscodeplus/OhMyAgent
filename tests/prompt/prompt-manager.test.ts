@@ -1064,3 +1064,68 @@ function mkLayer(
 ): PromptLayer {
   return { name, content, priority, cacheKey, volatile, blockTag };
 }
+
+// ── Skill layer placement (review 2026-12-07 A/B) ────────────────────────────
+
+describe('active skill layer placement', () => {
+  let placementPm: PromptManager;
+  beforeEach(() => {
+    placementPm = new PromptManager(createMockDeps());
+  });
+
+  const layer = (name: string, priority: number): PromptLayer => ({
+    name: `skill:researcher:${name}`,
+    content: `RESEARCHER-${name.toUpperCase()}-BODY`,
+    priority,
+    cacheKey: `skill:researcher:${name}`,
+    volatile: false,
+    blockTag: `skill:researcher:${name}`,
+  });
+
+  it('renders skill layers into the system prompt under the default placement', () => {
+    const result = placementPm.assemble({ activeSkillLayers: [layer('must', 75)] });
+    expect(result.systemPrompt).toContain('RESEARCHER-MUST-BODY');
+  });
+
+  it('keeps skill layers OUT of the system prompt under trailing placement', () => {
+    const result = placementPm.assemble({
+      activeSkillLayers: [layer('must', 75), layer('should', 85)],
+      skillLayerPlacement: 'trailing',
+    });
+    expect(result.systemPrompt).not.toContain('RESEARCHER-MUST-BODY');
+    expect(result.systemPrompt).not.toContain('RESEARCHER-SHOULD-BODY');
+    // The caller (transform) owns rendering — the layers are still handed back.
+    expect(result.layers.some((l) => l.name.includes('skill:researcher'))).toBe(false);
+  });
+
+  it('reuses the cached assembly across DIFFERENT skill layers under trailing placement', () => {
+    // The cache key must not distinguish skill layers under 'trailing': the
+    // system prompt is identical with or without them, and reusing the cached
+    // assembly is the point (byte-stable head across skill turns).
+    const first = placementPm.assemble({
+      activeSkillLayers: [layer('must', 75)],
+      skillLayerPlacement: 'trailing',
+      availableTools: [{ name: 'shell', snippet: 'shell: s' }],
+    });
+    const second = placementPm.assemble({
+      activeSkillLayers: [layer('should', 85)],
+      skillLayerPlacement: 'trailing',
+      availableTools: [{ name: 'shell', snippet: 'shell: s' }],
+    });
+    expect(first.systemPrompt).toBe(second.systemPrompt);
+  });
+
+  it('bypasses the assembly cache for skill layers under the default placement', () => {
+    // Different skill layers MUST produce different system prompts when they
+    // render into the head.
+    const first = placementPm.assemble({
+      activeSkillLayers: [layer('must', 75)],
+      availableTools: [{ name: 'shell', snippet: 'shell: s' }],
+    });
+    const second = placementPm.assemble({
+      activeSkillLayers: [layer('should', 85)],
+      availableTools: [{ name: 'shell', snippet: 'shell: s' }],
+    });
+    expect(first.systemPrompt).not.toBe(second.systemPrompt);
+  });
+});
