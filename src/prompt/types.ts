@@ -69,17 +69,11 @@ export interface PromptAssemblyOptions {
   isTeamMode?: boolean;
   /** v7: Agent Team mode — max parallel child agents */
   teamModeMaxChildren?: number;
-  /** Active skill prompt layers (from skill-compiler output). Rendered into the
-   *  system prompt unless {@link skillLayerPlacement} is 'trailing', in which
-   *  case the caller renders them into the per-turn trailing block and the
-   *  system prompt stays byte-stable across skill turns. */
+  /** Active skill prompt layers (from skill-compiler output). The assembler
+   *  does NOT render them into the system prompt (see Layer 1.6 in
+   *  prompt-manager.ts); the caller renders them into the per-turn trailing
+   *  block so the cached head stays byte-stable across skill turns. */
   activeSkillLayers?: PromptLayer[];
-  /**
-   * Where {@link activeSkillLayers} render (review 2026-12-07 A/B). Default
-   * 'system' = current behavior. 'trailing' = the assembler SKIPS them here
-   * and the caller owns rendering them into the trailing block.
-   */
-  skillLayerPlacement?: 'system' | 'trailing';
   /**
    * Include the skills/tools catalog layers. Defaults to true; set false for
    * providers without prompt caching to save per-turn catalog tokens.

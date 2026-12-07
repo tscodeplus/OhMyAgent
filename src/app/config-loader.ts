@@ -981,11 +981,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
       // be mapped here or the yaml value is silently dropped (this loader
       // rebuilds the tools object field-by-field; unknown keys never reach
       // the zod schema).
-      systemPromptSkillLayerPlacement: str(
-        toolsCfg?.systemPromptSkillLayerPlacement ?? toolsCfg?.system_prompt_skill_layer_placement,
-        'system',
-        'tools.systemPromptSkillLayerPlacement??system_prompt_skill_layer_placement',
-      ),
       shellEnabled: yamlBool(
         shellCfg?.enabled ?? toolsCfg?.shell_enabled,
         true,

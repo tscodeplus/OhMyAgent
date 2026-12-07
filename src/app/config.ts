@@ -509,16 +509,6 @@ const configSchema = z.object({
     // Include the skills/tools one-line catalog layers in the system prompt.
     // Disable for providers WITHOUT prompt caching to save per-turn tokens.
     systemPromptCatalogs: z.boolean().default(true),
-    // A/B (review 2026-12-07): where the ACTIVE skill's prompt layers render.
-    // 'system' (default) = current behavior: skill layers join the system
-    // prompt, so every skill activation/exit rewrites the head and re-bills
-    // the provider's prefix cache (measured: full re-bill on the exit turn of
-    // a 22.6k-token conversation). 'trailing' = skill layers render into the
-    // per-turn trailing block instead: the head stays byte-stable across
-    // skill turns. The behavioral risk (attention position) is what the A/B
-    // verifies; skills that define toolsProfile/allowedTools still change the
-    // tool surface and are NOT covered by this switch.
-    systemPromptSkillLayerPlacement: z.enum(['system', 'trailing']).default('system'),
     shellExecMode: z.enum(['safe', 'balanced', 'trusted']).default('balanced'),
     shellAllowlist: strListSchema(''),
     // deprecated v1 fields (kept for backward compat, mapped to v2 in loadConfig)

@@ -102,17 +102,10 @@ export class PromptManager {
    * prompt naturally produces a new key without explicit invalidation.
    */
   private assembleCacheKey(o: PromptAssemblyOptions): string | null {
-    // Skill layers force a bypass only when they render into the system
-    // prompt: under 'trailing' they never reach assemble() output, so the
-    // system prompt is identical with or without them and the cached assembly
-    // (a hot path — one per agent build) can be reused across skill turns.
-    if (
-      o.activeSkillLayers &&
-      o.activeSkillLayers.length > 0 &&
-      o.skillLayerPlacement !== 'trailing'
-    ) {
-      return null;
-    }
+    // Skill layers never render into the system prompt (they go to the
+    // trailing block — see Layer 1.6), so the cached assembly (a hot path —
+    // one per agent build) is reusable across skill turns with different
+    // layers: the key must not distinguish them.
     const lang = o.uiLanguage ?? this.deps.uiLanguage;
     const agentId = o.agentId ?? '';
     const override = agentId ? (this.agentOverrideCache.get(`agent:${agentId}:${lang}`) ?? '') : '';
@@ -208,19 +201,16 @@ export class PromptManager {
       layers.push(this.buildMcpServersLayer(options.mcpServers));
     }
 
-    // Layer 1.6: Active skill prompt layers (injected from skill-compiler output)
-    // A/B (review 2026-12-07): with skillLayerPlacement 'trailing' the caller
-    // renders these into the per-turn trailing block instead, so the system
-    // prompt — the cached head — stays byte-stable across skill turns
-    // (measured: a 22.6k-token conversation re-billed in full on the exit
-    // turn of a skill episode).
-    if (options.skillLayerPlacement !== 'trailing') {
-      if (options.activeSkillLayers && options.activeSkillLayers.length > 0) {
-        for (const layer of options.activeSkillLayers) {
-          layers.push(layer);
-        }
-      }
-    }
+    // Layer 1.6: Active skill prompt layers — deliberately NOT rendered here
+    // (2026-12-07 cache review). The assembler skips them entirely: they are
+    // the turn's task instructions, and every skill activation/exit used to
+    // rewrite the system prompt — the cached head — re-billing the provider's
+    // prefix cache (measured on production: a full re-bill on the exit turn
+    // of a 22.6k-token skill episode). The caller renders them into the
+    // per-turn trailing block instead (agent-factory wires
+    // `skillLayersProvider` from the same compiled layers). Skills that
+    // define toolsProfile/allowedTools with a strict surface still change
+    // the tool declarations — see skill-compiler.ts's review boundary.
 
     // Layer 2: Agent override (from config)
     if (options.agentId) {
