@@ -311,12 +311,20 @@ async function windowsService(action: 'install' | 'uninstall'): Promise<void> {
 
 // ─── Termux runit (sv) ───
 
+/** `svlogd`'s `s` limit for the service's stdout/stderr capture (~1 MB). */
+const SVLOGD_MAX_BYTES = 1_000_000;
+/** `svlogd`'s `n` limit: rotated generations kept next to `current`. */
+const SVLOGD_GENERATIONS = 3;
+
 async function termuxService(action: 'install' | 'uninstall'): Promise<void> {
   const prefix = process.env.PREFIX || '/data/data/com.termux/files/usr';
   const serviceDir = join(prefix, 'var', 'service', 'ohmyagent');
   const runScript = join(serviceDir, 'run');
   const logDir = join(serviceDir, 'log');
   const logScript = join(logDir, 'run');
+  // Without this file svlogd falls back to its own defaults (s1000000 / n10,
+  // ≈11 MB) — a separate copy of the pino log, which the app already bounds.
+  const logConfig = join(logDir, 'config');
 
   if (action === 'install') {
     if (!checkDep('sv', 'termux-services: pkg install termux-services')) return;
@@ -343,6 +351,12 @@ exec svlogd -tt ${PROJECT_DIR}/data/logs/
     );
     execSync(`chmod +x "${logScript}"`, { stdio: 'ignore' });
 
+    // Respect a hand-tuned config (the operator may have raised `n`): only
+    // seed the defaults when the file is absent.
+    if (!existsSync(logConfig)) {
+      writeFileSync(logConfig, `s${SVLOGD_MAX_BYTES}\nn${SVLOGD_GENERATIONS}\n`);
+    }
+
     console.log(t('service.runitWrote', { path: serviceDir }));
     try {
       execSync(`SVDIR=${prefix}/var/service sv up ohmyagent`, { stdio: 'inherit' });
@@ -364,6 +378,7 @@ exec svlogd -tt ${PROJECT_DIR}/data/logs/
     if (existsSync(runScript)) {
       try {
         unlinkSync(logScript);
+        if (existsSync(logConfig)) unlinkSync(logConfig);
         unlinkSync(runScript);
         rmdirSync(logDir);
         rmdirSync(serviceDir);

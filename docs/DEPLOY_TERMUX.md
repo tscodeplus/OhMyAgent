@@ -163,8 +163,52 @@ What `service install` writes (`src/cli/commands/service.ts`):
   `cd`s to the project directory, runs `termux-wake-lock`, and
   `exec`s the current Node binary on `dist/src/index.js`.
 - `$PREFIX/var/service/ohmyagent/log/run` — `svlogd -tt <project>/data/logs/`,
-  so logs land in `data/logs/current` with timestamped rotations.
+  so the service's stdout/stderr land in `data/logs/current`.
 - then it runs `SVDIR=$PREFIX/var/service sv up ohmyagent`.
+
+### Log files and rotation
+
+Two independent files receive output, and phone storage needs both to be bounded:
+
+| File | Written by | Rotation |
+|---|---|---|
+| `~/.ohmyagent/logs/ohmyagent.log` (JSON) | the app's pino file transport | `OHMYAGENT_LOG_MAX_BYTES` (default 10 MB) per file, `OHMYAGENT_LOG_KEEP` generations (default 5) as `ohmyagent.log.1` … |
+| `~/.ohmyagent/data/logs/current` (pretty text) | runit → `svlogd -tt` | `svlogd`'s own limits — **explicitly configured**, see below |
+
+`OHMYAGENT_LOG_DIR` decides where the JSON log goes (default `$OHMYAGENT_HOME/logs`,
+else `~/.ohmyagent/logs`). The app rotates without a restart, so no `logrotate`
+or cron entry is needed; deleting the file — or its whole directory — mid-run is
+also safe, because the transport recreates both on the next line.
+
+On a phone the defaults are wasteful, especially since stdout holds a second copy
+of the same content:
+
+```bash
+# ~/.ohmyagent/.env
+OHMYAGENT_LOG_MAX_BYTES=5242880   # 5 MB per file
+OHMYAGENT_LOG_KEEP=3              # ≈15 MB total, oldest dropped
+```
+
+The `svlogd` limits are written by the installer too — `service install` and
+`scripts/deploy-termux.sh` seed `log/config` with `s1000000` / `n3` when the file
+is absent, leaving a hand-tuned one alone. Without that file `svlogd` falls back
+to its own defaults (`s1000000` / `n10`, ≈11 MB); to pin different limits, write
+it yourself:
+
+```bash
+mkdir -p "$PREFIX/var/service/ohmyagent/log"
+cat > "$PREFIX/var/service/ohmyagent/log/config" <<'EOF'
+s1000000
+n3
+EOF
+```
+
+(`s` = max bytes per file, `n` = rotated generations kept; rotated files appear
+as `@<tai64n>...` next to `current`. `sv restart ohmyagent` after changing it.)
+MCP server logs rotate on their own (5 MB → `<log>.1`) and need nothing here.
+
+Check the footprint with `du -sh ~/.ohmyagent/logs ~/.ohmyagent/data/logs`; adjust
+`OHMYAGENT_LOG_KEEP` down if the phone is short on storage.
 
 `ohmyagent start|stop|restart|status` also work: `start` detects the installed
 service and delegates to `sv up`, and `status` probes

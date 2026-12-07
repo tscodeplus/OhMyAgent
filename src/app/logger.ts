@@ -17,6 +17,32 @@ function resolveLogDir(): string {
   return join(homedir(), '.ohmyagent', 'logs');
 }
 
+/** Default per-file size cap; the transport rotates on the append that crosses it. */
+const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
+/** Default number of rotated `ohmyagent.log.<n>` generations kept. */
+const DEFAULT_LOG_KEEP = 5;
+
+/**
+ * Parse a non-negative integer knob from the environment.
+ *
+ * The transport runs in pino's worker thread and only sees options baked into
+ * the target, so `config.yaml` cannot reach it — env is the knob. A bad value
+ * must not silently pick a surprising retention policy, so it is reported on
+ * stderr (the log sink is not up yet) and replaced by the default.
+ */
+function readLogInt(name: string, fallback: number, min: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < min) {
+    process.stderr.write(
+      `[logger] ${name}="${raw}" is not an integer >= ${min} — using ${fallback}\n`,
+    );
+    return fallback;
+  }
+  return Math.floor(parsed);
+}
+
 /**
  * Create a pino logger instance.
  *
@@ -35,8 +61,9 @@ function resolveLogDir(): string {
  *   - Log directory defaults to ~/.ohmyagent/logs; override with
  *     OHMYAGENT_LOG_DIR or OHMYAGENT_HOME.
  *   - The file target is a self-healing transport (src/app/file-self-heal.js):
- *     if the log file is deleted while the server runs, the next write
- *     recreates it instead of silently writing into the unlinked inode.
+ *     it rotates at OHMYAGENT_LOG_MAX_BYTES (default 10 MB) keeping
+ *     OHMYAGENT_LOG_KEEP generations (default 5), and recreates the file if it
+ *     is deleted while the server runs.
  *
  * Result is cached — subsequent calls return the same instance.
  */
@@ -80,7 +107,8 @@ export function createLogger(level?: string): pino.Logger {
   // Uses the self-healing `file-self-heal.js` worker instead of pino's
   // built-in `pino/file`, so the log file is recreated automatically if it is
   // deleted while the process is running (pino/file holds one fd forever and
-  // would keep writing into the unlinked inode, never recreating the file).
+  // would keep writing into the unlinked inode, never recreating the file),
+  // and so the file is rotated instead of growing without bound.
   try {
     mkdirSync(logDir, { recursive: true });
   } catch {
@@ -91,6 +119,8 @@ export function createLogger(level?: string): pino.Logger {
     options: {
       destination: join(logDir, 'ohmyagent.log'),
       mkdir: true,
+      maxBytes: readLogInt('OHMYAGENT_LOG_MAX_BYTES', DEFAULT_LOG_MAX_BYTES, 0),
+      keep: readLogInt('OHMYAGENT_LOG_KEEP', DEFAULT_LOG_KEEP, 1),
     },
     level: 'trace',
   });
