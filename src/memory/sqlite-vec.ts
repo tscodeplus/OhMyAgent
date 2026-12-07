@@ -59,14 +59,27 @@ export function loadSqliteVecExtension(db: Database.Database): boolean {
   } catch (err: any) {
     // Path 2: Locally compiled binary (e.g., Termux/android-arm64)
     const nativePath = resolveNativeVec0Path();
-    if (existsSync(nativePath)) {
+    // The file on disk carries the platform suffix (`vec0.so` / `.dll` /
+    // `.dylib`) while better-sqlite3 wants the STEM: it appends the suffix
+    // itself. Probe both — probing only the stem made existsSync() false on
+    // every Linux/android install, so the locally compiled binary was never
+    // even attempted and those platforms silently ran on the JS cosine
+    // fallback (the Termux deployment for its whole life).
+    const nativeCandidates = [
+      nativePath,
+      `${nativePath}.so`,
+      `${nativePath}.dylib`,
+      `${nativePath}.dll`,
+    ];
+    const nativeFile = nativeCandidates.find((candidate) => existsSync(candidate));
+    if (nativeFile) {
       try {
         // better-sqlite3 loadExtension appends platform suffix automatically.
         // Pass the path WITHOUT the extension — it adds .so on linux/android.
-        const stemPath = nativePath.replace(/\.so$/, '');
+        const stemPath = nativeFile.replace(/\.(so|dylib|dll)$/, '');
         db.loadExtension(stemPath);
         dbsWithExtension.add(db);
-        _vecLogger?.info('[sqlite-vec] Loaded native extension from', nativePath);
+        _vecLogger?.info('[sqlite-vec] Loaded native extension from', nativeFile);
         return true;
       } catch (nativeErr: any) {
         _vecLogger?.warn(
