@@ -130,6 +130,19 @@ export interface TrimPlan {
   keptTokens: number;
   /** Budget the plan was made against. */
   budgetTokens: number;
+  /**
+   * Where the TOKEN BUDGET would start the window (the pin when it still fits,
+   * else the low-water walk), before the structural guardrail clamped it.
+   */
+  budgetStart: number;
+  /**
+   * True when the entry-count guardrail pushed `start` past `budgetStart`
+   * (review P9): the window then covers more tokens than the budget allows, so
+   * the next round finds the pin invalid and re-pins — one extra re-bill per
+   * guardrail event. Observability first; if real traffic shows this often,
+   * the reviewed remedy is a `max(budgetStart, count - max)` compromise.
+   */
+  guardrailForced: boolean;
 }
 
 export interface TrimPlanInput {
@@ -159,7 +172,15 @@ export function planTrim(input: TrimPlanInput): TrimPlan {
   const budgetTokens = input.budget.tokens;
   const maxMessages = input.maxMessages ?? CONTEXT_MESSAGE_GUARDRAIL;
   if (count === 0) {
-    return { start: 0, repinned: false, cutIntoCurrentTurn: false, keptTokens: 0, budgetTokens };
+    return {
+      start: 0,
+      repinned: false,
+      cutIntoCurrentTurn: false,
+      keptTokens: 0,
+      budgetTokens,
+      budgetStart: 0,
+      guardrailForced: false,
+    };
   }
 
   const previous = input.pinnedStart ?? -1;
@@ -169,12 +190,12 @@ export function planTrim(input: TrimPlanInput): TrimPlan {
   // fresh plan would have picked a later one.
   const pinFits =
     previous >= 0 && previous <= count - 1 && tokensFrom(messages, previous) <= budgetTokens;
-  let start: number;
-  if (pinFits) {
-    start = previous;
-  } else {
-    start = startForTokenBudget(messages, input.budget.lowWaterTokens);
-  }
+  // The token-budget boundary, computed BEFORE the guardrail clamp so the
+  // clamp's effect stays observable (review P9).
+  const budgetStart = pinFits
+    ? previous
+    : startForTokenBudget(messages, input.budget.lowWaterTokens);
+  let start: number = budgetStart;
   let repinned = previous >= 0 && start !== previous;
   // Never trim more than the guardrail allows to be sent.
   start = Math.max(start, count - maxMessages);
@@ -196,12 +217,19 @@ export function planTrim(input: TrimPlanInput): TrimPlan {
     }
   }
 
+  // Guardrail-forced: the structural clamp ended up AFTER the token-budget
+  // boundary (the turn-start protection above can only pull `start` back, so
+  // comparing the final value is the honest reading).
+  const guardrailForced = start > budgetStart;
+
   return {
     start,
     repinned,
     cutIntoCurrentTurn,
     keptTokens: tokensFrom(messages, start),
     budgetTokens,
+    budgetStart,
+    guardrailForced,
   };
 }
 

@@ -40,6 +40,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getContextStatsSnapshot } from '../../agent/context-stats.js';
+import { getCacheVerdictSnapshot } from '../../agent/cache-head.js';
 import { getAppVersion } from '../version.js';
 import { isThinkingPolicy } from '../../agent/reasoning-levels.js';
 
@@ -795,10 +796,20 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
     // a trim moves the provider's cache anchor. Each entry is one session's
     // last request; nothing here mutates state.
     const context = getContextStatsSnapshot();
+    // Review 2026-12-07 #P10: the per-turn cache verdicts (warm / head-changed /
+    // prefix-changed / provider-miss / cold-start) used to live only in message
+    // metadata and the log; the distribution answers "is the head actually
+    // stable?" in one look, next to the trim-pressure numbers.
+    const cache = getCacheVerdictSnapshot();
     return reply.send({
       ok: true,
       version: getAppVersion(),
       timestamp: new Date().toISOString(),
+      cache: {
+        sessions: cache.sessions,
+        verdicts: cache.verdicts,
+        avgCacheHitRate: cache.avgCacheHitRate,
+      },
       context: {
         sessions: context.sessions,
         trimmedSessions: context.trimmedSessions,

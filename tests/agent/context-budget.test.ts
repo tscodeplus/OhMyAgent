@@ -160,6 +160,49 @@ describe('planTrim', () => {
   it('leaves the guardrail constant far above the old count cap', () => {
     expect(CONTEXT_MESSAGE_GUARDRAIL).toBeGreaterThan(100);
   });
+
+  describe('guardrail-vs-budget observability (P9)', () => {
+    it('flags when the guardrail forces the start past the token budget', () => {
+      // ~2k tokens total, far inside the 5k budget: the token budget would
+      // keep everything (start 0), but the entry guardrail forces start 500.
+      const messages = alternating(600, 10);
+      const plan = planTrim({ messages, budget, maxMessages: 100 });
+      expect(plan.budgetStart).toBe(0);
+      expect(plan.start).toBe(500);
+      expect(plan.guardrailForced).toBe(true);
+    });
+
+    it('does not flag a token-budget trim the guardrail did not cause', () => {
+      const messages = alternating(200); // ~20k tokens, over the budget
+      const plan = planTrim({ messages, budget });
+      expect(plan.start).toBeGreaterThan(0);
+      expect(plan.guardrailForced).toBe(false);
+      expect(plan.start).toBe(plan.budgetStart);
+    });
+
+    it('reports the pinned boundary as the budget start while it fits', () => {
+      const first = planTrim({ messages: alternating(200), budget });
+      const grown = planTrim({
+        messages: alternating(206),
+        budget,
+        pinnedStart: first.start,
+      });
+      expect(grown.budgetStart).toBe(first.start);
+      expect(grown.guardrailForced).toBe(false);
+    });
+
+    it('surfaces the forced clamp through the transform log', async () => {
+      const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+      const transform = createTransformContext({ maxMessages: 5, sessionKey: 'p9-obs', logger });
+      // 20 small messages: everything fits the (default, large) token budget,
+      // so start 15 is purely the guardrail's doing.
+      await transform(alternating(20, 10));
+      expect(logger.debug).toHaveBeenCalledWith(
+        expect.objectContaining({ budgetStart: 0, forcedStart: 15 }),
+        'entry-count guardrail forced the trim past the token budget',
+      );
+    });
+  });
 });
 
 describe('currentTurnStart', () => {

@@ -65,11 +65,19 @@ import type { MemoryRetriever, RetrievedMemory } from '../memory/memory-retrieve
 import { memoryObservability } from '../memory/observability.js';
 import type { MermaidCanvas } from '../runtime-artifacts/mermaid-canvas.js';
 import type { AutoCompressConfig } from '../app/types.js';
-import { compressContext, estimateTokensCached } from './compress.js';
+import {
+  buildCompressionSummaryMessage,
+  compressContext,
+  estimateTokensCached,
+  prewarmCompressionSummary,
+  type CompressContextOutput,
+} from './compress.js';
+import { calibrationFactor, recordContextEstimate } from './token-calibration.js';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { estimateTokensForText } from '../shared/token-estimate.js';
 import { extractPreferredName } from '../memory/persona-store.js';
 import { isPromptInjection } from '../memory/memory-filter.js';
-import { computePrefixFingerprint, rememberPrefix } from './cache-head.js';
+import { computePrefixFingerprint, consumeColdRebuild, rememberPrefix } from './cache-head.js';
 import {
   CONTEXT_MESSAGE_GUARDRAIL,
   currentTurnStart,
@@ -255,12 +263,174 @@ const snapshotMemoryCache = new LRUCache<string, RetrievedMemory[]>({
   max: 500,
   ttl: 10 * 60_000,
 });
-const personaInjectedSessions = new LRUCache<string, true>({ max: 2000 });
 const personaTextBySession = new LRUCache<string, string>({ max: 2000 });
-const desktopBridgeInjectedSessions = new LRUCache<string, true>({ max: 2000 });
+/**
+ * Pre-warmed compression summaries ("compute early, use later", review P3).
+ *
+ * When the calibrated estimate enters the band just under the trigger, the
+ * (multi-second) aux-LLM summary is generated in the background and parked
+ * here; when the real threshold crosses, the pending summary is consumed
+ * instead of paying the LLM latency on the hot path. The trigger threshold and
+ * its timing are unchanged — only the latency of the compressing build moves.
+ *
+ * Validity is an IDENTITY check, not a re-measurement: `lastMessageRef` is the
+ * transcript message object at `cutPoint - 1` when the prewarm ran, and a
+ * pending summary is trusted only while `transcript[cutPoint - 1] ===
+ * lastMessageRef` (message objects are immutable once in the transcript, see
+ * compress.ts's memo note — so identity is proof the prefix is unchanged).
+ */
+interface PendingCompression {
+  summary: string;
+  cutPoint: number;
+  lastMessageRef: unknown;
+  at: number;
+  /** Splice generation the prewarm ran against (see spliceGenerationBySession). */
+  gen: number;
+}
+const pendingCompressionBySession = new LRUCache<string, PendingCompression>({
+  max: 500,
+  ttl: 30 * 60_000,
+});
+/** Sessions with a prewarm in flight; a real trigger during one goes sync. */
+const prewarmInFlightBySession = new LRUCache<string, true>({
+  max: 500,
+  ttl: 5 * 60_000,
+});
 /** v9: last compressed index + summary per session for incremental updates. */
 const lastCompressedIndexBySession = new LRUCache<string, number>({ max: 500 });
 const lastCompressionSummaryBySession = new LRUCache<string, string>({ max: 500 });
+
+/**
+ * The pending prewarm summary band (`review 2026-12-07 #P3`). Gen protects
+ * against an ABA-shaped race: a prewarm in flight while a synchronous splice
+ * rewrites the transcript would land a pending keyed to the OLD transcript;
+ * the identity anchor can coincidentally still hold (a judged prune keeps
+ * message objects), so every splice bumps the session's generation and a
+ * pending from an earlier generation is never consumed.
+ */
+const spliceGenerationBySession = new LRUCache<string, number>({ max: 500 });
+
+/** Every transcript rewrite invalidates pendings parked against the old shape. */
+function bumpSpliceGeneration(nsSessionKey: string): void {
+  spliceGenerationBySession.set(
+    nsSessionKey,
+    (spliceGenerationBySession.get(nsSessionKey) ?? 0) + 1,
+  );
+  pendingCompressionBySession.delete(nsSessionKey);
+}
+
+/**
+ * Fire-and-forget compression prewarm (review P3).
+ *
+ * Runs entirely outside the request path: on success the summary is parked in
+ * `pendingCompressionBySession` for the real trigger to consume; on failure
+ * nothing is stored and the real trigger compresses synchronously as before.
+ * The judged prune is deliberately NOT run here — it is a real-trigger
+ * decision. The terminal `.catch` is the repo's floating-promise discipline:
+ * a failure, even one thrown by the logger itself, must never become an
+ * unhandled rejection and take the gateway down.
+ */
+function startCompressionPrewarm(input: {
+  nsSessionKey: string;
+  sessionKey: string;
+  /** Splice generation captured AT START: a summary that lands after a
+   *  rewrite must carry the generation it was computed against, or a late
+   *  landing would adopt the new generation and pass the freshness check
+   *  while describing a transcript region that no longer exists. */
+  gen: number;
+  messages: any[];
+  messageWindow: number;
+  reserveTokens: number;
+  keepRecentTokens: number;
+  mainModelRef: string;
+  globalFallbackRefs: string[];
+  compressModelRef?: string;
+  compressFallbackRefs?: string[];
+  apiKeys: Record<string, string>;
+  baseUrls: Record<string, string>;
+  baseUrl?: string;
+  previousSummary?: string;
+  logger?: Pick<Logger, 'debug' | 'warn' | 'info'>;
+}): void {
+  prewarmInFlightBySession.set(input.nsSessionKey, true);
+  const run = async (): Promise<void> => {
+    try {
+      const prewarmed = await prewarmCompressionSummary({
+        // contextWindow is part of the shared input shape but unused by the
+        // prewarm — there is no trigger check to size.
+        contextWindow: input.messageWindow,
+        messages: input.messages,
+        settings: {
+          reserveTokens: input.reserveTokens,
+          keepRecentTokens: input.keepRecentTokens,
+        },
+        sessionKey: input.sessionKey,
+        mainModelRef: input.mainModelRef,
+        globalFallbackRefs: input.globalFallbackRefs,
+        compressModelRef: input.compressModelRef,
+        compressFallbackRefs: input.compressFallbackRefs,
+        apiKeys: input.apiKeys,
+        baseUrls: input.baseUrls,
+        baseUrl: input.baseUrl,
+        previousSummary: input.previousSummary,
+        logger: input.logger,
+      });
+      if (prewarmed) {
+        pendingCompressionBySession.set(input.nsSessionKey, {
+          summary: prewarmed.summary,
+          cutPoint: prewarmed.cutPoint,
+          lastMessageRef: prewarmed.lastMessage,
+          at: Date.now(),
+          gen: input.gen,
+        });
+        input.logger?.debug(
+          { sessionKey: input.sessionKey, cutPoint: prewarmed.cutPoint },
+          'Compression summary prewarmed — the trigger will consume it without an LLM call',
+        );
+      }
+    } catch (err) {
+      input.logger?.warn(
+        { sessionKey: input.sessionKey, err: err instanceof Error ? err.message : String(err) },
+        'Compression prewarm failed — the real trigger will compress synchronously',
+      );
+    } finally {
+      prewarmInFlightBySession.delete(input.nsSessionKey);
+    }
+  };
+  run().catch((err) => {
+    input.logger?.warn(
+      { sessionKey: input.sessionKey, err: err instanceof Error ? err.message : String(err) },
+      'Compression prewarm task failed unexpectedly',
+    );
+  });
+}
+
+/**
+ * Archive the messages a hard-truncation fallback dropped (review P12), so the
+ * loss is recoverable by a human or a later retry instead of permanent. A
+ * write failure must never fail the turn — the truncation itself already
+ * happened; the worst case here is an unrecoverable fallback, which is exactly
+ * today's behavior.
+ */
+async function archiveTruncatedFallback(input: {
+  sessionKey: string;
+  sessionDirPath: string;
+  truncatedMessages: any[];
+  logger?: Pick<Logger, 'debug' | 'warn' | 'info'>;
+}): Promise<string | null> {
+  try {
+    const path = `${input.sessionDirPath}/compress-fallback-${Date.now()}.json`;
+    await mkdir(input.sessionDirPath, { recursive: true });
+    await writeFile(path, JSON.stringify(input.truncatedMessages, null, 2), 'utf8');
+    return path;
+  } catch (err) {
+    input.logger?.warn(
+      { sessionKey: input.sessionKey, err: err instanceof Error ? err.message : String(err) },
+      'Truncated-context archival failed — the fallback truncation stays unrecoverable',
+    );
+    return null;
+  }
+}
 
 /**
  * `memory.inject` verdicts, keyed by build scope AND the turn's own text.
@@ -817,6 +987,13 @@ export interface TransformOptions {
    * it can access the user's local files and shell.
    */
   desktopBridgeReminderProvider?: (sessionKey?: string) => string | undefined;
+  /**
+   * Optional per-turn reinforcement text (skill compliance): rendered into the
+   * trailing block instead of the system prompt. Trailing is the only
+   * cache-safe channel for per-turn content — the head must stay byte-stable
+   * (see the trailingBlocks note in the transform body).
+   */
+  reinforcementProvider?: () => string | undefined;
   /** Config for Mermaid canvas task graph injection. */
   mermaidCanvasConfig?: {
     enabled: boolean;
@@ -858,6 +1035,13 @@ export interface TransformOptions {
    * summary was produced: rows created after it are the uncovered tail.
    */
   persistContextSummary?: (info: { summary: string; coveredThroughMs: number }) => void;
+  /**
+   * Cold-recovery seed (review #P4): the stored compression summary a rebuilt
+   * session resumes from, stored under this transform's own scope key at
+   * creation so the next compression continues incrementally (UPDATE_PROMPT)
+   * instead of re-summarizing from scratch.
+   */
+  compressionSummarySeed?: string;
 }
 
 /**
@@ -1481,6 +1665,16 @@ export function createTransformContext(options?: TransformOptions) {
   // state — persona text, recall flags, canvas signatures, compression
   // progress.
   const nsSessionKey = injectionScopeKey(agentId, sessionKey);
+  // Review 2026-12-07 #P4: seed the incremental-compression state from the
+  // cold-recovery path. The seed rides through `factory.create()` options so
+  // it is stored under THIS transform's own `nsSessionKey` — a module-level
+  // setter called from agent-service cannot know the runtimeAgentId the
+  // factory resolves (`policyAgentId ?? agentConfig.id ?? options.agentId`),
+  // and a `*:session` key would never be read. Symmetric with the
+  // `persistContextSummary` write side, which is also driven by this closure.
+  if (options?.compressionSummarySeed?.trim()) {
+    lastCompressionSummaryBySession.set(nsSessionKey, options.compressionSummarySeed);
+  }
   const snapshotMode =
     options?.snapshotMode ?? (autoRecallFrequency === 'every' ? 'every' : 'first');
 
@@ -1919,55 +2113,71 @@ export function createTransformContext(options?: TransformOptions) {
       }
     }
 
+    // ── Inject per-turn reinforcement (skill compliance), before the bridge
+    // reminder and persona (both follow; persona must come last so the
+    // current preferred name overrides stale references). Trailing block, not
+    // the system prompt: it is a per-turn fact, and any per-turn byte in the
+    // head re-bills the whole prompt.
+    if (options?.reinforcementProvider) {
+      try {
+        const reinforcement = options.reinforcementProvider();
+        if (reinforcement?.trim()) {
+          appendTrailing(`\n\n${reinforcement.trim()}`);
+          options?.logger?.debug({ sessionKey }, 'Skill reinforcement injected into context');
+        }
+      } catch {
+        options?.logger?.debug(
+          { sessionKey },
+          'Reinforcement injection failed — continuing without it',
+        );
+      }
+    }
+
     // Inject persona AFTER Mermaid so the current preferred name overrides any
     // stale name references from conversation history or Mermaid summary.
 
     // ── Inject Desktop Bridge reminder ──
-    // Injected once per session so the LLM knows file/shell tools will execute
-    // on the user's local machine, not on the gateway server.
+    // Re-rendered on EVERY build (review P1): the trailing block is not
+    // persisted and the next turn's replay replaces it with the assistant's
+    // reply, so the old once-per-session gate left the model without the
+    // reminder from turn 2 on. `undefined` (bridge disconnected) still injects
+    // nothing.
     if (options?.desktopBridgeReminderProvider) {
-      const bridgeKey = nsSessionKey;
       const reminderText = options.desktopBridgeReminderProvider(sessionKey);
       if (reminderText) {
         const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
         if (lastUserMsg?.content) {
-          // Inject once per session — the reminder is static so repeated injection
-          // would just waste context tokens.
-          if (!desktopBridgeInjectedSessions.has(bridgeKey)) {
-            desktopBridgeInjectedSessions.set(bridgeKey, true);
-            appendTrailing(`${reminderText}\n\n---\n`);
-            options?.logger?.debug({ bridgeKey }, 'Desktop Bridge reminder injected into context');
-          }
+          appendTrailing(`${reminderText}\n\n---\n`);
+          options?.logger?.debug(
+            { bridgeKey: nsSessionKey },
+            'Desktop Bridge reminder injected into context',
+          );
         }
-      } else {
-        // Bridge was disconnected — clear the injection flag so it can be
-        // re-injected if the bridge reconnects.
-        desktopBridgeInjectedSessions.delete(bridgeKey);
       }
     }
 
     if (options?.personaContextProvider) {
-      const personaKey = nsSessionKey;
       const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
       if (lastUserMsg?.content) {
         try {
           const personaText = options.personaContextProvider();
           if (personaText?.trim()) {
-            const previousPersonaText = personaTextBySession.get(personaKey);
-            const shouldInjectPersona =
-              autoRecallFrequency === 'every' ||
-              !personaInjectedSessions.has(personaKey) ||
-              previousPersonaText !== personaText;
-
-            if (shouldInjectPersona) {
+            // Re-rendered on EVERY build (review P1): the trailing block dies
+            // with the turn, so a once-per-session gate made persona invisible
+            // from turn 2 on. The cached text is only a change-detection log.
+            const previousPersonaText = personaTextBySession.get(nsSessionKey);
+            if (previousPersonaText !== undefined && previousPersonaText !== personaText) {
               options?.logger?.debug(
-                { personaText: personaText.slice(0, 120) },
-                'Persona injected into context',
+                { sessionKey, changed: true },
+                'Persona text changed since the last build',
               );
-              appendTrailing(`<persona>\n${neutralizePromptTags(personaText)}\n</persona>\n`);
-              personaInjectedSessions.set(personaKey, true);
-              personaTextBySession.set(personaKey, personaText);
             }
+            options?.logger?.debug(
+              { personaText: personaText.slice(0, 120) },
+              'Persona injected into context',
+            );
+            appendTrailing(`<persona>\n${neutralizePromptTags(personaText)}\n</persona>\n`);
+            personaTextBySession.set(nsSessionKey, personaText);
           }
         } catch {
           options?.logger?.debug('Persona injection failed — continuing without persona context');
@@ -2044,18 +2254,109 @@ export function createTransformContext(options?: TransformOptions) {
           ? Math.min(contextBudget.tokens + prefixTokens, 12000)
           : contextBudget.tokens + prefixTokens;
 
-      if (estimatedTokens > triggerThreshold) {
-        try {
-          const previousSummary = lastCompressionSummaryBySession.get(nsSessionKey);
-          const compressResult = await compressContext({
+      // P13: the estimate is a heuristic, so the trigger multiplies it by the
+      // per-session calibration factor learned from the provider's real usage
+      // (token-calibration.ts). ONLY the compression trigger is calibrated: the
+      // trim budget deliberately stays on the nominal estimate — it is resolved
+      // once per runtime and pins the cache anchor (context-budget.ts), and
+      // letting a moving average move it would re-pin on calibration drift,
+      // one full re-bill per drift step. Related: the synchronous
+      // `compressContext` keeps its own nominal-estimate threshold, so when a
+      // factor > 1 fires this trigger early, the sync call can still come back
+      // empty (no LLM cost) and real compression lands at the nominal
+      // threshold; only the prewarmed-pending path skips that internal check
+      // by construction (the prewarm band already validated it).
+      recordContextEstimate(sessionKey, estimatedTokens);
+      const calibratedEstimate = estimatedTokens * calibrationFactor(sessionKey);
+      // The DeepSeek profile's keepRecent clamp is shared by the real trigger
+      // and the prewarm so a pending summary's cut point matches what the sync
+      // path would have produced.
+      const keepRecentTokens =
+        cacheProfile === 'deepseek'
+          ? Math.min(compressCfg.config.keepRecentTokens, 4000)
+          : compressCfg.config.keepRecentTokens;
+      // Kernel M2 `context.compact` in judged mode: the prune is a real-trigger
+      // decision the prewarm deliberately does not make, so judged sessions
+      // neither prewarm nor consume a pending — the synchronous path below
+      // runs judgedPrune and (if needed) the summary over the pruned set.
+      const judgedCompactActive = options.judgeGet?.()?.section.features.compact === 'judged';
+
+      // ── P3: pre-warm band ("compute early, use later") ──
+      // Same band semantics as the trigger, on the calibrated estimate: inside
+      // it there is nothing to do NOW, but the threshold is close, so the
+      // (multi-second) aux-LLM summary runs in the background and is parked in
+      // `pendingCompressionBySession`. The trigger threshold and its timing are
+      // unchanged (R4) — only the latency of the compressing build improves.
+      // No pending / no in-flight start; a trigger while one is in flight falls
+      // through to the synchronous path below.
+      if (
+        calibratedEstimate > 0.8 * triggerThreshold &&
+        calibratedEstimate <= triggerThreshold &&
+        !judgedCompactActive &&
+        !pendingCompressionBySession.has(nsSessionKey) &&
+        !prewarmInFlightBySession.has(nsSessionKey)
+      ) {
+        startCompressionPrewarm({
+          nsSessionKey,
+          sessionKey,
+          gen: spliceGenerationBySession.get(nsSessionKey) ?? 0,
+          messages: result as any,
+          messageWindow,
+          reserveTokens: compressCfg.config.reserveTokens,
+          keepRecentTokens,
+          mainModelRef: compressCfg.mainModelRef,
+          globalFallbackRefs: compressCfg.globalFallbackRefs,
+          compressModelRef: compressCfg.compressModelRef,
+          compressFallbackRefs: compressCfg.compressFallbackRefs,
+          apiKeys: compressCfg.apiKeys,
+          baseUrls: compressCfg.baseUrls,
+          baseUrl: compressCfg.baseUrl,
+          previousSummary: lastCompressionSummaryBySession.get(nsSessionKey),
+          logger: options?.logger,
+        });
+      }
+
+      if (calibratedEstimate > triggerThreshold) {
+        // Consume or discard the pending summary: an APPLIED one is spent, and
+        // an invalid one (the transcript moved past its identity anchor — a
+        // judged prune, another rewrite) must never be reused.
+        const pending = pendingCompressionBySession.get(nsSessionKey);
+        const pendingValid =
+          pending !== undefined &&
+          pending.cutPoint > 0 &&
+          pending.cutPoint <= result.length &&
+          result[pending.cutPoint - 1] === pending.lastMessageRef &&
+          // A splice since the prewarm (judged prune, sync compression) means
+          // the summary no longer describes this transcript region — even if
+          // the identity anchor survived the rewrite by coincidence.
+          pending.gen === (spliceGenerationBySession.get(nsSessionKey) ?? 0);
+        pendingCompressionBySession.delete(nsSessionKey);
+        let compressResult: CompressContextOutput;
+        if (pending && pendingValid && !judgedCompactActive) {
+          // The prewarmed summary stands in for the sync LLM call: same
+          // summary-message shape, same splice/persist path below, and the
+          // threshold timing is exactly what it would have been — only the
+          // LLM latency is gone.
+          compressResult = {
+            summaryMessage: buildCompressionSummaryMessage(pending.summary),
+            compressedIndex: pending.cutPoint,
+            summary: pending.summary,
+          };
+          options?.logger?.info(
+            {
+              sessionKey,
+              cutPoint: pending.cutPoint,
+              prewarmedAt: pending.at,
+            },
+            'Context compression consumed the prewarmed summary',
+          );
+        } else {
+          compressResult = await compressContext({
             messages: result as any,
             contextWindow: messageWindow,
             settings: {
               reserveTokens: compressCfg.config.reserveTokens,
-              keepRecentTokens:
-                cacheProfile === 'deepseek'
-                  ? Math.min(compressCfg.config.keepRecentTokens, 4000)
-                  : compressCfg.config.keepRecentTokens,
+              keepRecentTokens,
             },
             sessionKey,
             mainModelRef: compressCfg.mainModelRef,
@@ -2065,23 +2366,24 @@ export function createTransformContext(options?: TransformOptions) {
             apiKeys: compressCfg.apiKeys,
             baseUrls: compressCfg.baseUrls,
             baseUrl: compressCfg.baseUrl,
-            previousSummary,
+            previousSummary: lastCompressionSummaryBySession.get(nsSessionKey),
             // Kernel M2 `context.compact`: judged pre-compaction prune — only
             // with `features.compact: 'judged'` (the point mode is gated inside
             // the hook; default 'llm' passes undefined → current behavior).
-            judgedPrune:
-              options.judgeGet?.()?.section.features.compact === 'judged'
-                ? (oldMessages: any[]) =>
-                    judgeContextCompactPrune({
-                      oldMessages,
-                      messageCount: result.length,
-                      taskHint: getTurnTaskHint(sessionKey),
-                      sessionId: sessionKey,
-                    }).then((r) => (r.keptMessages ? { keptMessages: r.keptMessages } : undefined))
-                : undefined,
+            judgedPrune: judgedCompactActive
+              ? (oldMessages: any[]) =>
+                  judgeContextCompactPrune({
+                    oldMessages,
+                    messageCount: result.length,
+                    taskHint: getTurnTaskHint(sessionKey),
+                    sessionId: sessionKey,
+                  }).then((r) => (r.keptMessages ? { keptMessages: r.keptMessages } : undefined))
+              : undefined,
             logger: options?.logger,
           });
+        }
 
+        try {
           if (compressResult.pruned && compressResult.prunedMessages) {
             // Judged prune alone cleared the watermark — splice the PRUNED
             // messages in (no summary message exists for this pass). Identity
@@ -2096,6 +2398,7 @@ export function createTransformContext(options?: TransformOptions) {
             options?.onCompressed?.(messages);
             compressedThisCall = true;
             lastCompressedIndexBySession.set(nsSessionKey, result.length);
+            bumpSpliceGeneration(nsSessionKey);
             options?.logger?.info(
               {
                 sessionKey,
@@ -2106,6 +2409,18 @@ export function createTransformContext(options?: TransformOptions) {
               'Context compacted by judged prune (no summary)',
             );
           } else if (compressResult.summaryMessage && compressResult.compressedIndex > 0) {
+            // P2: the summary covers the SNAPSHOT it was computed from, so the
+            // coverage timestamp is the LAST COMPRESSED MESSAGE's time, not the
+            // persistence instant — rows written while the summary LLM was
+            // running must stay discoverable by the cold-recovery `Since` read.
+            // Captured before the splice below drops those messages.
+            const lastCompressedAt = Number(
+              (result[compressResult.compressedIndex - 1] as any)?.timestamp,
+            );
+            const coveredThroughMs =
+              Number.isFinite(lastCompressedAt) && lastCompressedAt > 0
+                ? lastCompressedAt
+                : Date.now();
             const recentMessages = result.slice(compressResult.compressedIndex);
             const originalCount = result.length;
             const tokensBefore = estimateTokensCached(result);
@@ -2123,11 +2438,9 @@ export function createTransformContext(options?: TransformOptions) {
             options?.onCompressed?.(messages);
             compressedThisCall = true;
             lastCompressedIndexBySession.set(nsSessionKey, result.length);
+            bumpSpliceGeneration(nsSessionKey);
             if (compressResult.summary) {
               lastCompressionSummaryBySession.set(nsSessionKey, compressResult.summary);
-              // The summary replaces everything at or before this instant; only
-              // rows written after it are missing from it.
-              const coveredThroughMs = Date.now();
               try {
                 options?.persistContextSummary?.({
                   summary: compressResult.summary,
@@ -2137,6 +2450,40 @@ export function createTransformContext(options?: TransformOptions) {
                 options?.logger?.warn(
                   { sessionKey, err: err instanceof Error ? err.message : String(err) },
                   'Compression summary persistence failed — in-memory summary still applies',
+                );
+              }
+            } else if (
+              options?.offloadConfig?.enabled &&
+              options?.offloadStore &&
+              compressResult.truncatedMessages?.length
+            ) {
+              // P12: hard-truncation fallback — archive what was dropped so the
+              // loss is recoverable, and tell the model where it went. Trailing
+              // block, not a splice: cache-safe channel for per-turn content.
+              try {
+                const archivePath = await archiveTruncatedFallback({
+                  sessionKey,
+                  sessionDirPath: options.offloadStore.getSessionDirPath(sessionKey),
+                  truncatedMessages: compressResult.truncatedMessages,
+                  logger: options?.logger,
+                });
+                if (archivePath) {
+                  appendTrailing(
+                    `\n\n<archived_truncated_context>\n[summarization failed — the dropped earlier conversation was archived to ${archivePath} for manual recovery]\n</archived_truncated_context>`,
+                  );
+                  options?.logger?.info(
+                    {
+                      sessionKey,
+                      archivePath,
+                      droppedMessages: compressResult.truncatedMessages.length,
+                    },
+                    'Truncated context archived after hard-truncation fallback',
+                  );
+                }
+              } catch (err) {
+                options?.logger?.warn(
+                  { sessionKey, err: err instanceof Error ? err.message : String(err) },
+                  'Truncated-context archival failed — continuing without the archive block',
                 );
               }
             }
@@ -2221,6 +2568,22 @@ export function createTransformContext(options?: TransformOptions) {
         'context window re-pinned — one re-billed request, then warm again',
       );
     }
+    if (plan?.guardrailForced) {
+      // P9: the entry-count guardrail overrode the token budget — the window
+      // now covers MORE tokens than the budget allows, so the next round will
+      // find the pin invalid and re-pin (one extra re-bill per guardrail
+      // event). Observation only; if real traffic shows this, the reviewed
+      // remedy is a `max(budgetStart, count - max)` compromise.
+      options?.logger?.debug(
+        {
+          sessionId: sessionKey,
+          budgetStart: plan.budgetStart,
+          forcedStart: plan.start,
+          maxMessages,
+        },
+        'entry-count guardrail forced the trim past the token budget',
+      );
+    }
     if (plan && plan.start > 0) {
       const trimStart = plan.start;
       let trimmed = nonSystem.slice(trimStart);
@@ -2301,9 +2664,31 @@ export function createTransformContext(options?: TransformOptions) {
       // consumer is `event-bridge`, which only has the head fingerprint's
       // session (`rememberHead`/`noteTurnCacheUsage`/`forgetHead` are all keyed
       // by it). Using nsSessionKey here left the dirty flag on a key nobody
-      // reads, so a real prefix rewrite was reported as a provider miss.
-      const change = rememberPrefix(computePrefixFingerprint(sessionKey ?? nsSessionKey, outbound));
-      if (
+      // reads, so a real prefix rewrite was reported as a provider miss. The
+      // cold-rebuild flag is consumed under the SAME key it was marked under.
+      const fingerprintKey = sessionKey ?? nsSessionKey;
+      const coldRebuilt = consumeColdRebuild(fingerprintKey);
+      const change = rememberPrefix(computePrefixFingerprint(fingerprintKey, outbound));
+      if (coldRebuilt) {
+        // P6: a rebuilt transcript's first build is a FIDELITY CHECK of the
+        // replay against the pre-rebuild prompt, not a normal turn — the first
+        // request re-bills regardless (a rebuild IS a head change), so the
+        // reading is informational and never the `cache prefix changed` warn.
+        options?.logger?.info(
+          {
+            sessionId: sessionKey,
+            sharedMessages: change?.sharedMessages ?? 0,
+            sharedChars: change?.sharedChars ?? 0,
+            firstDiffIndex: change?.firstDiffIndex,
+            anchorChanged: change?.anchorChanged ?? false,
+            // No change recorded means there was nothing to compare against;
+            // otherwise identical means rememberPrefix found no divergence
+            // inside the overlap — the prefix bytes match.
+            prefixIdentical: change === undefined || change.firstDiffIndex === undefined,
+          },
+          'replay fidelity: first build after a cold rebuild compared against the pre-rebuild prompt',
+        );
+      } else if (
         change &&
         !change.tailReplaced &&
         (change.firstDiffIndex !== undefined || change.anchorChanged)

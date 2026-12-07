@@ -83,8 +83,48 @@ import type { CreateChildAgent } from './tool-pipeline.js';
 
 // P1-3: Skill compliance tracker (session-scoped violation tracking)
 const complianceTracker = new SkillComplianceTracker();
-/** Map of sessionId → reinforcement messages to inject in the next turn */
-const reinforcementMessages = new Map<string, string>();
+/**
+ * Session → compliance reinforcement message pending delivery.
+ *
+ * Queued by the afterToolCall compliance check; consumed by the turn's
+ * transform through `reinforcementProvider` (review 2026-12-07 #P5-2), which
+ * renders it into the trailing block instead of the system prompt. Exported so
+ * tests can seed/drain the queue without driving a full agent turn.
+ *
+ * `deliveredAtTurn` records the turn whose requests have already rendered the
+ * text: the trailing block is rebuilt per request (unlike the old system-prompt
+ * injection, which stayed in the head for the whole turn), so the provider must
+ * re-return the text for every build of the consuming turn and expire the entry
+ * at the next turn instead of deleting on first read. A mid-turn re-queue
+ * overwrites the entry with a fresh one, resetting that span.
+ */
+export interface ReinforcementEntry {
+  text: string;
+  deliveredAtTurn?: number;
+}
+
+/** Bounded: a session whose reinforcement is never consumed holds one entry. */
+const MAX_REINFORCEMENT_SESSIONS = 200;
+
+export const reinforcementMessages = new Map<string, ReinforcementEntry>();
+
+/**
+ * Sort tools by name in codepoint order.
+ *
+ * The declaration order is part of the head bytes (cache-head.ts), so the
+ * same tool set must always serialize identically across restarts and MCP
+ * reconnects. Deliberately NOT `localeCompare`: locale-dependent collation
+ * varies by machine/ICU build and would drift the head between processes.
+ * Equal names keep their relative order (stable sort) — duplicates are a
+ * pre-existing defect this must not silently reorder into something else.
+ */
+function sortToolsByName(tools: readonly unknown[]): unknown[] {
+  return [...tools].sort((a, b) => {
+    const an = String((a as { name?: unknown })?.name ?? '');
+    const bn = String((b as { name?: unknown })?.name ?? '');
+    return an < bn ? -1 : an > bn ? 1 : 0;
+  });
+}
 import { activeSkillForSession, activateSkill } from './skill-activator.js';
 
 function mergeProviderKeys(
@@ -223,6 +263,11 @@ export interface AgentCreateOptions {
   childTaskDescription?: string;
   /** Maximum retry attempts for transient provider/transport errors (0 disables). */
   maxRetries?: number;
+  /** Cold-recovery seed (review 2026-12-07 #P4): the stored compression summary
+   *  a rebuilt session resumes from. Passed through to the transform so it is
+   *  stored under the transform's own scope key — agent-service cannot compute
+   *  that key (it does not know the runtimeAgentId the factory resolves). */
+  compressionSummarySeed?: string;
 }
 
 interface ResolvedSkillScope {
@@ -659,6 +704,14 @@ export function createAgentFactory(
         tools = agentManager!.resolveTools(agentConfig, undefined, mcpVisibility);
       }
 
+      // Review 2026-12-07 #P5-3: sort the BASE tools before anything derives
+      // from them. The one-line prompt catalog (availableTools) is built from
+      // this array below, and the pipeline preserves relative order except
+      // for appends — sorting here makes the catalog's byte layout stable
+      // too. The final array is sorted again after the pipeline (below),
+      // because stages 5–8 append wrapped/deferred tools.
+      tools = sortToolsByName(tools);
+
       let systemPrompt =
         options?.systemPrompt ?? buildDefaultSystemPrompt(configRef.current.uiLanguage);
 
@@ -735,6 +788,18 @@ export function createAgentFactory(
       const intentNarrowingEnabled = (configRef.current.tools.intentNarrowing ?? 'auto') !== 'off';
       // P4: regex floor only — the narrowing domain comes from the
       // deterministic rule scan (no judge is consulted on this path).
+      //
+      // LIFECYCLE DECISION (review 2026-12-07 #P5-4): intent narrowing is
+      // resolved at Agent creation and lives with the runtime. Re-narrowing
+      // per turn would change the tool-declaration block (a head byte change)
+      // every time the domain flips, re-billing the whole cache anchor per
+      // flip — the review's red line forbids exactly that. Accepted
+      // consequence: narrowing only shapes the tool surface of the turn that
+      // CREATES the runtime; later turns keep that same surface, and the next
+      // cold rebuild (restart, eviction, MCP invalidation) re-narrows against
+      // that turn's message. Runtime enforcement is not weakened: the
+      // execution-time policy (tool-pipeline / before-tool-call) still rejects
+      // calls outside the surface the runtime was created with.
       const intentDomain: IntentDomain | undefined =
         !compiled && intentNarrowingEnabled
           ? detectIntentDomain(options?.message ?? '')?.domain
@@ -923,21 +988,6 @@ export function createAgentFactory(
         systemPrompt = `${systemPrompt}\n\n${compiled.promptContent}`;
       }
 
-      // P1-3: Inject skill compliance reinforcement when needed
-      const sessionKey = options?.sessionId;
-      if (sessionKey) {
-        const reinforcement = reinforcementMessages.get(sessionKey);
-        if (reinforcement) {
-          systemPrompt = `${systemPrompt}\n\n${reinforcement}`;
-          logger?.info(
-            { sessionId: sessionKey },
-            'Skill compliance reinforcement injected into system prompt',
-          );
-          // Clear after injection (per-turn reinforcement)
-          reinforcementMessages.delete(sessionKey);
-        }
-      }
-
       const sessionId = options?.sessionId;
       const chatId = options?.chatId;
       const messageId = options?.messageId;
@@ -1083,7 +1133,13 @@ export function createAgentFactory(
         logger,
       });
 
-      tools = toolPipelineResult.tools;
+      // Final guarantee for #P5-3: the pipeline appends (extraTools, cron,
+      // deferred flags, spawn wrapping) and rebuilds the array, so sort the
+      // result that actually reaches the Agent's declarations. Nothing in the
+      // pipeline or the agent loop depends on declaration order (name-keyed
+      // lookups and boolean checks only), and the deferred catalog is a Map
+      // keyed by name, so this reorder is behavior-neutral.
+      tools = sortToolsByName(toolPipelineResult.tools);
 
       // ── Cache-head fingerprint (observability) ──
       // Provider prefix caches match the head byte for byte, and this factory
@@ -1201,6 +1257,49 @@ export function createAgentFactory(
           autoRecallFrequency: configRef.current.memory.autoRecallFrequency as 'first' | 'every',
           sessionKey: sessionId,
           agentId: runtimeAgentId,
+          // Review 2026-12-07 #P4: the cold-recovery seed rides through create()
+          // options so the transform stores it under its own scope key —
+          // agent-service cannot know the runtimeAgentId resolved here.
+          compressionSummarySeed: options?.compressionSummarySeed,
+          // Review 2026-12-07 #P5-2: the skill-compliance reinforcement is a
+          // per-turn fact, so it is rendered by the transform into the trailing
+          // block instead of being appended to the system prompt — a per-turn
+          // byte in the head re-billed the entire prompt twice per violation
+          // (once when it appeared, once when it was reverted).
+          //
+          // Consumption is per turn, keyed by `turnContext.turnStartedAt`
+          // (agent-service re-stamps it live at the top of every turn, and the
+          // turnContext object here is a live reference, not a snapshot). The
+          // text is returned for EVERY request of the consuming turn — the old
+          // system-prompt injection stayed visible across the turn's tool
+          // cycles, and the trailing block does not (each request rebuilds it),
+          // so the dedupe marks the turn instead of deleting on first read.
+          // The entry expires at the next turn's first request: a per-turn
+          // nudge, not a persistent layer. A message queued mid-turn (by the
+          // afterToolCall compliance check) is consumed by the first request
+          // that runs after it — normally the next turn's first request, which
+          // is exactly where the old create()-time injection landed.
+          reinforcementProvider: sessionId
+            ? () => {
+                const entry = reinforcementMessages.get(sessionId);
+                if (!entry) return undefined;
+                const turnAt = turnContext?.turnStartedAt;
+                if (turnAt === undefined) {
+                  // No turn boundary to anchor the span: consume once, as the
+                  // create()-time injection did.
+                  reinforcementMessages.delete(sessionId);
+                  return entry.text;
+                }
+                if (entry.deliveredAtTurn !== undefined && entry.deliveredAtTurn !== turnAt) {
+                  // A later turn arrived: the nudge covered its own turn —
+                  // expire it instead of repeating it on every following turn.
+                  reinforcementMessages.delete(sessionId);
+                  return undefined;
+                }
+                entry.deliveredAtTurn = turnAt;
+                return entry.text;
+              }
+            : undefined,
           // Persist compression summaries so a cold session (restart, idle/TTL
           // eviction, MCP tool-set invalidation) resumes from the summary plus
           // the uncovered tail instead of a bare row count. The write is a
@@ -1364,7 +1463,18 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
               sessionKey,
             );
             if (complianceResult.reinforcementMessage) {
-              reinforcementMessages.set(sessionKey, complianceResult.reinforcementMessage);
+              // Only queue for a real session: the provider is installed per
+              // sessionId, so a fallback key like 'default' would hold an entry
+              // no provider ever reads (review 🟡8).
+              if (sessionId) {
+                if (reinforcementMessages.size >= MAX_REINFORCEMENT_SESSIONS) {
+                  const oldest = reinforcementMessages.keys().next();
+                  if (!oldest.done) reinforcementMessages.delete(oldest.value);
+                }
+                reinforcementMessages.set(sessionId, {
+                  text: complianceResult.reinforcementMessage,
+                });
+              }
               logger?.warn(
                 { skillId: activeSkill.skillId, violations: complianceResult.violations },
                 'Skill compliance violation — reinforcement queued',

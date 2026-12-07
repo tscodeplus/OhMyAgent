@@ -4,6 +4,7 @@ import {
   declarableTools,
   forgetHead,
   getHeadFingerprint,
+  getCacheVerdictSnapshot,
   rememberHead,
   attachHeadFingerprint,
   noteTurnCacheUsage,
@@ -32,6 +33,9 @@ const SESSION = 'sess-cache-head';
 
 beforeEach(() => {
   forgetHead(SESSION);
+  // The prefix-changed probe below uses a second session id; clear it too so
+  // the verdict-snapshot aggregation sees no stray last readings.
+  forgetHead(`${SESSION}-miss`);
 });
 
 describe('deferred tools are not part of the head', () => {
@@ -246,5 +250,80 @@ describe('prefix fingerprint (the replayed message chain)', () => {
       rememberPrefix(computePrefixFingerprint(SESSION, [user('a'), assistant('c')])),
     ).toBeUndefined();
     expect(consumePrefixDirty(SESSION)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getCacheVerdictSnapshot (review 2026-12-07 #P10)
+// ---------------------------------------------------------------------------
+
+describe('getCacheVerdictSnapshot', () => {
+  const A = 'snap-cold';
+  const B = 'snap-head';
+  const C = 'snap-miss';
+
+  beforeEach(() => {
+    forgetHead(A);
+    forgetHead(B);
+    forgetHead(C);
+  });
+
+  afterEach(() => {
+    forgetHead(A);
+    forgetHead(B);
+    forgetHead(C);
+  });
+
+  it('aggregates the verdict distribution and the mean hit rate over the last readings', () => {
+    noteTurnCacheUsage(computeHeadFingerprint(A, 'sys', [tool('shell')]), {
+      cacheRead: 6000,
+      input: 300,
+    }); // cold-start, hit rate 95.2
+    noteTurnCacheUsage(computeHeadFingerprint(B, 'sys', [tool('shell')]), {
+      cacheRead: 6000,
+      input: 300,
+    });
+    noteTurnCacheUsage(computeHeadFingerprint(B, 'sys', [tool('shell'), tool('web_search')]), {
+      cacheRead: 0,
+      input: 6600,
+    }); // head-changed, hit rate 0
+    noteTurnCacheUsage(computeHeadFingerprint(C, 'sys', [tool('shell')]), {
+      cacheRead: 6000,
+      input: 300,
+    });
+    noteTurnCacheUsage(computeHeadFingerprint(C, 'sys', [tool('shell')]), {
+      cacheRead: 0,
+      input: 6300,
+    }); // provider-miss, hit rate 0
+
+    const snapshot = getCacheVerdictSnapshot();
+    expect(snapshot.sessions).toBe(3);
+    expect(snapshot.verdicts).toEqual({
+      'cold-start': 1,
+      'head-changed': 1,
+      'prefix-changed': 0,
+      'provider-miss': 1,
+      warm: 0,
+    });
+    // (95.2 + 0 + 0) / 3
+    expect(snapshot.avgCacheHitRate).toBe(31.7);
+  });
+
+  it('counts only the LAST reading of each session, not every turn', () => {
+    noteTurnCacheUsage(computeHeadFingerprint(B, 'sys', [tool('shell')]), {
+      cacheRead: 6000,
+      input: 300,
+    });
+    noteTurnCacheUsage(computeHeadFingerprint(B, 'sys', [tool('shell')]), {
+      cacheRead: 6000,
+      input: 200,
+    }); // warm — and it replaces the previous reading
+
+    const snapshot = getCacheVerdictSnapshot();
+    expect(snapshot.sessions).toBe(1);
+    expect(snapshot.verdicts['warm']).toBe(1);
+    expect(snapshot.verdicts['cold-start']).toBe(0);
+    // mean of the one retained reading: 6000 / 6200
+    expect(snapshot.avgCacheHitRate).toBe(96.8);
   });
 });

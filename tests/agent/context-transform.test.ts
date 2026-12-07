@@ -1,10 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createTransformContext } from '../../src/agent/context-transform.js';
 
-const { mockCompressContext, mockEstimateTokens } = vi.hoisted(() => ({
-  mockCompressContext: vi.fn(),
-  mockEstimateTokens: vi.fn(),
-}));
+const { mockCompressContext, mockEstimateTokens, mockPrewarmCompressionSummary } = vi.hoisted(
+  () => ({
+    mockCompressContext: vi.fn(),
+    mockEstimateTokens: vi.fn(),
+    mockPrewarmCompressionSummary: vi.fn(),
+  }),
+);
 
 vi.mock('../../src/agent/compress.js', async () => {
   const actual = await vi.importActual('../../src/agent/compress.js');
@@ -12,12 +18,19 @@ vi.mock('../../src/agent/compress.js', async () => {
     ...(actual as any),
     compressContext: mockCompressContext,
     estimateTokens: mockEstimateTokens,
+    prewarmCompressionSummary: mockPrewarmCompressionSummary,
     // context-transform uses the memoized variant for the per-turn trigger
     // check — both must be mocked so tests control the threshold decision.
     estimateTokensCached: mockEstimateTokens,
     estimateMessageTokensCached: mockEstimateTokens,
   };
 });
+
+/** Flush the fire-and-forget prewarm chain (mock resolves on microtasks). */
+async function flushPrewarm(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 function makeMessage(role: string, index: number) {
   return { role, content: `msg-${index}`, timestamp: Date.now() + index };
@@ -147,7 +160,12 @@ describe('createTransformContext', () => {
     expect(trailingText(result)).toBe('<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n');
   });
 
-  it('skips repeated identical persona context for DeepSeek cache profile', async () => {
+  it('re-injects identical persona context on every build (P1)', async () => {
+    // The trailing block is not persisted: the next turn's replay replaces it
+    // with the assistant reply, so a once-per-session gate made persona
+    // disappear from the model's prompt from turn 2 on. Every build re-renders
+    // it — the trailing message is the one place per-turn content is
+    // cache-safe, so the re-injection costs no prefix-cache hit.
     const transform = createTransformContext({
       maxMessages: 5,
       sessionKey: 'deepseek-persona-repeat',
@@ -159,7 +177,39 @@ describe('createTransformContext', () => {
     const second = await transform([{ role: 'user', content: 'hello again' }]);
 
     expect(second[0].content).toBe('hello again');
-    expect(trailingText(second)).not.toContain('<persona>');
+    expect(trailingText(second)).toBe('<persona>\n[用户画像]\n偏好简洁回复\n</persona>\n');
+  });
+
+  it('re-injects the desktop bridge reminder on every build (P1)', async () => {
+    const transform = createTransformContext({
+      maxMessages: 5,
+      sessionKey: 'bridge-repeat',
+      desktopBridgeReminderProvider: () => '<desktop_bridge>local files and shell</desktop_bridge>',
+    });
+
+    const first = await transform([{ role: 'user', content: 'hello' }]);
+    const second = await transform([{ role: 'user', content: 'hello again' }]);
+
+    expect(trailingText(first)).toContain('desktop_bridge');
+    expect(trailingText(second)).toContain('desktop_bridge');
+  });
+
+  it('injects nothing for the bridge reminder while it is disconnected (P1)', async () => {
+    let connected = true;
+    const transform = createTransformContext({
+      maxMessages: 5,
+      sessionKey: 'bridge-disconnected',
+      desktopBridgeReminderProvider: () => (connected ? 'reminder' : undefined),
+    });
+
+    await transform([{ role: 'user', content: 'hello' }]);
+    connected = false;
+    const second = await transform([{ role: 'user', content: 'hello again' }]);
+    connected = true;
+    const third = await transform([{ role: 'user', content: 'and again' }]);
+
+    expect(trailingText(second)).not.toContain('reminder');
+    expect(trailingText(third)).toContain('reminder');
   });
 
   it('uses day-level date injection by default', async () => {
@@ -458,6 +508,435 @@ describe('auto compression in transformContext (pi-style)', () => {
   beforeEach(() => {
     mockCompressContext.mockReset();
     mockEstimateTokens.mockReset();
+    mockPrewarmCompressionSummary.mockReset();
+  });
+
+  it('persists the summary with coveredThroughMs of the last compressed message (P2)', async () => {
+    // coveredThroughMs used to be Date.now() — the persistence instant, not
+    // the snapshot instant. Rows written while the summary LLM ran would be
+    // marked covered and silently lost by the cold-recovery `Since` read.
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: {
+        role: 'user' as const,
+        content: [{ type: 'text' as const, text: '## 目标\n...' }],
+      },
+      compressedIndex: 5,
+      summary: '## 目标\n...',
+    });
+    const persistContextSummary = vi.fn();
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'covered-through-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+      persistContextSummary,
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    // Snapshotted BEFORE the call: the transform compacts the caller's array
+    // in place, so messages[4] afterwards is a different message.
+    const lastCompressedTimestamp = messages[4]!.timestamp;
+    await transform(messages);
+
+    expect(persistContextSummary).toHaveBeenCalledTimes(1);
+    expect(persistContextSummary).toHaveBeenCalledWith({
+      summary: '## 目标\n...',
+      // result[compressedIndex - 1] is the last compressed message.
+      coveredThroughMs: lastCompressedTimestamp,
+    });
+  });
+
+  it('reads the compressionSummarySeed as previousSummary under its own scope key (review #P4)', async () => {
+    // The cold-recovery seed must land under the key the transform actually
+    // reads: a module-level setter cannot know the runtimeAgentId the factory
+    // resolves, so the seed rides through create() options and is stored at
+    // closure creation (review 🔴1). The end-to-end proof is that the next
+    // compression receives it as previousSummary (UPDATE_PROMPT path).
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: null,
+      compressedIndex: 0,
+      summary: '',
+    });
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'seed-scope-1',
+      agentId: 'resolved-agent',
+      compressionSummarySeed: 'we built a migration',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+    });
+
+    // A DIFFERENT scope must not see the seed (mid-chat agent switch).
+    const other = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'seed-scope-1',
+      agentId: 'other-agent',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    await transform(messages);
+    await other(Array.from({ length: 10 }, (_, i) => makeMessage('user', i + 100)));
+
+    expect(mockCompressContext).toHaveBeenCalledTimes(2);
+    const [seededCall, unseededCall] = mockCompressContext.mock.calls as any[];
+    expect(seededCall[0].previousSummary).toBe('we built a migration');
+    expect(unseededCall[0].previousSummary).toBeUndefined();
+  });
+
+  it('archives the truncated transcript when the compression fallback fires (P12)', async () => {
+    mockEstimateTokens.mockReturnValue(5000);
+    const truncated = Array.from({ length: 5 }, (_, i) => makeMessage('user', i));
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: {
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: '[Context Compression — Earlier Conversation Truncated]' },
+        ],
+      },
+      compressedIndex: 5,
+      summary: '',
+      truncatedMessages: truncated,
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'oma-p12-'));
+    const persistContextSummary = vi.fn();
+    try {
+      const transform = createTransformContext({
+        maxMessages: 100,
+        sessionKey: 'fallback-archive-1',
+        compressConfig: {
+          config: makeCompressConfig(),
+          contextWindow: 5000,
+          mainModelRef: 'deepseek/model',
+          globalFallbackRefs: [],
+          apiKeys: {},
+          baseUrls: {},
+        },
+        offloadConfig: { enabled: true, maxRefsInContext: 2 },
+        offloadStore: { getSessionDirPath: () => dir } as any,
+        persistContextSummary,
+      });
+
+      const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+      const result = await transform(messages);
+
+      // Nothing was summarized, so nothing is persisted as a summary.
+      expect(persistContextSummary).not.toHaveBeenCalled();
+      const files = readdirSync(dir).filter((name) => name.startsWith('compress-fallback-'));
+      expect(files).toHaveLength(1);
+      // Trailing (cache-safe) block tells the model where the archive lives.
+      const text = trailing(result)
+        .map((b: any) => b.text ?? '')
+        .join('');
+      expect(text).toContain('<archived_truncated_context>');
+      // The block spells the path with a forward slash between dir and file.
+      expect(text).toContain(`${dir}/${files[0]}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prewarms the summary inside the band and consumes it at the trigger (P3)', async () => {
+    // contextWindow 5000 - reserve 1000 → threshold 4000. Band: 3200 < estimate
+    // <= 4000. (The mock estimator is stubbed per call, so the estimate value
+    // is whatever the test returns, not a per-message sum.)
+    mockEstimateTokens.mockReturnValue(3500);
+    mockPrewarmCompressionSummary.mockImplementation(async () => ({
+      summary: '## Goals\nprewarmed',
+      cutPoint: 5,
+      lastMessage: messagesRef![4],
+      estimatedTokens: 3500,
+    }));
+    let messagesRef: any[] = [];
+    const onCompressed = vi.fn();
+    const persistContextSummary = vi.fn();
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-consume-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+      onCompressed,
+      persistContextSummary,
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    messagesRef = messages;
+    // Snapshotted BEFORE the call: the transform compacts the caller's array
+    // in place, so messages[4] afterwards is a different message.
+    const lastCompressedTimestamp = messages[4]!.timestamp;
+    await transform(messages);
+    await flushPrewarm();
+
+    // Band: prewarm started in the background, no synchronous compression.
+    expect(mockPrewarmCompressionSummary).toHaveBeenCalledTimes(1);
+    expect(mockCompressContext).not.toHaveBeenCalled();
+    expect(onCompressed).not.toHaveBeenCalled();
+
+    // The prewarm anchors on the message the transcript still holds.
+    expect(mockPrewarmCompressionSummary.mock.calls[0]![0]!.messages[4]).toBe(messages[4]);
+
+    // Second build crosses the threshold with the SAME transcript identity —
+    // the pending summary is consumed without an LLM call.
+    mockEstimateTokens.mockReturnValue(5000);
+    messages.push(makeMessage('user', 10));
+    const transcriptLength = messages.length; // snapshot: the call compacts it
+    const result = await transform(messages);
+    await flushPrewarm();
+
+    expect(mockCompressContext).not.toHaveBeenCalled();
+    expect(mockPrewarmCompressionSummary).toHaveBeenCalledTimes(1); // no re-prewarm
+    expect(result[0]!.role).toBe('user');
+    expect(JSON.stringify((result[0] as any).content)).toContain('prewarmed');
+    expect(result).toHaveLength(1 + (transcriptLength - 5));
+    expect(onCompressed).toHaveBeenCalledTimes(1);
+    expect(persistContextSummary).toHaveBeenCalledWith({
+      summary: '## Goals\nprewarmed',
+      coveredThroughMs: lastCompressedTimestamp,
+    });
+  });
+
+  it('discards an invalid pending summary and compresses synchronously (P3)', async () => {
+    mockEstimateTokens.mockReturnValue(3500);
+    let firstTranscript: any[] = [];
+    mockPrewarmCompressionSummary.mockImplementation(async () => ({
+      summary: '## Goals\nstale',
+      cutPoint: 5,
+      lastMessage: firstTranscript[4],
+      estimatedTokens: 3500,
+    }));
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-invalid-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    firstTranscript = messages;
+    await transform(messages);
+    await flushPrewarm();
+
+    // The anchor message object is REPLACED before the trigger — the identity
+    // check fails and the pending summary must not be trusted.
+    const rebuilt = Array.from({ length: 11 }, (_, i) => makeMessage('user', i));
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: { role: 'user', content: [{ type: 'text', text: 'fresh' }] },
+      compressedIndex: 5,
+      summary: 'fresh',
+    });
+    await transform(rebuilt);
+    await flushPrewarm();
+
+    expect(mockCompressContext).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(rebuilt[0]!.content)).toContain('fresh');
+  });
+
+  it('keeps compressing synchronously when the prewarm LLM fails (P3)', async () => {
+    mockEstimateTokens.mockReturnValue(3500);
+    mockPrewarmCompressionSummary.mockRejectedValue(new Error('aux LLM down'));
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-fail-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    await transform(messages);
+    await flushPrewarm();
+
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: { role: 'user', content: [{ type: 'text', text: 'sync' }] },
+      compressedIndex: 5,
+      summary: 'sync',
+    });
+    const result = await transform(messages);
+    await flushPrewarm();
+
+    expect(mockCompressContext).toHaveBeenCalledTimes(1);
+    expect(result).toHaveLength(6);
+  });
+
+  it('judged compact mode never prewarms and never consumes a pending (review 🟠2)', async () => {
+    // The judged prune is a real-trigger decision: a prewarmed summary bypasses
+    // it entirely, so judged sessions must stay on the synchronous path.
+    const judge = () => ({ section: { features: { compact: 'judged' } } }) as any;
+    mockEstimateTokens.mockReturnValue(3500);
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-judged-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+      judgeGet: judge,
+    });
+
+    // Inside the band: no prewarm is started.
+    await transform(Array.from({ length: 10 }, (_, i) => makeMessage('user', i)));
+    await flushPrewarm();
+    expect(mockPrewarmCompressionSummary).not.toHaveBeenCalled();
+    expect(mockCompressContext).not.toHaveBeenCalled();
+  });
+
+  it('a pending parked by a non-judged build is not consumed once judged mode turns on', async () => {
+    // judgeGet is read live per call: the first build runs un-judged (park a
+    // pending), the trigger build runs judged (must fall back to the sync
+    // path — the pending summary would bypass the prune).
+    let judged = false;
+    const judge = () =>
+      judged ? ({ section: { features: { compact: 'judged' } } } as any) : undefined;
+    mockEstimateTokens.mockReturnValue(3500);
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    mockPrewarmCompressionSummary.mockImplementation(async () => ({
+      summary: '## Goals\nprewarmed',
+      cutPoint: 5,
+      lastMessage: messages[4], // valid anchor: only the judged gate can reject
+      estimatedTokens: 3500,
+    }));
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-judged-2',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+      judgeGet: judge,
+    });
+
+    await transform(messages);
+    await flushPrewarm();
+    expect(mockPrewarmCompressionSummary).toHaveBeenCalledTimes(1);
+
+    judged = true;
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: { role: 'user', content: [{ type: 'text', text: 'sync-judged' }] },
+      compressedIndex: 5,
+      summary: 'sync-judged',
+    });
+    const result = await transform(messages);
+
+    expect(mockCompressContext).toHaveBeenCalledTimes(1);
+    // The judged prune decision is handed to the sync path.
+    expect(typeof mockCompressContext.mock.calls[0]![0]!.judgedPrune).toBe('function');
+    // The consumed result is the sync one, not the prewarmed summary.
+    expect(JSON.stringify((result[0] as any).content)).toContain('sync-judged');
+  });
+
+  it('a pending that lands after a splice carries its old generation and is never consumed (review 🟡5)', async () => {
+    // A prewarm in flight while a synchronous compression rewrites the
+    // transcript must not adopt the NEW generation at store time — otherwise
+    // a late landing could pass the freshness check while describing a
+    // transcript region that no longer exists (identity anchor can survive a
+    // judged prune by coincidence).
+    let releasePrewarm: (value: any) => void = () => {};
+    const prewarmGate = new Promise((resolve) => {
+      releasePrewarm = resolve;
+    });
+    mockEstimateTokens.mockReturnValue(3500);
+    mockPrewarmCompressionSummary.mockImplementation(() => prewarmGate);
+    const transform = createTransformContext({
+      maxMessages: 100,
+      sessionKey: 'prewarm-stale-1',
+      compressConfig: {
+        config: makeCompressConfig(),
+        contextWindow: 5000,
+        mainModelRef: 'deepseek/model',
+        globalFallbackRefs: [],
+        apiKeys: {},
+        baseUrls: {},
+      },
+    });
+
+    const messages = Array.from({ length: 10 }, (_, i) => makeMessage('user', i));
+    await transform(messages);
+    // Prewarm started (in flight), pending not yet stored.
+    expect(mockPrewarmCompressionSummary).toHaveBeenCalledTimes(1);
+
+    // The trigger fires while the prewarm is still in flight: sync path runs,
+    // splices, and bumps the generation.
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: { role: 'user', content: [{ type: 'text', text: 'sync' }] },
+      compressedIndex: 5,
+      summary: 'sync',
+    });
+    const result = await transform(messages);
+    expect(JSON.stringify((result[0] as any).content)).toContain('sync');
+
+    // NOW the prewarm lands — against the pre-splice transcript (gen 0).
+    // lastMessage points at a surviving message object that sits at index 4
+    // of the spliced transcript (the identity anchor would hold by
+    // coincidence); the generation guard is what rejects it.
+    releasePrewarm({
+      summary: '## Goals\nstale-prewarm',
+      cutPoint: 5,
+      lastMessage: result[4], // spliced transcript's index 4 = old messages[9]
+      estimatedTokens: 3500,
+    });
+    await flushPrewarm();
+
+    // The next trigger must NOT consume the stale pending: sync runs again.
+    mockCompressContext.mockClear();
+    mockEstimateTokens.mockReturnValue(5000);
+    mockCompressContext.mockResolvedValue({
+      summaryMessage: { role: 'user', content: [{ type: 'text', text: 'sync-2' }] },
+      compressedIndex: 5,
+      summary: 'sync-2',
+    });
+    const result2 = await transform(messages);
+    expect(mockCompressContext).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify((result2[0] as any).content)).toContain('sync-2');
   });
 
   it('triggers compression when estimatedTokens > contextWindow - reserveTokens', async () => {
@@ -825,5 +1304,62 @@ describe('unlocked deferred tools', () => {
     expect(text).toContain('tool_19');
     expect(text).not.toContain('tool_20');
     expect(text).toContain('(+5 more)');
+  });
+});
+
+// ─── P6: replay fidelity of a cold-rebuilt session ───
+
+describe('replay fidelity after a cold rebuild (P6)', () => {
+  it('logs an informational fidelity reading instead of a cache warning', async () => {
+    const { markColdRebuild, forgetHead } = await import('../../src/agent/cache-head.js');
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+    const transform = createTransformContext({
+      maxMessages: 20,
+      sessionKey: 'replay-fidelity-1',
+      logger,
+    });
+
+    // Warm the prefix memory, then simulate the rebuild: the SAME transcript
+    // is replayed, so the fingerprint must match byte for byte.
+    await transform([{ role: 'user', content: 'turn one' }]);
+    markColdRebuild('replay-fidelity-1');
+    await transform([
+      { role: 'user', content: 'turn one' },
+      { role: 'assistant', content: 'reply' },
+      { role: 'user', content: 'turn two' },
+    ]);
+
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ prefixIdentical: true, firstDiffIndex: undefined }),
+      expect.stringContaining('replay fidelity'),
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+    forgetHead('replay-fidelity-1');
+  });
+
+  it('still reports the divergence as fidelity, never as a cache warning', async () => {
+    const { markColdRebuild, forgetHead } = await import('../../src/agent/cache-head.js');
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+    const transform = createTransformContext({
+      maxMessages: 20,
+      sessionKey: 'replay-fidelity-2',
+      logger,
+    });
+
+    await transform([{ role: 'user', content: 'turn one' }]);
+    markColdRebuild('replay-fidelity-2');
+    // The replay lost a thinking block: the transcript differs at the anchor.
+    await transform([{ role: 'user', content: 'turn one REPLAYED DIFFERENTLY' }]);
+
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prefixIdentical: false,
+        firstDiffIndex: 0,
+        anchorChanged: true,
+      }),
+      expect.stringContaining('replay fidelity'),
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+    forgetHead('replay-fidelity-2');
   });
 });

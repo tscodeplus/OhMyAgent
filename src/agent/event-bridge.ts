@@ -12,6 +12,7 @@ import { i18n } from '../i18n/index.js';
 import { buildFriendlyErrorMessage, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
 import { getHeadFingerprint, noteTurnCacheUsage, consumePrefixDirty } from './cache-head.js';
+import { recordActualPromptTokens } from './token-calibration.js';
 
 /** Tags whose text must never reach the user verbatim. */
 const THINK_TAGS = ['<think>', '</think>'] as const;
@@ -576,6 +577,18 @@ export class EventBridge {
               const head = getHeadFingerprint(this.agent);
               const prefixDirty = head ? consumePrefixDirty(head.sessionId) : false;
               const verdict = head ? noteTurnCacheUsage(head, src, prefixDirty) : undefined;
+              // Token calibration (P13): pair this response's actual prompt
+              // tokens with the transform's estimate for the same request.
+              // Pairing is by recency per session (see token-calibration.ts);
+              // without a head the session key is unknown and a real estimate
+              // could never be pending under it, so skip instead of pairing
+              // under a key nobody estimated with.
+              if (head) {
+                recordActualPromptTokens(
+                  head.sessionId,
+                  (src.input ?? 0) + (src.cacheRead ?? 0) + (src.cacheWrite ?? 0),
+                );
+              }
               const requestId = assistantMsg?.responseId;
               // A healthy turn says nothing: the file log is appended and never
               // rotated, so a line per turn per tool cycle is a leak, not

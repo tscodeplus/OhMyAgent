@@ -33,7 +33,7 @@ import { generateId } from '../shared/ids.js';
 import { parseEpochMs } from '../shared/timestamp.js';
 import { OffloadStore } from '../runtime-artifacts/offload-store.js';
 import { EventBridge } from './event-bridge.js';
-import { forgetHead } from './cache-head.js';
+import { forgetHead, markColdRebuild } from './cache-head.js';
 import { forgetContextStats } from './context-stats.js';
 import type { ImageContent } from '../pi-mono/ai/types.js';
 import type { VisionBridgeService } from '../vision-bridge/vision-bridge-service.js';
@@ -694,6 +694,9 @@ export class AgentService {
       // the cold path from silently loading less history than a warm path would
       // have kept: the 100 was a message count, and one tool turn can exceed it.
       let historyMessages = options?.historyMessages;
+      /** Cold-recovery seed (review #P4): the stored compression summary the
+       *  rebuilt transform resumes from; assigned in the DB read below. */
+      let compressionSummarySeed: string | undefined;
       const wasCleared = this.clearedSessions.has(sessionId);
       if (wasCleared) this.clearedSessions.delete(sessionId);
       if (!historyMessages && this.persistence && sessionId !== 'default' && !wasCleared) {
@@ -705,6 +708,20 @@ export class AgentService {
             sessionId,
             agentIdFromSession ?? options?.agentId ?? 'default',
           );
+          // Review 2026-12-07 #P4: seed the rebuilt transform's
+          // incremental-compression state with the stored summary. The new
+          // transform starts with an empty `lastCompressionSummaryBySession`,
+          // so without this its next compression re-summarizes everything from
+          // scratch (full SUMMARIZATION_PROMPT) instead of continuing from the
+          // summary the transcript already begins with (UPDATE_PROMPT) — an
+          // information-preserving path either way, but the incremental one is
+          // cheaper and structurally better. The seed rides through
+          // `factory.create()` options (`compressionSummarySeed` below): the
+          // scope key is resolved inside the factory (runtimeAgentId is not
+          // known here), so a module-level setter would write a key the
+          // transform never reads. Observability and state only: no request
+          // bytes change.
+          compressionSummarySeed = summary?.summary?.trim() ? summary.summary : undefined;
           const rows = summary
             ? this.persistence.messageRepository.findBySessionIdSince(
                 sessionId,
@@ -775,6 +792,7 @@ export class AgentService {
           agentId: agentIdFromSession ?? options?.agentId,
           turnContext,
           historyMessages,
+          compressionSummarySeed,
           maxRetries: this.maxRetries,
         }),
         bridge: null,
@@ -1083,7 +1101,13 @@ export class AgentService {
       // its transcript ends on a tool call with no result, which the next
       // request would reject the same way.
       if (!this.runtimeIsResumable(agent)) {
-        this.runtimes.delete(sessionId);
+        // Same cold-rebuild contract as the sweep/eviction paths: the next
+        // execute() replays the transcript from the database, so keep the
+        // prefix fingerprint for the fidelity diff and mark the rebuild.
+        // Going through disposeRuntime (instead of the bare map delete this
+        // used to be) also stops the bridge and audit subscription this path
+        // previously left attached to a dead runtime.
+        this.disposeRuntime(sessionId, runtime, { coldRebuild: true });
       }
       this.persistence?.logger.error({ err: error }, 'agent execute error');
 
@@ -1646,6 +1670,8 @@ export class AgentService {
   destroyRuntime(sessionId: string): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
+    // /clear, /new: the session is marked cleared and the next execute() does
+    // NOT replay history — no cold rebuild to check.
     this.disposeRuntime(sessionId, runtime);
     this.clearedSessions.add(sessionId);
     return true;
@@ -1692,7 +1718,9 @@ export class AgentService {
         skipped += 1;
         continue;
       }
-      this.disposeRuntime(sessionId, runtime);
+      // Swept runtimes are NOT marked cleared: the next execute() replays the
+      // transcript from the database, so the disposal is a cold rebuild.
+      this.disposeRuntime(sessionId, runtime, { coldRebuild: true });
       invalidated += 1;
     }
 
@@ -1754,21 +1782,40 @@ export class AgentService {
     }
   }
 
-  /** Release the bridge/audit subscription and drop the runtime entry. */
+  /**
+   * Release the bridge/audit subscription and drop the runtime entry.
+   *
+   * `coldRebuild` marks the disposals whose next execute() replays the
+   * transcript from the database (MCP-invalidate sweep, idle/LRU eviction):
+   * the prefix fingerprint is kept (`keepPrefix`) so the rebuilt session's
+   * first build is diffed against it as a replay-fidelity check, and the
+   * session is marked as a cold rebuild for the transform. A plain disposal
+   * (destroyRuntime: /clear, /new) starts from an empty transcript and
+   * re-renders the head with nothing to compare against, so all memory is
+   * dropped.
+   */
   private disposeRuntime(
     sessionId: string,
     runtime: {
       bridge: EventBridge | null;
       auditUnsubscribe?: () => void;
     },
+    opts: { coldRebuild?: boolean } = {},
   ): void {
     runtime.bridge?.stop();
     runtime.auditUnsubscribe?.();
     this.runtimes.delete(sessionId);
-    // The next turn rebuilds history from the database and re-renders the head;
-    // comparing it to the evicted runtime's fingerprint would report a head
-    // change (or a provider miss) that never happened.
-    forgetHead(sessionId);
+    if (opts.coldRebuild) {
+      // The next turn rebuilds history from the database and re-renders the
+      // head; comparing the new head to the evicted runtime's fingerprint
+      // would report a head change (or a provider miss) that never happened,
+      // but the message-chain prefix is exactly what the replay should
+      // reproduce, so it is kept for the fidelity diff.
+      forgetHead(sessionId, { keepPrefix: true });
+      markColdRebuild(sessionId);
+    } else {
+      forgetHead(sessionId);
+    }
     forgetContextStats(sessionId);
   }
 
@@ -1827,7 +1874,9 @@ export class AgentService {
   private evictRuntime(sessionId: string, reason: 'idle' | 'capacity'): void {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return;
-    this.disposeRuntime(sessionId, runtime);
+    // Eviction is a cold rebuild: the next execute() replays history from the
+    // database (never marked cleared).
+    this.disposeRuntime(sessionId, runtime, { coldRebuild: true });
     this.persistence?.logger?.debug(
       { sessionId, reason, cached: this.runtimes.size },
       'Agent runtime evicted — history reloads from DB on the next message',

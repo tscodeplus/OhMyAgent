@@ -1,8 +1,33 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Agent } from '@earendil-works/pi-agent-core';
-import { createAgentFactory, resolveProviderApiKey } from '../../src/agent/agent-factory';
+import {
+  createAgentFactory,
+  resolveProviderApiKey,
+  reinforcementMessages,
+} from '../../src/agent/agent-factory';
 import { PromptManager } from '../../src/prompt/prompt-manager';
 import type { AppConfig } from '../../src/app/types';
+import * as ctxTransform from '../../src/agent/context-transform.js';
+
+// Everything real except createTransformContext, which is wrapped so tests can
+// read the options the factory wires into the transform (reinforcement
+// provider, review #P5-2) without reaching into the Agent's internals.
+vi.mock('../../src/agent/context-transform.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/context-transform.js')>();
+  const captured: any[] = [];
+  return {
+    ...actual,
+    __capturedTransformOptions: captured,
+    createTransformContext: (opts: any) => {
+      captured.push(opts);
+      return actual.createTransformContext(opts);
+    },
+  };
+});
+
+function lastTransformOptions(): any {
+  return (ctxTransform as any).__capturedTransformOptions.at(-1);
+}
 
 // Mock getDefaultModel to avoid real provider lookups
 vi.mock('../../src/provider/pi-ai-setup.js', () => ({
@@ -1160,5 +1185,105 @@ describe('AgentFactory config injection', () => {
     expect(agent.state.messages[0].role).toBe('system');
     expect(agent.state.messages[1].role).toBe('user');
     expect(agent.state.messages[2].content).toBe('Hi there!');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cache-safety governance (review 2026-12-07 #P5)
+// ---------------------------------------------------------------------------
+
+describe('AgentFactory cache-safety governance', () => {
+  beforeEach(() => {
+    reinforcementMessages.clear();
+  });
+
+  it('sorts the final tool array by name so the declaration bytes are stable', () => {
+    const registry = makeMockToolRegistry([makeMockTool('web_search'), makeMockTool('shell')]);
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+
+    const agent = factory.create();
+    expect(agent.state.tools.map((t: any) => t.name)).toEqual(['shell', 'web_search']);
+
+    // The same tool set must produce the same order across restarts/rebuilds —
+    // declaration order is part of the cached head bytes.
+    const again = factory.create();
+    expect(again.state.tools.map((t: any) => t.name)).toEqual(['shell', 'web_search']);
+  });
+
+  it('sorts explicit tools and appended extraTools too', () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    const agent = factory.create({
+      tools: [makeMockTool('web_search'), makeMockTool('shell')],
+      extraTools: [makeMockTool('aaa_extra')],
+    });
+    expect(agent.state.tools.map((t: any) => t.name)).toEqual(['aaa_extra', 'shell', 'web_search']);
+  });
+
+  it('does NOT inject a queued compliance reinforcement into the system prompt (it goes to the trailing block)', () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    reinforcementMessages.set('reinforce-s1', { text: 'STAY-COMPLIANT-MARKER' });
+
+    const agent = factory.create({ sessionId: 'reinforce-s1' });
+
+    // The old injection appended the text to systemPrompt — a per-turn byte in
+    // the head that re-billed the whole prompt twice per violation.
+    expect(agent.state.systemPrompt).not.toContain('STAY-COMPLIANT-MARKER');
+
+    const options = lastTransformOptions();
+    expect(options.sessionKey).toBe('reinforce-s1');
+    expect(typeof options.reinforcementProvider).toBe('function');
+  });
+
+  it("the reinforcement stays visible across the consuming turn's requests, then expires at the next turn", () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    const turnContext = { turnStartedAt: 1000 };
+
+    factory.create({ sessionId: 'reinforce-s2', turnContext });
+    reinforcementMessages.set('reinforce-s2', { text: 'NUDGE-ONE' });
+    const provider = lastTransformOptions().reinforcementProvider as () => string | undefined;
+
+    // The old system-prompt injection stayed in the head for the whole turn;
+    // the trailing block is rebuilt per request, so every build of the
+    // consuming turn re-renders it.
+    expect(provider()).toBe('NUDGE-ONE');
+    expect(provider()).toBe('NUDGE-ONE');
+
+    // A later turn expires the nudge instead of repeating it forever.
+    turnContext.turnStartedAt = 2000;
+    expect(provider()).toBeUndefined();
+    expect(reinforcementMessages.has('reinforce-s2')).toBe(false);
+  });
+
+  it('a mid-turn re-queue replaces the entry with a fresh span', () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    const turnContext = { turnStartedAt: 1000 };
+
+    factory.create({ sessionId: 'reinforce-s3', turnContext });
+    const provider = lastTransformOptions().reinforcementProvider as () => string | undefined;
+
+    reinforcementMessages.set('reinforce-s3', { text: 'NUDGE-A' });
+    expect(provider()).toBe('NUDGE-A');
+
+    // Re-queued mid-turn: a fresh entry overwrites the delivered one and gets
+    // its own span starting with the next build.
+    reinforcementMessages.set('reinforce-s3', { text: 'NUDGE-B' });
+    expect(provider()).toBe('NUDGE-B');
+    expect(provider()).toBe('NUDGE-B');
+
+    // Next turn (agent-service re-stamps turnStartedAt) expires it.
+    turnContext.turnStartedAt = 2000;
+    expect(provider()).toBeUndefined();
+    expect(reinforcementMessages.has('reinforce-s3')).toBe(false);
+  });
+
+  it('leaves the provider undefined for a sessionless (child-agent) build', () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    factory.create({ message: 'child task' });
+    expect(lastTransformOptions().reinforcementProvider).toBeUndefined();
   });
 });

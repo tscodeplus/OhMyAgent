@@ -119,6 +119,14 @@ export function estimateTokensCached(messages: AgentMessage[]): number {
 // ---------------------------------------------------------------------------
 
 /**
+ * A turn boundary the kept side may start at: a real user message, never an
+ * injected per-turn block (which does not belong to the replayed transcript).
+ */
+function isTurnStart(m: AgentMessage | undefined): boolean {
+  return m?.role === 'user' && (m as { injected?: boolean } | undefined)?.injected !== true;
+}
+
+/**
  * Find the split index: walk backwards from newest messages, accumulating
  * token estimates. Stop when accumulated >= keepRecentTokens.
  * Returns the index of the first message to KEEP (older messages get compressed).
@@ -131,6 +139,12 @@ export function findCutPoint(messages: AgentMessage[], keepRecentTokens: number)
       // Don't cut at a toolResult — its toolCall is before it
       let cut = i;
       while (cut > 0 && messages[cut]?.role === 'toolResult') cut--;
+      // Don't cut into the middle of a turn either: keeping an assistant
+      // response whose user request was summarized away hands the model an
+      // effect with no cause. Align the kept side with the nearest turn start
+      // (same semantic as the trim's `currentTurnStart`); cut == 0 — no user
+      // message to align with — is the boundary and compresses nothing.
+      while (cut > 0 && !isTurnStart(messages[cut])) cut--;
       return Math.max(cut, 0);
     }
   }
@@ -210,6 +224,31 @@ const UPDATE_PROMPT = `The above are new conversation messages that need to be m
 
 Output using the same format.`;
 
+/**
+ * Re-consolidate an oversized previous summary instead of appending to it
+ * (review P8). UPDATE_PROMPT asks the model to retain ALL old information, so
+ * over a long session the summary grows toward the 2000-token output cap and
+ * the truncation is silent — sections are cut mid-structure rather than
+ * strategically dropped. One aux-LLM call re-distills the old summary into the
+ * same structured format first; the incremental update then works from a
+ * bounded base.
+ */
+const CONSOLIDATION_PROMPT = `The text inside <previous-summary> is an existing conversation summary that has grown too long. Re-consolidate it:
+
+- Keep the EXACT same structured format (## Goals, ## Constraints & Preferences, ## Progress, ## Key Decisions, ## Next Steps, ## Key Context)
+- Merge duplicates and fold stale items into their newer replacements
+- Drop details that no longer matter for continuing the work (resolved blockers, superseded decisions)
+- Preserve exact file paths, function names, and error messages
+- Keep it under half of its current length
+
+Output only the re-consolidated summary.`;
+
+/** Output cap for every summary-producing aux call (unchanged contract). */
+const SUMMARY_MAX_TOKENS = 2000;
+
+/** Chars of previousSummary above which a consolidation call runs first. */
+export const SUMMARY_CONSOLIDATION_THRESHOLD_CHARS = 6000;
+
 // ---------------------------------------------------------------------------
 // Compression entry point
 // ---------------------------------------------------------------------------
@@ -268,6 +307,13 @@ export interface CompressContextOutput {
   pruned?: boolean;
   /** The full post-prune message array when `pruned` is true. */
   prunedMessages?: AgentMessage[];
+  /**
+   * Hard-truncation fallback (review P12): the messages the failed compression
+   * dropped. Set only when `summaryMessage` is the truncation marker and
+   * `summary` is empty — the caller can archive them so the loss is
+   * recoverable instead of permanent.
+   */
+  truncatedMessages?: AgentMessage[];
 }
 
 /**
@@ -279,22 +325,125 @@ export interface CompressContextOutput {
  * 3. Generate structured summary of older messages via LLM
  * 4. Return summary message + split index
  */
+/**
+ * The messages worth summarizing in `messages[0 .. cutPoint)`: ones for which
+ * `formatMessage` renders something. Shared by the sync path and the prewarm.
+ */
+function compressibleRegion(messages: AgentMessage[], cutPoint: number): AgentMessage[] {
+  return messages.slice(0, cutPoint).filter((m) => formatMessage(m, 0).length > 0);
+}
+
+/**
+ * Model selection mirrors buildSummaryLLMConfig (memory_aux_models):
+ *   configured → use it + its fallback chain
+ *   not configured → use primary model + global fallback chain
+ */
+function buildCompressModelConfig(input: {
+  mainModelRef: string;
+  globalFallbackRefs: string[];
+  compressModelRef?: string;
+  compressFallbackRefs?: string[];
+  apiKeys: Record<string, string>;
+  baseUrls: Record<string, string>;
+  baseUrl?: string;
+}): AuxModelConfig {
+  const modelRef = input.compressModelRef || input.mainModelRef;
+  const fallbackRefs = input.compressModelRef
+    ? (input.compressFallbackRefs ?? [])
+    : input.globalFallbackRefs;
+  return {
+    modelRef,
+    fallbackRefs,
+    apiKeys: input.apiKeys,
+    baseUrls: input.baseUrls,
+    baseUrl: input.baseUrl,
+  };
+}
+
+/** The role/user marker that heads a real (non-truncation) summary message. */
+export function buildCompressionSummaryMessage(summary: string): AgentMessage {
+  return {
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: `\n\n---\n[Context Compression — Earlier Conversation Summary]\n${summary}\n---\n`,
+      },
+    ],
+  } as AgentMessage;
+}
+
+/**
+ * Generate the summary TEXT for a compressible region.
+ *
+ * Returns `null` when the LLM answered empty (the caller keeps today's
+ * behavior: no summary, no truncation); throws on a failed call (the sync
+ * caller falls back to hard truncation, the prewarm caller discards the
+ * attempt).
+ */
+async function generateSummaryText(input: {
+  compressibleMessages: AgentMessage[];
+  previousSummary?: string;
+  modelConfig: AuxModelConfig;
+  sessionKey: string;
+  logger?: Pick<Logger, 'debug' | 'warn' | 'info'>;
+}): Promise<string | null> {
+  // P8: consolidate an oversized previous summary first, so the incremental
+  // update builds on a bounded base instead of a summary already pressed
+  // against the output cap. Any failure keeps the original — quality degrades,
+  // nothing is lost.
+  let previousSummary = input.previousSummary;
+  if (previousSummary && previousSummary.length > SUMMARY_CONSOLIDATION_THRESHOLD_CHARS) {
+    try {
+      const consolidated = await auxLLMCall(input.modelConfig, {
+        systemPrompt: SYSTEM_PROMPT,
+        userPrompt: `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n${CONSOLIDATION_PROMPT}`,
+        temperature: 0.3,
+        maxTokens: SUMMARY_MAX_TOKENS,
+        logger: input.logger as Logger,
+      });
+      if (consolidated?.trim()) {
+        previousSummary = consolidated.trim();
+      } else {
+        input.logger?.warn(
+          { sessionKey: input.sessionKey },
+          'Summary consolidation returned empty — continuing with the original previous summary',
+        );
+      }
+    } catch (err) {
+      input.logger?.warn(
+        { sessionKey: input.sessionKey, err: err instanceof Error ? err.message : String(err) },
+        'Summary consolidation failed — continuing with the original previous summary',
+      );
+    }
+  }
+
+  const prompt = previousSummary
+    ? `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n${UPDATE_PROMPT}`
+    : SUMMARIZATION_PROMPT;
+
+  const transcript = input.compressibleMessages
+    .map((m, i) => formatMessage(m, i + 1))
+    .filter(Boolean)
+    .join('\n');
+
+  const response = await auxLLMCall(input.modelConfig, {
+    systemPrompt: SYSTEM_PROMPT,
+    userPrompt: `<conversation>\n${transcript}\n</conversation>\n\n${prompt}`,
+    temperature: 0.3,
+    maxTokens: SUMMARY_MAX_TOKENS,
+    logger: input.logger as Logger,
+  });
+
+  if (!response?.trim()) {
+    input.logger?.warn({ sessionKey: input.sessionKey }, 'Compression LLM returned empty response');
+    return null;
+  }
+  return response.trim();
+}
+
 export async function compressContext(input: CompressContextInput): Promise<CompressContextOutput> {
-  const {
-    messages,
-    contextWindow,
-    settings,
-    sessionKey,
-    mainModelRef,
-    globalFallbackRefs,
-    apiKeys,
-    baseUrls,
-    baseUrl,
-    compressModelRef,
-    compressFallbackRefs,
-    previousSummary,
-    logger,
-  } = input;
+  const { messages, contextWindow, settings, sessionKey, previousSummary, logger } = input;
   const empty: CompressContextOutput = { summaryMessage: null, compressedIndex: 0, summary: '' };
 
   const estimatedTokens = estimateTokens(messages);
@@ -317,7 +466,7 @@ export async function compressContext(input: CompressContextInput): Promise<Comp
   if (cutPoint <= 0) return empty;
 
   const oldMessages = messages.slice(0, cutPoint);
-  let compressibleMessages = oldMessages.filter((m) => formatMessage(m, 0).length > 0);
+  let compressibleMessages = compressibleRegion(messages, cutPoint);
   if (compressibleMessages.length < 4) return empty;
 
   // ── Kernel M2 `context.compact`: judged pre-compaction prune ──
@@ -360,19 +509,7 @@ export async function compressContext(input: CompressContextInput): Promise<Comp
       logger?.warn({ err, sessionKey }, 'Judged compact prune failed — LLM summary continues');
     }
   }
-  // Model selection mirrors buildSummaryLLMConfig (memory_aux_models):
-  //   configured → use it + its fallback chain
-  //   not configured → use primary model + global fallback chain
-  const modelRef = compressModelRef || mainModelRef;
-  const fallbackRefs = compressModelRef ? (compressFallbackRefs ?? []) : globalFallbackRefs;
-
-  const modelConfig: AuxModelConfig = {
-    modelRef,
-    fallbackRefs,
-    apiKeys,
-    baseUrls,
-    baseUrl,
-  };
+  const modelConfig = buildCompressModelConfig(input);
 
   logger?.info(
     {
@@ -388,31 +525,14 @@ export async function compressContext(input: CompressContextInput): Promise<Comp
   );
 
   try {
-    const prompt = previousSummary
-      ? `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n${UPDATE_PROMPT}`
-      : SUMMARIZATION_PROMPT;
-
-    const transcript = compressibleMessages
-      .map((m, i) => formatMessage(m, i + 1))
-      .filter(Boolean)
-      .join('\n');
-
-    const userPrompt = `<conversation>\n${transcript}\n</conversation>\n\n${prompt}`;
-
-    const response = await auxLLMCall(modelConfig, {
-      systemPrompt: SYSTEM_PROMPT,
-      userPrompt,
-      temperature: 0.3,
-      maxTokens: 2000,
-      logger: logger as Logger,
+    const summary = await generateSummaryText({
+      compressibleMessages,
+      previousSummary,
+      modelConfig,
+      sessionKey,
+      logger,
     });
-
-    if (!response?.trim()) {
-      logger?.warn({ sessionKey }, 'Compression LLM returned empty response');
-      return empty;
-    }
-
-    const summary = response.trim();
+    if (summary === null) return empty;
 
     logger?.info(
       {
@@ -425,15 +545,7 @@ export async function compressContext(input: CompressContextInput): Promise<Comp
     );
 
     return {
-      summaryMessage: {
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: `\n\n---\n[Context Compression — Earlier Conversation Summary]\n${summary}\n---\n`,
-          },
-        ],
-      } as AgentMessage,
+      summaryMessage: buildCompressionSummaryMessage(summary),
       compressedIndex: cutPoint,
       summary,
     };
@@ -465,6 +577,64 @@ export async function compressContext(input: CompressContextInput): Promise<Comp
       } as AgentMessage,
       compressedIndex: cutPoint,
       summary: '',
+      // P12: what this fallback is about to drop, so the caller can archive it
+      // and the loss is recoverable rather than permanent.
+      truncatedMessages: oldMessages,
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Prewarm — "compute early, use later" (review P3)
+// ---------------------------------------------------------------------------
+
+export interface PrewarmedCompression {
+  summary: string;
+  cutPoint: number;
+  /**
+   * Identity anchor: the transcript message object at `cutPoint - 1` when the
+   * prewarm ran. The consumer validates `transcript[cutPoint - 1] ===
+   * lastMessage` before trusting the pending summary — a transcript that moved
+   * past the anchor (another compression, a judged prune) invalidates it.
+   */
+  lastMessage: AgentMessage;
+  estimatedTokens: number;
+}
+
+export type PrewarmCompressionInput = Omit<CompressContextInput, 'judgedPrune'>;
+
+/**
+ * Generate a compression summary WITHOUT the trigger check and WITHOUT the
+ * judged prune: the caller decides when spending the aux-LLM call is worth it
+ * (the transform's pre-warm band, before the real threshold), and the judged
+ * prune stays a real-trigger decision.
+ *
+ * Returns `null` when there is nothing to compress yet (cut point at 0, fewer
+ * than 4 compressible messages, empty LLM response); throws when the LLM call
+ * fails, so the caller's fire-and-forget wrapper can report it.
+ */
+export async function prewarmCompressionSummary(
+  input: PrewarmCompressionInput,
+): Promise<PrewarmedCompression | null> {
+  const { messages, settings, sessionKey, logger } = input;
+  const cutPoint = findCutPoint(messages, settings.keepRecentTokens);
+  if (cutPoint <= 0) return null;
+  const compressibleMessages = compressibleRegion(messages, cutPoint);
+  if (compressibleMessages.length < 4) return null;
+
+  const summary = await generateSummaryText({
+    compressibleMessages,
+    previousSummary: input.previousSummary,
+    modelConfig: buildCompressModelConfig(input),
+    sessionKey,
+    logger,
+  });
+  if (summary === null) return null;
+
+  return {
+    summary,
+    cutPoint,
+    lastMessage: messages[cutPoint - 1]!,
+    estimatedTokens: estimateTokens(messages),
+  };
 }

@@ -2,6 +2,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventBridge } from '../../src/agent/event-bridge.js';
 import { changeI18nLocale } from '../../src/i18n/i18n-service.js';
 import type { ReplyDispatcher } from '../../src/app/types.js';
+import {
+  computeHeadFingerprint,
+  attachHeadFingerprint,
+  forgetHead,
+} from '../../src/agent/cache-head.js';
+// Spy on the calibration writer so the pairing call (review #P13) can be
+// asserted; every other export stays real.
+vi.mock('../../src/agent/token-calibration.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/token-calibration.js')>();
+  return { ...actual, recordActualPromptTokens: vi.fn() };
+});
+import { recordActualPromptTokens } from '../../src/agent/token-calibration.js';
 
 /**
  * Minimal mock of pi-mono Agent that exposes a subscribe() method.
@@ -648,5 +660,82 @@ describe('EventBridge', () => {
     await emitText('still here');
     await emitText(' and still here');
     expect(emittedText()).toBe('still here and still here');
+  });
+
+  // ------------------------------------------------------------------ token calibration pairing (review #P13)
+  describe('token calibration pairing on agent_end', () => {
+    const CAL_SESSION = 'sess-calibration';
+
+    beforeEach(() => {
+      vi.mocked(recordActualPromptTokens).mockClear();
+      forgetHead(CAL_SESSION);
+    });
+
+    afterEach(() => {
+      forgetHead(CAL_SESSION);
+    });
+
+    async function emitSuccessfulEnd(usage: Record<string, number> | undefined) {
+      bridge.start(agent as any);
+      attachHeadFingerprint(agent as any, computeHeadFingerprint(CAL_SESSION, 'sys', []));
+      await agent.emit({
+        type: 'agent_end',
+        messages: [
+          {
+            role: 'assistant',
+            stopReason: 'stop',
+            ...(usage
+              ? {
+                  usage: {
+                    ...usage,
+                    totalTokens: usage.input + usage.output + usage.cacheRead + usage.cacheWrite,
+                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                  },
+                }
+              : {}),
+            content: [],
+            api: 'openai-chat',
+            provider: 'openai',
+            model: 'gpt-4o',
+            timestamp: Date.now(),
+          },
+        ],
+      });
+    }
+
+    it('pairs the actual prompt tokens of the response (input + cacheRead + cacheWrite)', async () => {
+      await emitSuccessfulEnd({ input: 100, output: 50, cacheRead: 10, cacheWrite: 5 });
+      expect(recordActualPromptTokens).toHaveBeenCalledWith(CAL_SESSION, 115);
+    });
+
+    it('skips the pairing without a head fingerprint or without usage', async () => {
+      // No head attached: the session key is unknown, so nothing is recorded.
+      bridge.start(agent as any);
+      await agent.emit({
+        type: 'agent_end',
+        messages: [
+          {
+            role: 'assistant',
+            stopReason: 'stop',
+            usage: {
+              input: 100,
+              output: 50,
+              cacheRead: 10,
+              cacheWrite: 5,
+              totalTokens: 165,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            content: [],
+            timestamp: Date.now(),
+          },
+        ],
+      });
+      expect(recordActualPromptTokens).not.toHaveBeenCalled();
+
+      // Head attached but the turn ended without usage (no assistant usage).
+      attachHeadFingerprint(agent as any, computeHeadFingerprint(CAL_SESSION, 'sys', []));
+      await agent.emit({ type: 'agent_end', messages: [] });
+      expect(recordActualPromptTokens).not.toHaveBeenCalled();
+    });
   });
 });

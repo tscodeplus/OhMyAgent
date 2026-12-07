@@ -3,11 +3,15 @@
  *
  * Provider prefix caches match the *head* of a request byte for byte: the
  * leading system message (system prompt) plus the tool declarations, which
- * OpenAI-compatible APIs serialize before every message. A provider rebuilds
- * that head from the replayed transcript on each call (see
- * `collapseSystemMessages` in `pi-mono/ai/utils/transcript.ts`), and this
- * gateway re-creates the agent on every turn for channel sessions
- * (`agent-service.ts`), so the head is re-rendered per turn from live state.
+ * OpenAI-compatible APIs serialize before every message. The gateway caches
+ * one runtime per session and reuses the Agent across turns, so a warm
+ * session's head is stable by construction; it is re-rendered from live state
+ * only at Agent construction — the cold paths (process restart, idle/TTL or
+ * LRU eviction, MCP tool-set invalidation, unresumable turn) and the per-turn
+ * channel-override rebuild (`agent-service.ts` re-creates the Agent to apply
+ * the turn's judged overrides while carrying the messages over). A render
+ * normally reproduces the same bytes; the fingerprint below is what names the
+ * construction where it did not.
  *
  * When one byte of it differs, every token after it is billed at full price —
  * `cacheRead` drops to 0 while the conversation itself is unchanged. That is
@@ -163,6 +167,51 @@ export function getLastCacheReading(sessionId: string): CacheReading | undefined
 }
 
 // ---------------------------------------------------------------------------
+// Health snapshot (review 2026-12-07 #P10)
+// ---------------------------------------------------------------------------
+
+const ALL_VERDICTS: readonly TurnCacheVerdict[] = [
+  'cold-start',
+  'head-changed',
+  'prefix-changed',
+  'provider-miss',
+  'warm',
+];
+
+/** Aggregate over every session's retained last reading. */
+export interface CacheVerdictSnapshot {
+  /** Sessions with a retained last reading. */
+  sessions: number;
+  /** How many sessions' last turn fell into each verdict. */
+  verdicts: Record<TurnCacheVerdict, number>;
+  /** Mean of the sessions' last `cacheHitRate` (0 when no readings). */
+  avgCacheHitRate: number;
+}
+
+/**
+ * The verdict distribution the log and message metadata only hold per turn,
+ * aggregated for `/api/health`. Read-only over `lastReadingBySession` — the
+ * same bounded map the per-turn classification writes.
+ */
+export function getCacheVerdictSnapshot(): CacheVerdictSnapshot {
+  const verdicts = Object.fromEntries(ALL_VERDICTS.map((v) => [v, 0])) as Record<
+    TurnCacheVerdict,
+    number
+  >;
+  let hitRateSum = 0;
+  for (const reading of lastReadingBySession.values()) {
+    verdicts[reading.verdict] += 1;
+    hitRateSum += reading.cacheHitRate;
+  }
+  const sessions = lastReadingBySession.size;
+  return {
+    sessions,
+    verdicts,
+    avgCacheHitRate: sessions > 0 ? Number((hitRateSum / sessions).toFixed(1)) : 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Computation
 // ---------------------------------------------------------------------------
 
@@ -251,12 +300,62 @@ export function rememberHead(current: HeadFingerprint): HeadChange | undefined {
   };
 }
 
-/** Forget a session (idle/TTL eviction) so a later turn is not a false diff. */
-export function forgetHead(sessionId: string): void {
+/**
+ * Forget a session's head-side memory (idle/TTL eviction, /clear).
+ *
+ * `keepPrefix` is for the REBUILD paths (runtime eviction, MCP tool-set
+ * invalidation): the next turn replays the transcript from the database, and
+ * comparing that replay against the evicted runtime's last prefix fingerprint
+ * is exactly the replay-fidelity check (`prefix-changed` names the diverging
+ * message). A full forget would make the rebuild's first request report
+ * nothing, so a lossy replay would be invisible. Head-side state is dropped in
+ * both modes — after an eviction a head diff is meaningless (the runtime was
+ * re-rendered from live config), and `noteTurnCacheUsage` already treats a
+ * missing previous reading as `cold-start` instead of a false provider miss.
+ */
+export function forgetHead(sessionId: string, opts: { keepPrefix?: boolean } = {}): void {
   previousBySession.delete(sessionId);
   lastTurnBySession.delete(sessionId);
   lastReadingBySession.delete(sessionId);
+  if (opts.keepPrefix) {
+    // The dirty flag belongs to the OLD runtime's writes — a stale flag would
+    // misclassify the rebuilt session's first reading, so it goes too.
+    prefixDirtyBySession.delete(sessionId);
+    return;
+  }
   forgetPrefix(sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Cold-rebuild marking (replay fidelity)
+// ---------------------------------------------------------------------------
+
+/**
+ * Sessions whose runtime was rebuilt from the database and whose next prompt
+ * build is therefore a FIDELITY CHECK of the replay, not a normal turn.
+ *
+ * Set by agent-service right before the rebuilt runtime is created; consumed
+ * by the transform's prefix-fingerprint block, which reports the diff as an
+ * informational replay-fidelity reading instead of a cache warning.
+ */
+const coldRebuiltBySession = new Map<string, true>();
+
+/** Mark that this session's next prompt build replays a rebuilt transcript. */
+export function markColdRebuild(sessionId: string): void {
+  if (!sessionId) return;
+  coldRebuiltBySession.delete(sessionId);
+  coldRebuiltBySession.set(sessionId, true);
+  if (coldRebuiltBySession.size > MAX_SESSIONS) {
+    const oldest = coldRebuiltBySession.keys().next();
+    if (!oldest.done) coldRebuiltBySession.delete(oldest.value);
+  }
+}
+
+/** Whether the session's next build is a post-rebuild fidelity check (once). */
+export function consumeColdRebuild(sessionId: string): boolean {
+  const marked = coldRebuiltBySession.get(sessionId) === true;
+  coldRebuiltBySession.delete(sessionId);
+  return marked;
 }
 
 // ---------------------------------------------------------------------------

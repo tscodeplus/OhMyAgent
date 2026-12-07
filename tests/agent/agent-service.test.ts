@@ -7,6 +7,15 @@ import type { AgentFactory } from '../../src/agent/agent-factory.js';
 import type { ReplyDispatcher } from '../../src/app/types.js';
 import { activeSkillFeedbackIds } from '../../src/agent/skill-activator.js';
 import { createTransformContext } from '../../src/agent/context-transform.js';
+// The cold-recovery wiring (review #P4) is asserted through the factory.create
+// options: the seed rides into the transform there, under the scope key only
+// the factory/transform can resolve.
+import {
+  computePrefixFingerprint,
+  consumeColdRebuild,
+  forgetHead,
+  rememberPrefix,
+} from '../../src/agent/cache-head.js';
 import { memoryObservability } from '../../src/memory/observability.js';
 import { JudgeEngine } from '../../src/judge/index.js';
 import { JudgeLedger } from '../../src/judge/ledger.js';
@@ -1532,6 +1541,68 @@ describe('AgentService', () => {
     });
   });
 
+  // ------------------------------------------- cold rebuild marking (review 2026-12-07 #P6)
+
+  describe('cold rebuild marking on runtime disposal', () => {
+    const P6_SESSION = 'p6-cold-rebuild';
+
+    beforeEach(() => {
+      forgetHead(P6_SESSION);
+    });
+
+    afterEach(() => {
+      forgetHead(P6_SESSION);
+    });
+
+    it('MCP-invalidate sweep keeps the prefix fingerprint and marks a cold rebuild', async () => {
+      vi.useFakeTimers();
+      try {
+        await service.execute('hello', { sessionId: P6_SESSION });
+
+        // The evicted runtime's last prefix, as the transform would have left it.
+        rememberPrefix(computePrefixFingerprint(P6_SESSION, [{ role: 'user', content: 'hello' }]));
+
+        service.invalidateRuntimes();
+        await vi.advanceTimersByTimeAsync(600);
+
+        // The next execute() replays history from the DB, so the disposal is a
+        // cold rebuild — its first build is a replay-fidelity check, not a
+        // normal turn.
+        expect(consumeColdRebuild(P6_SESSION)).toBe(true);
+        expect(consumeColdRebuild(P6_SESSION)).toBe(false); // consumed once
+
+        // keepPrefix: a diverging replay is still diffable against the kept
+        // fingerprint (this is what names a lossy replay as `prefix-changed`).
+        const change = rememberPrefix(
+          computePrefixFingerprint(P6_SESSION, [{ role: 'user', content: 'REPLAYED' }]),
+        );
+        expect(change?.firstDiffIndex).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('destroyRuntime (/clear, /new) drops head memory and marks nothing', async () => {
+      const PLAIN = 'p6-plain-dispose';
+      forgetHead(PLAIN);
+      try {
+        await service.execute('hello', { sessionId: PLAIN });
+        rememberPrefix(computePrefixFingerprint(PLAIN, [{ role: 'user', content: 'hello' }]));
+
+        expect(service.destroyRuntime(PLAIN)).toBe(true);
+
+        expect(consumeColdRebuild(PLAIN)).toBe(false);
+        // Prefix memory was dropped with the runtime: the cleared session has
+        // no replay to check, so there is no previous fingerprint to diff.
+        expect(
+          rememberPrefix(computePrefixFingerprint(PLAIN, [{ role: 'user', content: 'REPLAYED' }])),
+        ).toBeUndefined();
+      } finally {
+        forgetHead(PLAIN);
+      }
+    });
+  });
+
   // ------------------------------------------- cold-session context rebuild
 
   describe('cold-session history rebuild', () => {
@@ -1597,6 +1668,31 @@ describe('AgentService', () => {
       expect(seeded[0].content[0].text).toContain('we built a migration');
       // Rows already covered by the summary are not replayed under it.
       expect(seeded.slice(1).map((m) => m.content)).toEqual(['new question']);
+    });
+
+    it('backs the rebuilt transform with the stored summary via the create() seed (review #P4)', async () => {
+      const { svc, factory } = buildService({
+        summary: { summary: 'we built a migration', covered_through_ms: 1000 },
+      });
+
+      await svc.execute('hello', { sessionId: 'session-1' });
+
+      // The seed must ride through factory.create() options: the transform's
+      // scope key includes the runtimeAgentId the factory resolves, which
+      // agent-service cannot compute — a module-level setter would write a key
+      // the transform never reads (review 🔴1). The transform-side test asserts
+      // the seeded summary actually reaches the compression as previousSummary.
+      const created = (factory.create as any).mock.calls[0][0];
+      expect(created.compressionSummarySeed).toBe('we built a migration');
+    });
+
+    it('does not seed the compression state when no summary was stored', async () => {
+      const { svc, factory } = buildService({});
+
+      await svc.execute('hello', { sessionId: 'session-1' });
+
+      const created = (factory.create as any).mock.calls[0][0];
+      expect(created.compressionSummarySeed).toBeUndefined();
     });
 
     it('parses epoch-ms created_at (new Date() yields NaN for it)', async () => {
