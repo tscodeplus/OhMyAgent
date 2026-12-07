@@ -204,11 +204,62 @@ describe('memory routes — governance / batch / pipeline status', () => {
         kind: 'preference',
         content: 'c',
       });
+      // Every facet spans all statuses: the list is not status-filtered by
+      // default, so a kind that only exists on a superseded row must still be
+      // offered — otherwise picking it is impossible.
+      repo.create({
+        id: 'mem-f4',
+        scope: 'user',
+        scope_key: 'u1',
+        kind: 'working_style',
+        content: 'd',
+        status: 'superseded',
+      });
 
       const res = await app.inject({ method: 'GET', url: '/api/memory/filters' });
       expect(res.statusCode).toBe(200);
       expect(res.json().channels).toEqual(['feishu', 'qq']);
-      expect(res.json().kinds).toEqual(['preference', 'scene']);
+      expect(res.json().kinds).toEqual(['preference', 'scene', 'working_style']);
+      // Statuses are facets too: the dropdown has to offer the values the rows
+      // actually carry, `active` first.
+      expect(res.json().statuses).toEqual(['active', 'superseded']);
+    });
+
+    it('orders the status facet active → superseded → deleted', async () => {
+      repo.create({ id: 'mem-s1', scope: 'user', scope_key: 'u1', kind: 'fact', content: 'live' });
+      repo.create({
+        id: 'mem-s2',
+        scope: 'user',
+        scope_key: 'u1',
+        kind: 'fact',
+        content: 'old',
+        status: 'superseded',
+      });
+      repo.create({
+        id: 'mem-s3',
+        scope: 'user',
+        scope_key: 'u1',
+        kind: 'fact',
+        content: 'gone',
+        status: 'deleted',
+      });
+      const res = await app.inject({ method: 'GET', url: '/api/memory/filters' });
+      expect(res.json().statuses).toEqual(['active', 'superseded', 'deleted']);
+    });
+
+    it('filters the list by status', async () => {
+      const live = seedMemory({ content: 'living fact' });
+      const gone = seedMemory({ content: 'tombstoned fact' });
+      repo.update(gone, { status: 'deleted' });
+
+      const deleted = await app.inject({ method: 'GET', url: '/api/memory?status=deleted' });
+      expect(deleted.json().map((m: { id: string }) => m.id)).toEqual([gone]);
+
+      const active = await app.inject({ method: 'GET', url: '/api/memory?status=active' });
+      expect(active.json().map((m: { id: string }) => m.id)).toEqual([live]);
+
+      const any = await app.inject({ method: 'GET', url: '/api/memory?status=all' });
+      expect(any.json()).toHaveLength(2);
     });
   });
 

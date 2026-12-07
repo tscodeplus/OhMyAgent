@@ -26,6 +26,12 @@ interface SelectProps {
   /** Grouped options, rendered with non-interactive headers */
   groups?: SelectGroup[];
   value?: string;
+  /**
+   * Facet name shown inside the trigger ahead of the selected label —
+   * "Status: Superseded" rather than a bare "Superseded" that no longer says
+   * which filter it belongs to. The option list stays plain.
+   */
+  prefix?: string;
   /** Emulates the native change event shape: e.target.value */
   onChange?: (event: { target: { value: string; name?: string } }) => void;
   disabled?: boolean;
@@ -53,6 +59,7 @@ const Select = forwardRef(function Select(
     options,
     groups,
     value,
+    prefix,
     onChange,
     disabled,
     placeholder,
@@ -182,8 +189,11 @@ const Select = forwardRef(function Select(
             : 'border-neutral-300 bg-white text-neutral-900 hover:border-neutral-400 dark:border-neutral-800 dark:bg-neutral-800 dark:text-neutral-100 dark:hover:border-neutral-600'
         }`}
       >
-        <span className="min-w-0 flex-1 truncate">
-          {selected ? selected.label : placeholder || ''}
+        <span className={`flex min-w-0 flex-1 items-baseline ${prefix ? 'gap-1' : ''}`}>
+          {prefix && (
+            <span className="shrink-0 text-neutral-500 dark:text-neutral-400">{prefix}:</span>
+          )}
+          <span className="truncate">{selected ? selected.label : placeholder || ''}</span>
         </span>
         <ChevronDown
           size={compact ? 13 : 14}

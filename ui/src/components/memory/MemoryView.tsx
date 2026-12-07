@@ -67,11 +67,13 @@ export default function MemoryView() {
   const [scopeFilter, setScopeFilter] = useState('all');
   const [projectFilter, setProjectFilter] = useState('all');
   const [kindFilter, setKindFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [channelFilter, setChannelFilter] = useState('all');
   const [agentFilter, setAgentFilter] = useState('all');
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
   const [channelOptions, setChannelOptions] = useState<string[]>([]);
   const [kindOptions, setKindOptions] = useState<string[]>([]);
+  const [statusOptions, setStatusOptions] = useState<string[]>([]);
   const [agentOptions, setAgentOptions] = useState<string[]>([]);
   const [selectedMemory, setSelectedMemory] = useState<MemoryItem | null>(null);
   const [editingContent, setEditingContent] = useState('');
@@ -204,6 +206,7 @@ export default function MemoryView() {
       if (scopeFilter !== 'all') params.set('scope', scopeFilter);
       if (projectFilter !== 'all') params.set('project_id', projectFilter);
       if (kindFilter !== 'all') params.set('kind', kindFilter);
+      if (statusFilter !== 'all') params.set('status', statusFilter);
       if (channelFilter !== 'all') params.set('channel', channelFilter);
       if (agentFilter !== 'all') params.set('agent_id', agentFilter);
       params.set('offset', String(page * 20));
@@ -217,7 +220,16 @@ export default function MemoryView() {
     } finally {
       setLoading(false);
     }
-  }, [searchQuery, scopeFilter, projectFilter, kindFilter, channelFilter, agentFilter, page]);
+  }, [
+    searchQuery,
+    scopeFilter,
+    projectFilter,
+    kindFilter,
+    statusFilter,
+    channelFilter,
+    agentFilter,
+    page,
+  ]);
 
   useEffect(() => {
     fetchMemories();
@@ -227,11 +239,14 @@ export default function MemoryView() {
     apiRequest<{ id: string; name: string }[]>('/api/projects')
       .then(setProjects)
       .catch(() => {});
-    apiRequest<{ channels: string[]; kinds: string[]; agents?: string[] }>('/api/memory/filters')
-      .then(({ channels, kinds, agents }) => {
+    apiRequest<{ channels: string[]; kinds: string[]; agents?: string[]; statuses?: string[] }>(
+      '/api/memory/filters',
+    )
+      .then(({ channels, kinds, agents, statuses }) => {
         setChannelOptions(channels);
         setKindOptions(kinds);
         setAgentOptions(agents ?? []);
+        setStatusOptions(statuses ?? []);
       })
       .catch(() => {});
   }, []);
@@ -371,6 +386,30 @@ export default function MemoryView() {
     agent: 'bg-green-50 text-green-600 dark:bg-green-950/40 dark:text-green-300',
     user: 'bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-300',
     system: 'bg-rose-50 text-rose-600 dark:bg-rose-950/40 dark:text-rose-300',
+  };
+
+  /** Superseded is history, deleted is a tombstone — neither is an error. */
+  const statusColors: Record<string, string> = {
+    superseded: 'bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-300',
+    deleted: 'bg-rose-50 text-rose-600 dark:bg-rose-950/40 dark:text-rose-300',
+  };
+
+  /** Search counts as a filter: reset has to clear everything, not half the toolbar. */
+  const filtersActive =
+    searchQuery !== '' ||
+    [scopeFilter, projectFilter, kindFilter, statusFilter, channelFilter, agentFilter].some(
+      (value) => value !== 'all',
+    );
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setScopeFilter('all');
+    setProjectFilter('all');
+    setKindFilter('all');
+    setStatusFilter('all');
+    setChannelFilter('all');
+    setAgentFilter('all');
+    setPage(0);
   };
 
   return (
@@ -614,104 +653,148 @@ export default function MemoryView() {
         )}
       </div>
 
-      {/* Search & Filters */}
-      <div className="flex flex-wrap items-center gap-2 sm:gap-3 mb-4">
-        <div className="relative w-full sm:flex-1 sm:min-w-[160px] sm:max-w-md">
-          <Search
-            size={14}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 dark:text-neutral-400"
-          />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setPage(0);
-            }}
-            placeholder={t('memory.search')}
-            className="w-full rounded-lg border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 pl-9 pr-3 py-2 text-sm focus:border-primary focus:outline-none"
-          />
-        </div>
-        <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-          <Select
-            value={scopeFilter}
-            onChange={(e) => {
-              setScopeFilter(e.target.value);
-              // project_id only applies to scope=project rows
-              if (e.target.value !== 'project') setProjectFilter('all');
-              setPage(0);
-            }}
-            options={[
-              { value: 'all', label: t('memory.tierLabel') + ': ' + t('memory.all') },
-              { value: 'user', label: t('memory.userScope') },
-              { value: 'project', label: t('memory.projectScope') },
-              { value: 'session', label: t('memory.sessionScope') },
-              { value: 'system', label: t('memory.systemScope') },
-            ]}
-            compact
-            className="w-full sm:w-[130px]"
-          />
-          {scopeFilter === 'project' && (
+      {/* Search & Filters — one toolbar: the search box takes the width it is
+          given, the six facets sit beside it in two rows of three of equal, fixed
+          width. Per-facet widths that varied with the facet (130/140/150/170px)
+          read as ragged, and a single wrapping row moved a facet under a
+          different edge every time the window changed; a 3-column grid stays put,
+          and the search box centers vertically against the pair of rows. */}
+      <div className="mb-4 rounded-xl border border-neutral-200 bg-white p-2.5 sm:p-3 dark:border-neutral-800 dark:bg-neutral-900">
+        <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:gap-3">
+          <div className="flex min-w-0 items-center gap-2 lg:min-w-[220px] lg:max-w-[560px] lg:flex-1">
+            <div className="relative min-w-0 flex-1">
+              <Search
+                size={14}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 dark:text-neutral-400"
+              />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setPage(0);
+                }}
+                placeholder={t('memory.search')}
+                className="w-full rounded-lg border border-neutral-300 bg-white py-2 pl-9 pr-8 text-sm focus:border-primary focus:outline-none dark:border-neutral-700 dark:bg-neutral-800"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label={t('memory.clearSearch')}
+                  onClick={() => {
+                    setSearchQuery('');
+                    setPage(0);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+            {filtersActive && (
+              <Button variant="secondary" size="sm" onClick={resetFilters} className="h-9 shrink-0">
+                <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t('memory.resetFilters')}</span>
+              </Button>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:ml-auto lg:w-[470px]">
             <Select
-              value={projectFilter}
+              prefix={t('memory.tierLabel')}
+              value={scopeFilter}
               onChange={(e) => {
-                setProjectFilter(e.target.value);
+                setScopeFilter(e.target.value);
+                // project_id only applies to scope=project rows
+                if (e.target.value !== 'project') setProjectFilter('all');
                 setPage(0);
               }}
               options={[
-                { value: 'all', label: t('memory.filterProject') + ': ' + t('memory.all') },
-                ...projects.map((p) => ({ value: p.id, label: p.name })),
+                { value: 'all', label: t('memory.all') },
+                { value: 'user', label: t('memory.userScope') },
+                { value: 'project', label: t('memory.projectScope') },
+                { value: 'session', label: t('memory.sessionScope') },
+                { value: 'system', label: t('memory.systemScope') },
               ]}
               compact
-              className="w-full sm:w-[170px]"
             />
-          )}
-          <Select
-            value={kindFilter}
-            onChange={(e) => {
-              setKindFilter(e.target.value);
-              setPage(0);
-            }}
-            options={[
-              { value: 'all', label: t('memory.kind') + ': ' + t('memory.all') },
-              ...kindOptions.map((k) => ({
-                value: k,
-                label: t(`memory.kindLabels.${k}`, k),
-              })),
-            ]}
-            compact
-            className="w-full sm:w-[140px]"
-          />
-          <Select
-            value={channelFilter}
-            onChange={(e) => {
-              setChannelFilter(e.target.value);
-              setPage(0);
-            }}
-            options={[
-              { value: 'all', label: t('memory.channel') + ': ' + t('memory.all') },
-              ...channelOptions.map((c) => ({ value: c, label: c })),
-              { value: 'none', label: t('memory.noChannel') },
-            ]}
-            compact
-            className="w-full sm:w-[140px]"
-          />
-          {agentOptions.length > 0 && (
+            {scopeFilter === 'project' && (
+              <Select
+                prefix={t('memory.filterProject')}
+                value={projectFilter}
+                onChange={(e) => {
+                  setProjectFilter(e.target.value);
+                  setPage(0);
+                }}
+                options={[
+                  { value: 'all', label: t('memory.all') },
+                  ...projects.map((p) => ({ value: p.id, label: p.name })),
+                ]}
+                compact
+              />
+            )}
             <Select
-              value={agentFilter}
+              prefix={t('memory.kind')}
+              value={kindFilter}
               onChange={(e) => {
-                setAgentFilter(e.target.value);
+                setKindFilter(e.target.value);
                 setPage(0);
               }}
               options={[
-                { value: 'all', label: t('memory.agent') + ': ' + t('memory.all') },
-                ...agentOptions.map((a) => ({ value: a, label: a })),
-                { value: 'none', label: t('memory.noAgent') },
+                { value: 'all', label: t('memory.all') },
+                ...kindOptions.map((k) => ({
+                  value: k,
+                  label: t(`memory.kindLabels.${k}`, k),
+                })),
               ]}
               compact
-              className="w-full sm:w-[150px]"
             />
-          )}
+            <Select
+              prefix={t('memory.filterStatus')}
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(0);
+              }}
+              options={[
+                { value: 'all', label: t('memory.all') },
+                ...statusOptions.map((s) => ({
+                  value: s,
+                  label: t(`memory.status_${s}`, s),
+                })),
+              ]}
+              compact
+            />
+            <Select
+              prefix={t('memory.channel')}
+              value={channelFilter}
+              onChange={(e) => {
+                setChannelFilter(e.target.value);
+                setPage(0);
+              }}
+              options={[
+                { value: 'all', label: t('memory.all') },
+                ...channelOptions.map((c) => ({ value: c, label: c })),
+                { value: 'none', label: t('memory.noChannel') },
+              ]}
+              compact
+            />
+            {agentOptions.length > 0 && (
+              <Select
+                prefix={t('memory.agent')}
+                value={agentFilter}
+                onChange={(e) => {
+                  setAgentFilter(e.target.value);
+                  setPage(0);
+                }}
+                options={[
+                  { value: 'all', label: t('memory.all') },
+                  ...agentOptions.map((a) => ({ value: a, label: a })),
+                  { value: 'none', label: t('memory.noAgent') },
+                ]}
+                compact
+              />
+            )}
+          </div>
         </div>
       </div>
 
@@ -784,6 +867,16 @@ export default function MemoryView() {
                       <span className="text-xs text-neutral-500 dark:text-neutral-400">
                         {mem.kind}
                       </span>
+                      {/* Non-active rows only reach this list when the status
+                          filter widens — without a badge they would read as
+                          living memories. */}
+                      {mem.status !== 'active' && (
+                        <span
+                          className={`text-xs px-2 py-0.5 rounded-full ${statusColors[mem.status] || 'bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300'}`}
+                        >
+                          {t(`memory.status_${mem.status}`, mem.status)}
+                        </span>
+                      )}
                       {mem.visibility !== 'shared' && (
                         <span
                           className={`text-xs px-2 py-0.5 rounded-full ${visibilityColors[mem.visibility] || 'bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-300'}`}

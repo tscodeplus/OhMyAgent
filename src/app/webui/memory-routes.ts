@@ -28,6 +28,18 @@ const DREAMCYCLE_PHASES = DREAMCYCLE_PHASE_NAMES;
 
 const VALID_VISIBILITIES = new Set(['shared', 'private', 'agent']);
 
+/**
+ * The memory status vocabulary, in display order: `active` leads because the
+ * default view is the living set, and the other two are what you go looking for.
+ */
+const VALID_STATUSES = ['active', 'superseded', 'deleted'] as const;
+
+/** Unknown values sort after the known vocabulary rather than being hidden. */
+function statusRank(status: string): number {
+  const index = (VALID_STATUSES as readonly string[]).indexOf(status);
+  return index === -1 ? VALID_STATUSES.length : index;
+}
+
 interface MemoryRouteConfig {
   db: Database.Database;
   services: AppServices;
@@ -344,7 +356,7 @@ function buildLayerCounts(db: Database.Database): Array<{
 export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfig): void {
   // ---- Memories ----
 
-  /** Distinct filter facet values (channels, kinds) for dropdown population. */
+  /** Distinct filter facet values (channels, kinds, agents, statuses) for dropdowns. */
   app.get('/api/memory/filters', async (_request, reply) => {
     try {
       const channels = (
@@ -354,10 +366,12 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
           )
           .all() as Array<{ source_channel: string }>
       ).map((r) => r.source_channel);
+      // Every facet spans all statuses, not just the living set: the list is not
+      // status-filtered by default, so a kind narrowed to `status='active'`
+      // offered values whose rows the list would happily show — or, worse, hid a
+      // kind that only exists among superseded/deleted rows.
       const kinds = (
-        cfg.db
-          .prepare("SELECT DISTINCT kind FROM memories WHERE status = 'active' ORDER BY kind")
-          .all() as Array<{
+        cfg.db.prepare('SELECT DISTINCT kind FROM memories ORDER BY kind').all() as Array<{
           kind: string;
         }>
       ).map((r) => r.kind);
@@ -368,7 +382,16 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
           )
           .all() as Array<{ agent_id: string }>
       ).map((r) => r.agent_id);
-      return reply.send({ channels, kinds, agents });
+      // Statuses come from the data, not a hardcoded list, so a legacy or
+      // future value stays selectable.
+      const statuses = (
+        cfg.db
+          .prepare('SELECT DISTINCT status FROM memories WHERE status IS NOT NULL')
+          .all() as Array<{ status: string }>
+      )
+        .map((r) => r.status)
+        .sort((a, b) => statusRank(a) - statusRank(b) || a.localeCompare(b));
+      return reply.send({ channels, kinds, agents, statuses });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(500).send({ error: message });
@@ -554,8 +577,8 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
         governanceUpdate.agent_id = body.agent_id === null ? null : String(body.agent_id);
       }
       if (body.status !== undefined) {
-        if (!['active', 'superseded', 'deleted'].includes(body.status)) {
-          return reply.status(400).send({ error: 'status must be active | superseded | deleted' });
+        if (!(VALID_STATUSES as readonly string[]).includes(body.status)) {
+          return reply.status(400).send({ error: `status must be ${VALID_STATUSES.join(' | ')}` });
         }
         governanceUpdate.status = body.status;
       }
