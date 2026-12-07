@@ -181,6 +181,24 @@ function isWrongPlatformBinary(pkgName) {
   return false;
 }
 
+// better-sqlite3 v13+ is a single package carrying N-API prebuilds for every
+// platform in prebuilds/<platform>-<arch>.node. Keeping all of them adds
+// ~30 MB of dead weight to the installer — drop the ones that do not match
+// the target (the "windows" vs "win32" spelling difference applies here too).
+function pruneBetterSqlite3Prebuilds(pkgDir) {
+  const prebuilds = path.join(pkgDir, 'prebuilds');
+  if (!fs.existsSync(prebuilds)) return 0;
+  const target = `${TARGET_OS === 'win32' ? 'win32' : TARGET_OS}-${TARGET_ARCH}`;
+  let removed = 0;
+  for (const entry of fs.readdirSync(prebuilds)) {
+    if (entry.endsWith('.node') && entry !== `${target}.node`) {
+      fs.unlinkSync(path.join(prebuilds, entry));
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 function shouldSkip(relativePath) {
   // Always keep .node files (native addon binaries)
   if (relativePath.endsWith('.node')) return false;
@@ -383,6 +401,10 @@ function copyPnpmPkg(pkgPath, destBase, isNativeOverride = false) {
         log(`  ✂ ${pkgName}/${sub} (unreachable at runtime)`);
       }
     }
+  }
+  if (pkgName === 'better-sqlite3') {
+    const removed = pruneBetterSqlite3Prebuilds(destPath);
+    if (removed > 0) log(`  ✂ better-sqlite3/prebuilds: dropped ${removed} non-target binary(ies)`);
   }
   log(`  ${pkgName}@${pkgJson.version || '?'}`);
 }
