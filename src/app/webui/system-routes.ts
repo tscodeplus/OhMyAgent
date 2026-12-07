@@ -782,6 +782,13 @@ is_termux() { [ -d /data/data/com.termux ] || [ -n "\${PREFIX:-}" ]; }
 if is_termux; then
   export ANDROID_NDK_HOME="\${PREFIX:-/data/data/com.termux/files/usr}"
   export npm_config_nodedir="\${PREFIX:-/data/data/com.termux/files/usr}"
+  # tsc OOMs on the phone's default node heap (~1GB): the codebase crossed
+  # that line, aborting the whole update at the build step. Raise the heap
+  # for every tool the script spawns below (install/build/ui); the phone has
+  # the RAM, node just never asks for it by default.
+  if [ -z "\${NODE_OPTIONS:-}" ]; then
+    export NODE_OPTIONS="--max-old-space-size=4096"
+  fi
   # sharp has no prebuilt binary for Termux and its source build (needs
   # libvips + node-addon-api) fails, aborting the whole pnpm install.
   # Drop sharp from the build allow-list on the device (pnpm 11 allowBuilds
