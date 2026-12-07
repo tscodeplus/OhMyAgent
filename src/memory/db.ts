@@ -24,6 +24,7 @@ import { migrateV36 } from './migration-v36.js';
 import { migrateV37 } from './migration-v37.js';
 import { migrateV38 } from './migration-v38.js';
 import { migrateV39 } from './migration-v39.js';
+import { migrateV40 } from './migration-v40.js';
 import { attachMemoryObservabilityDb } from './observability.js';
 import { createLogger } from '../app/logger.js';
 import fs from 'fs';
@@ -298,6 +299,19 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V39] maintenance_runs.cursor migration failed — continuing');
+  }
+
+  // V40: rebuild vec_memory_embeddings with distance_metric=cosine. Runs AFTER
+  // applySchema (memory_embeddings + embedding_meta exist) — see the module
+  // docstring: under the L2 default the vec lane's mapped scores made the
+  // write-side dedup (0.9) and the merge probe (0.85) unreachable.
+  try {
+    const v40Result = migrateV40(db);
+    if (v40Result.rebuilt) {
+      logger.info(`[V40] vec table rebuilt with cosine metric: ${v40Result.rows} row(s)`);
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V40] vec metric migration failed — continuing');
   }
 
   // v35: the summary a cold session resumes from. Compression summaries used to

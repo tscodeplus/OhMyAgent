@@ -91,10 +91,20 @@ export function loadSqliteVec(db: Database.Database, dimension: number): boolean
   if (!loadSqliteVecExtension(db)) return false;
 
   try {
+    // `distance_metric=cosine` is the load-bearing half of the score contract:
+    // vec0 defaults to L2, and the score consumers (write-side dedup at 0.9,
+    // DreamCycle merge probe at 0.85, expansion gate) are all calibrated as
+    // COSINE similarities. Under L2 the mapped score `1/(1+distance)` turns a
+    // cosine-0.9 pair into 0.69 — the dedup/merge machinery was effectively
+    // deaf on the vec lane for every deployment (reworded duplicates never
+    // fired, which is how the Termux corpus accumulated). With the cosine
+    // metric, `vecSearch`'s `1 - distance` IS the cosine similarity and every
+    // threshold means what its name says. migration-v40 rebuilds tables that
+    // were created without the metric.
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_memory_embeddings USING vec0(
         memory_id TEXT PRIMARY KEY,
-        embedding float[${dimension}]
+        embedding float[${dimension}] distance_metric=cosine
       )
     `);
     return true;

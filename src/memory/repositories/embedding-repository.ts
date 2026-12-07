@@ -163,7 +163,13 @@ export class EmbeddingRepository {
     try {
       return vecSearch(this.db, queryEmbedding, limit, candidateIds).map((result) => ({
         memory_id: result.memoryId,
-        score: 1 / (1 + Math.max(0, result.distance)),
+        // The table is `distance_metric=cosine` (migration-v40 for tables that
+        // predate it), so the distance IS cosine distance and `1 - distance`
+        // is the cosine similarity every threshold was calibrated against.
+        // Under the old L2 metric the mapped score compressed a cosine-0.9
+        // pair to 0.69, which made the write-side dedup (0.9) and the merge
+        // probe (0.85) unreachable on the vec lane.
+        score: 1 - Math.max(0, Math.min(2, result.distance)),
       }));
     } catch {
       return [];

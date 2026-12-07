@@ -39,6 +39,14 @@ export interface WriteOptions {
    * pass the source message's own timestamp so memory timelines stay truthful
    * (TDAM v2.0.1-beta.2 lesson: re-timestamped imports scramble chronology). */
   createdAt?: number;
+  /**
+   * Set by `writePreference`: the candidate came from the durable-attribute
+   * pipeline even when `detectTopic` demoted it to kind='fact'. A judged
+   * `contradicts` then arbitrates (newest wins) — without this the demotion
+   * silently switched the row's conflict semantics off, which the flow test
+   * caught: an Edge→MiMo TTS switch stayed as two active rows.
+   */
+  preferenceCandidate?: boolean;
 }
 
 export type WriteAction =
@@ -248,7 +256,7 @@ export class MemoryWriter {
                       { memoryId: existingRow.id, similarity: similar.score },
                       'Judged merge: contradicts — dispute marker set, both records kept',
                     );
-                    if (kind === 'preference') {
+                    if (kind === 'preference' || options.preferenceCandidate) {
                       supersededExistingId = existingRow.id;
                       supersedeSimilarity = similar.score;
                     } else {
@@ -759,6 +767,7 @@ export class MemoryWriter {
       kind,
       sourceChannel,
       sourceMessageIds,
+      preferenceCandidate: true,
     });
   }
 
