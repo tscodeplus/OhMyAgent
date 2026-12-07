@@ -727,8 +727,18 @@ ALLOWBUILDS_NPMRC
 # repo's build allow-lists. The glibc linux-arm64 prebuild cannot dlopen on
 # android-bionic, so on Termux a source build into build/Release (which
 # binding.js prefers over prebuilds) is mandatory after pnpm install.
-build_better_sqlite3_termux() {
-  [ "$PLATFORM" = "termux" ] || return 0
+# better-sqlite3 >= 13 ships N-API prebuilds and is therefore not in the
+# repo's build allow-lists — normally nothing compiles and every supported
+# platform just loads its prebuild. Two cases still need a source build:
+#   - Termux/android-bionic: the glibc linux-arm64 prebuild cannot dlopen
+#     (missing libstdc++.so.6);
+#   - platforms whose system library stack predates the prebuild's (e.g. very
+#     old glibc on Linux) — pnpm install succeeds, the failure only shows up
+#     at runtime.
+# Without this fallback those installs would "complete" and then crash on
+# server start. binding.js prefers build/Release over prebuilds, so a source
+# build here fixes the load without touching the package.
+build_better_sqlite3_if_needed() {
   cd "$INSTALL_DIR"
   # Criterion is "require succeeds" — not "a .node file exists somewhere": a
   # stale older-version store dir also contains a build output.
@@ -736,10 +746,12 @@ build_better_sqlite3_termux() {
     ok "better-sqlite3 loads OK"
     return 0
   fi
-  info "Compiling better-sqlite3 for Termux (bionic cannot use the glibc prebuild)..."
-  export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$PREFIX}"
-  export npm_config_nodedir="${npm_config_nodedir:-$PREFIX}"
-  pkg install -y clang make python >/dev/null 2>&1 || true
+  info "better-sqlite3 prebuild did not load — compiling from source..."
+  if [ "$PLATFORM" = "termux" ]; then
+    export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$PREFIX}"
+    export npm_config_nodedir="${npm_config_nodedir:-$PREFIX}"
+    pkg install -y clang make python >/dev/null 2>&1 || true
+  fi
   pnpm add -D --ignore-scripts node-gyp >/dev/null 2>&1 || true
   BSQLITE_PKG_DIR=$(node -e "console.log(require('path').dirname(require.resolve('better-sqlite3/package.json')))" 2>/dev/null)
   if (cd "$BSQLITE_PKG_DIR" && npx node-gyp rebuild --release) 2>&1 | tail -5; then
@@ -748,10 +760,15 @@ build_better_sqlite3_termux() {
       return 0
     fi
   fi
-  err "better-sqlite3 failed to compile on Termux — the server cannot start without it."
-  abort "Install clang/make/python (pkg install clang make python) and re-run."
+  err "better-sqlite3 failed to load and could not be compiled — the server cannot start without it."
+  case "$PLATFORM" in
+    termux) abort "pkg install clang make python, then re-run." ;;
+    linux) abort "sudo apt-get install build-essential python3 (or dnf install gcc-c++), then re-run." ;;
+    macos) abort "xcode-select --install, then re-run." ;;
+    *) abort "Install a C++ toolchain (clang/gcc + make + python), then re-run." ;;
+  esac
 }
-build_better_sqlite3_termux
+build_better_sqlite3_if_needed
 
 # ── Verify sqlite-vec native extension (optional dep may be skipped) ────────────
 verify_sqlite_vec() {
