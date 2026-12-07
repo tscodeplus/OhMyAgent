@@ -33,6 +33,8 @@ import { generateId } from '../shared/ids.js';
 import { parseEpochMs } from '../shared/timestamp.js';
 import { OffloadStore } from '../runtime-artifacts/offload-store.js';
 import { EventBridge } from './event-bridge.js';
+import { forgetHead } from './cache-head.js';
+import { forgetContextStats } from './context-stats.js';
 import type { ImageContent } from '../pi-mono/ai/types.js';
 import type { VisionBridgeService } from '../vision-bridge/vision-bridge-service.js';
 import { persistMessages } from './message-persister.js';
@@ -685,11 +687,12 @@ export class AgentService {
       // provided historyMessages explicitly, or when the session was cleared by
       // /new or /clear.
       //
-      // The row cap is the transform's own message trim (MAX_CONTEXT_MESSAGES),
-      // not a second budget: a cold session is bounded by exactly what bounds a
-      // warm one — that trim, and compression against the context window. The
-      // separate rows/tokens knobs are gone because a reload that disagreed with
-      // the live path only made the difference invisible.
+      // The row cap reads at most the structural guardrail; the actual bound on
+      // what reaches the model is the transform's token budget, which runs on
+      // the first call of the reloaded session exactly as it does for a warm
+      // one (context-budget.ts). Reading the guardrail — not the old 100 — keeps
+      // the cold path from silently loading less history than a warm path would
+      // have kept: the 100 was a message count, and one tool turn can exceed it.
       let historyMessages = options?.historyMessages;
       const wasCleared = this.clearedSessions.has(sessionId);
       if (wasCleared) this.clearedSessions.delete(sessionId);
@@ -1762,6 +1765,11 @@ export class AgentService {
     runtime.bridge?.stop();
     runtime.auditUnsubscribe?.();
     this.runtimes.delete(sessionId);
+    // The next turn rebuilds history from the database and re-renders the head;
+    // comparing it to the evicted runtime's fingerprint would report a head
+    // change (or a provider miss) that never happened.
+    forgetHead(sessionId);
+    forgetContextStats(sessionId);
   }
 
   /**

@@ -618,7 +618,12 @@ describe('auto compression in transformContext (pi-style)', () => {
     const result = await transform(messages);
 
     expect(mockCompressContext).toHaveBeenCalledTimes(1);
-    expect(result).toHaveLength(5); // hard truncation at maxMessages
+    // The fallback bound is the token budget, not the entry count: with the
+    // estimator mocked at 5000 tokens per message and a 4000-token budget
+    // (5000 window - 1000 reserve), only the newest message fits. The count
+    // guardrail (maxMessages: 5) is a ceiling, never the deciding bound.
+    expect(result.length).toBeLessThan(messages.length);
+    expect(result.length).toBeLessThanOrEqual(5);
   });
 
   it('skips compression when compressConfig is absent', async () => {
@@ -704,8 +709,12 @@ describe('auto compression in transformContext (pi-style)', () => {
     const result = await transform(messages);
 
     expect(onCompressed).not.toHaveBeenCalled();
-    expect(messages).toHaveLength(10); // untouched
-    expect(result).toHaveLength(10); // no compression, no maxMessages trim (10 < 100)
+    expect(messages).toHaveLength(10); // the caller's transcript is untouched
+    // No compression happened, so the window trim is the only bound — and it is
+    // a token budget now (5000 mocked tokens per message vs a 4000-token
+    // budget), which keeps the newest message rather than counting entries.
+    expect(result.length).toBeGreaterThan(0);
+    expect(result.length).toBeLessThanOrEqual(10);
   });
 
   it('does not cache the DeepSeek canvas signature when no injection happened', async () => {

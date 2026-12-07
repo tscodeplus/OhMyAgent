@@ -14,6 +14,10 @@
 
 import { STRICT_FORCED_CORE_TOOLS } from '../policy/tool-visibility.js';
 import { MCP_TOOL_PREFIX } from '../policy/mcp-visibility.js';
+// The always-needed primitives. Narrowing may shrink the on-demand CATALOG, but
+// it must never remove one of these from the model-facing surface — see
+// NARROWING_FORCED below.
+import { CORE_TOOL_NAMES } from '../tools/tool-search/classifier.js';
 
 export type IntentDomain =
   'code' | 'web' | 'multimedia' | 'memory' | 'project-management' | 'bare-chat';
@@ -71,9 +75,26 @@ const BARE_CHAT_PATTERNS: RegExp[] = [
 
 /**
  * Tools kept in EVERY narrowed surface (in addition to the domain whitelist):
- * progressive-disclosure bridges + IM interaction.
+ * progressive-disclosure bridges + IM interaction + the core primitive set.
+ *
+ * The core set is forced for a cache reason, measured on the gateway: a tool
+ * declaration sits in the request HEAD, and providers that rebuild the leading
+ * system message per request treat any change there as a new prompt. Narrowing
+ * `shell`/`file_*`/`memory_*` out of the declaration block for a domain-matched
+ * turn flipped the head on that turn and on the turn after it (the surface
+ * returns), and the same session measured 60-68% cache hits on flipped turns
+ * against 97% on stable ones — a third of the conversation re-billed for a
+ * surface that is already hidden behind tool_search.
+ *
+ * What narrowing still buys: `deferredCatalog` membership, i.e. which tools
+ * tool_search can find for this turn. That is the layer this module was written
+ * for ("both tools are deferrable, so what survives narrowing is a
+ * tool_search catalog entry, not a schema in the prompt").
  */
-const NARROWING_FORCED = STRICT_FORCED_CORE_TOOLS;
+const NARROWING_FORCED: ReadonlySet<string> = new Set([
+  ...STRICT_FORCED_CORE_TOOLS,
+  ...CORE_TOOL_NAMES,
+]);
 
 /**
  * Read-only retrieval tools, exempt from narrowing in every domain.

@@ -211,6 +211,10 @@ async function runBootstrap(): Promise<BootstrapResult> {
   // 1. Load config & logger
   let config = loadConfig();
   const logger = createLogger(config.logging.level);
+  // `src/index.ts` creates (and caches) the logger before config is loaded, so
+  // the level argument above is ignored on a cold start — `log_level: debug`
+  // stayed inert until the first hot reload. Apply it explicitly.
+  logger.level = config.logging.level;
 
   // v7: Initialize team mode store with global config defaults
   teamModeStore.init(config.smart_agent_team);

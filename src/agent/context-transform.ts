@@ -69,6 +69,14 @@ import { compressContext, estimateTokensCached } from './compress.js';
 import { estimateTokensForText } from '../shared/token-estimate.js';
 import { extractPreferredName } from '../memory/persona-store.js';
 import { isPromptInjection } from '../memory/memory-filter.js';
+import { computePrefixFingerprint, rememberPrefix } from './cache-head.js';
+import {
+  CONTEXT_MESSAGE_GUARDRAIL,
+  currentTurnStart,
+  planTrim,
+  resolveContextBudget,
+} from './context-budget.js';
+import { recordContextTurn } from './context-stats.js';
 import { truncate } from '../shared/truncation.js';
 import { neutralizePromptTags } from '../shared/prompt-boundary.js';
 import { LRUCache } from 'lru-cache';
@@ -751,6 +759,16 @@ export interface TransformOptions {
   offloadConfig?: { enabled: boolean; maxRefsInContext: number; preserveInMessages?: number };
   /** OffloadStore instance for reading offloaded records. */
   offloadStore?: import('../runtime-artifacts/offload-store.js').OffloadStore;
+  /**
+   * The model's window and output reservation, used to size the conversation
+   * budget. Independent of auto-compression: the trim needs the window even
+   * when compression is off, or the budget would fall back to a constant while
+   * the provider's real limit goes unread.
+   */
+  modelWindow?: {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+  };
   /** v9: Auto context compression config (pi-style). */
   compressConfig?: {
     config: AutoCompressConfig;
@@ -1437,12 +1455,16 @@ function ensureContentBlocks(content: string | any[]): any[] {
 }
 
 /**
- * Messages kept for one request: the transcript trim every path shares. Exported
- * so the cold-session reload bounds itself with the same number — a reload with
- * its own cap was one conversation bounded twice, with the smaller bound
- * invisible to everyone using it.
+ * Structural guardrail on entries per request: the transcript bound every path
+ * shares with the cold-session reload.
+ *
+ * This used to BE the bound: 100 entries trimmed the transcript by message
+ * count, written when a turn was two entries. Tool use ended that equivalence
+ * (one turn = the user message + one assistant message per model response + one
+ * toolResult per call), so the count now only stops pathological transcripts —
+ * the real bound is the token budget in `context-budget.ts`.
  */
-export const MAX_CONTEXT_MESSAGES = 100;
+export const MAX_CONTEXT_MESSAGES = CONTEXT_MESSAGE_GUARDRAIL;
 
 /**
  * Create a context transform function.
@@ -1469,6 +1491,39 @@ export function createTransformContext(options?: TransformOptions) {
   const prefixTokens = options?.staticContextTokens ?? 0;
   const injectionBudget = resolveInjectionBudget(options?.injectionBudget);
   const dateGranularity = 'day';
+
+  /**
+   * Index (into the non-system part of the transcript) of the first message the
+   * window keeps, or -1 before the first trim.
+   *
+   * A stateless `slice(-maxMessages)` slides forward on every call, and the
+   * first message is the cache anchor (`[system] + first message`), so a long
+   * tool turn re-billed its 32k-token prompt on EVERY cycle: measured as seven
+   * consecutive `cache prefix changed` events with `firstDiffIndex: 1` and
+   * `sharedChars` equal to the system prompt alone. Pinning the boundary here
+   * makes the window a block of `maxMessages` that only advances when it is
+   * full, which costs one re-billed call per advance instead of all of them.
+   */
+  let pinnedTrimStart = -1;
+
+  /**
+   * Conversation budget for this runtime: `window - outputReserve - staticPrompt`,
+   * clamped in `context-budget.ts`. Resolved once per runtime because the
+   * transcript trim and the compression trigger have to agree — two thresholds
+   * meant hard truncation could fire while compression still thought it had
+   * hundreds of thousands of tokens of room (measured: 1M declared window,
+   * ~55k-token trim).
+   */
+  const contextBudget = resolveContextBudget({
+    contextWindow: options?.compressConfig?.contextWindow ?? options?.modelWindow?.contextWindow,
+    // The larger of the model's own output reservation and the compression
+    // reserve: both are output the request must leave room for.
+    maxOutputTokens: Math.max(
+      options?.modelWindow?.maxOutputTokens ?? 0,
+      options?.compressConfig?.config.reserveTokens ?? 0,
+    ),
+    staticContextTokens: prefixTokens,
+  });
 
   return async (messages: any[], _signal?: AbortSignal): Promise<any[]> => {
     const result = [...messages];
@@ -1962,6 +2017,10 @@ export function createTransformContext(options?: TransformOptions) {
     // Keeps keepRecentTokens worth of recent messages, compresses older ones.
     // Hard truncation below is the safety net.
     const compressCfg = options?.compressConfig;
+    // Set when compression replaced the head on this call: the compressor
+    // bounds the transcript against the same window, so the window trim below
+    // would bound the same conversation twice with two different numbers.
+    let compressedThisCall = false;
     if (compressCfg?.config.enabled && sessionKey) {
       // The prefix (system prompt + tool schemas) is part of the request the
       // provider sizes, but is not part of `result` — leaving it out made the
@@ -1974,9 +2033,16 @@ export function createTransformContext(options?: TransformOptions) {
           : 0;
       const estimatedTokens = estimateTokensCached(result) + prefixTokens + trailingTokens;
       const messageWindow = Math.max(1000, compressCfg.contextWindow - prefixTokens);
-      const defaultThreshold = messageWindow - compressCfg.config.reserveTokens;
+      // Same budget the trim uses, so compression happens BEFORE the hard trim
+      // can drop anything: `contextBudget.tokens` already subtracts the output
+      // reservation and the static prefix, which is exactly the room left for
+      // messages. The old `window - reserveTokens` threshold never fired on a
+      // large declared window (1M - 16k), so a long turn went straight to the
+      // trim and re-billed the cache instead of being summarized.
       const triggerThreshold =
-        cacheProfile === 'deepseek' ? Math.min(defaultThreshold, 12000) : defaultThreshold;
+        cacheProfile === 'deepseek'
+          ? Math.min(contextBudget.tokens + prefixTokens, 12000)
+          : contextBudget.tokens + prefixTokens;
 
       if (estimatedTokens > triggerThreshold) {
         try {
@@ -2028,6 +2094,7 @@ export function createTransformContext(options?: TransformOptions) {
             messages.length = 0;
             messages.push(...transcriptKept);
             options?.onCompressed?.(messages);
+            compressedThisCall = true;
             lastCompressedIndexBySession.set(nsSessionKey, result.length);
             options?.logger?.info(
               {
@@ -2054,6 +2121,7 @@ export function createTransformContext(options?: TransformOptions) {
             messages.length = 0;
             messages.push(compressResult.summaryMessage, ...transcriptRecent);
             options?.onCompressed?.(messages);
+            compressedThisCall = true;
             lastCompressedIndexBySession.set(nsSessionKey, result.length);
             if (compressResult.summary) {
               lastCompressionSummaryBySession.set(nsSessionKey, compressResult.summary);
@@ -2096,15 +2164,66 @@ export function createTransformContext(options?: TransformOptions) {
       }
     }
 
-    // Keep only last N messages (preserve system prompt if present).
+    // Bound the request: token budget first (what the provider charges and
+    // limits), the entry count only as a guardrail, and never the turn being
+    // answered. `pinnedTrimStart` is closure state, so a runtime keeps one
+    // boundary for its whole turn instead of sliding it on every tool cycle.
     // Must also preserve tool_calls ↔ toolResult pairing: DeepSeek and other
     // strict providers reject orphaned tool results.
     let outbound = result;
-    if (result.length > maxMessages) {
-      const systemMsg = result[0]?.role === 'system' ? result[0] : null;
-      const nonSystem = systemMsg ? result.slice(1) : result;
-      const trimStart = nonSystem.length - maxMessages;
-      let trimmed = nonSystem.slice(-maxMessages);
+    const systemMsg = result[0]?.role === 'system' ? result[0] : null;
+    const nonSystem = systemMsg ? result.slice(1) : result;
+    if (compressedThisCall) {
+      pinnedTrimStart = 0;
+      recordContextTurn({
+        sessionId: sessionKey ?? nsSessionKey,
+        transcriptMessages: result.length,
+        sentMessages: result.length,
+        tokens: estimateTokensCached(result),
+        budgetTokens: contextBudget.tokens,
+        trimmed: false,
+      });
+      options?.logger?.debug(
+        { sessionId: sessionKey, transcriptMessages: result.length },
+        'context window left to the compressor (it bounded this transcript)',
+      );
+    }
+    const plan = compressedThisCall
+      ? undefined
+      : planTrim({
+          messages: nonSystem,
+          budget: contextBudget,
+          pinnedStart: pinnedTrimStart,
+          currentTurnStart: currentTurnStart(nonSystem),
+          maxMessages,
+        });
+    if (plan) {
+      pinnedTrimStart = plan.start;
+      recordContextTurn({
+        sessionId: sessionKey ?? nsSessionKey,
+        transcriptMessages: result.length,
+        sentMessages: nonSystem.length - plan.start + (systemMsg ? 1 : 0),
+        tokens: plan.keptTokens,
+        budgetTokens: plan.budgetTokens,
+        trimmed: plan.start > 0,
+      });
+    }
+    if (plan?.repinned) {
+      options?.logger?.debug(
+        {
+          sessionId: sessionKey,
+          transcriptMessages: result.length,
+          pinnedFrom: plan.start,
+          keptTokens: plan.keptTokens,
+          budgetTokens: plan.budgetTokens,
+          cutIntoCurrentTurn: plan.cutIntoCurrentTurn,
+        },
+        'context window re-pinned — one re-billed request, then warm again',
+      );
+    }
+    if (plan && plan.start > 0) {
+      const trimStart = plan.start;
+      let trimmed = nonSystem.slice(trimStart);
 
       // Drop leading orphaned tool results (their tool_calls was trimmed off)
       while (trimmed.length > 0 && trimmed[0]?.role === 'toolResult') {
@@ -2153,12 +2272,67 @@ export function createTransformContext(options?: TransformOptions) {
         }
       }
 
+      options?.logger?.debug(
+        {
+          sessionId: sessionKey,
+          transcriptMessages: result.length,
+          sent: trimmed.length,
+          dropped: trimStart,
+          budgetTokens: plan.budgetTokens,
+          keptTokens: plan.keptTokens,
+        },
+        'context trimmed to the window',
+      );
       outbound = systemMsg ? [systemMsg, ...trimmed] : trimmed;
+    } else {
+      outbound = result;
     }
 
     // Single exit: every lane above either recorded its block here or already
     // set `degraded`, so this is the one place the turn's facts are emitted.
     reportTurnInjection(injection, nsSessionKey, sessionKey);
+    // Prefix fingerprint (cache-head.ts): the head covers system + declarations,
+    // this covers the replayed MESSAGE CHAIN, which is where the trim window and
+    // compaction act. The relay anchors a cache entry on `[system] + the first
+    // message`, so a window that slid is a full re-bill even with an identical
+    // head. Observation only — `outbound` is returned untouched.
+    try {
+      // Keyed by the SESSION id, not the agent-namespaced injection scope: the
+      // consumer is `event-bridge`, which only has the head fingerprint's
+      // session (`rememberHead`/`noteTurnCacheUsage`/`forgetHead` are all keyed
+      // by it). Using nsSessionKey here left the dirty flag on a key nobody
+      // reads, so a real prefix rewrite was reported as a provider miss.
+      const change = rememberPrefix(computePrefixFingerprint(sessionKey ?? nsSessionKey, outbound));
+      if (
+        change &&
+        !change.tailReplaced &&
+        (change.firstDiffIndex !== undefined || change.anchorChanged)
+      ) {
+        options?.logger?.warn(
+          {
+            sessionId: sessionKey,
+            firstDiffIndex: change.firstDiffIndex,
+            previousRole: change.previousRole,
+            currentRole: change.currentRole,
+            anchorChanged: change.anchorChanged,
+            sharedMessages: change.sharedMessages,
+            sharedChars: change.sharedChars,
+            // Names the message that moved, so a window shift is identifiable
+            // from the log alone: role plus a content prefix at the divergence.
+            changedAt: change.firstDiffIndex,
+            previousPreview: change.previousPreview,
+            currentPreview: change.currentPreview,
+            totalChars: change.totalChars,
+            cacheableShare: Number(
+              ((change.sharedChars / Math.max(1, change.totalChars)) * 100).toFixed(1),
+            ),
+          },
+          'cache prefix changed — the replayed prompt diverged before the end of the turn',
+        );
+      }
+    } catch (err) {
+      options?.logger?.debug({ err }, 'cache prefix fingerprint failed');
+    }
     // The turn's per-build context goes in ONE trailing user message: the leading
     // messages stay byte-identical to the transcript, so the provider's prefix
     // cache keeps every one of them. The transcript itself is never mutated.

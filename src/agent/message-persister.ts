@@ -16,6 +16,7 @@ import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../shared/chat-media.js';
 import { i18n } from '../i18n/index.js';
 import { toChatError, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
+import { getHeadFingerprint, getLastCacheReading } from './cache-head.js';
 import { splitTraceAt, summarizeTrace } from './turn-trace.js';
 import type { TraceSnapshot, TurnTraceAccumulator } from './turn-trace.js';
 
@@ -422,6 +423,21 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       if (agentName) meta.agentName = agentName;
       if (runtime.turnElapsed) meta.elapsed = runtime.turnElapsed;
       if (runtime.footerConfig) meta.footerConfig = runtime.footerConfig;
+      // Cache reading of the turn that produced this reply (cache-head.ts): the
+      // head it was billed under plus the classified verdict, so a past 0% is
+      // answerable from history alone — the log file is appended and never
+      // rotated, so logs cannot be the long-term record.
+      const cacheHead = getHeadFingerprint(agent);
+      if (cacheHead) meta.cacheHead = { head: cacheHead.hash, tools: cacheHead.tools.length };
+      const cacheReading = getLastCacheReading(cacheHead?.sessionId ?? '');
+      if (cacheReading) {
+        meta.cache = {
+          verdict: cacheReading.verdict,
+          cacheRead: cacheReading.cacheRead,
+          input: cacheReading.input,
+          cacheHitRate: cacheReading.cacheHitRate,
+        };
+      }
       // Reasoning strength of the turn this reply belongs to. Persisted
       // regardless of the footer toggle — the footerConfig snapshot above
       // decides whether history renders it, so flipping the setting later
@@ -630,6 +646,18 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             if (agentName) meta.agentName = agentName;
             if (runtime.turnElapsed) meta.elapsed = runtime.turnElapsed;
             if (runtime.footerConfig) meta.footerConfig = runtime.footerConfig;
+            const streamHead = getHeadFingerprint(agent);
+            if (streamHead)
+              meta.cacheHead = { head: streamHead.hash, tools: streamHead.tools.length };
+            const streamReading = getLastCacheReading(streamHead?.sessionId ?? '');
+            if (streamReading) {
+              meta.cache = {
+                verdict: streamReading.verdict,
+                cacheRead: streamReading.cacheRead,
+                input: streamReading.input,
+                cacheHitRate: streamReading.cacheHitRate,
+              };
+            }
             const reasoning = getTurnReasoning(agent);
             if (reasoning) meta.reasoning = reasoning;
             if (mi === lastAssistantIndex) {

@@ -39,6 +39,7 @@ import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getContextStatsSnapshot } from '../../agent/context-stats.js';
 import { getAppVersion } from '../version.js';
 import { isThinkingPolicy } from '../../agent/reasoning-levels.js';
 
@@ -789,10 +790,30 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
   // Health check — uses cached version so in-flight git updates
   // don't change the reported version before restart.
   app.get('/api/health', async (_request, reply) => {
+    // `context` is the read-only answer to "is this gateway about to start
+    // trimming conversations?" — the trim is silent when it does not fire, and
+    // a trim moves the provider's cache anchor. Each entry is one session's
+    // last request; nothing here mutates state.
+    const context = getContextStatsSnapshot();
     return reply.send({
       ok: true,
       version: getAppVersion(),
       timestamp: new Date().toISOString(),
+      context: {
+        sessions: context.sessions,
+        trimmedSessions: context.trimmedSessions,
+        maxTranscriptMessages: context.maxTranscriptMessages,
+        worstPressure: context.worstPressure
+          ? {
+              sessionId: context.worstPressure.sessionId,
+              tokens: context.worstPressure.tokens,
+              budgetTokens: context.worstPressure.budgetTokens,
+              pressure: Number(context.worstPressure.pressure.toFixed(3)),
+              transcriptMessages: context.worstPressure.transcriptMessages,
+              trimmed: context.worstPressure.trimmed,
+            }
+          : null,
+      },
     });
   });
 

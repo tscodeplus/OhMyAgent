@@ -74,6 +74,7 @@ import path from 'node:path';
 import { SkillComplianceTracker } from '../skills/skill-compliance.js';
 import { resolveModel } from './model-resolver.js';
 import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
+import { attachHeadFingerprint, computeHeadFingerprint, rememberHead } from './cache-head.js';
 import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
 import type { CreateChildAgent } from './tool-pipeline.js';
@@ -1084,6 +1085,50 @@ export function createAgentFactory(
 
       tools = toolPipelineResult.tools;
 
+      // ── Cache-head fingerprint (observability) ──
+      // Provider prefix caches match the head byte for byte, and this factory
+      // re-renders the head on every turn for channel sessions (the agent is
+      // re-created and only the messages are carried over). Recording a hash of
+      // (system prompt + ordered declarations) is what turns a "cache hit rate
+      // dropped to 0" report into an answer: head changed (diff logged here) vs
+      // head identical (the provider dropped the entry). Observation only.
+      const headFingerprint = computeHeadFingerprint(sessionId ?? 'default', systemPrompt, tools);
+      const headChange = rememberHead(headFingerprint);
+      if (!headChange) {
+        // Once per session and never again; debug, because at info level a
+        // healthy gateway should write nothing about caches at all.
+        logger?.debug(
+          {
+            sessionId,
+            head: headFingerprint.hash,
+            sysPromptChars: headFingerprint.sysPromptChars,
+            toolChars: headFingerprint.toolChars,
+            toolCount: headFingerprint.tools.length,
+          },
+          'cache head (no previous turn to compare)',
+        );
+      } else if (
+        headFingerprint.hash !== headChange.previous.hash ||
+        !headChange.toolsStable ||
+        headChange.sysPromptCharsDelta !== 0
+      ) {
+        logger?.info(
+          {
+            sessionId,
+            head: headFingerprint.hash,
+            previousHead: headChange.previous.hash,
+            sysPromptCharsDelta: headChange.sysPromptCharsDelta,
+            toolCharsDelta: headChange.toolCharsDelta,
+            toolsStable: headChange.toolsStable,
+            addedTools: headChange.added,
+            removedTools: headChange.removed,
+          },
+          'cache head changed — the whole prefix will be re-billed',
+        );
+      } else {
+        logger?.debug({ sessionId, head: headFingerprint.hash }, 'cache head stable');
+      }
+
       // P5: per-turn tool-surface health stats (debug log + in-memory window).
       recordToolSurfaceTurn({
         sessionId: sessionId ?? 'default',
@@ -1234,6 +1279,13 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
 </system-reminder>`;
               }
             : undefined,
+          // The model window sizes the conversation budget (context-budget.ts):
+          // the trim and the compression trigger both read it, so the declared
+          // window and the configured output reservation are the only inputs.
+          modelWindow: {
+            contextWindow: model?.contextWindow,
+            maxOutputTokens: model?.maxTokens,
+          },
           mermaidCanvasConfig: configRef.current.memory.mermaidCanvas,
           mermaidCanvas: mermaidCanvas,
           cacheProfile,
@@ -1625,6 +1677,9 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
       });
 
       agent.ohmyagent_agentName = agentConfig?.name;
+      // Cache-head observability: the event bridge and the persister read the
+      // fingerprint of THIS runtime off the agent (see cache-head.ts).
+      attachHeadFingerprint(agent, headFingerprint);
       // Footer display state: the policy this turn asked for and the level it
       // actually runs at (resolveModel produced both). Read by the event
       // bridge, the message persister and the channel dispatchers; kept off

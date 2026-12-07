@@ -11,6 +11,7 @@ import { computeCacheHitRate } from '../channel/usage-summary.js';
 import { i18n } from '../i18n/index.js';
 import { buildFriendlyErrorMessage, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
+import { getHeadFingerprint, noteTurnCacheUsage, consumePrefixDirty } from './cache-head.js';
 
 /** Tags whose text must never reach the user verbatim. */
 const THINK_TAGS = ['<think>', '</think>'] as const;
@@ -565,6 +566,60 @@ export class EventBridge {
                   cacheHitRate: computeCacheHitRate(src),
                 }
               : undefined;
+            // One line per turn tying the billed usage to the head that produced
+            // it. `head` is logged by the factory when the runtime is built, so a
+            // 0% row can be checked against "did the head change?" in one grep
+            // instead of a forensic session (see cache-head.ts). The verdict is
+            // the conclusion of that comparison: a 0% with an unchanged head is
+            // the provider dropping the entry, not a prompt defect.
+            if (src) {
+              const head = getHeadFingerprint(this.agent);
+              const prefixDirty = head ? consumePrefixDirty(head.sessionId) : false;
+              const verdict = head ? noteTurnCacheUsage(head, src, prefixDirty) : undefined;
+              const requestId = assistantMsg?.responseId;
+              // A healthy turn says nothing: the file log is appended and never
+              // rotated, so a line per turn per tool cycle is a leak, not
+              // observability. `warm` stays on debug; the verdict that needs
+              // attention gets one info line here plus the warn below it.
+              const quiet = verdict === 'warm';
+              this.logger?.[quiet ? 'debug' : 'info'](
+                {
+                  sessionId: head?.sessionId,
+                  head: head?.hash,
+                  verdict,
+                  requestId,
+                  input: src.input,
+                  cacheRead: src.cacheRead,
+                  cacheWrite: src.cacheWrite,
+                  cacheHitRate: Number(((computeCacheHitRate(src) ?? 0) * 100).toFixed(1)),
+                  model: assistantMsg?.model,
+                },
+                'cache turn usage',
+              );
+              if (verdict === 'provider-miss') {
+                this.logger?.warn(
+                  {
+                    sessionId: head?.sessionId,
+                    head: head?.hash,
+                    requestId,
+                    promptTokens: (src.input ?? 0) + (src.cacheRead ?? 0) + (src.cacheWrite ?? 0),
+                    billedAtFullPrice: (src.input ?? 0) + (src.cacheRead ?? 0),
+                  },
+                  'cache miss with an unchanged head — the provider dropped the prefix cache',
+                );
+              }
+              if (verdict === 'prefix-changed') {
+                this.logger?.warn(
+                  {
+                    sessionId: head?.sessionId,
+                    head: head?.hash,
+                    requestId,
+                    billedAtFullPrice: (src.input ?? 0) + (src.cacheRead ?? 0),
+                  },
+                  'cache miss after this process rewrote the prompt prefix — see the cache prefix log above',
+                );
+              }
+            }
             await this.dispatchTerminal(() => this.replyDispatcher.onComplete(usageOut));
           }
           break;
@@ -628,6 +683,7 @@ function findLastAssistantMessage(
     usage?: any;
     provider?: string;
     model?: string;
+    responseId?: string;
   }>,
 ) {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -639,6 +695,9 @@ function findLastAssistantMessage(
         usage: any;
         provider?: string;
         model?: string;
+        /** Provider-side response id (`chatcmpl-…`). Carries the relay's
+         *  upstream-route token, which is what a cache-lost report needs. */
+        responseId?: string;
       };
     }
   }

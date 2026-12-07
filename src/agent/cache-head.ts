@@ -1,0 +1,484 @@
+/**
+ * Cache-head fingerprint — the observability the prefix cache never had.
+ *
+ * Provider prefix caches match the *head* of a request byte for byte: the
+ * leading system message (system prompt) plus the tool declarations, which
+ * OpenAI-compatible APIs serialize before every message. A provider rebuilds
+ * that head from the replayed transcript on each call (see
+ * `collapseSystemMessages` in `pi-mono/ai/utils/transcript.ts`), and this
+ * gateway re-creates the agent on every turn for channel sessions
+ * (`agent-service.ts`), so the head is re-rendered per turn from live state.
+ *
+ * When one byte of it differs, every token after it is billed at full price —
+ * `cacheRead` drops to 0 while the conversation itself is unchanged. That is
+ * indistinguishable, from usage numbers alone, from a provider that dropped the
+ * cache. This module makes the difference visible: it hashes exactly what the
+ * head will contain, remembers the previous turn's hash per session, and
+ * reports which tools entered or left the declaration block.
+ *
+ * Nothing here mutates the request; it only observes.
+ */
+
+import { createHash } from 'node:crypto';
+import type { Agent } from '../pi-mono/agent/agent.js';
+import type { AgentTool } from '../pi-mono/agent/types.js';
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export interface HeadFingerprint {
+  /** Short sha1 over the head bytes: system prompt + ordered declarations. */
+  hash: string;
+  sessionId: string;
+  /** Characters of the leading system message. */
+  sysPromptChars: number;
+  /** Characters of the serialized declarations (the cache-sensitive part). */
+  toolChars: number;
+  /** Declaration names in provider order — a changed order is a changed head. */
+  tools: string[];
+}
+
+export interface HeadChange {
+  previous: HeadFingerprint;
+  added: string[];
+  removed: string[];
+  sysPromptCharsDelta: number;
+  toolCharsDelta: number;
+  /** True when the tool array is identical (names, order and schemas). */
+  toolsStable: boolean;
+}
+
+/** One declaration, shape-compatible with what the provider serializes. */
+interface ToolDeclaration {
+  name: string;
+  description?: string;
+  parameters?: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+/** Fingerprint of the agent currently being built (per runtime). */
+const byAgent = new WeakMap<object, HeadFingerprint>();
+
+/** Previous fingerprint per session, bounded — one entry per live chat. */
+const previousBySession = new Map<string, HeadFingerprint>();
+const MAX_SESSIONS = 200;
+
+/**
+ * What the provider billed the previous turns of this session, so a 0% can be
+ * classified instead of guessed at.
+ */
+interface TurnCacheMemory {
+  head: string;
+  cacheRead: number;
+  promptTokens: number;
+}
+
+const lastTurnBySession = new Map<string, TurnCacheMemory>();
+
+/** Previous provider-visible message chain per session. */
+const lastPrefixBySession = new Map<string, PrefixFingerprint>();
+/** Session whose prefix was rewritten since the last usage read. */
+const prefixDirtyBySession = new Map<string, boolean>();
+/** Last classified reading per session (persisted into message metadata). */
+const lastReadingBySession = new Map<string, CacheReading>();
+
+/**
+ * Verdict for one turn's cache reading.
+ *
+ * - `cold-start`     — first turn of this session in this process.
+ * - `head-changed`   — the head differs from the previous turn: a full re-bill
+ *                      is expected and is a CLIENT-side cost.
+ * - `prefix-changed` — the head is identical but a message inside the replayed
+ *                      chain was rewritten or dropped: also CLIENT-side, and
+ *                      the `cache prefix changed` log names the index.
+ * - `provider-miss`  — same head and an untouched prefix, this turn read nothing,
+ *                      the previous turn read a cached prefix: the provider
+ *                      dropped it. Not fixable here, and must not be chased in
+ *                      the prompt.
+ * - `warm`           — hit, or nothing to hit yet.
+ */
+export type TurnCacheVerdict =
+  'cold-start' | 'head-changed' | 'prefix-changed' | 'provider-miss' | 'warm';
+
+export function noteTurnCacheUsage(
+  fingerprint: HeadFingerprint,
+  usage: { cacheRead: number; input: number; cacheWrite?: number },
+  prefixDirty = false,
+): TurnCacheVerdict {
+  const promptTokens = (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+  const previous = lastTurnBySession.get(fingerprint.sessionId);
+  lastTurnBySession.delete(fingerprint.sessionId);
+  lastTurnBySession.set(fingerprint.sessionId, {
+    head: fingerprint.hash,
+    cacheRead: usage.cacheRead ?? 0,
+    promptTokens,
+  });
+  if (lastTurnBySession.size > MAX_SESSIONS) {
+    const oldest = lastTurnBySession.keys().next();
+    if (!oldest.done) lastTurnBySession.delete(oldest.value);
+  }
+  const verdict: TurnCacheVerdict = !previous
+    ? 'cold-start'
+    : previous.head !== fingerprint.hash
+      ? 'head-changed'
+      : prefixDirty
+        ? 'prefix-changed'
+        : (usage.cacheRead ?? 0) === 0 && previous.cacheRead > 0
+          ? 'provider-miss'
+          : 'warm';
+  // Remembered so the persisted message metadata can carry the conclusion, not
+  // just the head: history holds thousands of rows and the log file does not
+  // rotate, so a past 0% has to be answerable from the database.
+  const reading: CacheReading = {
+    head: fingerprint.hash,
+    verdict,
+    input: usage.input ?? 0,
+    cacheRead: usage.cacheRead ?? 0,
+    cacheHitRate: Number((((usage.cacheRead ?? 0) / Math.max(1, promptTokens)) * 100).toFixed(1)),
+  };
+  lastReadingBySession.delete(fingerprint.sessionId);
+  lastReadingBySession.set(fingerprint.sessionId, reading);
+  if (lastReadingBySession.size > MAX_SESSIONS) {
+    const oldest = lastReadingBySession.keys().next();
+    if (!oldest.done) lastReadingBySession.delete(oldest.value);
+  }
+  return verdict;
+}
+
+/** The last classified reading of a session, for persistence. */
+export interface CacheReading {
+  head: string;
+  verdict: TurnCacheVerdict;
+  input: number;
+  cacheRead: number;
+  cacheHitRate: number;
+}
+
+export function getLastCacheReading(sessionId: string): CacheReading | undefined {
+  return lastReadingBySession.get(sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Computation
+// ---------------------------------------------------------------------------
+
+/**
+ * The declarations the provider actually receives: deferred tools stay out of
+ * the head until a transcript system message declares them, so a per-turn
+ * change in the deferred catalog is NOT a head change. Order is preserved —
+ * it is part of the bytes.
+ */
+export function declarableTools(tools: readonly AgentTool[]): ToolDeclaration[] {
+  const out: ToolDeclaration[] = [];
+  for (const tool of tools) {
+    if ((tool as { deferred?: boolean }).deferred) continue;
+    out.push({
+      name: String(tool.name ?? ''),
+      description: tool.description,
+      parameters: tool.parameters,
+    });
+  }
+  return out;
+}
+
+export function computeHeadFingerprint(
+  sessionId: string,
+  systemPrompt: string,
+  tools: readonly AgentTool[],
+): HeadFingerprint {
+  const declarations = declarableTools(tools);
+  let serialized = '';
+  try {
+    serialized = JSON.stringify(declarations);
+  } catch {
+    // A schema that cannot serialize still has to produce a stable hash.
+    serialized = declarations.map((d) => d.name).join('\u0000');
+  }
+  const hash = createHash('sha1')
+    .update(systemPrompt)
+    .update('\u0000')
+    .update(serialized)
+    .digest('hex')
+    .slice(0, 16);
+  return {
+    hash,
+    sessionId,
+    sysPromptChars: systemPrompt.length,
+    toolChars: serialized.length,
+    tools: declarations.map((d) => d.name),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Memory + diff
+// ---------------------------------------------------------------------------
+
+/**
+ * Record `current` as the session's head and diff it against the previous turn.
+ *
+ * Returns `undefined` when the session has no earlier fingerprint (first turn,
+ * restart, child agent) — there is nothing to compare against, so callers must
+ * not report a "change" for it.
+ */
+export function rememberHead(current: HeadFingerprint): HeadChange | undefined {
+  const previous = previousBySession.get(current.sessionId);
+  previousBySession.delete(current.sessionId);
+  previousBySession.set(current.sessionId, current);
+  if (previousBySession.size > MAX_SESSIONS) {
+    const oldest = previousBySession.keys().next();
+    if (!oldest.done) previousBySession.delete(oldest.value);
+  }
+  if (!previous) return undefined;
+
+  const before = new Set(previous.tools);
+  const after = new Set(current.tools);
+  const toolsStable =
+    previous.toolChars === current.toolChars &&
+    previous.tools.length === current.tools.length &&
+    previous.tools.every((name, i) => name === current.tools[i]);
+
+  return {
+    previous,
+    added: current.tools.filter((name) => !before.has(name)),
+    removed: previous.tools.filter((name) => !after.has(name)),
+    sysPromptCharsDelta: current.sysPromptChars - previous.sysPromptChars,
+    toolCharsDelta: current.toolChars - previous.toolChars,
+    toolsStable,
+  };
+}
+
+/** Forget a session (idle/TTL eviction) so a later turn is not a false diff. */
+export function forgetHead(sessionId: string): void {
+  previousBySession.delete(sessionId);
+  lastTurnBySession.delete(sessionId);
+  lastReadingBySession.delete(sessionId);
+  forgetPrefix(sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Prefix fingerprint (the message chain)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a provider actually caches is `[system] + the message chain`, not just
+ * the declaration block. The relay this gateway talks to anchors an entry on
+ * `[system] + the FIRST user message` (documented in `context-transform.ts`),
+ * so a divergence inside that first turn drops the hit to 0 while a divergence
+ * at a later message boundary keeps every leading message cached.
+ *
+ * Only the provider-visible fields are hashed: a message carries bookkeeping
+ * (`timestamp`, `usage`, response ids) that never reaches the wire, and
+ * hashing those would report a prefix change on a replay of identical text.
+ */
+const VOLATILE_MESSAGE_KEYS = new Set([
+  'timestamp',
+  'id',
+  'usage',
+  'stopReason',
+  'responseId',
+  'responseModel',
+  'rawStopReason',
+  'durationMs',
+  'thinkingLevel',
+  'provider',
+  'model',
+  'api',
+  'diagnostics',
+]);
+
+/**
+ * Serialized form per message object.
+ *
+ * The fingerprint runs once per LLM call, and a tool-heavy turn makes dozens of
+ * calls over the same message objects (only the tail changes), so memoizing by
+ * identity keeps the cost of a turn at one serialization per message instead of
+ * one per message per call — the difference between ~20 MB and ~500 KB of
+ * string work on a 40-cycle turn.
+ *
+ * This assumes messages are immutable once created, which the rest of the
+ * pipeline already assumes (`estimateMessageTokensCached` memoizes the same
+ * way): the agent loop pushes new objects and replaces arrays, it never edits a
+ * message in place.
+ */
+const serializedByMessage = new WeakMap<object, string>();
+
+/** How many leading messages keep a content preview (memory bound). */
+const PREVIEW_LIMIT = 16;
+
+function stableMessage(message: unknown): string {
+  if (message && typeof message === 'object') {
+    const cached = serializedByMessage.get(message);
+    if (cached !== undefined) return cached;
+    const serialized = serializeMessage(message);
+    serializedByMessage.set(message, serialized);
+    return serialized;
+  }
+  return serializeMessage(message);
+}
+
+function serializeMessage(message: unknown): string {
+  try {
+    return JSON.stringify(message, (key, value) =>
+      VOLATILE_MESSAGE_KEYS.has(key) ? undefined : value,
+    );
+  } catch {
+    return String(message);
+  }
+}
+
+export interface PrefixFingerprint {
+  sessionId: string;
+  /** One hash per message, in order. */
+  hashes: string[];
+  /** Roles, for naming the message that broke the prefix. */
+  roles: string[];
+  /** Short previews ("role: first chars") for naming the diverging message. */
+  previews: string[];
+  /** Provider-visible characters per message (for the shared-prefix estimate). */
+  chars: number[];
+  /** Hash of the anchor pair: system message + first non-system message. */
+  anchor: string;
+}
+
+export interface PrefixChange {
+  /** Leading messages identical to the previous call. */
+  sharedMessages: number;
+  /** Characters of that shared prefix — the most the cache could have hit. */
+  sharedChars: number;
+  /** Role + content prefix of the diverging message, before and after. */
+  previousPreview?: string;
+  currentPreview?: string;
+  /** Total characters of this prefix. */
+  totalChars: number;
+  /** Index of the first message that differs (absent when the prefix extended). */
+  firstDiffIndex?: number;
+  previousRole?: string;
+  currentRole?: string;
+  /** The `[system] + first user message` pair changed — the cache anchor moved. */
+  anchorChanged: boolean;
+  /**
+   * True when only the previous request's LAST message differs.
+   *
+   * That is the designed shape, not a defect: every per-turn block (date,
+   * memories, notes, unlocked-tool list) is rendered as one trailing message
+   * after the user's turn, and it is never persisted — so the next request
+   * replaces it with the assistant's answer and the cacheable prefix still ends
+   * at the user message. Reporting this as a change would fire on every turn.
+   */
+  tailReplaced: boolean;
+}
+
+export function computePrefixFingerprint(
+  sessionId: string,
+  messages: readonly unknown[],
+): PrefixFingerprint {
+  const hashes: string[] = [];
+  const roles: string[] = [];
+  const previews: string[] = [];
+  const chars: number[] = [];
+  for (const message of messages) {
+    const serialized = stableMessage(message);
+    chars.push(serialized.length);
+    hashes.push(createHash('sha1').update(serialized).digest('hex').slice(0, 16));
+    const record = message as { role?: unknown; type?: unknown } | null;
+    const role = String(record?.role ?? record?.type ?? '?');
+    roles.push(role);
+    // Previews identify the message that moved, and 200 sessions × 400 messages
+    // of 90 chars would be megabytes for a diagnostic. The head region is what
+    // a cache anchor is made of; beyond it the index and role are enough.
+    if (previews.length < PREVIEW_LIMIT) previews.push(`${role}: ${serialized.slice(0, 90)}`);
+  }
+  const first = hashes[0] ?? '';
+  const second = hashes[1] ?? '';
+  return {
+    sessionId,
+    hashes,
+    roles,
+    previews,
+    chars,
+    anchor: createHash('sha1')
+      .update(first)
+      .update('\u0000')
+      .update(second)
+      .digest('hex')
+      .slice(0, 16),
+  };
+}
+
+/**
+ * Store a call's prefix and diff it against the previous call of the session.
+ *
+ * A prefix that only EXTENDED (every previous message still identical, new
+ * messages appended) is not a change: that is the normal shape of a turn and it
+ * keeps every leading message cached. Replacing the previous request's trailing
+ * per-turn block is equally normal (`tailReplaced`). Anything else — a rewritten
+ * message, a dropped head, an injected block ahead of the tail — is reported
+ * with the index and roles, which is what names the culprit.
+ */
+export function rememberPrefix(current: PrefixFingerprint): PrefixChange | undefined {
+  const previous = lastPrefixBySession.get(current.sessionId);
+  lastPrefixBySession.delete(current.sessionId);
+  lastPrefixBySession.set(current.sessionId, current);
+  if (lastPrefixBySession.size > MAX_SESSIONS) {
+    const oldest = lastPrefixBySession.keys().next();
+    if (!oldest.done) lastPrefixBySession.delete(oldest.value);
+  }
+  if (!previous) return undefined;
+
+  const limit = Math.min(previous.hashes.length, current.hashes.length);
+  let shared = 0;
+  while (shared < limit && previous.hashes[shared] === current.hashes[shared]) shared++;
+
+  const change: PrefixChange = {
+    sharedMessages: shared,
+    sharedChars: current.chars.slice(0, shared).reduce((a, b) => a + b, 0),
+    totalChars: current.chars.reduce((a, b) => a + b, 0),
+    anchorChanged: previous.anchor !== current.anchor,
+    tailReplaced: false,
+  };
+  if (shared < limit) {
+    change.firstDiffIndex = shared;
+    change.previousRole = previous.roles[shared];
+    change.currentRole = current.roles[shared];
+    change.tailReplaced = shared >= previous.hashes.length - 1;
+    change.previousPreview = previous.previews[shared];
+    change.currentPreview = current.previews[shared];
+    if (!change.tailReplaced || change.anchorChanged) {
+      prefixDirtyBySession.set(current.sessionId, true);
+    }
+  } else if (current.hashes.length < previous.hashes.length) {
+    // The chain got SHORTER without a diff inside the overlap (trimming).
+    change.firstDiffIndex = shared;
+    prefixDirtyBySession.set(current.sessionId, true);
+  }
+  return change;
+}
+
+/** Whether the session's prompt prefix was rewritten since the last usage read. */
+export function consumePrefixDirty(sessionId: string): boolean {
+  const dirty = prefixDirtyBySession.get(sessionId) === true;
+  prefixDirtyBySession.delete(sessionId);
+  return dirty;
+}
+
+export function forgetPrefix(sessionId: string): void {
+  lastPrefixBySession.delete(sessionId);
+  prefixDirtyBySession.delete(sessionId);
+}
+
+// ---------------------------------------------------------------------------
+// Agent attachment
+// ---------------------------------------------------------------------------
+
+export function attachHeadFingerprint(agent: Agent, fingerprint: HeadFingerprint): void {
+  byAgent.set(agent, fingerprint);
+}
+
+export function getHeadFingerprint(agent: Agent | undefined): HeadFingerprint | undefined {
+  if (!agent) return undefined;
+  return byAgent.get(agent);
+}

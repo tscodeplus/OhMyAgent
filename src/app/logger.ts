@@ -60,14 +60,19 @@ export function createLogger(level?: string): pino.Logger {
           ignore: 'pid,hostname',
         },
       },
-      level: logLevel,
+      // `trace`, not the requested level: transport targets filter BEFORE the
+      // root logger and bake this value at construction, so a target built at
+      // 'info' swallowed every later debug line — `logger.level = 'debug'` (the
+      // hot-reload path, and the cold-start assignment in bootstrap) filtered at
+      // the root and then died here. The root level is the single filter.
+      level: 'trace',
     });
   } else {
     // Production: raw JSON lines to stdout
     targets.push({
       target: './console-transport.js',
       options: {},
-      level: logLevel,
+      level: 'trace',
     });
   }
 
@@ -87,7 +92,7 @@ export function createLogger(level?: string): pino.Logger {
       destination: join(logDir, 'ohmyagent.log'),
       mkdir: true,
     },
-    level: logLevel,
+    level: 'trace',
   });
 
   cachedLogger = pino({

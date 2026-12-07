@@ -4,6 +4,7 @@ import {
   isToolVisibleForIntent,
   type IntentDomain,
 } from '../../src/agent/intent.js';
+import { CORE_TOOL_NAMES } from '../../src/tools/tool-search/classifier.js';
 
 describe('detectIntentDomain', () => {
   it('returns undefined for empty or very long messages', () => {
@@ -65,12 +66,32 @@ describe('isToolVisibleForIntent', () => {
     }
   });
 
-  it('bare-chat narrows to memory + session basics only', () => {
+  it('never narrows a core primitive out of the declaration block', () => {
+    // Regression for a measured cache defect: the declaration block is part of
+    // the request head, so a domain-matched turn that dropped `shell` re-billed
+    // the conversation — and the turn after it, when the surface came back.
+    // Narrowing exists to shrink the on-demand CATALOG (deferred tools are
+    // already hidden from the prompt), not the always-needed primitives.
+    for (const domain of [
+      'bare-chat',
+      'code',
+      'web',
+      'multimedia',
+      'memory',
+      'project-management',
+    ] as IntentDomain[]) {
+      for (const name of CORE_TOOL_NAMES) {
+        expect(isToolVisibleForIntent(name, domain)).toBe(true);
+      }
+    }
+  });
+
+  it('bare-chat narrows the on-demand catalog, keeps the core primitives', () => {
     expect(isToolVisibleForIntent('memory_recall', 'bare-chat')).toBe(true);
     expect(isToolVisibleForIntent('session_summarize', 'bare-chat')).toBe(true);
-    expect(isToolVisibleForIntent('shell', 'bare-chat')).toBe(false);
     expect(isToolVisibleForIntent('web_search', 'bare-chat')).toBe(false);
-    expect(isToolVisibleForIntent('file_write', 'bare-chat')).toBe(false);
+    expect(isToolVisibleForIntent('file_search', 'bare-chat')).toBe(false);
+    expect(isToolVisibleForIntent('image_generation', 'bare-chat')).toBe(false);
   });
 
   it('code domain keeps file/shell family, drops web/media', () => {
@@ -82,11 +103,12 @@ describe('isToolVisibleForIntent', () => {
     expect(isToolVisibleForIntent('image_generation', 'code')).toBe(false);
   });
 
-  it('web domain keeps web family, drops shell', () => {
+  it('web domain keeps web family, drops other domains\u2019 tools', () => {
     expect(isToolVisibleForIntent('web_search', 'web')).toBe(true);
     expect(isToolVisibleForIntent('web_fetch', 'web')).toBe(true);
     expect(isToolVisibleForIntent('download_file', 'web')).toBe(true);
-    expect(isToolVisibleForIntent('shell', 'web')).toBe(false);
+    expect(isToolVisibleForIntent('image_generation', 'web')).toBe(false);
+    expect(isToolVisibleForIntent('task_create', 'web')).toBe(false);
   });
 
   it('MCP tools are exempt from narrowing in every domain (live excel-mcp regression)', () => {
@@ -111,14 +133,16 @@ describe('isToolVisibleForIntent', () => {
     expect(isToolVisibleForIntent('image-generation', 'multimedia')).toBe(true);
     expect(isToolVisibleForIntent('video_generation', 'multimedia')).toBe(true);
     expect(isToolVisibleForIntent('feishu_send_media', 'multimedia')).toBe(true);
-    expect(isToolVisibleForIntent('shell', 'multimedia')).toBe(false);
+    expect(isToolVisibleForIntent('web_search', 'multimedia')).toBe(false);
+    expect(isToolVisibleForIntent('task_create', 'multimedia')).toBe(false);
   });
 
   it('memory domain keeps the memory family', () => {
     expect(isToolVisibleForIntent('memory_recall', 'memory')).toBe(true);
     expect(isToolVisibleForIntent('memory_store', 'memory')).toBe(true);
     expect(isToolVisibleForIntent('memory_doctor', 'memory')).toBe(true);
-    expect(isToolVisibleForIntent('shell', 'memory')).toBe(false);
+    expect(isToolVisibleForIntent('web_search', 'memory')).toBe(false);
+    expect(isToolVisibleForIntent('image_generation', 'memory')).toBe(false);
   });
 
   it('keeps the retrieval tools on a back-reference that narrows to memory', () => {
@@ -139,11 +163,14 @@ describe('isToolVisibleForIntent', () => {
       'shell',
       'web_search',
     ];
+    // core primitives survive (cache-safe declaration block), the rest of the
+    // catalog does not.
     expect(surface.filter((name) => isToolVisibleForIntent(name, domain!))).toEqual([
       'memory_recall',
       'session_summarize',
       'notes_search',
       'session_search',
+      'shell',
     ]);
   });
 
@@ -171,6 +198,7 @@ describe('isToolVisibleForIntent', () => {
     expect(isToolVisibleForIntent('task_get', 'project-management')).toBe(true);
     expect(isToolVisibleForIntent('todo_write', 'project-management')).toBe(true);
     expect(isToolVisibleForIntent('brief', 'project-management')).toBe(true);
-    expect(isToolVisibleForIntent('shell', 'project-management')).toBe(false);
+    expect(isToolVisibleForIntent('web_search', 'project-management')).toBe(false);
+    expect(isToolVisibleForIntent('image_generation', 'project-management')).toBe(false);
   });
 });
