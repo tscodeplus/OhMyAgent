@@ -1036,14 +1036,20 @@ export npm_config_nodedir="$PREFIX"
 # build/Release is mandatory (binding.js prefers build/Release over prebuilds).
 # Direct node-gyp instead of `pnpm rebuild`, which would skip a package that
 # is not in the build allow-list.
-if [ -n "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
-  echo "  Skipping rebuild (binary exists)"
+#
+# The criterion is "require('better-sqlite3') succeeds" — NOT "some
+# better_sqlite3.node file exists somewhere under node_modules": a stale
+# older-version store dir (e.g. .pnpm/better-sqlite3@12.9.0 after an upgrade)
+# also contains a build output and made the old file-based guard silently
+# skip the build, leaving the runtime to fail on the inactive glibc prebuild.
+if node -e "require('better-sqlite3')" >/dev/null 2>&1; then
+  echo "  better-sqlite3 loads OK"
 else
   echo "  Rebuilding better-sqlite3 from source (Termux needs a non-prebuilt binary)..."
+  BSQLITE_PKG_DIR=$(node -e "console.log(require('path').dirname(require.resolve('better-sqlite3/package.json')))" 2>/dev/null)
   pnpm add -D --ignore-scripts node-gyp >/dev/null 2>&1 || true
-  BSQLITE_PKG_DIR=$(find node_modules/.pnpm -maxdepth 1 -type d -name 'better-sqlite3@*' | head -1)/node_modules/better-sqlite3
   (cd "$BSQLITE_PKG_DIR" && npx node-gyp rebuild --release) 2>&1 | tail -5
-  if [ -z "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
+  if ! node -e "require('better-sqlite3')" >/dev/null 2>&1; then
     echo "  better-sqlite3 build FAILED"
     exit 1
   fi

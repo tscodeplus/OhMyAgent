@@ -730,8 +730,10 @@ ALLOWBUILDS_NPMRC
 build_better_sqlite3_termux() {
   [ "$PLATFORM" = "termux" ] || return 0
   cd "$INSTALL_DIR"
-  if [ -n "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
-    ok "better-sqlite3 binary present"
+  # Criterion is "require succeeds" — not "a .node file exists somewhere": a
+  # stale older-version store dir also contains a build output.
+  if node -e "require('better-sqlite3')" >/dev/null 2>&1; then
+    ok "better-sqlite3 loads OK"
     return 0
   fi
   info "Compiling better-sqlite3 for Termux (bionic cannot use the glibc prebuild)..."
@@ -739,9 +741,9 @@ build_better_sqlite3_termux() {
   export npm_config_nodedir="${npm_config_nodedir:-$PREFIX}"
   pkg install -y clang make python >/dev/null 2>&1 || true
   pnpm add -D --ignore-scripts node-gyp >/dev/null 2>&1 || true
-  BSQLITE_PKG_DIR=$(find node_modules/.pnpm -maxdepth 1 -type d -name 'better-sqlite3@*' | head -1)/node_modules/better-sqlite3
+  BSQLITE_PKG_DIR=$(node -e "console.log(require('path').dirname(require.resolve('better-sqlite3/package.json')))" 2>/dev/null)
   if (cd "$BSQLITE_PKG_DIR" && npx node-gyp rebuild --release) 2>&1 | tail -5; then
-    if [ -n "$(find node_modules -name better_sqlite3.node -path '*/better-sqlite3/*' 2>/dev/null | head -1)" ]; then
+    if node -e "require('better-sqlite3')" >/dev/null 2>&1; then
       ok "better-sqlite3 compiled from source"
       return 0
     fi
