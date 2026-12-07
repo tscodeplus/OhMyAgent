@@ -16,11 +16,22 @@ const __dirname = dirname(__filename);
  * When running compiled:  dist/src/memory/ → ../../../native/vec0
  */
 function resolveNativeVec0Path(): string {
-  // Try compiled path first (dist/src/memory/ → project root)
-  const compiledPath = join(__dirname, '..', '..', '..', 'native', 'vec0');
-  if (existsSync(compiledPath)) return compiledPath;
-  // Fall back to source path (src/memory/ → project root)
-  return join(__dirname, '..', '..', 'native', 'vec0');
+  // The compiled binary on disk carries a platform suffix (`vec0.so` / `.dll` /
+  // `.dylib`), so the resolver must probe suffixes too — a bare-stem probe
+  // never matched, which (together with the loader's own probe below) kept
+  // linux/android installs on the JS cosine fallback forever.
+  const roots = [
+    join(__dirname, '..', '..', '..'), // compiled: dist/src/memory/ → project root
+    join(__dirname, '..', '..'), // source: src/memory/ → project root
+  ];
+  const suffixes = ['', '.so', '.dylib', '.dll'];
+  for (const root of roots) {
+    for (const suffix of suffixes) {
+      const candidate = join(root, 'native', `vec0${suffix}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return join(roots[0]!, 'native', 'vec0');
 }
 
 const dbsWithExtension = new WeakSet<Database.Database>();
