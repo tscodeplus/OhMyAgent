@@ -960,3 +960,219 @@ describe('chat stream store — pause cards keep the timeline', () => {
     ]);
   });
 });
+
+describe('chat stream store — a steer keeps the running turn visible', () => {
+  /** Tool rows of the strip, in the order they happened. */
+  const toolRows = (sessionId = 'session-1') =>
+    (chatStreamStore.snapshot(sessionId).activity?.entries ?? []).flatMap((entry) =>
+      entry.kind === 'tool' ? [entry.tool] : [],
+    );
+
+  const steerEcho = () => {
+    chatStreamStore.echo(
+      'session-1',
+      'project-1',
+      [
+        {
+          id: 'steer-1',
+          session_id: 'session-1',
+          role: 'user',
+          content: '换个方向',
+          // ChatInput marks its steer echo (see MessageBubble's badge).
+          steer: true,
+          created_at: new Date().toISOString(),
+        },
+      ],
+      false,
+    );
+  };
+
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    chatStreamStore.reset();
+  });
+
+  it('keeps the trace card, its clock and its tool rows across a steer', () => {
+    // Reported: steering mid-turn made the live trace card disappear and show
+    // up again only minutes later. A steer does not end the turn — the gateway
+    // delivers it at the next round boundary of the SAME run — so clearing the
+    // strip here described a turn that was in fact still working.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    vi.advanceTimersByTime(5_000);
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'bash',
+      toolCallId: 'call-1',
+      data: { command: 'pnpm build' },
+    });
+    const before = chatStreamStore.snapshot('session-1').activity;
+
+    chatStreamStore.noteSteer('session-1', 'project-1');
+    steerEcho();
+
+    const after = chatStreamStore.snapshot('session-1').activity;
+    expect(after).not.toBeNull();
+    expect(after).toMatchObject({ phase: 'tool', toolName: 'bash' });
+    // The turn clock is the turn's, not the steer's.
+    expect(after?.turnStartedAt).toBe(before?.turnStartedAt);
+    expect(toolRows()).toHaveLength(1);
+
+    // The running call keeps its ticker: `tool_progress` is routed to the row.
+    send.onEvent({ type: 'tool_progress', toolCallId: 'call-1', data: 'compiling 42%' });
+    vi.advanceTimersByTime(60);
+    expect(toolRows()[0]!.progress).toBe('compiling 42%');
+
+    // ... and its end still closes it.
+    send.onEvent({ type: 'tool_call_end', toolCallId: 'call-1', data: 'ok', durationMs: 1_200 });
+    expect(toolRows()[0]!.call.status).toBe('success');
+    expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
+  });
+
+  it('splits the reply below the echoed steer message and ends on the run’s single done', () => {
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'composing', round: 1 });
+    send.onEvent({ type: 'text_delta', data: '第一段' });
+    vi.advanceTimersByTime(60);
+
+    chatStreamStore.noteSteer('session-1', 'project-1');
+    steerEcho();
+    send.onEvent({ type: 'text_delta', data: '第二段' });
+    vi.advanceTimersByTime(60);
+    // One run: its only `done` ends the turn, spinner included.
+    send.onEvent({ type: 'done', footer: {} });
+
+    const snapshot = chatStreamStore.snapshot('session-1');
+    expect(snapshot.messages.map((m) => (m.role === 'user' ? m.content : m.content))).toEqual([
+      'hi',
+      '第一段',
+      '换个方向',
+      '第二段',
+    ]);
+    expect(snapshot.sending).toBe(false);
+    expect(snapshot.activity).toBeNull();
+  });
+
+  it('opens no empty bubble when the steer lands in a tool-only round', () => {
+    // The strip already shows the call; publishing the bubble it was opened for
+    // would leave a blank assistant row that no later event can fill.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'call-1', data: {} });
+    chatStreamStore.noteSteer('session-1', 'project-1');
+    steerEcho();
+    send.onEvent({ type: 'tool_call_end', toolCallId: 'call-1', data: 'ok' });
+    send.onEvent({ type: 'text_delta', data: '结果' });
+    vi.advanceTimersByTime(60);
+    send.onEvent({ type: 'done', footer: {} });
+
+    expect(
+      chatStreamStore.snapshot('session-1').messages.map((m) => `${m.role}:${m.content}`),
+    ).toEqual(['user:hi', 'user:换个方向', 'assistant:结果']);
+  });
+
+  it('drops a steer echo the refetch proves the gateway never delivered', () => {
+    // /stop before the steer's round boundary: the gateway drops the queued
+    // steer with the turn (it cannot be delivered after the run), so no row is
+    // ever written for it. The echo must go with it — otherwise the transcript
+    // keeps a bubble claiming it was injected into a turn that never saw it.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'text_delta', data: '正在查' });
+    vi.advanceTimersByTime(60);
+    chatStreamStore.noteSteer('session-1', 'project-1');
+    steerEcho();
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.id)).toContain('steer-1');
+
+    // The user stops the turn: it ends, and the refetch carries only what the
+    // model actually saw.
+    send.onEvent({ type: 'done', footer: {} });
+    chatStreamStore.pruneAfterRefetch('session-1', [
+      {
+        id: 'client-msg-0001',
+        session_id: 'session-1',
+        role: 'user',
+        content: 'hi',
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.id)).not.toContain(
+      'steer-1',
+    );
+  });
+
+  it('keeps a non-steer echo the refetch does not know yet', () => {
+    // Only steers are proven-dropped by absence: their row is written before the
+    // turn's done, so a refetch that does not have it means it was never
+    // delivered. Any other echo could simply be racing the persist.
+    chatStreamStore.echo(
+      'session-1',
+      'project-1',
+      [
+        {
+          id: 'fwd-1',
+          session_id: 'session-1',
+          role: 'user',
+          content: '来自命令的转发',
+          created_at: new Date().toISOString(),
+        },
+      ],
+      false,
+    );
+
+    chatStreamStore.pruneAfterRefetch('session-1', []);
+
+    expect(chatStreamStore.snapshot('session-1').messages.map((m) => m.id)).toEqual(['fwd-1']);
+  });
+
+  it('does not count a turn boundary of the same run as a new turn', () => {
+    // A `turn_start` after the steer belongs to the run that is already
+    // counted: counting it again would leave the spinner running after the
+    // single `done`, and resetting the strip there would blank the card again.
+    vi.useFakeTimers();
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'phase', phase: 'reasoning', round: 1 });
+    send.onEvent({ type: 'thinking', data: '先看看' });
+    vi.advanceTimersByTime(60);
+    chatStreamStore.noteSteer('session-1', 'project-1');
+    steerEcho();
+
+    send.onEvent({ type: 'turn_start' });
+    expect(chatStreamStore.snapshot('session-1').activity).not.toBeNull();
+
+    send.onEvent({ type: 'text_delta', data: '按新方向来' });
+    vi.advanceTimersByTime(60);
+    send.onEvent({ type: 'done', footer: {} });
+
+    const snapshot = chatStreamStore.snapshot('session-1');
+    expect(snapshot.sending).toBe(false);
+    expect(snapshot.activity).toBeNull();
+  });
+});

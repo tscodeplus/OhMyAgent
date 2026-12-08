@@ -261,6 +261,10 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
       ...(meta?.approval ? { approval: meta.approval } : {}),
       ...(meta?.userQuestion ? { userQuestion: meta.userQuestion } : {}),
       ...(meta?.skill_activated ? { skill_activated: meta?.skill_activated } : {}),
+      // A steer was injected into the running turn: the WebUI badges the row so
+      // "this message got no reply of its own" is explained instead of looking
+      // like a lost answer.
+      ...(meta?.steer ? { steer: true } : {}),
       ...(meta?.error ? { error: meta.error } : {}),
       // Turn summary written by the message persister: reasoning duration and
       // tool count. The reasoning TEXT is deliberately absent — it is a

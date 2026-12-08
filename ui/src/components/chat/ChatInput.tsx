@@ -864,10 +864,11 @@ export default function ChatInput({
 
       devLog('[ChatInput] steerMessage — queueing steer', { msg: messageText.slice(0, 30) });
 
-      // The original turn was interrupted by this steer — its 'done' event may
-      // never arrive, so the store resets its turn counter and opens the
-      // steer response's bubble now; the later turn_start reuses it.
-      chatStreamStore.beginSteerTurn(sessionId, projectId);
+      // The turn keeps running: a steer is delivered at the next round boundary
+      // of the SAME run, whose single 'done' still ends it. The store therefore
+      // keeps the live trace card (clock, running tools, steps) and only splits
+      // the bubble, so the reply that follows lands below the echoed message.
+      chatStreamStore.noteSteer(sessionId, projectId);
 
       // Append uploaded file references and clear input / uploads
       const doneUploads = fileUploads.filter((u) => u.status === 'done' && u.path);
@@ -882,6 +883,10 @@ export default function ChatInput({
         role: 'user',
         content: fullContent,
         ...(uploadedFiles.length > 0 ? { files: uploadedFiles } : {}),
+        // The server marks the persisted row the same way (see
+        // AgentService.steer → message-persister): the badge explains why this
+        // message has no reply of its own below it.
+        steer: true,
         created_at: new Date().toISOString(),
       };
       // clearPrevious: false — keep the current turn's bubbles on screen.
@@ -1406,6 +1411,18 @@ export default function ChatInput({
             on the left it never reserved anything at all, so the last line
             already ran under the pills. The band is sized to the taller of the
             two control rows (h-7 = 28px at `bottom-1.5` → 34px) plus slack. */}
+        {/* While a turn runs, typing appends to that turn: the message is
+            injected at the next round boundary (steer) and the model answers it
+            inside the reply already streaming, so it gets no reply of its own.
+            Saying so here is what keeps "I sent three questions and got one
+            answer" from reading as a bug — /queue is how to ask for a separate
+            answer. */}
+        {sending && (hasInput || hasDoneFiles) && !slashVisible && (
+          <p className="mb-1 px-1 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
+            {t('chat.input.steerHint')}
+          </p>
+        )}
+
         {/* The running turn, as the top of the input box: card above, textarea
             below, the textarea's top border as the divider between them. The
             card must stay the LAST thing before the textarea wrapper — the

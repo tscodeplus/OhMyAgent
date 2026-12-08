@@ -506,6 +506,13 @@ export class AgentService {
       };
       /** Timestamp of the last turn on this session — idle-TTL eviction key. */
       lastTouchedAt: number;
+      /**
+       * Steer messages queued but not yet delivered, in arrival order. The
+       * steering queue itself holds ONE merged message (see {@link steer});
+       * these are the parts it was merged from, replayed by the persister as the
+       * rows the user actually sent.
+       */
+      pendingSteer?: { parts: Array<{ text: string; id?: string; at: number }> };
       /** True while execute() is running a turn; the sweeper must never drop
        *  a runtime that is mid-turn (or waiting on an approval). */
       turnActive: boolean;
@@ -916,6 +923,11 @@ export class AgentService {
       // evict a session that is generating, running a tool, or parked on an
       // approval (isStreaming is false during tool execution).
       runtime.turnActive = true;
+      // A new turn starts with an empty steering queue: anything still recorded
+      // as pending was never delivered (pi-mono drains it at a round boundary of
+      // the run it was typed into), so it must not merge into this turn's first
+      // steer.
+      runtime.pendingSteer = undefined;
       runtime.lastTouchedAt = turnStart;
 
       if (this.persistence && sessionId) {
@@ -1159,6 +1171,9 @@ export class AgentService {
       // session is no longer mid-turn and becomes eligible for idle eviction.
       runtime.turnActive = false;
       runtime.lastTouchedAt = Date.now();
+      // Nothing drains the steering queue outside the agent loop, so whatever is
+      // still in it when the turn ends was never delivered (see dropUndeliveredSteer).
+      this.dropUndeliveredSteer(runtime, sessionId);
       // A tool-set change that arrived during this turn was skipped by the
       // sweeper; this is the earliest moment its rebuild can be applied.
       this.rearmRuntimeInvalidationIfPending();
@@ -1471,9 +1486,17 @@ export class AgentService {
 
   /**
    * Queue a steering message for mid-execution course correction.
-   * Clears any previously queued steering messages and auto-rejects pending
-   * approvals. Order matters: the steer message MUST be queued BEFORE
-   * resolving approvals, so the agent loop finds it when it resumes.
+   *
+   * Everything typed since the last round boundary is queued as ONE merged
+   * message: a second steer that arrives while the first is still waiting JOINS
+   * it instead of replacing it. The queue used to be cleared on every steer,
+   * which silently dropped the earlier text when two followed quickly — the
+   * model then answered only the last one and the user had a question with no
+   * reply and no explanation.
+   *
+   * Pending approvals are auto-rejected. Order matters: the message MUST be in
+   * the queue BEFORE the approvals resolve, so the agent loop finds it when it
+   * resumes.
    *
    * `clientMsgId` is the WebUI's own bubble id for this message. The turn-end
    * persist writes the row under it, so the local echo the client rendered
@@ -1483,17 +1506,43 @@ export class AgentService {
   steer(sessionId: string, message: string, clientMsgId?: string): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
-    // 1. Clear any previous steering message
+    // Nothing else feeds the steering queue, so `hasQueuedMessages()` answers
+    // "is the previous steer still waiting for its round boundary?". The check
+    // and the re-queue below are synchronous, and pi-mono drains the queue
+    // from an async continuation, so no delivery can slip in between them.
+    const pending = runtime.pendingSteer;
+    const stillQueued = pending !== undefined && runtime.agent.hasQueuedMessages();
+    const parts = [
+      ...(stillQueued ? pending.parts : []),
+      {
+        text: message,
+        ...(clientMsgId ? { id: clientMsgId } : {}),
+        at: Date.now(),
+      },
+    ];
+    // 1. Exactly one queued steer: the merged text of everything typed so far.
     runtime.agent.clearSteeringQueue();
-    // 2. Queue the new message BEFORE unblocking the agent via reject
-    // `ohmyagentMessageId` rides along on the message object (like the tool-cycle
-    // guard's marker) so the persist can reuse the WebUI's id for this row.
+    // 2. Queue it BEFORE unblocking the agent via reject.
+    // `ohmyagentMessageId` rides along on the message object (like the
+    // tool-cycle guard's marker) so the persist can reuse the WebUI's id.
     runtime.agent.steer({
       role: 'user',
-      content: [{ type: 'text', text: message }],
-      timestamp: Date.now(),
-      ...(clientMsgId ? { ohmyagentMessageId: clientMsgId } : {}),
+      content: [{ type: 'text', text: parts.map((part) => part.text).join('\n\n') }],
+      // The newest part stamps the message: the boundary a persist splits at is
+      // where the user last spoke.
+      timestamp: parts[parts.length - 1]!.at,
+      ...(parts.length === 1 && clientMsgId ? { ohmyagentMessageId: clientMsgId } : {}),
+      // Marks the row as a steer when it is persisted: the model answers it
+      // inside the running turn, so the transcript has to say why this message
+      // got no reply of its own (see WebUI `chat.steerBadge`).
+      ohmyagentSteer: true,
+      // A merge keeps the individual messages (text, id, time) on the message,
+      // so the transcript can still write one row per message the user actually
+      // sent — and the WebUI echoes dedupe by id — while the model read them as
+      // the single instruction they were merged into.
+      ...(parts.length > 1 ? { ohmyagentSteerParts: parts } : {}),
     } as AgentMessage);
+    runtime.pendingSteer = { parts };
     // 3. Now resolve pending approvals — the message is already in the
     //    steering queue, so the agent loop will find it when it resumes
     this.rejectPendingApprovals(sessionId, 'steered');
@@ -1639,8 +1688,39 @@ export class AgentService {
       .finally(() => {
         runtime.turnActive = false;
         runtime.lastTouchedAt = Date.now();
+        this.dropUndeliveredSteer(runtime, sessionId);
         this.rearmRuntimeInvalidationIfPending();
       });
+  }
+
+  /**
+   * Drop a steer that was queued but never delivered, at the end of a run.
+   *
+   * Nothing drains the steering queue outside the agent loop, so a message still
+   * sitting in it when the run ends — a steer typed a moment before /stop, an
+   * abort, a watchdog timeout — would resurface as the first message of the NEXT
+   * run: out of context, out of the blue, answered as if the user had just typed
+   * it. A steer is course correction for the turn it was typed into, so it dies
+   * with that turn. The transcript keeps only what the model actually saw: the
+   * turn-end persist runs after this and no longer finds the message, and the
+   * WebUI drops the echo that was never persisted (see chat-stream-store's
+   * `pruneAfterRefetch`).
+   */
+  private dropUndeliveredSteer(
+    runtime: NonNullable<ReturnType<typeof this.runtimes.get>>,
+    sessionId?: string,
+  ): void {
+    if (!runtime.pendingSteer) return;
+    // Still in the queue means it was never drained; an empty queue means the
+    // loop delivered it and the record is just the newest arrival's leftovers.
+    const undelivered = runtime.agent.hasQueuedMessages();
+    runtime.pendingSteer = undefined;
+    if (!undelivered) return;
+    runtime.agent.clearSteeringQueue();
+    this.persistence?.logger?.info(
+      { sessionId },
+      'Dropped a steer the turn ended before delivering',
+    );
   }
 
   /**

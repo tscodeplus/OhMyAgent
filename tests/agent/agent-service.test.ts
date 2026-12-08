@@ -45,6 +45,7 @@ function createMockAgent() {
     waitForIdle: vi.fn().mockResolvedValue(undefined),
     continue: vi.fn().mockResolvedValue(undefined),
     clearSteeringQueue: vi.fn(),
+    hasQueuedMessages: vi.fn(() => false),
     clearFollowUpQueue: vi.fn(),
     clearAllQueues: vi.fn(),
     subscribe: vi.fn((listener: (event: any) => void) => {
@@ -1258,7 +1259,78 @@ describe('AgentService', () => {
       role: 'user',
       content: [{ type: 'text', text: 'use Docker instead' }],
       timestamp: expect.any(Number),
+      // Marks the persisted row as a steer so the transcript can say why this
+      // message has no reply of its own below it.
+      ohmyagentSteer: true,
     });
+  });
+
+  it('merges a steer into the one still waiting for its round boundary', async () => {
+    // Two steers typed before the same boundary used to end with the queue
+    // cleared and re-queued, so the first message vanished without a trace: the
+    // model answered only the last one and the user had a question with no
+    // reply. Everything typed since the last boundary now travels as ONE merged
+    // message, keeping the individual messages (text, id, time) on it.
+    await service.execute('run a task', { sessionId: 's1' });
+    factory.agent.hasQueuedMessages.mockReturnValue(true);
+
+    service.steer('s1', '查一下上海天气', 'client-msg-a');
+    service.steer('s1', '改成北京', 'client-msg-b');
+
+    const queued = factory.agent.steer.mock.calls.at(-1)![0];
+    expect(queued.content).toEqual([{ type: 'text', text: '查一下上海天气\n\n改成北京' }]);
+    expect(queued.ohmyagentSteer).toBe(true);
+    // The merged text has no single owner, so no client id claims the row; the
+    // parts carry theirs and the persister writes one row per part.
+    expect(queued.ohmyagentMessageId).toBeUndefined();
+    expect(queued.ohmyagentSteerParts).toEqual([
+      { text: '查一下上海天气', id: 'client-msg-a', at: expect.any(Number) },
+      { text: '改成北京', id: 'client-msg-b', at: expect.any(Number) },
+    ]);
+    // One message in the queue, never two: the boundary delivers it whole.
+    expect(factory.agent.clearSteeringQueue).toHaveBeenCalledTimes(2);
+    expect(factory.agent.steer).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts a fresh steer once the previous one was delivered', async () => {
+    await service.execute('run a task', { sessionId: 's1' });
+    // The queue drained at the round boundary: nothing is waiting any more.
+    factory.agent.hasQueuedMessages.mockReturnValue(false);
+
+    service.steer('s1', 'first');
+    factory.agent.hasQueuedMessages.mockReturnValue(false);
+    service.steer('s1', 'second');
+
+    const queued = factory.agent.steer.mock.calls.at(-1)![0];
+    expect(queued.content).toEqual([{ type: 'text', text: 'second' }]);
+    expect(queued.ohmyagentSteerParts).toBeUndefined();
+  });
+
+  it('drops a steer that never reached its round boundary when the turn ends', async () => {
+    // /stop (or a watchdog abort) while a steer is still queued: nothing drains
+    // the queue once the run is over, so leaving it there delivered the message
+    // as the first thing of the NEXT run — answered out of its original context,
+    // as if the user had just typed it.
+    let releasePrompt: (() => void) | undefined;
+    factory.agent.prompt.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        }),
+    );
+
+    const turn = service.execute('run a task', { sessionId: 's1' });
+    await vi.waitFor(() => expect(factory.agent.prompt).toHaveBeenCalled());
+    factory.agent.hasQueuedMessages.mockReturnValue(true);
+    service.steer('s1', 'also check the roster', 'client-msg-a');
+    factory.agent.clearSteeringQueue.mockClear();
+
+    releasePrompt?.();
+    await turn;
+
+    // Cleared once, at turn end — not at steer time (which the mock was reset to
+    // hide), and not by the next turn's steer.
+    expect(factory.agent.clearSteeringQueue).toHaveBeenCalledTimes(1);
   });
 
   it('steer() returns false for unknown session', () => {

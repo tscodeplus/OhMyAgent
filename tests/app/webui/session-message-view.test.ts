@@ -146,3 +146,28 @@ describe('formatMessageRows — skill segments', () => {
     expect(row.footer?.reasoning).toEqual({ policy: 'auto', level: 'high' });
   });
 });
+
+describe('formatMessageRows — steer rows', () => {
+  const userRow = (content: string, metadata: unknown) => ({
+    id: 'u1',
+    session_id: 's1',
+    role: 'user',
+    content,
+    created_at: '1793666311573.0',
+    metadata: metadata === null ? null : JSON.stringify(metadata),
+  });
+
+  it('projects the steer marker so the transcript can explain the missing reply', () => {
+    // A steered message is answered inside the turn that was already running, so
+    // it has no reply of its own below it. Without the marker the transcript
+    // just looks like the agent ignored two of the three questions.
+    const [row] = formatMessageRows([userRow('都有谁参加', { steer: true })]);
+    expect(row.steer).toBe(true);
+  });
+
+  it('leaves an ordinary message unmarked', () => {
+    expect(formatMessageRows([userRow('国乒下一次的重大赛事是什么时候？', null)])[0].steer).toBe(
+      undefined,
+    );
+  });
+});

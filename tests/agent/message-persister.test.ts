@@ -486,12 +486,14 @@ describe('persistMessages row timestamps', () => {
       ensureSession: () => {},
     } as never);
 
-    expect(rows.map((r) => r.role)).toEqual(['assistant', 'user', 'assistant']);
-    expect(rows.map((r) => r.created_at)).toEqual([t0 + 5_000, t0 + 9_000, t0 + 12_000]);
-    // The steer sorts after the tool round it interrupted and before the answer
-    // that followed it — the whole point of the change.
+    // The interrupted tool round produced no text, so it writes no row of its
+    // own (its work is reported by the answer's trace); the steer and the answer
+    // keep their own generation times.
+    expect(rows.map((r) => r.role)).toEqual(['user', 'assistant']);
+    expect(rows.map((r) => r.created_at)).toEqual([t0 + 9_000, t0 + 12_000]);
+    // The steer sorts before the answer that followed it — the whole point of
+    // the change.
     expect(rows[0]!.created_at!).toBeLessThan(rows[1]!.created_at!);
-    expect(rows[1]!.created_at!).toBeLessThan(rows[2]!.created_at!);
   });
 
   it('separates same-millisecond siblings so the write order survives the (created_at, id) tie-break', async () => {
@@ -568,5 +570,136 @@ describe('persistMessages row timestamps', () => {
 
     const steer = rows.find((r) => r.content === 'actually, skip that')!;
     expect(steer.id).toBe('client-msg-42');
+  });
+
+  it('marks a steer row so history can explain why it has no reply of its own', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('start', 1_700_003_000_000),
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'also check the roster' }],
+          timestamp: 1_700_003_001_000,
+          ohmyagentSteer: true,
+        },
+        assistantMsg('ok', 1_700_003_002_000),
+      ]),
+      sessionKey: 's-steer-meta',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const meta = (content: string) => {
+      const row = rows.find((r) => r.content === content)!;
+      return row.metadata ? JSON.parse(String(row.metadata)) : {};
+    };
+    expect(meta('also check the roster')).toMatchObject({ steer: true });
+    // An ordinary message must not carry the badge.
+    expect(meta('start').steer).toBeUndefined();
+  });
+
+  it('drops a steered round that produced no text instead of writing an empty row', async () => {
+    // A steer splits the turn into several persisted segments. A segment whose
+    // only output was tool calls has nothing to say, and writing it left an
+    // assistant row whose entire content was the collapsed work summary — in
+    // the WebUI that renders as a reply that never arrived.
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('when is the next event', 1_700_004_000_000),
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'let me look that up' },
+            { type: 'toolCall', id: 'c1', name: 'web_search', arguments: {} },
+          ],
+          timestamp: 1_700_004_000_500,
+        },
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'who is playing' }],
+          timestamp: 1_700_004_001_000,
+          ohmyagentSteer: true,
+        },
+        // The steered round answered with tool calls only, then the NEXT steer
+        // arrived before it wrote anything.
+        assistantToolCall('c2', 1_700_004_001_500),
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'is Fan Zhendong in it' }],
+          timestamp: 1_700_004_002_000,
+          ohmyagentSteer: true,
+        },
+        assistantMsg('no', 1_700_004_002_500),
+      ]),
+      sessionKey: 's-steer-empty',
+      runtime: {
+        persistedMessageCount: 0,
+        turnTrace: {
+          steps: [
+            { type: 'tool', id: 'c1', at: 1_700_004_000_500 },
+            { type: 'tool', id: 'c2', at: 1_700_004_001_500 },
+          ],
+        },
+      },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    expect(rows.map((r) => `${r.role}:${r.content}`)).toEqual([
+      'user:when is the next event',
+      'assistant:let me look that up',
+      'user:who is playing',
+      'user:is Fan Zhendong in it',
+      'assistant:no',
+    ]);
+    // The dropped segment's work is not lost with it: its steps stay in the
+    // remaining trace and the row that DOES get written reports them.
+    const final = JSON.parse(String(rows[rows.length - 1]!.metadata));
+    expect(final.trace.toolCount).toBe(1);
+  });
+
+  it('writes one row per message a merged steer was built from', async () => {
+    // Steers typed before the same round boundary are delivered to the model as
+    // one merged message, but the transcript must still show what the user
+    // actually sent — one row each, under the ids the WebUI echoes, so neither
+    // bubble is left dangling after the post-turn refetch.
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('start', 1_700_005_000_000),
+        {
+          role: 'user',
+          content: [{ type: 'text', text: '查一下上海天气\n\n改成北京' }],
+          timestamp: 1_700_005_002_000,
+          ohmyagentSteer: true,
+          ohmyagentSteerParts: [
+            { text: '查一下上海天气', id: 'client-msg-a', at: 1_700_005_001_000 },
+            { text: '改成北京', id: 'client-msg-b', at: 1_700_005_002_000 },
+          ],
+        },
+        assistantMsg('ok', 1_700_005_003_000),
+      ]),
+      sessionKey: 's-steer-merged',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const steers = rows
+      .map((r) => ({ ...r, meta: r.metadata ? JSON.parse(String(r.metadata)) : {} }))
+      .filter((r) => r.meta.steer === true);
+    expect(steers.map((r) => [r.id, r.content, r.created_at])).toEqual([
+      ['client-msg-a', '查一下上海天气', 1_700_005_001_000],
+      ['client-msg-b', '改成北京', 1_700_005_002_000],
+    ]);
+    // The merged blob the model saw is not what the user wrote — it never
+    // becomes a row.
+    expect(rows.some((r) => r.content.includes('\n\n'))).toBe(false);
   });
 });

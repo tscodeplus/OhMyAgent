@@ -66,6 +66,12 @@ export interface Message {
   files?: MessageFile[];
   /** Skill name that was activated for this message (from metadata). */
   skill_activated?: string;
+  /**
+   * This user message was a steer: it was injected into the turn that was
+   * already running (instead of starting one of its own), so the model answered
+   * it inside the reply above and there is no separate reply below.
+   */
+  steer?: boolean;
   /** Provider/stream error that ended this message's turn (from metadata).
    *  Legacy rows store a raw string; new rows store a structured object. */
   error?: string | ChatProviderError;

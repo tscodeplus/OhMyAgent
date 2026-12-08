@@ -352,7 +352,18 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         }
       }
 
-      if (!content.trim() && toolCalls.length === 0 && guardSegments.length === 0) return;
+      // A mid-turn segment with no text is not a reply. A steered turn is
+      // persisted in one pass but split at every steer, so a round that only
+      // called tools leaves a segment with nothing to say — writing it puts an
+      // assistant row in the transcript whose only content is the collapsed
+      // work summary (and no answer at all), which reads as a reply that failed
+      // to render. The live stream already refuses to open such a bubble
+      // (chat-stream-store's `discardBubble`), so history must not invent it
+      // either. The turn's LAST segment is kept regardless: it is the only row
+      // the turn will have (a tool-only halt, a media-only answer), and an
+      // error has to be reported even without text.
+      const hasError = !!pending.errorMessage && !turnSucceeded;
+      if (!content.trim() && !isFinal && !hasError && guardSegments.length === 0) return;
 
       // 3. Build segments from block order when tool calls or skill are present
       let segments:
@@ -529,32 +540,76 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           pendingAssistant = null;
         }
         const content = extractUserText(msg.content);
-        if (content.trim()) {
+        // Every message the user sent, as its own row. A merged steer carries the
+        // parts it was merged from: the model saw ONE message, but the transcript
+        // keeps the messages the user actually typed (each under its own id, so
+        // the WebUI echoes dedupe by exact id) instead of collapsing them into a
+        // blob the user never wrote.
+        const steerParts = (
+          msg as { ohmyagentSteerParts?: Array<{ text?: unknown; id?: unknown; at?: unknown }> }
+        ).ohmyagentSteerParts;
+        const rowsToWrite: Array<{ text: string; id?: string; at?: number }> =
+          Array.isArray(steerParts) && steerParts.length > 0
+            ? steerParts.flatMap((part) =>
+                typeof part?.text === 'string' && part.text.trim()
+                  ? [
+                      {
+                        text: part.text,
+                        ...(typeof part.id === 'string' ? { id: part.id } : {}),
+                        ...(typeof part.at === 'number' ? { at: part.at } : {}),
+                      },
+                    ]
+                  : [],
+              )
+            : content.trim()
+              ? [
+                  {
+                    text: content,
+                    // A message sent mid-turn (steer) carries the WebUI's own
+                    // message id when the caller supplied one (OhMyAgent), so the
+                    // client echo it already rendered dedupes against this row by
+                    // exact id instead of lingering as a second copy of the same
+                    // bubble.
+                    ...((msg as { ohmyagentMessageId?: string }).ohmyagentMessageId
+                      ? { id: (msg as { ohmyagentMessageId?: string }).ohmyagentMessageId! }
+                      : {}),
+                    at: msg.timestamp,
+                  },
+                ]
+              : [];
+        // A steer was injected into the running turn rather than sent as its own
+        // prompt: the model answers it inside the reply that is already
+        // streaming, so history has to mark the row (the WebUI badges it) or the
+        // transcript reads as a question nobody answered.
+        const isSteer = (msg as { ohmyagentSteer?: boolean }).ohmyagentSteer === true;
+        for (const row of rowsToWrite) {
           // Extract file links from user message content (e.g. uploaded attachments)
           const userFiles: Array<{ name: string; path: string }> = [];
           const userFileLinkRegex =
             /\[([^\[\]]+)\]\((\/(?:api\/files\/(?:serve|download)\?[^)\s]+))\)/g;
           let ufMatch: RegExpExecArray | null;
           const ufSeen = new Set<string>();
-          while ((ufMatch = userFileLinkRegex.exec(content)) !== null) {
+          while ((ufMatch = userFileLinkRegex.exec(row.text)) !== null) {
             const linkUrl = ufMatch[2];
             if (!ufSeen.has(linkUrl)) {
               ufSeen.add(linkUrl);
               userFiles.push({ name: ufMatch[1], path: linkUrl });
             }
           }
-          const userMeta = userFiles.length > 0 ? JSON.stringify({ files: userFiles }) : null;
+          const userMeta =
+            userFiles.length > 0 || isSteer
+              ? JSON.stringify({
+                  ...(userFiles.length > 0 ? { files: userFiles } : {}),
+                  ...(isSteer ? { steer: true } : {}),
+                })
+              : null;
           messageRepository.create({
-            // A message sent mid-turn (steer) carries the WebUI's own message id
-            // when the caller supplied one (OhMyAgent), so the client echo it
-            // already rendered dedupes against this row by exact id instead of
-            // lingering as a second copy of the same bubble.
-            id: (msg as { ohmyagentMessageId?: string }).ohmyagentMessageId || generateId(),
+            id: row.id || generateId(),
             session_id: sessionKey,
             role: 'user',
-            content,
+            content: row.text,
             metadata: userMeta,
-            created_at: nextCreatedAt(msg.timestamp),
+            created_at: nextCreatedAt(row.at ?? msg.timestamp),
           });
         }
         continue;

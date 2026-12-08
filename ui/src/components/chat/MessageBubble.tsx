@@ -1,6 +1,6 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { AlertTriangle, Bot, User, Download, FileText, X, Zap } from 'lucide-react';
+import { AlertTriangle, Bot, User, Download, FileText, X, Zap, CornerUpRight } from 'lucide-react';
 import type { Message, MessageSegment, ToolCall, ChatProviderError } from '../../types/session';
 import ToolCallCard from './ToolCallCard';
 import ToolCallsGroup from './ToolCallsGroup';
@@ -693,6 +693,19 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               </div>
             )}
           </div>
+        )}
+
+        {/* A steer has no reply of its own below: the model answered it inside
+            the turn that was already running, above this message. The badge is
+            what keeps that from reading as a lost answer. */}
+        {isUser && message.steer && (
+          <span
+            title={t('chat.steerBadgeHint')}
+            className="mt-1 inline-flex items-center gap-1 px-1 text-[11px] text-neutral-400 dark:text-neutral-500"
+          >
+            <CornerUpRight size={11} className="shrink-0" />
+            {t('chat.steerBadge')}
+          </span>
         )}
 
         {/* User-uploaded file attachments — render as download buttons */}

@@ -61,8 +61,11 @@
       "manageAgents": "Manage agents",
       "manageProviders": "Manage models & providers",
       "reasoningLevel": "Deep thinking",
-      "reasoningLevelDefault": "Default"
+      "reasoningLevelDefault": "Default",
+      "steerHint": "The agent is running: sending steers the current turn, so the answer continues in the reply above instead of a new one. Use /queue to get a separate reply."
     },
+    "steerBadge": "Steered",
+    "steerBadgeHint": "This message was injected into the running turn, so the model answered it inside the reply above instead of in a separate one.",
     "thinking": "Thinking",
     "activity": {
       "running": "Running",

@@ -407,7 +407,12 @@ class SessionStream {
   /** Bubbles closed by a pause card, oldest first (see {@link ClosedBubble}). */
   private closedBubbles: ClosedBubble[] = [];
   private runningTools = new Map<string, ToolCall>();
-  private steerBubble = false;
+  /**
+   * A steer was queued during the current run and its turn boundary has not
+   * been seen yet (see {@link noteSteer}). The next `turn_start` belongs to the
+   * same run, so it must neither restart the strip nor count as a new turn.
+   */
+  private steerPending = false;
   private approvalMessages = new Map<string, Message>();
   private questionMessages = new Map<string, Message>();
   /** Turn nesting count — `done` only stops the spinner on the last one. */
@@ -415,6 +420,11 @@ class SessionStream {
 
   /** Bubbles whose turn emitted done/error: persisted before the event. */
   private completedBubbles = new Set<string>();
+  /**
+   * Ids of echoed steer messages. Their absence from a refetch means the gateway
+   * never delivered them (the turn ended first) — see {@link pruneAfterRefetch}.
+   */
+  private steerEchoes = new Set<string>();
 
   private abort: AbortController | null = null;
   /**
@@ -538,6 +548,7 @@ class SessionStream {
     this.sendingFlag = true;
     this.thinkingFlag = false;
     this.retryStatusValue = null;
+    this.steerPending = false;
     this.resetActivity();
     this.lastActivity = Date.now();
     if (!params.preserveContent) {
@@ -579,21 +590,38 @@ class SessionStream {
    * slash command routed through /chat/steer).
    */
   echo(messages: Message[], clearPrevious = false): void {
+    // Remember which of these were steers: a steer the gateway never delivers
+    // (the user stopped the turn first) is never persisted, and the refetch is
+    // what tells the two cases apart (see pruneAfterRefetch).
+    for (const m of messages) {
+      if (m.steer) this.steerEchoes.add(m.id);
+    }
     this.applyMessages(messages, clearPrevious);
   }
 
   /**
-   * Prepare the bubble for a steer response. The original turn's `done` may
-   * never arrive (the steer interrupted it), so the counter resets and this
-   * turn's `done` is what ends the spinner.
+   * A steer message was queued while the turn is still running.
+   *
+   * A steer does not end the turn and does not open one: the gateway delivers
+   * it at the next round boundary of the SAME run, and that run's single
+   * `done` arrives afterwards (one `agent_start` per run, so no second
+   * `turn_start` ever reaches this stream). The live activity strip must
+   * therefore survive untouched — clearing it here is what made the card
+   * vanish for the rest of the turn and reappear only with the model's next
+   * round minutes later, and it also reset the strip's own turn clock.
+   *
+   * Only the bubble is split, exactly like a pause card does: the reply that
+   * follows the steer becomes its own message, stamped after the echoed user
+   * message, instead of being merged into a bubble created before it.
    */
-  beginSteerTurn(): void {
-    this.activeTurns = 0;
-    this.beginTurn();
-    this.steerBubble = true;
+  noteSteer(): void {
+    // Split the bubble the way a pause card does — the reply that follows the
+    // steer belongs below the echoed message — but keep the strip, which
+    // describes a run that has not stopped.
+    if (this.timeline.isEmpty) this.discardBubble();
+    else this.closeBubble();
+    this.steerPending = true;
     this.sendingFlag = true;
-    this.thinkingFlag = false;
-    this.resetActivity();
     this.notify();
   }
 
@@ -650,17 +678,31 @@ class SessionStream {
    * only when its persisted copy is known to exist: exact id (user messages
    * share the clientMsgId), a completed turn (persisted before done), or a
    * conservative content overlap for connections lost without a terminal event.
+   *
+   * The steer echo is the one bubble whose absence is proof: the server persists
+   * a steer under that exact id before the turn's `done`, so a steer the refetch
+   * does not know was never delivered — the user stopped the turn before its
+   * round boundary, and the gateway dropped it with the turn instead of leaking
+   * it into the next one. Keeping it would leave a bubble claiming to have been
+   * injected into a turn that never saw it.
    */
   pruneAfterRefetch(fetched: Message[]): void {
     const fetchedIds = new Set(fetched.map((m) => m.id));
     const kept = this.messages.filter((m) => {
       if (isStreamOnlyCard(m)) return true;
       if (fetchedIds.has(m.id)) return false;
+      if (this.steerEchoes.has(m.id)) return false;
       if (this.completedBubbles.has(m.id)) return false;
       if (fetched.length > 0 && sharesToolCalls(m, fetched)) return false;
       if (fetched.length > 0 && fuzzyDuplicate(m, fetched)) return false;
       return true;
     });
+    for (const id of fetchedIds) this.steerEchoes.delete(id);
+    if (this.steerEchoes.size > 0) {
+      // Forget the records of bubbles that are gone for any other reason.
+      const liveIds = new Set(this.messages.map((m) => m.id));
+      for (const id of [...this.steerEchoes]) if (!liveIds.has(id)) this.steerEchoes.delete(id);
+    }
     if (kept.length !== this.messages.length) {
       devLog('[chatStream] pruned streaming bubbles', {
         before: this.messages.length,
@@ -743,6 +785,7 @@ class SessionStream {
     this.abortTransport();
     this.clearTimers();
     if (this.gcTimer) clearTimeout(this.gcTimer);
+    this.steerEchoes.clear();
     this.listeners.clear();
     this.turnListeners.clear();
   }
@@ -1005,6 +1048,18 @@ class SessionStream {
         toolCalls: this.toolCalls,
       });
     }
+    this.discardBubble();
+  }
+
+  /**
+   * Forget the open bubble without publishing it.
+   *
+   * The bubble that a steer splits is only published when it holds text: a round
+   * that produced nothing but tool calls is already on screen in the strip, and
+   * emitting an empty assistant row for it would leave a blank bubble in the
+   * transcript that no later event can fill.
+   */
+  private discardBubble(): void {
     this.assistantId = '';
     this.assistantCreatedAt = '';
     this.timeline = new AssistantTimeline();
@@ -1055,7 +1110,7 @@ class SessionStream {
       this.messages.filter((m) => m.role === 'user' || isStreamOnlyCard(m) || m.harnessImprovement),
     );
     this.activeTurns = 0;
-    this.steerBubble = false;
+    this.steerPending = false;
     this.assistantId = '';
     this.timeline = new AssistantTimeline();
     this.assistantCreatedAt = '';
@@ -1300,14 +1355,16 @@ class SessionStream {
     switch (event.type) {
       case 'turn_start':
         this.thinkingFlag = true;
-        // A new agent run: its activity record starts empty, and its phase
-        // arrives with the first `phase` event (pi-mono's `turn_start`).
-        this.resetActivity();
-        // Reuse the bubble eagerly created by beginSteerTurn.
-        if (this.steerBubble) {
-          this.steerBubble = false;
-          this.activeTurns = 1;
+        if (this.steerPending) {
+          // The steer was just delivered at a round boundary of the run that is
+          // already counted: the strip keeps its clock and its steps, and the
+          // post-steer bubble is opened lazily by the first content event, at
+          // its own (later) timestamp.
+          this.steerPending = false;
         } else {
+          // A new agent run: its activity record starts empty, and its phase
+          // arrives with the first `phase` event (pi-mono's `turn_start`).
+          this.resetActivity();
           this.beginTurn();
         }
         // turn_start publishes no bubble, and React reads the snapshot through
@@ -1843,6 +1900,7 @@ class SessionStream {
       this.sendingFlag = false;
       this.thinkingFlag = false;
       this.liveFlag = false;
+      this.steerPending = false;
       // The strip is gone: the bubble now carries the collapsed row, and the
       // history row that replaces it holds the same record.
       this.activity = null;
@@ -1873,6 +1931,7 @@ class SessionStream {
     this.sendingFlag = false;
     this.thinkingFlag = false;
     this.liveFlag = false;
+    this.steerPending = false;
     this.activity = null;
     this.activityEntries = [];
     if (!this.replaying) this.abortTransport();
@@ -2083,8 +2142,9 @@ class ChatStreamStore {
     this.stream(sessionId, projectId).echo(messages, clearPrevious);
   }
 
-  beginSteerTurn(sessionId: string, projectId: string): void {
-    this.stream(sessionId, projectId).beginSteerTurn();
+  /** A steer message was queued: keep the running turn's strip, split the bubble. */
+  noteSteer(sessionId: string, projectId: string): void {
+    this.stream(sessionId, projectId).noteSteer();
     this.ensureAliveWatcher();
   }
 

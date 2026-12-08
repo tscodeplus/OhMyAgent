@@ -61,8 +61,11 @@
       "manageAgents": "管理智能体",
       "manageProviders": "管理模型与供应商",
       "reasoningLevel": "深度思考",
-      "reasoningLevelDefault": "默认强度"
+      "reasoningLevelDefault": "默认强度",
+      "steerHint": "Agent 正在运行：发送的内容会插入当前回合（steer），回答接在上一条回复里，不会单独作答。要逐条回复请用 /queue。"
     },
+    "steerBadge": "已插入当前回合",
+    "steerBadgeHint": "这条消息是插话（steer）：它被注入到正在运行的回合里，模型的回答写在上一条回复中，所以没有单独的回复。",
     "thinking": "思考中",
     "activity": {
       "running": "运行中",
