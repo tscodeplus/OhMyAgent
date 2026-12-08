@@ -1,4 +1,9 @@
-import { EditableSurface, EditableSurfaceKind, FailureContext, FailurePattern } from './types.js';
+import type {
+  EditableSurface,
+  EditableSurfaceKind,
+  FailureContext,
+  FailurePattern,
+} from './types.js';
 import { readFile } from 'node:fs/promises';
 import { parse as parseYaml } from 'yaml';
 

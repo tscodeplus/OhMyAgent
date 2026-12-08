@@ -169,7 +169,7 @@ export interface UpdateMessageData {
 }
 
 /** Response data from typing state endpoint. */
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+
 export interface TypingStateData {}
 
 // ─── Approval Types ───

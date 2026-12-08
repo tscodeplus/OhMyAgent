@@ -1,6 +1,6 @@
 import type { AppConfig, AppServices } from '../types.js';
 import type { openDatabase } from '../../memory/db.js';
-import { AgentService } from '../../agent/agent-service.js';
+import type { AgentService } from '../../agent/agent-service.js';
 import { MaintenanceScheduler } from '../../memory/maintenance/maintenance-scheduler.js';
 import { MaintenanceRunRepository } from '../../memory/maintenance/maintenance-run-repository.js';
 import { createEmbeddingBackfillJob } from '../../memory/maintenance/jobs/embedding-backfill-job.js';
@@ -17,7 +17,7 @@ import { loadConfig } from '../config.js';
 import { DreamCycle } from '../../memory/dream-cycle.js';
 import type { MergeConfig } from '../../memory/memory-merge.js';
 import type { AuxModelConfig } from '../../memory/aux-llm-client.js';
-import { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
+import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
 import { CronStore } from '../../cron/store.js';
 import { JobRunner, type AgentRunner } from '../../cron/job-runner.js';
 import { CronScheduler } from '../../cron/scheduler.js';

@@ -3,7 +3,7 @@
  */
 
 import type { FastifyInstance } from 'fastify';
-import { ProjectStore } from './project-store.js';
+import type { ProjectStore } from './project-store.js';
 
 /** How the bootstrap response carries the default project's chat list. */
 export interface ProjectRouteDeps {

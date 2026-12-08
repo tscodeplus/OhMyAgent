@@ -10,7 +10,7 @@
 // changes stay supervised across process restarts.
 // ---------------------------------------------------------------------------
 
-import { AutoRollbackConfig } from './types.js';
+import type { AutoRollbackConfig } from './types.js';
 import { execFile } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';

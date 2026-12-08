@@ -1,4 +1,4 @@
-import { HarnessRateLimitConfig, FailurePattern } from './types.js';
+import type { HarnessRateLimitConfig, FailurePattern } from './types.js';
 
 export class HarnessRateLimiter {
   private config: HarnessRateLimitConfig;

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import {
+import type {
   FailureContext,
   ImprovementProposal,
   DiagnosisResult,
@@ -14,7 +14,7 @@ import {
   ProposalDiff,
   ProposalImpact,
 } from './types.js';
-import { EditableSurfaceProvider } from './editable-surfaces.js';
+import type { EditableSurfaceProvider } from './editable-surfaces.js';
 import { generateId } from '../shared/ids.js';
 import pino from 'pino';
 

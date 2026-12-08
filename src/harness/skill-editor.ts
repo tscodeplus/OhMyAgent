@@ -11,7 +11,7 @@
 
 import { readFile, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { ImprovementProposal, ApplyResult, ValidationResult } from './types.js';
+import type { ImprovementProposal, ApplyResult, ValidationResult } from './types.js';
 import pino from 'pino';
 
 const logger = pino();

@@ -3,7 +3,7 @@ import type { MemoryRepository } from './repositories/memory-repository.js';
 import type { Memory } from './repositories/memory-repository.js';
 import type { EmbeddingRepository } from './repositories/embedding-repository.js';
 import type { EmbeddingClient } from '../provider/embedding-client.js';
-import { CircuitBreaker } from './circuit-breaker.js';
+import type { CircuitBreaker } from './circuit-breaker.js';
 import { QueryResultCache } from './query-result-cache.js';
 import { hashContent, bufferToFloat32Array } from './repositories/index.js';
 import type { EmbeddingCacheRepository } from './repositories/embedding-cache-repository.js';

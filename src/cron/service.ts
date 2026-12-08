@@ -1,5 +1,5 @@
 import { CronExpressionParser } from 'cron-parser';
-import { CronStore } from './store.js';
+import type { CronStore } from './store.js';
 import type { CronJob, CronSchedule, JobRunResult, ScheduleInput } from './types.js';
 import type { JobRunner } from './job-runner.js';
 import type { CronScheduler } from './scheduler.js';

@@ -1,4 +1,4 @@
-import { OffloadRecord } from './offload-store.js';
+import type { OffloadRecord } from './offload-store.js';
 
 // ---------------------------------------------------------------------------
 // Exported types

@@ -3,7 +3,7 @@ import type { AgentFactory } from '../../agent/agent-factory.js';
 import { ToolRegistryImpl } from '../../tools/registry.js';
 import { ToolPlatformRegistryImpl } from '../../tools/platform/registry.js';
 import { AgentToolAdapterImpl } from '../../tools/platform/agent-tool-adapter.js';
-import { PolicyCenterImpl } from '../../policy/policy-center.js';
+import type { PolicyCenterImpl } from '../../policy/policy-center.js';
 import { configEventBus } from '../config-event-bus.js';
 import { createShellTool } from '../../tools/builtins/shell-tool.js';
 import { createFileReadTool } from '../../tools/builtins/file-read-tool.js';
@@ -72,9 +72,9 @@ import { createNotesSearchToolDefinition } from '../../tools/builtins/notes/note
 import type { NotesSearchArgs } from '../../tools/builtins/notes/notes-search-tool.js';
 import type { ToolDefinition } from '../../tools/platform/tool-definition.js';
 import type { NotesService } from '../../notes/service-contract.js';
-import { AgentManager } from '../../agent/agent-manager.js';
-import { OrchestratorImpl } from '../../orchestrator/orchestrator.js';
-import { ComputerUseHost } from '../../computer-use/computer-host.js';
+import type { AgentManager } from '../../agent/agent-manager.js';
+import type { OrchestratorImpl } from '../../orchestrator/orchestrator.js';
+import type { ComputerUseHost } from '../../computer-use/computer-host.js';
 import type { MemoryServices } from './memory-services.js';
 import type { MemoryChangeEvent } from '../../memory/memory-writer.js';
 

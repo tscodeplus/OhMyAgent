@@ -10,7 +10,7 @@
  *   Both POST routes are protected by a sliding-window rate limiter keyed by IP address.
  */
 
-import http from 'node:http';
+import type http from 'node:http';
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from 'fastify';
 import { decryptEvent, authenticateEvent, type FeishuAuthConfig } from './feishu-auth.js';
 import type { FeishuRouter } from './feishu-router.js';

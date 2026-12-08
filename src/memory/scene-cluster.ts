@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import type { Logger } from 'pino';
 import { parseEpochMs } from '../shared/timestamp.js';
-import { MemoryRepository, Memory } from './repositories/memory-repository.js';
+import type { MemoryRepository, Memory } from './repositories/memory-repository.js';
 
 export interface SceneCluster {
   /** 场景标识 */

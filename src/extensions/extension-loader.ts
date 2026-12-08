@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { ExtensionManifest, ExtensionAPI } from './types.js';
+import pino from 'pino';
 
 // Check if running from compiled dist/ (production mode)
 function isCompiledMode(): boolean {
@@ -42,9 +44,6 @@ function resolveModulePath(baseDir: string, manifestId: string, mainFile: string
 
   return null;
 }
-
-import type { ExtensionManifest, ExtensionAPI } from './types.js';
-import pino from 'pino';
 
 const logger = pino({ name: 'extension-loader', level: process.env.LOG_LEVEL ?? 'info' });
 
@@ -96,20 +95,16 @@ export class ExtensionLoader {
   }
 
   async load(manifest: ExtensionManifest, baseDir: string, api: ExtensionAPI): Promise<void> {
-    try {
-      const mainFile = manifest.main || 'index.js';
-      const modulePath = resolveModulePath(baseDir, manifest.id, mainFile);
-      if (!modulePath) {
-        throw new Error(`Module entry not found: ${join(baseDir, manifest.id, mainFile)}`);
-      }
-      const importUrl = toImportPath(modulePath);
-      const mod = await import(importUrl);
-      if (typeof mod.default !== 'function') {
-        throw new Error(`Extension module must export a default function`);
-      }
-      await mod.default(api);
-    } catch (err) {
-      throw err;
+    const mainFile = manifest.main || 'index.js';
+    const modulePath = resolveModulePath(baseDir, manifest.id, mainFile);
+    if (!modulePath) {
+      throw new Error(`Module entry not found: ${join(baseDir, manifest.id, mainFile)}`);
     }
+    const importUrl = toImportPath(modulePath);
+    const mod = await import(importUrl);
+    if (typeof mod.default !== 'function') {
+      throw new Error(`Extension module must export a default function`);
+    }
+    await mod.default(api);
   }
 }

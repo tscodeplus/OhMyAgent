@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import type { ExtensionManifest, ExtensionAPI, ExtensionHooks, LoadedExtension } from './types.js';
 import type { ChannelAdapter } from '../channel/types.js';
 import type { ResolvedAgentConfig } from '../agent/config-types.js';
-import { ExtensionLoader } from './extension-loader.js';
+import type { ExtensionLoader } from './extension-loader.js';
 
 export class ExtensionManager {
   private extensions: LoadedExtension[] = [];

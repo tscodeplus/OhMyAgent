@@ -20,7 +20,7 @@ import type {
   ActionResult,
 } from '../types.js';
 import type { ComputerUseSettings } from '../settings.js';
-import { SSHPool } from '../transports/ssh-pool.js';
+import type { SSHPool } from '../transports/ssh-pool.js';
 import type { Logger } from 'pino';
 import { psListWindows, wrapPowerShell } from '../powershell-scripts.js';
 import { listLinuxApps, readLinuxWindowState, performLinuxAction } from '../ssh-actions-linux.js';

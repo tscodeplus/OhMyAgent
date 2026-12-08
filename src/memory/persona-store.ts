@@ -1,4 +1,4 @@
-import { MemoryRepository } from './repositories/memory-repository.js';
+import type { MemoryRepository } from './repositories/memory-repository.js';
 import {
   type UserPersona,
   createEmptyPersona,

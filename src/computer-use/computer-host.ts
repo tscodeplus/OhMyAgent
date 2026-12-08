@@ -19,8 +19,9 @@ import type {
   ComputerUseCapabilities,
 } from './types.js';
 import type { ComputerUseProvider } from './provider-contract.js';
-import { ComputerProviderRegistry, resolveComputerProviderId } from './provider-registry.js';
-import { ComputerLeaseRegistry } from './lease-registry.js';
+import type { ComputerProviderRegistry } from './provider-registry.js';
+import { resolveComputerProviderId } from './provider-registry.js';
+import type { ComputerLeaseRegistry } from './lease-registry.js';
 import { computerUseError, COMPUTER_USE_ERRORS } from './errors.js';
 import type { ComputerUseSettings } from './settings.js';
 import { canonicalComputerUseAppTarget } from './app-approval-subject.js';

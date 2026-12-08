@@ -5,7 +5,8 @@ import type { EmbeddingRepository } from './repositories/embedding-repository.js
 import type { EmbeddingClient } from '../provider/embedding-client.js';
 import type { EmbeddingCacheRepo } from './repositories/embedding-cache-repository.js';
 import { hashContent, bufferToFloat32Array } from './repositories/embedding-cache-repository.js';
-import { extractMemoryTerms, MemoryTermRepository } from './repositories/memory-term-repository.js';
+import type { MemoryTermRepository } from './repositories/memory-term-repository.js';
+import { extractMemoryTerms } from './repositories/memory-term-repository.js';
 import { mergeMemory, appendTimeline, appendMemoryDispute } from './memory-merge.js';
 import type { MergeConfig } from './memory-merge.js';
 import { matchesMemoryAccess } from './memory-access-policy.js';

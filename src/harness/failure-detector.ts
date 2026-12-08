@@ -6,7 +6,7 @@
 // least; the first match is returned.
 // ---------------------------------------------------------------------------
 
-import {
+import type {
   FailureContext,
   FailureSignal,
   FailurePattern,

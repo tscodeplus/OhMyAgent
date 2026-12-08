@@ -2,7 +2,7 @@
 // ApprovalPolicy — Ordered rule evaluation engine for harness change approval
 // ---------------------------------------------------------------------------
 
-import {
+import type {
   ApprovalRule,
   ApprovalAction,
   AutoRollbackConfig,
