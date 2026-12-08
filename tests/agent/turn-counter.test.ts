@@ -1,5 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { turnCounter, planOnlyReflection } from '../../src/agent/turn-counter.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  turnCounter,
+  planOnlyReflection,
+  clearPendingReflection,
+  getPendingReflection,
+  setPendingReflection,
+} from '../../src/agent/turn-counter.js';
 
 const SESSION = 'test-session';
 
@@ -255,5 +261,57 @@ describe('P3: spawn reflections carry the tool_search discovery hint', () => {
     }
     const result = turnCounter.evaluate(SESSION, 0);
     expect(result).toContain(HINT);
+  });
+});
+
+// ============================================================================
+// Pending reflection — the nudge rides the trailing block, not the chain
+// ============================================================================
+
+/**
+ * The reflection used to be appended to the running message chain, where it sat
+ * in the MIDDLE of the turn and vanished from the next turn's replay — a
+ * mid-chain prefix divergence that re-billed everything after it (measured
+ * 2026-12-08: 92.7 % of a cacheable prefix lost on one turn). It is now queued
+ * here and rendered into the trailing block by `context-transform`.
+ */
+describe('P3: pending reflection handoff', () => {
+  const PENDING = 'pending-reflection-session';
+
+  afterEach(() => {
+    clearPendingReflection(PENDING);
+    clearPendingReflection('other-session');
+  });
+
+  it('has nothing to render before a reflection is produced', () => {
+    expect(getPendingReflection(PENDING)).toBeUndefined();
+  });
+
+  it('hands the queued text to the next prompt build', () => {
+    setPendingReflection(PENDING, '<system-reminder>spawn now</system-reminder>');
+    expect(getPendingReflection(PENDING)).toBe('<system-reminder>spawn now</system-reminder>');
+  });
+
+  it('keeps the newest reflection when a second one is produced in the same run', () => {
+    setPendingReflection(PENDING, 'first');
+    setPendingReflection(PENDING, 'second');
+    expect(getPendingReflection(PENDING)).toBe('second');
+  });
+
+  it('drops the reflection at the turn boundary so it cannot leak forward', () => {
+    setPendingReflection(PENDING, 'stale nudge');
+    clearPendingReflection(PENDING);
+    expect(getPendingReflection(PENDING)).toBeUndefined();
+  });
+
+  it('is session-scoped and ignores empty input', () => {
+    setPendingReflection('other-session', 'other nudge');
+    setPendingReflection(PENDING, '');
+    expect(getPendingReflection(PENDING)).toBeUndefined();
+    expect(getPendingReflection('other-session')).toBe('other nudge');
+  });
+
+  it('answers undefined for a missing session id instead of throwing', () => {
+    expect(getPendingReflection(undefined)).toBeUndefined();
   });
 });

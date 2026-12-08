@@ -1,8 +1,10 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTransformContext } from '../../src/agent/context-transform.js';
+import { clearPendingReflection, setPendingReflection } from '../../src/agent/turn-counter.js';
+import { forgetMidTurnUnlocks } from '../../src/agent/cache-head.js';
 
 const { mockCompressContext, mockEstimateTokens, mockPrewarmCompressionSummary } = vi.hoisted(
   () => ({
@@ -1304,6 +1306,123 @@ describe('unlocked deferred tools', () => {
     expect(text).toContain('tool_19');
     expect(text).not.toContain('tool_20');
     expect(text).toContain('(+5 more)');
+  });
+});
+
+// ─── Turn-scoped orchestration reflection (turn-counter) ───
+
+describe('orchestration reflection rendered as the trailing block', () => {
+  const sessionId = 'reflection-trailing-session';
+
+  afterEach(() => {
+    clearPendingReflection(sessionId);
+  });
+
+  it('renders the queued nudge at the tail instead of appending a chain message', async () => {
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId });
+    const transcript = [
+      { role: 'system', content: 'prompt', timestamp: 1 },
+      { role: 'user', content: 'index the repo', timestamp: 2 },
+      { role: 'assistant', content: 'reading files', timestamp: 3 },
+      { role: 'user', content: 'go on', timestamp: 4 },
+    ];
+    setPendingReflection(
+      sessionId,
+      '<system-reminder>\nspawn parallel workers\n</system-reminder>',
+    );
+
+    const result = await transform(transcript);
+
+    // Visible to the model, but only ever in the message that is replaced on
+    // the next request — never inside the replayed transcript.
+    expect(trailingText(result)).toContain('spawn parallel workers');
+    expect(result).toHaveLength(transcript.length + 1);
+    expect(result[result.length - 1].injected).toBe(true);
+    for (const message of result.slice(0, transcript.length)) {
+      expect(JSON.stringify(message.content)).not.toContain('spawn parallel workers');
+    }
+  });
+
+  it('renders the reflection on every request of the run, not once', async () => {
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId });
+    const base = [
+      { role: 'system', content: 'prompt', timestamp: 1 },
+      { role: 'user', content: 'index the repo', timestamp: 2 },
+    ];
+    setPendingReflection(sessionId, 'parallelize this');
+
+    const first = await transform(base);
+    const second = await transform([
+      ...base,
+      { role: 'assistant', content: 'working', timestamp: 3 },
+    ]);
+
+    expect(trailingText(first)).toContain('parallelize this');
+    expect(trailingText(second)).toContain('parallelize this');
+  });
+
+  it('renders nothing when no reflection was queued', async () => {
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId });
+    const result = await transform([{ role: 'user', content: 'hi', timestamp: 1 }]);
+    expect(trailingText(result)).not.toContain('<system-reminder>');
+  });
+});
+
+// ─── Mid-turn tool unlock: the re-bill the head fingerprint cannot see ───
+
+describe('mid-turn tool unlock logging', () => {
+  const toolCall = (name: string) => ({ name, label: name, description: name, parameters: {} });
+  const sessionId = 'mid-turn-unlock-session';
+
+  afterEach(() => {
+    forgetMidTurnUnlocks(sessionId);
+  });
+
+  const unlockLines = (info: ReturnType<typeof vi.fn>) =>
+    info.mock.calls.filter(([, msg]) => String(msg).includes('tools unlocked mid-turn'));
+
+  it('reports an unlock once per runtime, not on every request', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId, logger });
+    const chain = [
+      { role: 'system', content: 'prompt', timestamp: 1 },
+      { role: 'user', content: 'search the news', timestamp: 2 },
+      { role: 'system', content: '', toolsAdded: [toolCall('web_search')], timestamp: 3 },
+    ];
+
+    await transform(chain);
+    expect(unlockLines(logger.info)).toHaveLength(1);
+    expect(unlockLines(logger.info)[0][0]).toMatchObject({ unlocked: ['web_search'] });
+
+    // The `toolsAdded` message stays in the chain forever; a second build must
+    // not repeat the line (the drift started once).
+    await transform([...chain, { role: 'assistant', content: 'searching', timestamp: 4 }]);
+    expect(unlockLines(logger.info)).toHaveLength(1);
+  });
+
+  it('reports the same tool again after the runtime was disposed', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId, logger });
+    const chain = [
+      { role: 'user', content: 'search the news', timestamp: 2 },
+      { role: 'system', content: '', toolsAdded: [toolCall('web_search')], timestamp: 3 },
+    ];
+
+    await transform(chain);
+    expect(unlockLines(logger.info)).toHaveLength(1);
+
+    // A rebuilt runtime re-renders the head from live config, so the first
+    // unlock of the new runtime is a new event worth its own line.
+    forgetMidTurnUnlocks(sessionId);
+    await transform(chain);
+    expect(unlockLines(logger.info)).toHaveLength(2);
+  });
+
+  it('reports nothing for a session that never unlocked a tool', async () => {
+    const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn() };
+    const transform = createTransformContext({ maxMessages: 20, sessionKey: sessionId, logger });
+    await transform([{ role: 'user', content: 'hi', timestamp: 1 }]);
+    expect(unlockLines(logger.info)).toHaveLength(0);
   });
 });
 

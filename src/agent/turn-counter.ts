@@ -23,6 +23,51 @@ export interface TurnCounterState {
 const store = new Map<string, TurnCounterState>();
 const REFLECTION_DEBOUNCE_MS = 120_000; // 2 minutes between injections
 
+/**
+ * Reflections waiting to be rendered into the NEXT request's trailing block.
+ *
+ * A reflection is produced at a ROUND boundary (`prepareNextTurnWithContext`)
+ * and used to be appended to the running message chain as a `user` message.
+ * That message is never persisted, so the next turn's replay does not contain
+ * it — and because it was appended in the middle of the turn (the model keeps
+ * calling tools after it) the replay diverges at that INDEX, not at the end:
+ * everything after it is re-billed at full price (measured 2026-12-08 on a
+ * four-turn session: 92.7 % of a cacheable prefix thrown away).
+ *
+ * Handing the text to `context-transform`'s trailing block instead keeps the
+ * nudge in the one message that is replaced on every request, which is exactly
+ * the shape a prefix cache tolerates (`cache-head.ts`, `tailReplaced`).
+ *
+ * Lifetime is the TURN, not the round: the model reads it on every remaining
+ * request of the run it was produced for (the same reach the appended message
+ * had), and `AgentService` clears it at the turn boundaries so it can never
+ * leak into the next turn's prompt.
+ */
+const pendingReflectionBySession = new Map<string, string>();
+const MAX_PENDING_SESSIONS = 200;
+
+/** Queue a reflection for the session's next prompt build. */
+export function setPendingReflection(sessionId: string, text: string): void {
+  if (!sessionId || !text) return;
+  pendingReflectionBySession.delete(sessionId);
+  pendingReflectionBySession.set(sessionId, text);
+  if (pendingReflectionBySession.size > MAX_PENDING_SESSIONS) {
+    const oldest = pendingReflectionBySession.keys().next();
+    if (!oldest.done) pendingReflectionBySession.delete(oldest.value);
+  }
+}
+
+/** The reflection this session's prompt build should render, if any. */
+export function getPendingReflection(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  return pendingReflectionBySession.get(sessionId);
+}
+
+/** Drop the session's reflection (turn end, /clear, session eviction). */
+export function clearPendingReflection(sessionId: string): void {
+  pendingReflectionBySession.delete(sessionId);
+}
+
 function getOrCreate(sessionId: string): TurnCounterState {
   let state = store.get(sessionId);
   if (!state) {

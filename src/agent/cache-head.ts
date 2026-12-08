@@ -371,6 +371,55 @@ export function rememberHead(current: HeadFingerprint): HeadChange | undefined {
 }
 
 /**
+ * Tools unlocked MID-TURN, per session, for the one-time log that explains a
+ * re-bill the head fingerprint cannot see.
+ *
+ * The factory renders the head once per turn (system prompt + the turn's
+ * initial declarations) and hashes that. The agent loop then unlocks deferred
+ * tools during the turn by pushing a system message carrying `toolsAdded`, and
+ * the NEXT request declares them — so the wire head no longer matches the
+ * hashed one. Tool declarations serialize BEFORE the messages, so this is a
+ * full re-bill of the whole prompt, and without this record it is invisible:
+ * `rememberHead` compared the factory's renders, both of which were identical.
+ *
+ * One log line per unlock, not per request: the chain keeps the `toolsAdded`
+ * message forever, so a set that is recomputed on every build would otherwise
+ * write a warn line per LLM call for the rest of the session. Cleared with the
+ * rest of the turn-scoped state so a tool unlocked in a later turn is reported
+ * again.
+ */
+const loggedUnlocksBySession = new Map<string, Set<string>>();
+
+/**
+ * Record the transcript's unlocked tool names, returning the ones that are new
+ * to this turn's log (the caller writes the line for those, and only those).
+ */
+export function noteMidTurnUnlocks(sessionId: string, names: readonly string[]): string[] {
+  if (!sessionId) return [];
+  const logged = loggedUnlocksBySession.get(sessionId) ?? new Set<string>();
+  const added: string[] = [];
+  for (const name of names) {
+    if (!name || logged.has(name)) continue;
+    logged.add(name);
+    added.push(name);
+  }
+  if (added.length > 0) {
+    loggedUnlocksBySession.delete(sessionId);
+    loggedUnlocksBySession.set(sessionId, logged);
+    if (loggedUnlocksBySession.size > MAX_SESSIONS) {
+      const oldest = loggedUnlocksBySession.keys().next();
+      if (!oldest.done) loggedUnlocksBySession.delete(oldest.value);
+    }
+  }
+  return added;
+}
+
+/** Forget the session's unlock log (turn boundaries, /clear, eviction). */
+export function forgetMidTurnUnlocks(sessionId: string): void {
+  loggedUnlocksBySession.delete(sessionId);
+}
+
+/**
  * Forget a session's head-side memory (idle/TTL eviction, /clear).
  *
  * `keepPrefix` is for the REBUILD paths (runtime eviction, MCP tool-set
@@ -388,6 +437,7 @@ export function forgetHead(sessionId: string, opts: { keepPrefix?: boolean } = {
   lastTurnBySession.delete(sessionId);
   lastReadingBySession.delete(sessionId);
   providerMissWindowBySession.delete(sessionId);
+  loggedUnlocksBySession.delete(sessionId);
   if (opts.keepPrefix) {
     // The dirty flag belongs to the OLD runtime's writes — a stale flag would
     // misclassify the rebuilt session's first reading, so it goes too.

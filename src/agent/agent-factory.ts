@@ -42,7 +42,12 @@ import { PendingApprovalStore } from './approval-store.js';
 import type { PromptManager } from '../prompt/prompt-manager.js';
 import type { PromptAssemblyOptions } from '../prompt/types.js';
 import { teamModeStore } from './team-mode-store.js';
-import { turnCounter, planOnlyReflection, hasSpawnCapability } from './turn-counter.js';
+import {
+  turnCounter,
+  planOnlyReflection,
+  hasSpawnCapability,
+  setPendingReflection,
+} from './turn-counter.js';
 import { isDeferrable } from '../tools/tool-search/classifier.js';
 import { estimateTokens, shouldActivate } from '../tools/tool-search/threshold.js';
 import { loadConfig as loadToolSearchConfig } from '../tools/tool-search/index.js';
@@ -1777,25 +1782,25 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
 
             logger?.info(
               { sessionId, reflectionLen: reflection.length },
-              '[P3] prepareNextTurn: injecting reflection',
+              '[P3] prepareNextTurn: queueing reflection for the trailing block',
             );
 
-            // Inject reflection as a user message at the END of the context
-            // (not in systemPrompt). This preserves the prefix cache — only the
-            // new trailing message causes a cache miss, not the entire context.
-            return {
-              context: {
-                ...ctx.context,
-                messages: [
-                  ...ctx.context.messages,
-                  {
-                    role: 'user',
-                    content: [{ type: 'text', text: reflection }],
-                    timestamp: Date.now(),
-                  } as any,
-                ],
-              },
-            };
+            // Hand the reflection to the next prompt build's TRAILING block
+            // instead of appending a `user` message to the running chain.
+            //
+            // Appending looked cache-safe ("only the new trailing message
+            // misses") but is not: the model keeps calling tools after the
+            // reflection, so the message ends up in the MIDDLE of the chain.
+            // It is never persisted, so the next turn's replay lacks it and
+            // the prefix diverges at its index — every following message is
+            // re-billed (measured: 92.7 % of a cacheable prefix lost on one
+            // turn). The trailing block is the one message that is replaced on
+            // every request, so the divergence always stays at the tail, and
+            // the model still reads the nudge on every remaining request of
+            // this turn. See `turn-counter.ts` (pending reflection) and the
+            // `appendTrailing` note in `context-transform.ts`.
+            setPendingReflection(sessionId, reflection);
+            return undefined;
           } catch {
             // Contract: must not throw — prevent hook failure from crashing the agent loop
             logger?.debug('Transform context failed in afterToolCall — returning undefined');

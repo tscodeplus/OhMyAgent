@@ -77,7 +77,13 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { estimateTokensForText } from '../shared/token-estimate.js';
 import { extractPreferredName } from '../memory/persona-store.js';
 import { isPromptInjection } from '../memory/memory-filter.js';
-import { computePrefixFingerprint, consumeColdRebuild, rememberPrefix } from './cache-head.js';
+import {
+  computePrefixFingerprint,
+  consumeColdRebuild,
+  noteMidTurnUnlocks,
+  rememberPrefix,
+} from './cache-head.js';
+import { getPendingReflection } from './turn-counter.js';
 import {
   CONTEXT_MESSAGE_GUARDRAIL,
   currentTurnStart,
@@ -2250,6 +2256,24 @@ export function createTransformContext(options?: TransformOptions) {
     }
     if (unlockedToolNames.size > 0) {
       const names = [...unlockedToolNames];
+      // Declarations serialize BEFORE the messages, so a tool that entered the
+      // declaration block mid-turn re-bills the whole prompt — a head change the
+      // factory's `cache head` line cannot report, because that hash covers what
+      // the factory rendered at construction. One line per unlocked tool (not
+      // per request: the chain keeps the `toolsAdded` message forever) is what
+      // makes an otherwise unexplained 0 % answerable from the log.
+      const newlyUnlocked = sessionKey ? noteMidTurnUnlocks(sessionKey, names) : [];
+      if (newlyUnlocked.length > 0) {
+        options?.logger?.info(
+          {
+            sessionId: sessionKey,
+            unlocked: newlyUnlocked,
+            declaredNow: names.length,
+            billedAtFullPrice: true,
+          },
+          'tools unlocked mid-turn — the declarations no longer match the head fingerprint, so this request re-bills the prefix',
+        );
+      }
       const listed = names.slice(0, MAX_UNLOCKED_TOOLS_IN_CONTEXT).join(', ');
       const more =
         names.length > MAX_UNLOCKED_TOOLS_IN_CONTEXT
@@ -2261,6 +2285,22 @@ export function createTransformContext(options?: TransformOptions) {
         `\n\n<unlocked_tools>\n[already unlocked — these are in your tools list; call them by name, no need to search] ${listed}${more}\n</unlocked_tools>`,
       );
     }
+
+    // Orchestration nudge produced at this run's round boundary
+    // (`prepareNextTurnWithContext` → `setPendingReflection`). It lives in the
+    // trailing block on purpose: appended to the message chain it would sit in
+    // the MIDDLE of the turn and be missing from the next turn's replay, which
+    // diverged the prefix at that index and re-billed everything after it
+    // (measured 2026-12-08: 92.7 % of a cacheable prefix lost on one turn).
+    // As part of the one message every request replaces, the divergence can
+    // only ever be at the tail, and the model still reads the nudge on every
+    // remaining request of the turn it was produced for.
+    //
+    // Keyed by the RAW session id, like every writer of this state: the factory
+    // queues under `sessionId` and `AgentService` clears at the turn boundaries,
+    // so the agent-namespaced injection scope would be a key nobody else holds.
+    const pendingReflection = sessionKey ? getPendingReflection(sessionKey) : undefined;
+    if (pendingReflection) appendTrailing(`\n\n${pendingReflection}`);
 
     // ── v9: Auto context compression (pi-style) ──
     // Trigger: (prefix + estimatedTokens) > contextWindow - reserveTokens.

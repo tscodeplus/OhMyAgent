@@ -33,8 +33,9 @@ import { generateId } from '../shared/ids.js';
 import { parseEpochMs } from '../shared/timestamp.js';
 import { OffloadStore } from '../runtime-artifacts/offload-store.js';
 import { EventBridge } from './event-bridge.js';
-import { forgetHead, markColdRebuild } from './cache-head.js';
+import { forgetHead, forgetMidTurnUnlocks, markColdRebuild } from './cache-head.js';
 import { forgetContextStats } from './context-stats.js';
+import { clearPendingReflection } from './turn-counter.js';
 import type { ImageContent } from '../pi-mono/ai/types.js';
 import type { VisionBridgeService } from '../vision-bridge/vision-bridge-service.js';
 import { persistMessages } from './message-persister.js';
@@ -928,6 +929,9 @@ export class AgentService {
       // the run it was typed into), so it must not merge into this turn's first
       // steer.
       runtime.pendingSteer = undefined;
+      // The orchestration nudge a round boundary queued for the previous turn is
+      // turn-scoped scaffolding: the next turn's prompt must not inherit it.
+      if (sessionId) clearPendingReflection(sessionId);
       runtime.lastTouchedAt = turnStart;
 
       if (this.persistence && sessionId) {
@@ -1174,6 +1178,13 @@ export class AgentService {
       // Nothing drains the steering queue outside the agent loop, so whatever is
       // still in it when the turn ends was never delivered (see dropUndeliveredSteer).
       this.dropUndeliveredSteer(runtime, sessionId);
+      // The reflection was rendered into this turn's trailing block only; it must
+      // not resurface as the next turn's instruction (see turn-counter.ts). The
+      // mid-turn unlock log is deliberately NOT cleared here: the line marks the
+      // moment a tool entered the surface, and repeating it on every later turn
+      // would claim a re-bill the rebuilt head may no longer have (see
+      // cache-head.ts `noteMidTurnUnlocks`).
+      if (sessionId) clearPendingReflection(sessionId);
       // A tool-set change that arrived during this turn was skipped by the
       // sweeper; this is the earliest moment its rebuild can be applied.
       this.rearmRuntimeInvalidationIfPending();
@@ -1689,6 +1700,7 @@ export class AgentService {
         runtime.turnActive = false;
         runtime.lastTouchedAt = Date.now();
         this.dropUndeliveredSteer(runtime, sessionId);
+        if (sessionId) clearPendingReflection(sessionId);
         this.rearmRuntimeInvalidationIfPending();
       });
   }
@@ -1897,6 +1909,12 @@ export class AgentService {
       forgetHead(sessionId);
     }
     forgetContextStats(sessionId);
+    // Turn-scoped prompt state dies with the runtime: a reflection queued for a
+    // request that will never be built, and the unlock log (a rebuild re-renders
+    // the head from live config, so the first unlock of the new runtime is a
+    // change worth reporting again) — see turn-counter.ts / cache-head.ts.
+    clearPendingReflection(sessionId);
+    forgetMidTurnUnlocks(sessionId);
   }
 
   /**
