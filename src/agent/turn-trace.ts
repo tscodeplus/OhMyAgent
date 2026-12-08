@@ -24,8 +24,23 @@ export type TimedTraceStep =
    * One judge-kernel decision (`id` is the decision point, e.g. `tool.risk`).
    * A judge call is work the turn waited for — blocking the tool or the round
    * for up to `judge.timeoutMs` — so it is a step, not invisible overhead.
+   *
+   * `action`/`source`/`fallbackReason` are the decision itself. They are carried
+   * on the step (not left to the ledger alone) so the settled summary can replay
+   * the same row the live strip showed — `tool.risk → ask` — instead of degrading
+   * to a bare point id once the turn is reloaded.
    */
-  | { type: 'judge'; id: string; ms: number; at: number };
+  | {
+      type: 'judge';
+      id: string;
+      ms: number;
+      at: number;
+      /** The policy action that was applied (`allow`, `ask`, `keep-all`…). */
+      action?: string;
+      /** Judged by the model, or the pre-judge fallback. */
+      source?: 'judge' | 'fallback';
+      fallbackReason?: string;
+    };
 
 /** What the dispatcher accumulates: ordered steps, totals derived from them. */
 export interface TurnTraceAccumulator {
@@ -36,7 +51,14 @@ export interface TurnTraceAccumulator {
 export type TraceStepSnapshot =
   | { type: 'thinking'; ms: number }
   | { type: 'tool'; id: string }
-  | { type: 'judge'; id: string; ms: number };
+  | {
+      type: 'judge';
+      id: string;
+      ms: number;
+      action?: string;
+      source?: 'judge' | 'fallback';
+      fallbackReason?: string;
+    };
 
 /** The shape emitted on the wire and stored in `metadata.trace`. */
 export interface TraceSnapshot {
@@ -104,6 +126,18 @@ export function summarizeTrace(trace: TurnTraceAccumulator): TraceSnapshot {
 
 function stripTimestamp(step: TimedTraceStep): TraceStepSnapshot {
   if (step.type === 'thinking') return { type: 'thinking', ms: step.ms };
-  if (step.type === 'judge') return { type: 'judge', id: step.id, ms: step.ms };
+  if (step.type === 'judge') {
+    return {
+      type: 'judge',
+      id: step.id,
+      ms: step.ms,
+      // Spread-when-present: an older row without a decision keeps its exact
+      // shape, and a fallback step is not a `judge` step claiming an action it
+      // never produced.
+      ...(step.action ? { action: step.action } : {}),
+      ...(step.source ? { source: step.source } : {}),
+      ...(step.fallbackReason ? { fallbackReason: step.fallbackReason } : {}),
+    };
+  }
   return { type: 'tool', id: step.id };
 }

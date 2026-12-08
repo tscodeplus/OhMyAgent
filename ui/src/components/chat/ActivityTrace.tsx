@@ -636,7 +636,11 @@ export function TraceSummaryLine({
   }
   const steps = Array.isArray(trace.steps) ? trace.steps : [];
   const hasSteps = steps.length > 0;
-  const hasBody = !!plan || skillRows.length > 0 || rows.length > 0;
+  // The steps ARE the body. A turn whose work was a judge decision and one
+  // thinking run has no plan, no skills and no tool calls — reading `hasBody`
+  // off those three alone folded `思考 1 毫秒 · 判官 1 次` into a dead line with no
+  // way to open the timeline that explains it.
+  const hasBody = hasSteps || !!plan || skillRows.length > 0 || rows.length > 0;
   if (parts.length === 0 && !hasBody) return null;
 
   return (
@@ -677,6 +681,9 @@ export function TraceSummaryLine({
                   <JudgeRow
                     key={`j-${i}`}
                     pointId={step.id}
+                    action={step.action}
+                    source={step.source}
+                    fallbackReason={step.fallbackReason}
                     durationMs={step.ms}
                     sessionId={sessionId}
                   />

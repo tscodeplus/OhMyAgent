@@ -493,7 +493,9 @@ describe('chat stream store — live activity strip', () => {
         reasoningMs: 0,
         toolCount: 0,
         judgeCount: 1,
-        steps: [{ type: 'judge', id: 'memory.inject', ms: 300 }],
+        steps: [
+          { type: 'judge', id: 'memory.inject', ms: 300, action: 'keep-all', source: 'judge' },
+        ],
       },
     });
 
@@ -504,7 +506,8 @@ describe('chat stream store — live activity strip', () => {
       .at(-1);
     expect(bubble?.trace).toMatchObject({
       judgeCount: 1,
-      steps: [{ type: 'judge', id: 'memory.inject', ms: 300 }],
+      // The decision is kept with the step so the settled card can name it.
+      steps: [{ type: 'judge', id: 'memory.inject', ms: 300, action: 'keep-all', source: 'judge' }],
     });
   });
 

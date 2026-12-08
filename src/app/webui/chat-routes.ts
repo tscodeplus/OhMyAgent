@@ -309,7 +309,17 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     // is derived rather than tracked, and a pause card splitting the trace sees
     // the step where it actually ran.
     const at = Math.max(0, Date.now() - info.latencyMs);
-    this.turnTrace.steps.push({ type: 'judge', id: info.pointId, ms: info.latencyMs, at });
+    // The decision rides on the step too, not just the live event: history
+    // replays the trace and would otherwise lose what the judge answered.
+    this.turnTrace.steps.push({
+      type: 'judge',
+      id: info.pointId,
+      ms: info.latencyMs,
+      at,
+      ...(info.action ? { action: info.action } : {}),
+      source: info.source,
+      ...(info.fallbackReason ? { fallbackReason: info.fallbackReason } : {}),
+    });
     this.callback({
       type: 'judge_decision',
       pointId: info.pointId,

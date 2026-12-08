@@ -218,7 +218,14 @@ describe('POST /chat — activity stream contract', () => {
     const done = frames.at(-1)!;
     expect(done.trace.judgeCount).toBe(1);
     expect(done.trace.steps.map((s: any) => s.type)).toEqual(['tool', 'judge']);
-    expect(done.trace.steps[1]).toEqual({ type: 'judge', id: 'tool.risk', ms: 420 });
+    expect(done.trace.steps[1]).toEqual({
+      type: 'judge',
+      id: 'tool.risk',
+      ms: 420,
+      // The decision itself rides along, so history can replay the row.
+      action: 'ask',
+      source: 'judge',
+    });
     // Timestamps stay on the server.
     expect(done.trace.steps.some((s: any) => 'at' in s)).toBe(false);
   });

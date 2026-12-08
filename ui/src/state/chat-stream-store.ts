@@ -1927,13 +1927,31 @@ function summarizeTurnTrace(event: SSEEvent, footer?: MessageFooter): TurnTrace 
   const steps = Array.isArray(raw?.steps)
     ? raw.steps.flatMap((step): TraceStep[] => {
         if (!step || typeof step !== 'object') return [];
-        const s = step as { type?: unknown; ms?: unknown; id?: unknown };
+        const s = step as {
+          type?: unknown;
+          ms?: unknown;
+          id?: unknown;
+          action?: unknown;
+          source?: unknown;
+          fallbackReason?: unknown;
+        };
         if (s.type === 'thinking' && typeof s.ms === 'number') {
           return [{ type: 'thinking', ms: s.ms }];
         }
         if (s.type === 'tool' && typeof s.id === 'string') return [{ type: 'tool', id: s.id }];
         if (s.type === 'judge' && typeof s.id === 'string') {
-          return [{ type: 'judge', id: s.id, ...(typeof s.ms === 'number' ? { ms: s.ms } : {}) }];
+          return [
+            {
+              type: 'judge',
+              id: s.id,
+              ...(typeof s.ms === 'number' ? { ms: s.ms } : {}),
+              // The decision travels with the step so the settled card can say
+              // `tool.risk → ask` like the live row did.
+              ...(typeof s.action === 'string' ? { action: s.action } : {}),
+              ...(s.source === 'judge' || s.source === 'fallback' ? { source: s.source } : {}),
+              ...(typeof s.fallbackReason === 'string' ? { fallbackReason: s.fallbackReason } : {}),
+            },
+          ];
         }
         return [];
       })

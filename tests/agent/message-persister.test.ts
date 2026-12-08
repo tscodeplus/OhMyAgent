@@ -431,7 +431,14 @@ describe('persistMessages row timestamps', () => {
         turnTrace: {
           tools: new Map([['tc1', 900]]),
           steps: [
-            { type: 'judge', id: 'tool.risk', ms: 420, at: t0 + 1_000 },
+            {
+              type: 'judge',
+              id: 'tool.risk',
+              ms: 420,
+              at: t0 + 1_000,
+              action: 'ask',
+              source: 'judge',
+            },
             { type: 'tool', id: 'tc1', at: t0 + 1_500 },
           ],
         },
@@ -447,7 +454,9 @@ describe('persistMessages row timestamps', () => {
       toolCount: 1,
       judgeCount: 1,
       steps: [
-        { type: 'judge', id: 'tool.risk', ms: 420 },
+        // What the judge answered travels with the step: the reloaded card must
+        // show `tool.risk → ask`, not just that tool.risk was asked.
+        { type: 'judge', id: 'tool.risk', ms: 420, action: 'ask', source: 'judge' },
         { type: 'tool', id: 'tc1' },
       ],
     });

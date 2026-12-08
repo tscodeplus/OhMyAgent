@@ -194,5 +194,17 @@ export type TraceStep =
   | { type: 'thinking'; ms: number }
   /** `id` joins the step to a persisted call in the same message's `tool_calls`. */
   | { type: 'tool'; id: string }
-  /** `id` is the judge decision point (`tool.risk`, `memory.inject`, …). */
-  | { type: 'judge'; id: string; ms?: number };
+  /**
+   * `id` is the judge decision point (`tool.risk`, `memory.inject`, …). The
+   * decision itself (`action`, `source`, `fallbackReason`) is stored with the
+   * step so a reloaded conversation shows what the judge answered, not only
+   * that it was asked.
+   */
+  | {
+      type: 'judge';
+      id: string;
+      ms?: number;
+      action?: string;
+      source?: 'judge' | 'fallback';
+      fallbackReason?: string;
+    };
