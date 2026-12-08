@@ -79,24 +79,18 @@ export function assembleTools(
    * Tools the intent narrowing removed from the direct surface (review
    * 2026-12-07, option A): they become forced-deferred — hidden from the
    * prompt, but IN the tool_search catalog and unlockable on demand, so a
-   * keyword-misclassified turn can still discover and call them.
+   * keyword-misclassified turn can still discover and call them. Passed as
+   * tool objects because they were removed from `tools` upstream (they must
+   * enter the catalog even though classification never sees them).
    */
-  forcedDeferredNames?: readonly string[],
+  forcedDeferredTools?: readonly AgentTool[],
 ): AssemblyResult {
   // Defensive: strip any bridge tools that may already be in the list
   const incoming = tools.filter((t) => !BRIDGE_TOOL_NAMES.has(t.name));
 
   const classified = classifyTools(incoming);
-  // Forced-deferred (intent-narrowed-out) tools move from visible to the
-  // deferral pool even when their name is core: narrowing is an explicit
-  // per-turn surface decision that outranks the name-based classification.
-  const forcedDeferred = new Set(forcedDeferredNames ?? []);
-  const visible: AgentTool[] = [];
-  const deferrable: AgentTool[] = [];
-  for (const t of classified.visible) {
-    (forcedDeferred.has(t.name) ? deferrable : visible).push(t);
-  }
-  deferrable.push(...classified.deferrable);
+  const visible = classified.visible;
+  const deferrable: AgentTool[] = [...classified.deferrable];
   // Tools named in forceVisible are never deferred (e.g. channel-injected
   // extraTools that must always stay directly callable AND prompt-visible).
   const forced = forceVisible ? deferrable.filter((t) => forceVisible.has(t.name)) : [];
@@ -105,7 +99,10 @@ export function assembleTools(
     : deferrable;
 
   const passthrough = (): AssemblyResult => ({
-    tools: incoming,
+    // Deferral not active: keep the narrowed-out tools in the array (visible)
+    // rather than dropping them — hiding a tool with no discovery mechanism
+    // would make it unreachable.
+    tools: [...incoming, ...(forcedDeferredTools ?? [])],
     activated: false,
     deferredCount: deferrableKept.length,
     deferredTokens: deferrableKept.length > 0 ? estimateTokens(deferrableKept) : 0,
@@ -117,7 +114,12 @@ export function assembleTools(
 
   if (deferrableKept.length === 0) return passthrough();
 
-  const deferredTokens = estimateTokens(deferrableKept);
+  let deferredExtraTokens = 0;
+  const deferredTokens =
+    estimateTokens(deferrableKept) +
+    (forcedDeferredTools?.length
+      ? forcedDeferredTools.reduce((s, t) => s + estimateTokens([t]), 0)
+      : 0);
 
   if (!shouldActivate(config, deferredTokens, contextLength)) {
     return passthrough();
@@ -131,6 +133,14 @@ export function assembleTools(
   const deferredCatalog = new Map<string, AgentTool>();
   const deferredFlagged: AgentTool[] = [];
   for (const t of deferrableKept) {
+    const flagged: AgentTool = { ...t, deferred: true };
+    deferredCatalog.set(flagged.name, flagged);
+    deferredFlagged.push(flagged);
+  }
+  // Intent-narrowed-out tools (review 2026-12-07 option A): flagged deferred
+  // and added to the catalog so tool_search can discover/unlock them even
+  // though they were removed from the direct surface.
+  for (const t of forcedDeferredTools ?? []) {
     const flagged: AgentTool = { ...t, deferred: true };
     deferredCatalog.set(flagged.name, flagged);
     deferredFlagged.push(flagged);

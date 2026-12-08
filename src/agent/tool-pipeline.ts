@@ -262,41 +262,6 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
     tools = tools.filter((t: any) => t.name !== 'spawn_agent' && t.name !== 'plan_and_spawn');
   }
 
-  // ── Stage 3.7: P4 intent narrowing ──
-  // Per-turn conditional narrowing: when a message confidently maps to an
-  // intent domain, intersect the profile-allowed surface with that domain's
-  // tool set. Skipped when skill strict mode owns the surface or explicitTools
-  // were provided (both represent explicit surface decisions).
-  //
-  // Review 2026-12-07 (option A): narrowed-out tools are NOT deleted — they
-  // are handed to the tool_search assembly as forced-deferred. The direct
-  // surface stays narrow (the model neither sees nor spontaneously calls
-  // them), but tool_search still discovers and unlocks them, so a
-  // keyword-misclassified turn recovers instead of dead-ending with
-  // index-vs-search 0-matches. They flow through the later stages (runtime
-  // adapter wrapping) like every other tool.
-  let intentNarrowedOut: string[] | undefined;
-  if (
-    opts.intentDomain &&
-    !opts.skillToolsStrict &&
-    !opts.explicitTools &&
-    (opts.config.tools.intentNarrowing ?? 'auto') !== 'off'
-  ) {
-    const before = tools.length;
-    const kept: Array<Record<string, unknown>> = [];
-    const narrowed: string[] = [];
-    for (const t of tools) {
-      if (isToolVisibleForIntent(String(t.name), opts.intentDomain!)) kept.push(t);
-      else narrowed.push(String(t.name));
-    }
-    tools = kept;
-    if (narrowed.length > 0) intentNarrowedOut = narrowed;
-    opts.logger?.debug(
-      { domain: opts.intentDomain, before, after: tools.length, narrowed: narrowed.length },
-      'intent narrowing applied',
-    );
-  }
-
   // ── Stage 4: Runtime policy adapter wrapping ──
   const runtimeToolPlatformRegistry = opts.getServices?.()?.toolPlatformRegistry;
   const bridgeRegistry = opts.getServices?.()?.desktopBridgeRegistry;
@@ -455,6 +420,36 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
 
     if (tsConfig.enabled !== 'off') {
       const contextLength = opts.contextLength ?? 0;
+      // ── P4 intent narrowing (review 2026-12-07, option A) ──
+      // Applied HERE, on the final wrapped array: when the message maps to an
+      // intent domain, the direct surface keeps only domain-relevant tools.
+      // Narrowed-out tools are NOT deleted — they are handed to the
+      // tool_search assembly as forced-deferred, so the model-facing surface
+      // narrows while tool_search still discovers and unlocks them (a
+      // keyword-misclassified turn recovers instead of dead-ending with
+      // index-vs-search 0-matches). Skipped when skill strict mode owns the
+      // surface or explicitTools were provided (explicit surface decisions).
+      let intentNarrowedOut: any[] | undefined;
+      if (
+        opts.intentDomain &&
+        !opts.skillToolsStrict &&
+        !opts.explicitTools &&
+        (opts.config.tools.intentNarrowing ?? 'auto') !== 'off'
+      ) {
+        const before = tools.length;
+        const kept: typeof tools = [];
+        const narrowed: typeof tools = [];
+        for (const t of tools) {
+          if (isToolVisibleForIntent(String(t.name), opts.intentDomain!)) kept.push(t);
+          else narrowed.push(t);
+        }
+        tools = kept;
+        if (narrowed.length > 0) intentNarrowedOut = narrowed;
+        opts.logger?.debug(
+          { domain: opts.intentDomain, before, after: tools.length, narrowed: narrowed.length },
+          'intent narrowing applied',
+        );
+      }
       // `exposure: 'direct'` MCP tools must be declared up front; absent/empty
       // entries leave `forceVisible` undefined, exactly as before.
       const forceVisibleNames = [

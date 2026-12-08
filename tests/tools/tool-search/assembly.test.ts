@@ -235,18 +235,19 @@ describe('assembleTools — edge cases', () => {
 
 // ── forced-deferred (intent narrowing, review 2026-12-07 option A) ──
 
-it('forced-deferred names move core tools into the deferral pool', () => {
-  const tools = [agentTool('file_read'), agentTool('shell'), agentTool('web_search')];
+it('forced-deferred tools enter the catalog even though they were removed from the surface', () => {
+  const tools = [agentTool('web_search')];
+  // The narrowed-out tools arrive as objects (they were removed upstream).
+  const narrowedOut = [agentTool('file_read'), agentTool('shell')];
   const result = assembleTools(
     tools,
     defaultConfig({ thresholdPct: 0 }),
     100000,
     undefined,
     undefined,
-    ['file_read', 'shell'],
+    narrowedOut,
   );
   expect(result.activated).toBe(true);
-  // file_read/shell are core names but narrowing forces them into the catalog
   expect(result.deferredCatalog.has('file_read')).toBe(true);
   expect(result.deferredCatalog.has('shell')).toBe(true);
   expect(result.deferredCatalog.has('web_search')).toBe(true);
