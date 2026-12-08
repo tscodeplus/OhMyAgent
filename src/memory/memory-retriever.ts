@@ -112,6 +112,23 @@ async function concurrentMap<T, R>(
 const DEFAULT_FULL_SCAN_MAX_EMBEDDINGS = 5000;
 
 /**
+ * Serialize only the fields `CandidateSelector.selectIds()` reads, so two
+ * policies that produce the same WHERE clause share one memo entry.
+ */
+function candidatePolicyKey(policy: RetrievalPolicy): string {
+  const access = policy.access;
+  const kind = Array.isArray(access.kind) ? access.kind.join(',') : (access.kind ?? '');
+  return [
+    policy.activeOnly === false ? '0' : '1',
+    access.pool ?? '',
+    access.agentId ?? '',
+    access.scope ?? '',
+    access.scopeKey ?? '',
+    kind,
+  ].join('\u0000');
+}
+
+/**
  * Recall-depth knobs. Larger values let weak-margin (e.g. semantic) hits enter
  * the candidate pool before reranking pulls the right ones up. Defaults match
  * the pre-tuning behavior, so this is a no-op unless overridden.
@@ -286,6 +303,10 @@ export class MemoryRetriever {
    * identical synchronous scans per turn. TTL matches the grouped result cache,
    * so a memory written now is still a candidate on the next turn.
    */
+  private candidateIdCache = new LRUCache<string, { ids: string[] | null }>({
+    max: 64,
+    ttl: 30_000,
+  });
   private candidateSelector: CandidateSelector;
 
   constructor(options: MemoryRetrieverOptions) {
@@ -497,6 +518,7 @@ export class MemoryRetriever {
   clearCache(): void {
     this.queryCache?.clear();
     this.groupedCache.clear();
+    this.candidateIdCache.clear();
   }
 
   /**
@@ -535,6 +557,19 @@ export class MemoryRetriever {
     this.clearCache();
   }
 
+  /**
+   * Candidate ids for a policy, memoized for the cache window.
+   * `null` (no narrowing) is cached too — it is the expensive full-table case.
+   */
+  private selectCandidates(policy: RetrievalPolicy): string[] | null {
+    const key = candidatePolicyKey(policy);
+    const cached = this.candidateIdCache.get(key);
+    if (cached !== undefined) return cached.ids;
+    const ids = this.candidateSelector.selectIds(policy);
+    this.candidateIdCache.set(key, { ids });
+    return ids;
+  }
+
   private async vectorSearch(
     options: RetrievalOptions,
     policy: RetrievalPolicy,
@@ -545,9 +580,11 @@ export class MemoryRetriever {
       if (!queryEmbedding) return [];
 
       const limit = this.prefilterLimit(options.topK ?? this.defaultTopK);
-      const candidateIds = this.candidateSelector.selectIds(policy);
+      const candidateIds = this.selectCandidates(policy);
       const embeddingCount =
         typeof this.embeddingRepository.count === 'function' ? this.embeddingRepository.count() : 0;
+      const vecAvailable = this.embeddingRepository.isVecAvailable?.() ?? false;
+
       if (candidateIds === null && embeddingCount > this.fullScanMaxEmbeddings) {
         memoryObservability.record('memory.vector.full_scan_skipped', {
           queryHash: hashForObservation(options.query),
@@ -559,7 +596,30 @@ export class MemoryRetriever {
         return [];
       }
 
-      const vectorResults = this.embeddingRepository.isVecAvailable?.()
+      // The same bound applies to a *bounded-looking* candidate set: with no
+      // sqlite-vec index the cosine lane loads every candidate's embedding blob
+      // into JS, on the request path, once per (query variant × pool). Above the
+      // bound that is a multi-megabyte synchronous stall on the device class
+      // this gateway targets, so skip the lane rather than block the loop — the
+      // same trade-off `searchSimilar()` already documents for the write path.
+      // FTS and term lanes still run, so the turn degrades rather than fails.
+      if (
+        !vecAvailable &&
+        candidateIds !== null &&
+        candidateIds.length > this.fullScanMaxEmbeddings
+      ) {
+        memoryObservability.record('memory.vector.full_scan_skipped', {
+          queryHash: hashForObservation(options.query),
+          candidateCount: candidateIds.length,
+          fullScanMaxEmbeddings: this.fullScanMaxEmbeddings,
+          reason: 'candidate_scan_bound',
+          scope: options.scope,
+          kind: Array.isArray(options.kind) ? options.kind.join(',') : options.kind,
+        });
+        return [];
+      }
+
+      const vectorResults = vecAvailable
         ? this.embeddingRepository.vecSearch(queryEmbedding, limit, candidateIds)
         : [];
       const cosineResults =
@@ -1095,6 +1155,18 @@ export class MemoryRetriever {
     });
 
     const topK = options.topK ?? this.defaultTopK;
+    // Three pools, three full retrieval passes — and they cannot be collapsed
+    // into one scan plus a post-hoc split.
+    //
+    // It is tempting: the pool is only a WHERE-clause narrowing plus a weight
+    // multiplier on the returned score, and the weight IS applied after the
+    // merge. But the merge is reciprocal-rank fusion, which ranks each source
+    // list against ITSELF; fusing one union list and then weighting the results
+    // gives a different ranking than weighting three pool-local lists before
+    // fusion, and pool-local candidate narrowing removes rows that the union
+    // would have ranked. So the cost that is safe to remove is the repeated
+    // work INSIDE a pool (memoized candidate ids, bounded scans above), not the
+    // per-pool pass itself.
     const pools: Array<{ pool: MemoryPool; weight: number }> = [
       { pool: 'current', weight: policy.poolWeights?.current ?? 1.2 },
       { pool: 'shared', weight: policy.poolWeights?.shared ?? 1.0 },

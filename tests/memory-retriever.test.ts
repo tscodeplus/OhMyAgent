@@ -587,6 +587,71 @@ describe('MemoryRetriever', () => {
       expect(new Set(texts).size).toBe(texts.length);
     });
 
+    it('selects candidate ids once per pool, not once per query variant', async () => {
+      // selectIds() runs SELECT m.id FROM memories WHERE … and materialises every
+      // id; it depends on the policy only. Called once per (query variant × pool)
+      // a turn paid up to dozens of identical synchronous scans.
+      const statements: string[] = [];
+      const countingDb = {
+        prepare: vi.fn((sql: string) => {
+          statements.push(sql);
+          return {
+            run: vi.fn(),
+            get: vi.fn(() => ({ cnt: 0 })),
+            all: vi.fn(() => []),
+            finalize: vi.fn(),
+          };
+        }),
+        exec: vi.fn(),
+        close: vi.fn(),
+        open: true,
+        memory: true,
+        readonly: false,
+        name: ':memory:',
+      };
+      retriever = createRetriever({ db: countingDb as any });
+
+      await retriever.retrieveGrouped({ query: 'how do I deploy', agentId: 'agent-1' });
+
+      const idScans = statements.filter((sql) => /SELECT m\.id FROM memories/.test(sql));
+      expect(idScans).toHaveLength(3); // current / shared / other — and no more
+    });
+
+    it('skips the unindexed cosine scan when the candidate set exceeds the bound', async () => {
+      // On an install without sqlite-vec the cosine lane loads every candidate's
+      // embedding blob into JS. Above the bound that is a synchronous stall on
+      // the request path, so the lane is skipped instead (FTS/term still run).
+      const huge = Array.from({ length: 5001 }, (_, i) => ({ id: `mem-${i}` }));
+      const db = {
+        prepare: vi.fn(() => ({
+          run: vi.fn(),
+          get: vi.fn(() => ({ cnt: 5001 })),
+          all: vi.fn(() => huge),
+          finalize: vi.fn(),
+        })),
+        exec: vi.fn(),
+        close: vi.fn(),
+        open: true,
+        memory: true,
+        readonly: false,
+        name: ':memory:',
+      };
+      const embeddingRepository = {
+        count: vi.fn(() => 5001),
+        isVecAvailable: vi.fn(() => false),
+        cosineSearch: vi.fn(() => []),
+        vecSearch: vi.fn(() => []),
+      };
+      retriever = createRetriever({
+        db: db as any,
+        embeddingRepository: embeddingRepository as any,
+      });
+
+      await retriever.retrieveGrouped({ query: 'how do I deploy', agentId: 'agent-1' });
+
+      expect(embeddingRepository.cosineSearch).not.toHaveBeenCalled();
+    });
+
     it('embeds each distinct text of a later query again', async () => {
       const cache = cachingEmbeddingRepo();
       const embedOne = vi.fn(async (_q: string) => new Float32Array([0.1, 0.2, 0.3]));
