@@ -403,6 +403,63 @@ html.dark .markdown-content a {
   border-radius: 0.5rem;
 }
 
+/* ─── Plan folded into the work trace ──────────────────────────────────────
+   The settled trace timeline is a list of 12px one-line steps separated by
+   4–6px. The plan is the one markdown block inside it, and it inherited the
+   bubble's sizing — `p` at 14px with 6px margins above and below — so a plan
+   answered at bubble scale while every step around it whispered, and its
+   whitespace was the largest gap in the card on a phone (where the body is
+   capped at 30dvh and every pixel is a step the user cannot see). Scoped to
+   `.trace-timeline`, so the same markdown inside an answer bubble is
+   untouched: there the 14px is the message's own size, not an outlier.      */
+.trace-timeline .markdown-content p {
+  font-size: 0.75rem;
+  line-height: 1.5;
+  margin: 0.125rem 0;
+}
+.trace-timeline .markdown-content h1,
+.trace-timeline .markdown-content h2,
+.trace-timeline .markdown-content h3 {
+  font-size: 0.75rem;
+  margin: 0.25rem 0 0.125rem;
+}
+.trace-timeline .markdown-content ul,
+.trace-timeline .markdown-content ol {
+  margin: 0.125rem 0;
+  padding-left: 1rem;
+}
+.trace-timeline .markdown-content li {
+  font-size: 0.75rem;
+  margin: 0;
+}
+.trace-timeline .markdown-content blockquote {
+  margin: 0.125rem 0;
+  padding-left: 0.5rem;
+  font-size: 0.75rem;
+}
+.trace-timeline .markdown-content code {
+  font-size: 0.7rem;
+}
+.trace-timeline .markdown-content table {
+  margin: 0.25rem 0;
+  font-size: 0.75rem;
+}
+.trace-timeline .markdown-content .md-table-scroll {
+  margin: 0.25rem 0;
+}
+.trace-timeline .markdown-content pre {
+  margin: 0.25rem 0;
+  padding: 0.5rem;
+}
+/* First and last child: the container already spaces its children, so a
+   leading or trailing margin would double the step gap it sits between. */
+.trace-timeline .markdown-content > :first-child {
+  margin-top: 0;
+}
+.trace-timeline .markdown-content > :last-child {
+  margin-bottom: 0;
+}
+
 /* Toast entrance animation — centered fade + scale */
 @keyframes toast-in {
   from {

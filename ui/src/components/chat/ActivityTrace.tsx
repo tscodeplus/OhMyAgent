@@ -158,17 +158,23 @@ function ToolRow({
 
   return (
     <div>
+      {/* Row padding and the timeline's gap are the two halves of one vertical
+          rhythm: on a phone the pitch between two one-line steps (12px text,
+          1px + 1px row padding, 4px gap) was airier than the text it separated,
+          so a five-step trace filled the capped body with white space and read
+          as unrelated rows. The tighter values are the base and `sm:` restores
+          the desktop rhythm, where there is height to spare. */}
       {expandable ? (
         <button
           onClick={() => setOpen((v) => !v)}
           title={t('chat.trace.details')}
           aria-expanded={open}
-          className="flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors"
+          className="flex w-full items-center gap-2 rounded-md px-1 py-px text-left text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors sm:py-0.5"
         >
           {content}
         </button>
       ) : (
-        <div className="flex items-center gap-2 px-1 py-0.5 text-xs text-neutral-600 dark:text-neutral-300">
+        <div className="flex items-center gap-2 px-1 py-px text-xs text-neutral-600 dark:text-neutral-300 sm:py-0.5">
           {content}
         </div>
       )}
@@ -179,7 +185,7 @@ function ToolRow({
         </div>
       )}
       {expandable && open && (
-        <div className="mt-1">
+        <div className="mt-0.5 sm:mt-1">
           <ToolCallCard toolCall={toolCall} bodyOnly />
         </div>
       )}
@@ -387,7 +393,7 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
         <div
           ref={bodyRef}
           onScroll={onBodyScroll}
-          className="max-h-[min(30dvh,11rem)] overflow-y-auto overscroll-contain border-t border-neutral-200 dark:border-neutral-800 px-3 py-2 space-y-2"
+          className="max-h-[min(30dvh,11rem)] overflow-y-auto overscroll-contain border-t border-neutral-200 dark:border-neutral-800 px-3 py-2 space-y-1 sm:space-y-2"
         >
           {showCurrentTool && (
             <div className="flex items-center gap-2 text-sm text-neutral-700 dark:text-neutral-200">
@@ -562,7 +568,7 @@ function ReasoningRun({
   const { t } = useTranslation('common');
   return (
     <div>
-      <div className="mb-1 flex items-center gap-1 text-xs font-medium text-neutral-400 dark:text-neutral-500">
+      <div className="mb-0.5 flex items-center gap-1 text-xs font-medium text-neutral-400 dark:text-neutral-500 sm:mb-1">
         <Brain size={12} />
         {t('chat.activity.reasoningTitle')}
         {(active || elapsedMs > 0) && (
@@ -666,7 +672,7 @@ export function TraceSummaryLine({
           ))}
       </button>
       {expanded && hasBody && (
-        <div className="mt-1 space-y-1.5 border-l border-neutral-200 dark:border-neutral-800 pl-2 ml-1.5">
+        <div className="trace-timeline mt-0.5 space-y-1 border-l border-neutral-200 dark:border-neutral-800 pl-2 ml-1.5 sm:mt-1 sm:space-y-1.5">
           {plan && (
             <div className="markdown-content text-xs text-neutral-500 dark:text-neutral-400">
               {plan}
