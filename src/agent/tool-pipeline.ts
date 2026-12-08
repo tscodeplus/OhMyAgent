@@ -267,6 +267,15 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
   // intent domain, intersect the profile-allowed surface with that domain's
   // tool set. Skipped when skill strict mode owns the surface or explicitTools
   // were provided (both represent explicit surface decisions).
+  //
+  // Review 2026-12-07 (option A): narrowed-out tools are NOT deleted — they
+  // are handed to the tool_search assembly as forced-deferred. The direct
+  // surface stays narrow (the model neither sees nor spontaneously calls
+  // them), but tool_search still discovers and unlocks them, so a
+  // keyword-misclassified turn recovers instead of dead-ending with
+  // index-vs-search 0-matches. They flow through the later stages (runtime
+  // adapter wrapping) like every other tool.
+  let intentNarrowedOut: string[] | undefined;
   if (
     opts.intentDomain &&
     !opts.skillToolsStrict &&
@@ -274,9 +283,16 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
     (opts.config.tools.intentNarrowing ?? 'auto') !== 'off'
   ) {
     const before = tools.length;
-    tools = tools.filter((t: any) => isToolVisibleForIntent(String(t.name), opts.intentDomain!));
+    const kept: Array<Record<string, unknown>> = [];
+    const narrowed: string[] = [];
+    for (const t of tools) {
+      if (isToolVisibleForIntent(String(t.name), opts.intentDomain!)) kept.push(t);
+      else narrowed.push(String(t.name));
+    }
+    tools = kept;
+    if (narrowed.length > 0) intentNarrowedOut = narrowed;
     opts.logger?.debug(
-      { domain: opts.intentDomain, before, after: tools.length },
+      { domain: opts.intentDomain, before, after: tools.length, narrowed: narrowed.length },
       'intent narrowing applied',
     );
   }
@@ -452,6 +468,7 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
         contextLength,
         forceVisible,
         opts.preselectedToolNames,
+        intentNarrowedOut,
       );
 
       opts.logger?.debug(

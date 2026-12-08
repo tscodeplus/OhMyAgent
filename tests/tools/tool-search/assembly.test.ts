@@ -232,3 +232,28 @@ describe('assembleTools — edge cases', () => {
     expect(result.activated).toBe(true);
   });
 });
+
+// ── forced-deferred (intent narrowing, review 2026-12-07 option A) ──
+
+it('forced-deferred names move core tools into the deferral pool', () => {
+  const tools = [agentTool('file_read'), agentTool('shell'), agentTool('web_search')];
+  const result = assembleTools(
+    tools,
+    defaultConfig({ thresholdPct: 0 }),
+    100000,
+    undefined,
+    undefined,
+    ['file_read', 'shell'],
+  );
+  expect(result.activated).toBe(true);
+  // file_read/shell are core names but narrowing forces them into the catalog
+  expect(result.deferredCatalog.has('file_read')).toBe(true);
+  expect(result.deferredCatalog.has('shell')).toBe(true);
+  expect(result.deferredCatalog.has('web_search')).toBe(true);
+  // Hidden from the model-facing visible list, flagged in the returned array.
+  const visibleNames = result.tools.filter((t) => !t.deferred).map((t) => t.name);
+  expect(visibleNames).not.toContain('file_read');
+  expect(visibleNames).not.toContain('shell');
+  const flagged = result.tools.filter((t) => t.deferred).map((t) => t.name);
+  expect(flagged).toEqual(expect.arrayContaining(['file_read', 'shell', 'web_search']));
+});

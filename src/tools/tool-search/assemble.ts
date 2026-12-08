@@ -75,33 +75,49 @@ export function assembleTools(
   forceVisible?: ReadonlySet<string>,
   /** Judge-assisted shortlist for the current message (rank order, pre-filter). */
   preselectedNames?: readonly string[],
+  /**
+   * Tools the intent narrowing removed from the direct surface (review
+   * 2026-12-07, option A): they become forced-deferred — hidden from the
+   * prompt, but IN the tool_search catalog and unlockable on demand, so a
+   * keyword-misclassified turn can still discover and call them.
+   */
+  forcedDeferredNames?: readonly string[],
 ): AssemblyResult {
   // Defensive: strip any bridge tools that may already be in the list
   const incoming = tools.filter((t) => !BRIDGE_TOOL_NAMES.has(t.name));
 
   const classified = classifyTools(incoming);
-  const visible = classified.visible;
+  // Forced-deferred (intent-narrowed-out) tools move from visible to the
+  // deferral pool even when their name is core: narrowing is an explicit
+  // per-turn surface decision that outranks the name-based classification.
+  const forcedDeferred = new Set(forcedDeferredNames ?? []);
+  const visible: AgentTool[] = [];
+  const deferrable: AgentTool[] = [];
+  for (const t of classified.visible) {
+    (forcedDeferred.has(t.name) ? deferrable : visible).push(t);
+  }
+  deferrable.push(...classified.deferrable);
   // Tools named in forceVisible are never deferred (e.g. channel-injected
   // extraTools that must always stay directly callable AND prompt-visible).
-  const deferrable = forceVisible
-    ? classified.deferrable.filter((t) => !forceVisible.has(t.name))
-    : classified.deferrable;
-  const forced = forceVisible ? classified.deferrable.filter((t) => forceVisible.has(t.name)) : [];
+  const forced = forceVisible ? deferrable.filter((t) => forceVisible.has(t.name)) : [];
+  const deferrableKept = forceVisible
+    ? deferrable.filter((t) => !forceVisible.has(t.name))
+    : deferrable;
 
   const passthrough = (): AssemblyResult => ({
     tools: incoming,
     activated: false,
-    deferredCount: deferrable.length,
-    deferredTokens: deferrable.length > 0 ? estimateTokens(deferrable) : 0,
+    deferredCount: deferrableKept.length,
+    deferredTokens: deferrableKept.length > 0 ? estimateTokens(deferrableKept) : 0,
     thresholdTokens:
       contextLength > 0 ? Math.floor(contextLength * (config.thresholdPct / 100)) : 0,
     deferredCatalog: new Map(),
     preselectedTools: [],
   });
 
-  if (deferrable.length === 0) return passthrough();
+  if (deferrableKept.length === 0) return passthrough();
 
-  const deferredTokens = estimateTokens(deferrable);
+  const deferredTokens = estimateTokens(deferrableKept);
 
   if (!shouldActivate(config, deferredTokens, contextLength)) {
     return passthrough();
@@ -114,7 +130,7 @@ export function assembleTools(
   // call hit identical (policy-wrapped) tools.
   const deferredCatalog = new Map<string, AgentTool>();
   const deferredFlagged: AgentTool[] = [];
-  for (const t of deferrable) {
+  for (const t of deferrableKept) {
     const flagged: AgentTool = { ...t, deferred: true };
     deferredCatalog.set(flagged.name, flagged);
     deferredFlagged.push(flagged);
@@ -143,7 +159,7 @@ export function assembleTools(
   return {
     tools: [...visibleDeduped, searchBridge, ...deferredFlagged],
     activated: true,
-    deferredCount: deferrable.length,
+    deferredCount: deferrableKept.length,
     deferredTokens,
     thresholdTokens: Math.floor(contextLength * (config.thresholdPct / 100)),
     deferredCatalog,

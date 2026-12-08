@@ -1290,13 +1290,14 @@ describe('AgentFactory cache-safety governance', () => {
   });
 });
 
-// ─── P4 mirror: the tools catalog must match the narrowed surface ───────────
-// (review 2026-12-07 bugfix) A web-keyword message narrows the live surface
-// (Stage 3.7), but the catalog used to be built pre-narrowing — it advertised
-// image_generation/config/… while tool_search searched the narrowed catalog
-// (6 entries) and returned 0 matches for tools the model had just read about.
+// ─── Intent narrowing keeps the catalog discoverable (option A) ─────────────
+// (review 2026-12-07) A web-keyword message narrows the live surface
+// (Stage 3.7), but narrowed-out tools become DEFERRED instead of deleted —
+// the catalog keeps listing them (as deferred) so tool_search can discover
+// and unlock them; a keyword-misclassified turn recovers instead of
+// dead-ending with index-vs-search 0-matches.
 
-describe('catalog mirrors intent narrowing', () => {
+describe('intent narrowing keeps the catalog discoverable (option A)', () => {
   function makeNarrowingConfig(): AppConfig {
     const config = makeMockConfig();
     config.toolSearch = {
@@ -1338,13 +1339,13 @@ describe('catalog mirrors intent narrowing', () => {
     return captured[0]?.availableTools ?? [];
   }
 
-  it('a web-keyword message narrows the catalog away from image_generation', () => {
+  it('a web-keyword message keeps narrowed-out tools in the catalog (as deferred)', () => {
     const names = (makeProbeFactory('帮我搜索一下 Node.js 的发布记录') as any[]).map(
       (t: any) => t.name,
     );
     expect(names).toContain('web_search');
-    expect(names).not.toContain('image_generation');
-    expect(names).not.toContain('config');
+    expect(names).toContain('image_generation');
+    expect(names).toContain('config');
   });
 
   it('a non-matching message keeps the full catalog', () => {
