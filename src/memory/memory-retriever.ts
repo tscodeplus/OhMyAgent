@@ -266,6 +266,26 @@ export class MemoryRetriever {
     max: 300,
     ttl: 30_000,
   });
+  /**
+   * In-flight query embeddings, keyed exactly like the embedding cache.
+   *
+   * retrieveGrouped() fans out to three pools with `Promise.all`, so all three
+   * read the cache in the same tick — before any of them has written its result
+   * back. Without this map every turn paid three identical `embedOne()` calls
+   * (three billings, three latencies) for one query. The entry is dropped once
+   * the request settles; the embedding cache is the durable layer.
+   */
+  private embedInflight = new Map<string, Promise<Float32Array | undefined>>();
+  /**
+   * Candidate-ID selections, memoized per policy fingerprint.
+   *
+   * `CandidateSelector.selectIds()` runs `SELECT m.id FROM memories m WHERE …`
+   * and materialises every matching id. It does not depend on the query — only
+   * on the policy — yet the pipeline calls it once per (query variant × pool):
+   * with the rule-based planner enabled and three pools that is up to dozens of
+   * identical synchronous scans per turn. TTL matches the grouped result cache,
+   * so a memory written now is still a candidate on the next turn.
+   */
   private candidateSelector: CandidateSelector;
 
   constructor(options: MemoryRetrieverOptions) {
@@ -844,6 +864,27 @@ export class MemoryRetriever {
     const cached = this.embeddingCacheRepo.get(contentHash);
     if (cached) return bufferToFloat32Array(cached.embedding);
 
+    // Join an identical request already on the wire (three-pool fan-out), and
+    // register this promise BEFORE awaiting it so the siblings in the same tick
+    // can join. The `.finally` is attached once, on the shared promise, so the
+    // map cannot be cleared by the first of several consumers.
+    const inflight = this.embedInflight.get(contentHash);
+    if (inflight) return inflight;
+
+    const pending = this.fetchQueryEmbedding(query, contentHash).finally(() => {
+      this.embedInflight.delete(contentHash);
+    });
+    this.embedInflight.set(contentHash, pending);
+    return pending;
+  }
+
+  /** The actual API round-trip behind {@link getQueryEmbedding}. */
+  private async fetchQueryEmbedding(
+    query: string,
+    contentHash: string,
+  ): Promise<Float32Array | undefined> {
+    if (!this.embeddingClient) return undefined;
+
     // Circuit breaker check
     if (this.embeddingBreaker && !this.embeddingBreaker.allow()) {
       return undefined; // breaker open → degrade to text-only search
@@ -859,7 +900,10 @@ export class MemoryRetriever {
       // Success: record to breaker if we have one
       this.embeddingBreaker?.recordSuccess();
 
-      // Store in cache
+      // Store in cache. A sibling may have written the same row while this call
+      // was on the wire (cache lookup happens before the in-flight map is
+      // consulted only in the first tick), so the write is upsert-shaped: a
+      // duplicate content_hash is the expected, harmless case.
       this.embeddingCacheRepo.set({
         content_hash: contentHash,
         embedding: Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength),

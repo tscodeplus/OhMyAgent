@@ -547,6 +547,62 @@ describe('MemoryRetriever', () => {
       });
       expect(results).toEqual([]);
     });
+
+    /** An embedding-cache mock that actually remembers, like the real table. */
+    const cachingEmbeddingRepo = () => {
+      const store = new Map<string, { content_hash: string; embedding: Buffer }>();
+      return {
+        store,
+        repo: {
+          get: (hash: string) => store.get(hash),
+          set: (row: { content_hash: string; embedding: Buffer }) => {
+            store.set(row.content_hash, row);
+          },
+        } as any,
+      };
+    };
+
+    it('never issues two identical embedding requests for one turn', async () => {
+      // Regression: the three pools run under one `Promise.all`, so each read the
+      // embedding cache in the same tick — before any of them had written it
+      // back — and one turn paid three identical embedOne() calls per query
+      // variant. The retriever now joins an in-flight request instead. The
+      // delayed embedOne is what makes the pre-fix behaviour observable: with an
+      // instant mock the first write lands before the siblings look.
+      const cache = cachingEmbeddingRepo();
+      const embedOne = vi.fn(async (_q: string) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return new Float32Array([0.1, 0.2, 0.3]);
+      });
+      retriever = createRetriever({
+        embeddingClient: createMockEmbeddingClient({ embedOne }) as any,
+        embeddingCacheRepo: cache.repo,
+      });
+
+      await retriever.retrieveGrouped({ query: 'how do I deploy', agentId: 'agent-1' });
+
+      const texts = embedOne.mock.calls.map((call) => call[0] as string);
+      expect(texts).toContain('how do I deploy');
+      // One round-trip per distinct query text, however many pools ask for it.
+      expect(new Set(texts).size).toBe(texts.length);
+    });
+
+    it('embeds each distinct text of a later query again', async () => {
+      const cache = cachingEmbeddingRepo();
+      const embedOne = vi.fn(async (_q: string) => new Float32Array([0.1, 0.2, 0.3]));
+      retriever = createRetriever({
+        embeddingClient: createMockEmbeddingClient({ embedOne }) as any,
+        embeddingCacheRepo: cache.repo,
+      });
+
+      await retriever.retrieveGrouped({ query: 'first query', agentId: 'agent-1' });
+      await retriever.retrieveGrouped({ query: 'second query', agentId: 'agent-1' });
+
+      const texts = embedOne.mock.calls.map((call) => call[0] as string);
+      expect(texts).toContain('first query');
+      expect(texts).toContain('second query');
+      expect(new Set(texts).size).toBe(texts.length);
+    });
   });
 
   describe('listScenes', () => {
