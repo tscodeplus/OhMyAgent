@@ -70,7 +70,6 @@ import { updateMermaidCanvas } from './mermaid-canvas-updater.js';
 import { createDistillerLLM } from '../memory/persona-distiller.js';
 import type { PersonaStore } from '../memory/persona-store.js';
 import type { SummaryLLMConfig } from '../memory/memory-summarizer.js';
-import fs from 'node:fs';
 import path from 'node:path';
 import { SkillComplianceTracker } from '../skills/skill-compliance.js';
 import { resolveModel } from './model-resolver.js';
@@ -127,8 +126,6 @@ function sortToolsByName(tools: readonly unknown[]): unknown[] {
   });
 }
 import { activeSkillForSession, activateSkill } from './skill-activator.js';
-
-let dumpCounter = 0;
 
 function mergeProviderKeys(
   apiKeys: Record<string, string>,
@@ -1248,29 +1245,6 @@ export function createAgentFactory(
           const requestTimeoutMs = configRef.current.agent?.request_timeout_ms ?? 0;
           return ((model: any, ctx: any, opts: any) => {
             const scoped = withOpenCodeSession(opts, model);
-            // TEMP (review 2026-12-07, uncommitted): dump the exact request
-            // chain per LLM call for the cache-prefix divergence analysis.
-            if (process.env.OMA_DUMP_REQUESTS) {
-              try {
-                const dumpDir = process.env.OMA_DUMP_REQUESTS;
-                const n = (dumpCounter += 1);
-                fs.writeFileSync(
-                  `${dumpDir}/call-${String(n).padStart(3, '0')}-${sessionId}.json`,
-                  JSON.stringify(
-                    {
-                      model: { id: model?.id, provider: model?.provider },
-                      systemPrompt: ctx?.systemPrompt ?? '',
-                      maxTokens: scoped?.maxTokens ?? opts?.maxTokens,
-                      messages: ctx?.messages ?? [],
-                    },
-                    null,
-                    0,
-                  ),
-                );
-              } catch {
-                /* dump must never break the turn */
-              }
-            }
             if (requestTimeoutMs <= 0) return baseStreamFn(model, ctx, scoped);
             return baseStreamFn(model, ctx, { timeoutMs: requestTimeoutMs, ...scoped });
           }) as any;
