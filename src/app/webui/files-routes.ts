@@ -16,8 +16,15 @@ import {
   stat,
   rename as fsRename,
 } from 'node:fs/promises';
-import { existsSync, readFileSync, statSync, createReadStream } from 'node:fs';
-import { resolve, join, normalize, sep, extname, basename } from 'node:path';
+import {
+  existsSync,
+  readFileSync,
+  statSync,
+  createReadStream,
+  realpathSync,
+  lstatSync,
+} from 'node:fs';
+import { resolve, join, normalize, sep, extname, basename, dirname } from 'node:path';
 import { platform } from 'node:os';
 import crypto from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
@@ -332,6 +339,59 @@ function strictResolveWithinRoot(root: string, userPath: string): string {
   return resolved;
 }
 
+/**
+ * Resolve `target` to a real path, tolerating a target that does not exist yet.
+ *
+ * For a missing path the deepest existing ancestor is resolved instead, because
+ * creating a file under `root/link/` still lands wherever `link` points. A
+ * *dangling* symlink is the one case that cannot be proven confined (writing to
+ * it creates the link target), so it returns null and the caller denies.
+ */
+function nearestRealPath(target: string): string | null {
+  let current = target;
+  for (;;) {
+    try {
+      return realpathSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return null; // ELOOP / EACCES → deny
+      try {
+        if (lstatSync(current).isSymbolicLink()) return null;
+      } catch {
+        // Genuinely absent; keep walking up.
+      }
+      const parent = dirname(current);
+      if (parent === current) return null;
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Real-path confinement — the guard the string checks above cannot be.
+ *
+ * `resolve()` + `isWithinRoot()` compare path *names*. A symlink inside the root
+ * keeps its name inside the root while its target can be `/etc/shadow`, so every
+ * route that touches content (read, write, stream, archive, rename, delete) has
+ * to resolve the link chain first. Call this immediately before the I/O, on the
+ * same path the I/O will use; it throws the same 'Path traversal denied' string
+ * the route handlers already map to 403. It only *checks* — it does not rewrite
+ * the path, so a legitimate in-root symlink keeps working.
+ */
+function assertRealPathWithin(candidate: string, roots: string[]): void {
+  const real = nearestRealPath(candidate);
+  if (real === null) throw new Error('Path traversal denied');
+
+  const confined = roots.some((root) => {
+    try {
+      return isWithinRoot(real, realpathSync(root));
+    } catch {
+      return false; // an unresolvable root confines nothing
+    }
+  });
+  if (!confined) throw new Error('Path traversal denied');
+}
+
 // ---------------------------------------------------------------------------
 // Response safety for served files
 // ---------------------------------------------------------------------------
@@ -558,6 +618,8 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const filePath = safeResolve(root, query.path);
+      // A symlink inside the root is not inside the root.
+      assertRealPathWithin(filePath, [root]);
 
       if (!existsSync(filePath)) {
         return reply.status(404).send({ error: 'File not found' });
@@ -605,6 +667,8 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const resolvedPath = safeResolve(root, filePath);
+      // Writing *through* a symlink would escape just as a read would.
+      assertRealPathWithin(resolvedPath, [root]);
 
       if (!existsSync(resolvedPath)) {
         return reply.status(404).send({ error: 'File not found' });
@@ -671,6 +735,10 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(403).send({ error: 'Path traversal denied' });
       }
 
+      // Multi-root serve: the roots are string prefixes, the file behind the
+      // name may not be.
+      assertRealPathWithin(filePath, allowedRoots);
+
       if (!existsSync(filePath)) {
         return reply.status(404).send({ error: 'File not found' });
       }
@@ -721,6 +789,10 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       // Try to resolve the path against each allowed root
       let filePath: string | null = null;
+      // Set only by the human-granted path below: a serve grant names one exact
+      // absolute path, deliberately outside every root, so the root-based
+      // realpath check must not apply to it.
+      let grantedByApproval = false;
       const normalized = normalize(query.path);
 
       if (
@@ -751,6 +823,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
             });
           }
           filePath = resolvedAbs;
+          grantedByApproval = true;
         }
       } else {
         // Relative path: try each root
@@ -769,6 +842,8 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
           filePath = safeResolve(fileRoot, query.path);
         }
       }
+
+      if (!grantedByApproval) assertRealPathWithin(filePath!, allowedRoots);
 
       if (!existsSync(filePath!)) {
         return reply.status(404).send({ error: 'File not found' });
@@ -917,6 +992,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const parentDir = parentPath ? safeResolve(root, parentPath) : root;
+      // The parent must already exist, so its real path is the confinement
+      // check that matters for the new entry.
+      assertRealPathWithin(parentDir, [root]);
       const fullPath = join(parentDir, name);
 
       if (existsSync(fullPath)) {
@@ -955,6 +1033,12 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const resolvedOld = safeResolve(root, oldPath);
+      // Confine the directory being renamed *within*, not the entry itself: a
+      // symlink in the root is a legitimate file to rename, but renaming inside
+      // a symlinked directory would move the entry out of the tree.
+      assertRealPathWithin(resolvedOld.substring(0, resolvedOld.lastIndexOf(sep)) || resolvedOld, [
+        root,
+      ]);
 
       if (!existsSync(resolvedOld)) {
         return reply.status(404).send({ error: 'File not found' });
@@ -988,6 +1072,8 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const resolvedPath = safeResolve(root, filePath);
+      // rm -r through a symlinked directory deletes outside the root.
+      assertRealPathWithin(resolvedPath, [root]);
 
       // Refuse to delete the root itself
       if (resolvedPath === root) {
@@ -1036,6 +1122,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       if (targetPath) {
         // File manager upload — use targetPath within file_root
         destDir = safeResolve(root, targetPath);
+        // The directory may not exist yet; the helper checks the deepest
+        // existing ancestor, which is what a `mkdir -p` would create through.
+        assertRealPathWithin(destDir, [root]);
       } else {
         // Chat attachment upload — use guaranteed-writable directory
         // (file_root may not be writable, e.g. /home)
@@ -1070,6 +1159,8 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       const query = request.query as { path: string };
       const root = resolve(readFileRoot(cfg.configPath));
       const targetPath = query.path ? safeResolve(root, query.path) : root;
+      // archiver follows the path it is handed, symlinks included.
+      assertRealPathWithin(targetPath, [root]);
 
       if (!existsSync(targetPath)) {
         return reply.status(404).send({ error: 'Not found' });

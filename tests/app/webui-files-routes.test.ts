@@ -13,7 +13,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { existsSync, readFileSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { canCreateSymlinks } from '../helpers/symlink-support.js';
 import {
   createFilesHarness,
   OUTSIDE_SECRET_BODY,
@@ -275,5 +277,126 @@ describe('WebUI auth on the file routes', () => {
       token: null,
     });
     expect(write.statusCode).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Link confinement
+//
+// Every guard in files-routes.ts compares path NAMES: `resolve()` plus
+// isWithinRoot() accepts a name inside webui.file_root even when that name is a
+// link whose target is elsewhere. A prompt-injected agent can create such a link
+// inside the browsable tree (or a previous upload can leave one behind), after
+// which every content route would read, stream, zip, overwrite or delete the
+// target while the string guards still said "inside the root".
+//
+// Directory junctions are used on Windows: file symlinks there require Developer
+// Mode or elevation (EPERM), while a junction needs nothing and realpathSync()
+// resolves it exactly like a symlink — so these cases really run on every OS.
+// ---------------------------------------------------------------------------
+
+describe('a link inside the root cannot reach outside it', () => {
+  // Lazily resolved: the harness is built per test, not at collection time.
+  const secretIn = (link: string) => join(link, basename(h.outsideSecretPath));
+  /** A link inside the root pointing at the out-of-root directory. */
+  function linkDirToOutside(): string {
+    const link = join(h.fileRoot, 'escaped-dir');
+    mkdirSync(link, { recursive: false });
+    rmSync(link, { recursive: true, force: true });
+    symlinkSync(h.outsideDir, link, process.platform === 'win32' ? 'junction' : 'dir');
+    return link;
+  }
+
+  it('403s reading a file through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call(
+      'GET',
+      `/api/files/content?path=${encodeURIComponent(secretIn(link))}`,
+    );
+
+    expect(res.statusCode).toBe(403);
+    expect(res.json().error).toBe('Path traversal denied');
+    expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s downloading a file through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call(
+      'GET',
+      `/api/files/download?path=${encodeURIComponent(secretIn(link))}`,
+    );
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s serving a file through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call('GET', `/api/files/serve?path=${encodeURIComponent(secretIn(link))}`);
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s zipping a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call('GET', `/api/files/download-zip?path=${encodeURIComponent(link)}`);
+
+    expect(res.statusCode).toBe(403);
+    expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s deleting through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call('DELETE', '/api/files', { payload: { path: link } });
+
+    expect(res.statusCode).toBe(403);
+    // The target must survive: a recursive rm would have taken it out.
+    expect(existsSync(h.outsideSecretPath)).toBe(true);
+    expect(readFileSync(h.outsideSecretPath, 'utf-8')).toBe(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s overwriting a file through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call('PUT', '/api/files/content', {
+      payload: { path: secretIn(link), content: 'pwned' },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(readFileSync(h.outsideSecretPath, 'utf-8')).toBe(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s creating a file through a linked directory', async () => {
+    const link = linkDirToOutside();
+    const res = await h.call('POST', '/api/files', {
+      payload: { path: link, type: 'file', name: 'dropped.txt' },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(existsSync(join(h.outsideDir, 'dropped.txt'))).toBe(false);
+  });
+
+  it('still serves through a link that stays inside the root', async () => {
+    const link = join(h.fileRoot, 'inside-link');
+    symlinkSync(h.fileRoot, link, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const res = await h.call('GET', '/api/files/content?path=inside-link/notes.txt');
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().content).toBe('root file body');
+  });
+
+  it.skipIf(!canCreateSymlinks)('403s a dangling file symlink (write-through target)', async () => {
+    // A dangling link resolves nowhere, so it cannot be proven confined; a write
+    // through it would create the file at the link target.
+    const link = join(h.fileRoot, 'dangling.txt');
+    symlinkSync(join(h.outsideDir, 'created-by-write.txt'), link, 'file');
+
+    const res = await h.call('PUT', '/api/files/content', {
+      payload: { path: 'dangling.txt', content: 'pwned' },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(existsSync(join(h.outsideDir, 'created-by-write.txt'))).toBe(false);
   });
 });
