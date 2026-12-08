@@ -75,7 +75,7 @@ import { SkillComplianceTracker } from '../skills/skill-compliance.js';
 import { resolveModel } from './model-resolver.js';
 import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
 import { attachHeadFingerprint, computeHeadFingerprint, rememberHead } from './cache-head.js';
-import { detectIntentDomain, type IntentDomain } from './intent.js';
+import { detectIntentDomain, isToolVisibleForIntent, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
 import type { CreateChildAgent } from './tool-pipeline.js';
 
@@ -912,7 +912,23 @@ export function createAgentFactory(
             !forceVisibleNames.has(String(t.name));
           const inCatalog = (t: any): boolean =>
             spawnGateOpen || !['spawn_agent', 'plan_and_spawn'].includes(String(t.name));
-          const deferredCandidates = catalogCandidates.filter((t: any) => inCatalog(t));
+          // P4 mirror (review 2026-12-07 bugfix): when intent narrowing will
+          // remove tools from the live surface (Stage 3.7), the catalog must
+          // not advertise them. The catalog used to be built pre-narrowing,
+          // so a web-narrowed turn still INDEXED image_generation/config/…
+          // while tool_search searched the narrowed catalog (6 entries) —
+          // 0 matches for tools the model had just read about. Same
+          // conditions as Stage 3.7 (no strict skill, no explicit tools).
+          const catalogNarrowingActive =
+            intentDomain !== undefined &&
+            !skillToolsStrict &&
+            !options?.tools &&
+            (configRef.current.tools.intentNarrowing ?? 'auto') !== 'off';
+          const deferredCandidates = catalogCandidates
+            .filter((t: any) => inCatalog(t))
+            .filter((t: any) =>
+              catalogNarrowingActive ? isToolVisibleForIntent(String(t.name), intentDomain!) : true,
+            );
           const deferrablePool = deferredCandidates.filter((t: any) => isDeferredHere(t));
           const deferralActive =
             deferrablePool.length > 0 &&

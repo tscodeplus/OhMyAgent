@@ -80,6 +80,8 @@ function makeMockConfig(): AppConfig {
         allowHomeReference: false,
       },
     },
+    smart_agent_team: { enabled: false },
+    orchestrator: { enabled: false },
     memory: {
       autoRecall: false,
       autoRecallFrequency: 'first',
@@ -1285,5 +1287,69 @@ describe('AgentFactory cache-safety governance', () => {
     const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
     factory.create({ message: 'child task' });
     expect(lastTransformOptions().reinforcementProvider).toBeUndefined();
+  });
+});
+
+// ─── P4 mirror: the tools catalog must match the narrowed surface ───────────
+// (review 2026-12-07 bugfix) A web-keyword message narrows the live surface
+// (Stage 3.7), but the catalog used to be built pre-narrowing — it advertised
+// image_generation/config/… while tool_search searched the narrowed catalog
+// (6 entries) and returned 0 matches for tools the model had just read about.
+
+describe('catalog mirrors intent narrowing', () => {
+  function makeNarrowingConfig(): AppConfig {
+    const config = makeMockConfig();
+    config.toolSearch = {
+      enabled: 'on',
+      thresholdPct: 0,
+      searchDefaultLimit: 10,
+      maxSearchLimit: 100,
+    } as never;
+    return config;
+  }
+
+  function makeProbeFactory(message: string) {
+    const registry = makeMockToolRegistry([
+      makeMockTool('shell'),
+      makeMockTool('web_search'),
+      makeMockTool('image_generation'),
+      makeMockTool('config'),
+    ]);
+    const captured: any[] = [];
+    const promptManager = {
+      renderTemplate: (template: string) => template,
+      registerAgentOverride: () => {},
+      assemble: (options: any) => {
+        captured.push(options);
+        return {
+          systemPrompt: 'stub',
+          layers: [],
+          tokenCount: 0,
+          budgetWarnings: [],
+          cacheBreakpoints: [],
+        };
+      },
+    } as never;
+    const factory = createAgentFactory(
+      { config: makeNarrowingConfig(), toolRegistry: registry },
+      { promptManager: promptManager as never },
+    );
+    factory.create({ sessionId: 'narrow-cat', message, turnContext: {} as never });
+    return captured[0]?.availableTools ?? [];
+  }
+
+  it('a web-keyword message narrows the catalog away from image_generation', () => {
+    const names = (makeProbeFactory('帮我搜索一下 Node.js 的发布记录') as any[]).map(
+      (t: any) => t.name,
+    );
+    expect(names).toContain('web_search');
+    expect(names).not.toContain('image_generation');
+    expect(names).not.toContain('config');
+  });
+
+  it('a non-matching message keeps the full catalog', () => {
+    const names = (makeProbeFactory('用一句话介绍你自己。') as any[]).map((t: any) => t.name);
+    expect(names).toContain('image_generation');
+    expect(names).toContain('config');
   });
 });
