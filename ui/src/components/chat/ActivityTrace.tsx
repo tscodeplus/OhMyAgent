@@ -158,23 +158,25 @@ function ToolRow({
 
   return (
     <div>
-      {/* Row padding and the timeline's gap are the two halves of one vertical
-          rhythm: on a phone the pitch between two one-line steps (12px text,
-          1px + 1px row padding, 4px gap) was airier than the text it separated,
-          so a five-step trace filled the capped body with white space and read
-          as unrelated rows. The tighter values are the base and `sm:` restores
-          the desktop rhythm, where there is height to spare. */}
+      {/* `no-min-tap` is the actual fix here, not the padding: the global
+          `@media (max-width: 639px)` touch-target rule floors every <button> at
+          34px, so on a phone this one-line row (16px of text) was a 34px box
+          with its label floating in the middle — two steps read as ~18px of
+          whitespace apart however small the gap between them. Opting the row
+          out of the touch floor is what the class exists for (a compact
+          control in a dense list), and the row is still a full-width target.
+          The gap and padding above it are the second half of the rhythm. */}
       {expandable ? (
         <button
           onClick={() => setOpen((v) => !v)}
           title={t('chat.trace.details')}
           aria-expanded={open}
-          className="flex w-full items-center gap-2 rounded-md px-1 py-px text-left text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors sm:py-0.5"
+          className="no-min-tap flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-xs text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors"
         >
           {content}
         </button>
       ) : (
-        <div className="flex items-center gap-2 px-1 py-px text-xs text-neutral-600 dark:text-neutral-300 sm:py-0.5">
+        <div className="flex items-center gap-2 px-1 py-0.5 text-xs text-neutral-600 dark:text-neutral-300">
           {content}
         </div>
       )}
@@ -518,11 +520,11 @@ function JudgeRow({
             onClick: openLedger,
             title: t('chat.trace.judgeLedger'),
             className:
-              'flex w-full items-center gap-1.5 px-1 text-left text-xs text-neutral-500 hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200',
+              'no-min-tap flex w-full items-center gap-1.5 px-1 py-0.5 text-left text-xs text-neutral-500 hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200',
           }
         : {
             className:
-              'flex items-center gap-1.5 px-1 text-xs text-neutral-500 dark:text-neutral-400',
+              'flex items-center gap-1.5 px-1 py-0.5 text-xs text-neutral-500 dark:text-neutral-400',
           })}
     >
       <Scale

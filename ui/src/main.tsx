@@ -24,6 +24,20 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   });
 }
 
+// The other half of that rule, and the reason a source edit could look like it
+// never shipped: a service worker registered by an *earlier production run on
+// the same origin* keeps controlling the page after the gateway goes back to
+// dev, and its stale-while-revalidate branch answers `/webui/src/*.tsx` from
+// cache — so the module on screen is the one from before the edit, while the
+// server is already serving the new one. Nothing unregistered it, because dev
+// only skipped *registering*. Drop the registration and its caches here, so a
+// dev page always runs the source it was served.
+if (!import.meta.env.PROD && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.getRegistrations().then((regs) => {
+    for (const reg of regs) void reg.unregister();
+  });
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter basename="/webui">
