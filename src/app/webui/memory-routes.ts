@@ -59,27 +59,38 @@ interface MemoryRouteConfig {
  * UPDATE/DELETE here would leave the edited memory matching its OLD text and a
  * deleted memory matchable at all.
  */
-function reindexLexicalTerms(db: Database.Database, id: string, content: string): void {
+function reindexLexicalTerms(
+  db: Database.Database,
+  id: string,
+  content: string,
+  logger: AppServices['logger'],
+): void {
   try {
     new MemoryTermRepository(db).replaceForMemory(id, extractMemoryTerms(content));
-  } catch {
+  } catch (err) {
     // Term reindex is an optimization; the row itself is already persisted.
+    logger.debug({ err, memoryId: id }, 'memory term reindex failed');
   }
 }
 
-function dropEmbedding(db: Database.Database, id: string): void {
+function dropEmbedding(db: Database.Database, id: string, logger: AppServices['logger']): void {
   try {
     new EmbeddingRepository(db).deleteByMemoryId(id);
-  } catch {
+  } catch (err) {
     // vec0 may be unavailable on this platform — nothing to invalidate.
+    logger.debug({ err, memoryId: id }, 'embedding invalidation failed');
   }
 }
 
 /** Delete a memory row plus its derived stores (terms + embedding). */
-function deleteMemoryWithDerivedStores(db: Database.Database, id: string): void {
+function deleteMemoryWithDerivedStores(
+  db: Database.Database,
+  id: string,
+  logger: AppServices['logger'],
+): void {
   new MemoryRepository(db).delete(id);
   db.prepare('DELETE FROM memory_terms WHERE memory_id = ?').run(id);
-  dropEmbedding(db, id);
+  dropEmbedding(db, id, logger);
 }
 
 /**
@@ -155,6 +166,7 @@ const NEVER_REFERENCED_WINDOW_DAYS = 7;
  */
 function readInjectionUsage(
   db: Database.Database,
+  logger: AppServices['logger'],
 ): Map<string, { injected: number; referenced: number }> {
   const usage = new Map<string, { injected: number; referenced: number }>();
   const hasTable = db
@@ -178,9 +190,10 @@ function readInjectionUsage(
           LIMIT 5000`,
       )
       .all(cutoff) as Array<{ event: string; memory_id: string; n: number }>;
-  } catch {
+  } catch (err) {
     // A build without JSON1 would throw here; the queue then simply has no
     // outcome-based reason, which is exactly what it did before.
+    logger.debug({ err }, 'injection usage query failed');
     return usage;
   }
 
@@ -198,7 +211,10 @@ function readInjectionUsage(
  * memory_observation_events (epoch-ms digit-string timestamps). The
  * `memory.injection` family is excluded — see `DEGRADATION_EVENT_FILTER`.
  */
-function recentObservabilityEvents(db: Database.Database): {
+function recentObservabilityEvents(
+  db: Database.Database,
+  logger: AppServices['logger'],
+): {
   windowHours: number;
   total: number;
   counts: Record<string, number>;
@@ -216,8 +232,9 @@ function recentObservabilityEvents(db: Database.Database): {
       counts[row.event] = Number(row.n);
       total += Number(row.n);
     }
-  } catch {
+  } catch (err) {
     // Table may not exist yet on fresh DBs — report an empty window.
+    logger.debug({ err }, 'observability window query failed');
   }
   return { windowHours: 24, total, counts };
 }
@@ -226,7 +243,10 @@ function recentObservabilityEvents(db: Database.Database): {
  * All-time degradation counters from memory_observation_events. The
  * `memory.injection` family is excluded — see `DEGRADATION_EVENT_FILTER`.
  */
-function allTimeObservabilityEvents(db: Database.Database): {
+function allTimeObservabilityEvents(
+  db: Database.Database,
+  logger: AppServices['logger'],
+): {
   total: number;
   counts: Record<string, number>;
 } {
@@ -242,8 +262,9 @@ function allTimeObservabilityEvents(db: Database.Database): {
       counts[row.event] = Number(row.n);
       total += Number(row.n);
     }
-  } catch {
+  } catch (err) {
     // Table may not exist yet on fresh DBs.
+    logger.debug({ err }, 'observability all-time query failed');
   }
   return { total, counts };
 }
@@ -253,7 +274,10 @@ function allTimeObservabilityEvents(db: Database.Database): {
  * was clean?" signal that the rolling 24h window cannot answer. The
  * `memory.injection` family is excluded — see `DEGRADATION_EVENT_FILTER`.
  */
-function sinceLastRunObservabilityEvents(db: Database.Database): {
+function sinceLastRunObservabilityEvents(
+  db: Database.Database,
+  logger: AppServices['logger'],
+): {
   runStartedAt: number | null;
   total: number;
   counts: Record<string, number>;
@@ -267,8 +291,9 @@ function sinceLastRunObservabilityEvents(db: Database.Database): {
       .get() as { started_at: string | null };
     const parsed = parseEpochMs(row?.started_at);
     runStartedAt = parsed > 0 ? parsed : null;
-  } catch {
+  } catch (err) {
     // maintenance_runs may not exist yet on fresh DBs.
+    logger.debug({ err }, 'maintenance run lookup failed');
   }
   const counts: Record<string, number> = {};
   let total = 0;
@@ -283,8 +308,9 @@ function sinceLastRunObservabilityEvents(db: Database.Database): {
         counts[row.event] = Number(row.n);
         total += Number(row.n);
       }
-    } catch {
+    } catch (err) {
       // Table may not exist yet on fresh DBs — report empty.
+      logger.debug({ err }, 'observability since-last-run query failed');
     }
   }
   return { runStartedAt, total, counts };
@@ -510,8 +536,9 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
             if (path.resolve(abs).startsWith(path.resolve(cfg.sceneBaseDir) + path.sep)) {
               row.sceneContent = readFileSync(abs, 'utf-8');
             }
-          } catch {
+          } catch (err) {
             // File missing/unreadable — frontend falls back to the raw refPath.
+            cfg.services.logger.debug({ err, refPath }, 'scene digest unreadable');
           }
         }
       }
@@ -588,11 +615,11 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
 
       if (typeof body.content === 'string') {
         repo.update(request.params.id, { content: body.content });
-        reindexLexicalTerms(cfg.db, request.params.id, body.content);
+        reindexLexicalTerms(cfg.db, request.params.id, body.content, cfg.services.logger);
         // The stored vector still describes the previous text; re-embedding is an
         // async provider call this route cannot make, so drop it — lexical and
         // FTS recall keep working, and the next write re-embeds.
-        dropEmbedding(cfg.db, request.params.id);
+        dropEmbedding(cfg.db, request.params.id, cfg.services.logger);
       }
 
       return reply.send({ ok: true, id: request.params.id });
@@ -608,7 +635,7 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
       const row = cfg.db.prepare('SELECT * FROM memories WHERE id = ?').get(request.params.id);
       if (!row) return reply.status(404).send({ error: 'Memory not found' });
 
-      deleteMemoryWithDerivedStores(cfg.db, request.params.id);
+      deleteMemoryWithDerivedStores(cfg.db, request.params.id, cfg.services.logger);
       return reply.send({ ok: true, id: request.params.id });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -644,7 +671,7 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
             missing.push(id);
             continue;
           }
-          deleteMemoryWithDerivedStores(cfg.db, id);
+          deleteMemoryWithDerivedStores(cfg.db, id, cfg.services.logger);
           deleted.push(id);
         }
       });
@@ -712,7 +739,7 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
       }
 
       const items: Array<Record<string, unknown>> = [];
-      const usage = readInjectionUsage(cfg.db);
+      const usage = readInjectionUsage(cfg.db, cfg.services.logger);
       for (const row of rows) {
         const reasons: string[] = [];
         const content = textOf(row);
@@ -808,9 +835,9 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
         dreamCycle,
         // Recent-window counters only — the all-time count is dominated by
         // historical degradation and reads like a current fault otherwise.
-        observability: recentObservabilityEvents(cfg.db),
-        observabilityAllTime: allTimeObservabilityEvents(cfg.db),
-        observabilitySinceLastRun: sinceLastRunObservabilityEvents(cfg.db),
+        observability: recentObservabilityEvents(cfg.db, cfg.services.logger),
+        observabilityAllTime: allTimeObservabilityEvents(cfg.db, cfg.services.logger),
+        observabilitySinceLastRun: sinceLastRunObservabilityEvents(cfg.db, cfg.services.logger),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -863,7 +890,8 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
       if (row) {
         try {
           return reply.send(JSON.parse(row.content as string));
-        } catch {
+        } catch (err) {
+          cfg.services.logger.debug({ err }, 'stored JSON unreadable');
           return reply.send({});
         }
       }
@@ -907,8 +935,8 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
         // derived stores — lexical terms and the stale vector — the same way
         // PUT /:id above does. The old raw UPDATE left all three stale.
         new MemoryRepository(cfg.db).update(existing.id, { content });
-        reindexLexicalTerms(cfg.db, existing.id, content);
-        dropEmbedding(cfg.db, existing.id);
+        reindexLexicalTerms(cfg.db, existing.id, content, cfg.services.logger);
+        dropEmbedding(cfg.db, existing.id, cfg.services.logger);
       } else {
         // create() syncs jieba FTS internally; terms need explicit indexing.
         const created = new MemoryRepository(cfg.db).create({
@@ -919,7 +947,7 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
           content,
           visibility: 'shared',
         });
-        reindexLexicalTerms(cfg.db, created.id, content);
+        reindexLexicalTerms(cfg.db, created.id, content, cfg.services.logger);
       }
 
       // The replaced row is the `before` half of the override diff; an unparseable
@@ -928,7 +956,8 @@ export function registerMemoryRoutes(app: FastifyInstance, cfg: MemoryRouteConfi
       let before: unknown = null;
       try {
         before = existing ? JSON.parse(existing.content) : null;
-      } catch {
+      } catch (err) {
+        cfg.services.logger.debug({ err }, 'persona read before save failed');
         before = null;
       }
       recordPersonaManualOverride(cfg, before, saved);
