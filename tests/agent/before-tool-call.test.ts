@@ -222,52 +222,48 @@ describe('createBeforeToolCall computer_use approval', () => {
 
     expect(createApproval).not.toHaveBeenCalled();
   });
-});
+  it('allows app actions that are already approved', async () => {
+    // Migrated from the removed legacy fallback: the behavior lives in the
+    // PolicyCenter path now, so the regression is pinned there.
+    const policyCenter = {
+      evaluateToolCall: vi.fn(async () => ({
+        allowed: false,
+        requiresApproval: true,
+        approvalKind: 'computer_use_action',
+      })),
+      recordApprovalDecision: vi.fn(async () => undefined),
+    } as unknown as PolicyCenter;
 
-describe('createBeforeToolCall legacy fallback (no policyCenter)', () => {
-  // Regression for review item P0 #5: in the legacy (backward-compat) path,
-  // non-app computer_use actions used to silently pass when
-  // handleComputerUseApproval returned undefined. They must now fail closed.
-  const makeLegacyDeps = (overrides: Record<string, unknown> = {}) => ({
-    approvalGate: {
-      evaluate: vi.fn(),
-      recordDecision: vi.fn(),
-      getPolicy: vi.fn(),
-    } as unknown as ApprovalGate,
-    approvalTimeoutMs: 30_000,
-    pendingApprovals: new PendingApprovalStore(),
-    sessionId: 'session-1',
-    chatId: 'chat-1',
-    resolvedSkillScope: { scope: 'global' as const, scopeKey: '' },
-    effectiveProfile: 'full',
-    shellMode: 'full' as const,
-    channel: 'telegram' as const, // no channelApprovalSender → no approval UI
-    ...overrides,
-  });
+    const beforeToolCall = createBeforeToolCall({
+      approvalGate: {
+        evaluate: vi.fn(),
+        recordDecision: vi.fn(),
+        getPolicy: vi.fn(),
+      } as unknown as ApprovalGate,
+      approvalTimeoutMs: 30_000,
+      computerUseHost: { isAppApproved: vi.fn(() => true), approveApp: vi.fn() } as any,
+      pendingApprovals: new PendingApprovalStore(),
+      sessionId: 'session-1',
+      chatId: 'chat-1',
+      resolvedSkillScope: { scope: 'global', scopeKey: '' },
+      effectiveProfile: 'full',
+      shellMode: 'full',
+      channel: 'wechat',
+      policyCenter,
+      policyScope: {
+        toolsProfile: 'full',
+        readRoots: [],
+        writeRoots: [],
+        deniedPatterns: [],
+        shellExecMode: 'balanced',
+        sessionApprovals: [],
+        appApprovals: [],
+        readOnly: false,
+        computerUseEnabled: true,
+        policyMode: 'balanced',
+      },
+    });
 
-  it('blocks non-app computer_use actions when no approval channel is available', async () => {
-    const beforeToolCall = createBeforeToolCall(makeLegacyDeps());
-    await expect(
-      beforeToolCall({
-        toolCall: { name: 'computer_use' },
-        args: { action: 'click_point', x: 10, y: 20 },
-      }),
-    ).resolves.toEqual(expect.objectContaining({ block: true }));
-
-    await expect(
-      beforeToolCall({
-        toolCall: { name: 'computer_use' },
-        args: { action: 'type_text', text: 'hi' },
-      }),
-    ).resolves.toEqual(expect.objectContaining({ block: true }));
-  });
-
-  it('still allows app actions that are already approved', async () => {
-    const computerUseHost = {
-      isAppApproved: vi.fn(() => true),
-      approveApp: vi.fn(),
-    };
-    const beforeToolCall = createBeforeToolCall(makeLegacyDeps({ computerUseHost }));
     await expect(
       beforeToolCall({
         toolCall: { name: 'computer_use' },

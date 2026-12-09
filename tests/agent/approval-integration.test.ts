@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createAgentFactory } from '../../src/agent/agent-factory';
+import { PolicyCenterImpl } from '../../src/policy/policy-center';
+import { ShellExecutionPolicyImpl } from '../../src/policy/shell/evaluator';
+import { ApprovalResolutionPolicyImpl } from '../../src/policy/approval/resolution';
 import { createFeishuApprovalUiPort } from '../../extensions/channel-feishu/render/approval-ui-port-feishu.js';
 import type {
   AppConfig,
@@ -151,6 +154,36 @@ function makeMockFeishuClient() {
   return { feishuClient, approvalPort };
 }
 
+/**
+ * A real PolicyCenter over the mock gate: the shell sub-policy is the
+ * production one, so read-only blocking and gate delegation behave exactly as
+ * in a real turn; visibility/path/inheritance are permissive.
+ */
+function makePolicyCenter(gate: ApprovalGate): PolicyCenterImpl {
+  return new PolicyCenterImpl({
+    mode: 'balanced',
+    toolVisibility: { isVisible: () => true },
+    pathAccess: {
+      check: () => ({ allowed: true }),
+      getEffectiveRoots: () => ({ readRoots: [], writeRoots: [] }),
+    },
+    shellExecution: new ShellExecutionPolicyImpl({ approvalGate: gate }),
+    approvalResolution: new ApprovalResolutionPolicyImpl({ approvalGate: gate }),
+    agentInheritance: { deriveChildScope: (parent) => parent },
+  });
+}
+
+function createTestFactory(
+  input: Parameters<typeof createAgentFactory>[0],
+  options: Parameters<typeof createAgentFactory>[1] = {},
+) {
+  const gate = options.approvalGate;
+  return createAgentFactory(
+    input,
+    gate ? { ...options, policyCenter: makePolicyCenter(gate) } : options,
+  );
+}
+
 // ─── Tests ───
 
 describe('Approval Integration in AgentFactory', () => {
@@ -162,7 +195,7 @@ describe('Approval Integration in AgentFactory', () => {
 
   it('factory without approval gate — agent has no beforeToolCall hook', () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
-    const factory = createAgentFactory({ config, toolRegistry: registry });
+    const factory = createTestFactory({ config, toolRegistry: registry });
     const agent = factory.create();
     expect(agent.beforeToolCall).toBeUndefined();
   });
@@ -170,7 +203,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('factory with approval gate — agent has beforeToolCall hook', () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const gate = makeMockApprovalGate();
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     const agent = factory.create();
     expect(agent.beforeToolCall).toBeDefined();
   });
@@ -178,7 +211,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('non-shell tool bypasses approval check', async () => {
     const registry = makeMockToolRegistry([makeMockTool('web_search')]);
     const gate = makeMockApprovalGate();
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     const agent = factory.create();
 
     // Simulate beforeToolCall for a non-shell tool
@@ -212,7 +245,7 @@ describe('Approval Integration in AgentFactory', () => {
     const gate = makeMockApprovalGate({
       'ls -la': 'approved',
     });
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     const agent = factory.create();
 
     const hook = agent.beforeToolCall!;
@@ -244,7 +277,7 @@ describe('Approval Integration in AgentFactory', () => {
     const gate = makeMockApprovalGate({
       'rm -rf /': 'rejected',
     });
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     const agent = factory.create();
 
     const hook = agent.beforeToolCall!;
@@ -269,7 +302,7 @@ describe('Approval Integration in AgentFactory', () => {
 
     expect(result).toEqual({
       block: true,
-      reason: 'Command denied by policy',
+      reason: 'Shell command rejected by policy',
     });
   });
 
@@ -279,7 +312,7 @@ describe('Approval Integration in AgentFactory', () => {
       'adb install app.apk': 'requires_approval',
     });
     const { feishuClient, approvalPort } = makeMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       {
         approvalGate: gate,
@@ -351,7 +384,7 @@ describe('Approval Integration in AgentFactory', () => {
       'adb install app.apk': 'requires_approval',
     });
     const { feishuClient, approvalPort } = makeMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       {
         approvalGate: gate,
@@ -408,7 +441,7 @@ describe('Approval Integration in AgentFactory', () => {
       'adb install app.apk': 'requires_approval',
     });
     const { feishuClient, approvalPort } = makeMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       {
         approvalGate: gate,
@@ -448,7 +481,7 @@ describe('Approval Integration in AgentFactory', () => {
 
   it('approval gate not configured — no check performed', () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
-    const factory = createAgentFactory({ config, toolRegistry: registry });
+    const factory = createTestFactory({ config, toolRegistry: registry });
     const agent = factory.create();
     expect(agent.beforeToolCall).toBeUndefined();
   });
@@ -456,7 +489,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('resolveApproval returns false for unknown request ID', () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const gate = makeMockApprovalGate();
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     expect(factory.resolveApproval('nonexistent-id', 'approve_once')).toBe(false);
   });
 
@@ -464,7 +497,7 @@ describe('Approval Integration in AgentFactory', () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const evaluateSpy = vi.fn(async (_request: ApprovalRequest) => 'approved' as ApprovalDecision);
     const gate = { ...makeMockApprovalGate(), evaluate: evaluateSpy };
-    const factory = createAgentFactory({ config, toolRegistry: registry }, { approvalGate: gate });
+    const factory = createTestFactory({ config, toolRegistry: registry }, { approvalGate: gate });
     const agent = factory.create({ sessionId: 'sess-test' });
 
     const hook = agent.beforeToolCall!;
@@ -499,7 +532,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('read-only shell mode (shell disabled) blocks direct tee even when approval gate would approve', async () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const gate = makeMockApprovalGate({ 'tee output.txt': 'approved' });
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       { approvalGate: gate, shellEnabled: false },
     );
@@ -527,7 +560,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('read-only shell mode (shell disabled) blocks find deletion before approval evaluation', async () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const gate = makeMockApprovalGate({ 'find . -delete': 'approved' });
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       { approvalGate: gate, shellEnabled: false },
     );
@@ -555,7 +588,7 @@ describe('Approval Integration in AgentFactory', () => {
   it('read-only shell mode (shell disabled) blocks pipe to tee before approval evaluation', async () => {
     const registry = makeMockToolRegistry([makeMockTool('shell')]);
     const gate = makeMockApprovalGate({ 'echo hello | tee output.txt': 'approved' });
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config, toolRegistry: registry },
       { approvalGate: gate, shellEnabled: false },
     );

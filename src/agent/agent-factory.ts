@@ -607,6 +607,13 @@ export function searchNotesContext(
 
 // ─── Factory ───
 
+/** Fail fast: an approval hook with no PolicyCenter would gate nothing. */
+function missingPolicyCenter(): never {
+  throw new Error(
+    'AgentFactory: approvalGate was provided without a policyCenter — every tool would be ungated',
+  );
+}
+
 export function createAgentFactory(
   services: AgentFactoryServices,
   factoryOptions: AgentFactoryOptions = {},
@@ -1683,7 +1690,10 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
               resolvedSkillScope,
               effectiveProfile,
               shellMode: effectiveShellMode,
-              policyCenter,
+              // Fail fast rather than silently skipping the hook: an approval
+              // gate without a PolicyCenter would leave every tool ungated
+              // (the pre-v4 fallback orchestration has been removed).
+              policyCenter: policyCenter ?? missingPolicyCenter(),
               policyScope: runtimePolicyScope,
               policyAgentId: options?.policyAgentId,
               channelApprovalSender: options?.channelApprovalSender,

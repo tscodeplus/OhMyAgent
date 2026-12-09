@@ -55,10 +55,13 @@ const policyScope: AgentPolicyScope = {
   policyMode: 'balanced',
 };
 
-function makePolicyCenter(approvalGate: SQLiteApprovalGate) {
+function makePolicyCenter(
+  approvalGate: ApprovalGate,
+  roots: { readRoots?: string[]; writeRoots?: string[] } = {},
+) {
   const pathPolicy = new PathAccessPolicyImpl({
-    readRoots: [],
-    writeRoots: [],
+    readRoots: roots.readRoots ?? [],
+    writeRoots: roots.writeRoots ?? [],
     deniedPatterns: [],
   });
   return new PolicyCenterImpl({
@@ -169,22 +172,29 @@ describe('generic tool approval binds to the approved arguments', () => {
   });
 });
 
-describe('legacy fallback without a PolicyCenter', () => {
-  const legacyDeps = (overrides: Record<string, unknown> = {}) => ({
-    approvalGate: makeLegacyGate(),
-    approvalTimeoutMs: 30_000,
-    pendingApprovals: new PendingApprovalStore(),
-    sessionId: 'session-1',
-    chatId: 'chat-1',
-    resolvedSkillScope: { scope: 'global' as const, scopeKey: '' },
-    effectiveProfile: 'full',
-    shellMode: 'full' as const,
-    channel: 'telegram' as const, // no approval sender → no interactive UI
-    ...overrides,
-  });
+describe('no interactive approval channel (PolicyCenter path)', () => {
+  // Migrated from the removed legacy fallback: the same fail-closed intent is
+  // now pinned on the path production actually runs.
+  const centerDeps = (overrides: Record<string, unknown> = {}) => {
+    const approvalGate = makeLegacyGate();
+    return {
+      approvalGate,
+      policyCenter: makePolicyCenter(approvalGate, { readRoots: ['/tmp'] }),
+      approvalTimeoutMs: 30_000,
+      pendingApprovals: new PendingApprovalStore(),
+      sessionId: 'session-1',
+      chatId: 'chat-1',
+      resolvedSkillScope: { scope: 'global' as const, scopeKey: '' },
+      effectiveProfile: 'full',
+      shellMode: 'full' as const,
+      channel: 'telegram' as const, // no approval sender -> no interactive UI
+      policyScope,
+      ...overrides,
+    };
+  };
 
   it('blocks approval-requiring tools instead of allowing them silently', async () => {
-    const beforeToolCall = createBeforeToolCall(legacyDeps());
+    const beforeToolCall = createBeforeToolCall(centerDeps());
 
     await expect(
       beforeToolCall({ toolCall: { name: 'memory_delete' }, args: { id: 'mem-1' } }),
@@ -196,7 +206,7 @@ describe('legacy fallback without a PolicyCenter', () => {
   });
 
   it('still allows tools that declare no approval requirement', async () => {
-    const beforeToolCall = createBeforeToolCall(legacyDeps());
+    const beforeToolCall = createBeforeToolCall(centerDeps());
 
     await expect(
       beforeToolCall({ toolCall: { name: 'web_search' }, args: { query: 'hi' } }),
@@ -211,8 +221,10 @@ describe('shell approval headline', () => {
   function deps(present: ReturnType<typeof vi.fn>) {
     const pendingApprovals = new PendingApprovalStore();
     vi.spyOn(pendingApprovals, 'create').mockResolvedValue('approve_once');
+    const approvalGate = makeLegacyGate();
     return {
-      approvalGate: makeLegacyGate(),
+      approvalGate,
+      policyCenter: makePolicyCenter(approvalGate),
       approvalPort: {
         getSession: () => ({ present, resolve: vi.fn(async () => undefined) }),
       } as any,

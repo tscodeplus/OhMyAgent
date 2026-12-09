@@ -55,7 +55,7 @@ function cuLog(msg: string, data?: unknown) {
   } catch {}
 }
 
-import { normalizeCommand, getReadOnlyShellBlockReason } from '../tools/shell-command-policy.js';
+import { normalizeCommand } from '../tools/shell-command-policy.js';
 
 // ═══════════════════════════════════════════════════════════════════════
 // Types
@@ -81,8 +81,10 @@ export interface BeforeToolCallDeps {
   channelApprovalSender?: ChannelApprovalSender;
   /** Channel identifier for routing approval UI. */
   channel?: 'feishu' | 'telegram' | 'qq' | 'wechat';
-  /** Optional v4 PolicyCenter for delegated tool gating. */
-  policyCenter?: import('../policy/policy-center.js').PolicyCenter;
+  /** v4 PolicyCenter for delegated tool gating. Required: it is the only
+   *  pre-check path (the pre-v4 fallback orchestration was unreachable in
+   *  production and has been removed). */
+  policyCenter: import('../policy/policy-center.js').PolicyCenter;
   /** Runtime policy scope, used by orchestrated child agents. */
   policyScope?: AgentPolicyScope;
   /** Runtime policy agent id, used by orchestrated child agents. */
@@ -663,7 +665,7 @@ function extractApprovalPathArg(args: unknown): string {
 // ═══════════════════════════════════════════════════════════════════════
 
 async function handleViaPolicyCenter(
-  deps: BeforeToolCallDeps & { policyCenter: NonNullable<BeforeToolCallDeps['policyCenter']> },
+  deps: BeforeToolCallDeps,
   context: { toolCall: { name: string }; args: unknown },
 ): Promise<BeforeToolCallResult | undefined> {
   const activeChatId = deps.turnContext?.chatId ?? deps.chatId;
@@ -836,119 +838,23 @@ function approveComputerUseAppFromPolicy(deps: BeforeToolCallDeps, args: unknown
   );
 }
 
-function checkReadOnlyShell(
-  command: string,
-  effectiveProfile: string,
-): BeforeToolCallResult | undefined {
-  const reason = getReadOnlyShellBlockReason(command, effectiveProfile);
-  if (reason) return { block: true, reason } satisfies BeforeToolCallResult;
-  return undefined;
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // Public API
 // ═══════════════════════════════════════════════════════════════════════
 
 /**
- * Create the beforeToolCall hook that gates shell commands and
- * Computer Use app launches behind user approval.
+ * Create the beforeToolCall hook that gates tool calls behind the
+ * PolicyCenter and, when policy asks for it, behind user approval.
  */
 export function createBeforeToolCall(deps: BeforeToolCallDeps) {
   return async (context: {
     toolCall: { name: string };
     args: unknown;
   }): Promise<BeforeToolCallResult | undefined> => {
-    // ── v4 path: delegate to PolicyCenter ──
-    if (deps.policyCenter) {
-      return handleViaPolicyCenter(
-        deps as BeforeToolCallDeps & {
-          policyCenter: NonNullable<BeforeToolCallDeps['policyCenter']>;
-        },
-        context,
-      );
-    }
-
-    // ── Legacy fallback path (policyCenter not injected) ──
-    // v4: retained for backward compat. New code should inject policyCenter via BeforeToolCallDeps.
-    const toolName = context.toolCall.name;
-    const activeChatId = deps.turnContext?.chatId ?? deps.chatId;
-    const activeMessageId = deps.turnContext?.messageId ?? deps.messageId;
-    const activeDispatcher = deps.turnContext?.replyDispatcher;
-
-    // ── Computer Use approval ──
-    if (toolName === 'computer_use') {
-      const cuArgs = context.args as { action?: string; target?: string };
-      const computerUseResult = await handleComputerUseApproval(
-        deps,
-        cuArgs,
-        activeChatId ?? '',
-        activeDispatcher,
-      );
-      if (computerUseResult) {
-        return computerUseResult;
-      }
-      const cuAction = cuArgs?.action;
-      if (cuAction === 'open_app' || cuAction === 'focus_app' || cuAction === 'close_app') {
-        // App actions: undefined from handleComputerUseApproval means the app
-        // was already approved (or got approved just now) — safe to allow.
-        return undefined;
-      }
-      // Non-app CU actions (click_point, type_text, press_key, …) are
-      // mutating/high-risk — fail closed through the generic approval path.
-      return handleGenericToolApproval(
-        deps,
-        toolName,
-        context.args,
-        `computer_use action "${cuAction ?? 'unknown'}" requires approval`,
-        activeChatId ?? '',
-        activeMessageId,
-        activeDispatcher,
-      );
-    }
-
-    // ── Non-shell tools ──
-    // Without a PolicyCenter there is no visibility/path check, so previously
-    // every tool except shell/computer_use returned `undefined` — an ungated
-    // allow for memory_delete, spawn_agent, remote_trigger, … Fail closed
-    // instead: anything whose capability says it needs approval goes through the
-    // generic approval handler (which blocks when no UI can answer).
-    if (toolName !== 'shell') {
-      const capability = getCapabilityForTool(toolName, context.args);
-      const needsApproval =
-        capability.approvalDefault === 'high_risk' ||
-        (capability.approvalDefault === 'mutating' && !capability.readOnly);
-      if (!needsApproval) return undefined;
-
-      return handleGenericToolApproval(
-        deps,
-        toolName,
-        context.args,
-        `Tool "${toolName}" requires approval`,
-        activeChatId ?? '',
-        activeMessageId,
-        activeDispatcher,
-      );
-    }
-
-    const args = context.args as { command?: string; description?: string };
-    if (!args?.command) {
-      return undefined;
-    }
-
-    // ── Read-only shell mode check ──
-    if (deps.shellMode === 'read-only') {
-      const blocked = checkReadOnlyShell(args.command, deps.effectiveProfile);
-      if (blocked) return blocked;
-    }
-
-    // ── Shell approval gate ──
-    return handleShellApproval(
-      deps,
-      args.command,
-      activeChatId ?? '',
-      activeMessageId,
-      activeDispatcher,
-      args.description,
-    );
+    // Single pre-check path: PolicyCenter decides, this file turns the
+    // decision into an approval flow. The pre-v4 fallback branch was
+    // unreachable in production (the factory always injects a PolicyCenter)
+    // and is gone; BeforeToolCallDeps.policyCenter is required instead.
+    return handleViaPolicyCenter(deps, context);
   };
 }

@@ -10,6 +10,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Agent } from '../../src/pi-mono/agent/agent.js';
 import { EventBridge } from '../../src/agent/event-bridge.js';
 import { createAgentFactory } from '../../src/agent/agent-factory.js';
+import { PolicyCenterImpl } from '../../src/policy/policy-center.js';
+import { ShellExecutionPolicyImpl } from '../../src/policy/shell/evaluator.js';
+import { ApprovalResolutionPolicyImpl } from '../../src/policy/approval/resolution.js';
 import { createFeishuApprovalUiPort } from '../../extensions/channel-feishu/render/approval-ui-port-feishu.js';
 import { createToolRegistry } from '../../src/tools/registry.js';
 import { SQLiteApprovalGate } from '../../src/tools/approval-gate.js';
@@ -70,6 +73,35 @@ function makeShellRequest(rawCommand: string, scope = 'global'): ApprovalRequest
     sessionKey: 'test-session',
     scope: scope as any,
   };
+}
+
+/**
+ * Real PolicyCenter over the real gate: the production shell and approval
+ * policies decide, permissive stubs only for the unrelated ones.
+ */
+function makePolicyCenter(gate: import('../../src/app/types.js').ApprovalGate): PolicyCenterImpl {
+  return new PolicyCenterImpl({
+    mode: 'balanced',
+    toolVisibility: { isVisible: () => true },
+    pathAccess: {
+      check: () => ({ allowed: true }),
+      getEffectiveRoots: () => ({ readRoots: [], writeRoots: [] }),
+    },
+    shellExecution: new ShellExecutionPolicyImpl({ approvalGate: gate }),
+    approvalResolution: new ApprovalResolutionPolicyImpl({ approvalGate: gate }),
+    agentInheritance: { deriveChildScope: (parent) => parent },
+  });
+}
+
+function createTestFactory(
+  input: Parameters<typeof createAgentFactory>[0],
+  options: Parameters<typeof createAgentFactory>[1] = {},
+) {
+  const gate = options.approvalGate;
+  return createAgentFactory(
+    input,
+    gate ? { ...options, policyCenter: makePolicyCenter(gate) } : options,
+  );
 }
 
 describe('E2E: Approval Flow', () => {
@@ -177,7 +209,7 @@ describe('E2E: Approval Flow', () => {
   it('factory without approval gate — agent has no beforeToolCall hook', () => {
     const registry = createToolRegistry();
     registry.register(makeMockTool('shell'));
-    const factory = createAgentFactory({ config: makeTestConfig(), toolRegistry: registry });
+    const factory = createTestFactory({ config: makeTestConfig(), toolRegistry: registry });
     const agent = factory.create();
     expect(agent.beforeToolCall).toBeUndefined();
   });
@@ -188,7 +220,7 @@ describe('E2E: Approval Flow', () => {
     const registry = createToolRegistry();
     registry.register(makeMockTool('shell'));
     const feishuClient = createMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient },
     );
@@ -202,7 +234,7 @@ describe('E2E: Approval Flow', () => {
     const registry = createToolRegistry();
     registry.register(makeMockTool('file_read'));
     const feishuClient = createMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient },
     );
@@ -234,7 +266,7 @@ describe('E2E: Approval Flow', () => {
     const registry = createToolRegistry();
     registry.register(makeMockTool('shell'));
     const feishuClient = createMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient },
     );
@@ -266,7 +298,7 @@ describe('E2E: Approval Flow', () => {
     const registry = createToolRegistry();
     registry.register(makeMockTool('shell'));
     const feishuClient = createMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient },
     );
@@ -289,7 +321,7 @@ describe('E2E: Approval Flow', () => {
   it('resolveApproval returns false for unknown requestId', () => {
     const registry = createToolRegistry();
     const feishuClient = createMockFeishuClient();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient },
     );
@@ -315,7 +347,7 @@ describe('E2E: Approval Flow', () => {
     const feishuClient = createMockFeishuClient();
     const approvalPort = createFeishuApprovalUiPort({ feishuClient: feishuClient as any });
     const dispatcher = createMockDispatcher();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient, approvalPort, approvalTimeoutMs: 5000 },
     );
@@ -383,7 +415,7 @@ describe('E2E: Approval Flow', () => {
     const feishuClient = createMockFeishuClient();
     const approvalPort = createFeishuApprovalUiPort({ feishuClient: feishuClient as any });
     const dispatcher = createMockDispatcher();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient, approvalPort, approvalTimeoutMs: 5000 },
     );
@@ -448,7 +480,7 @@ describe('E2E: Approval Flow', () => {
     registry.register(shellTool);
     const feishuClient = createMockFeishuClient();
     const dispatcher = createMockDispatcher();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient, approvalTimeoutMs: 5000 },
     );
@@ -498,7 +530,7 @@ describe('E2E: Approval Flow', () => {
     registry.register(shellTool);
     const feishuClient = createMockFeishuClient();
     const dispatcher = createMockDispatcher();
-    const factory = createAgentFactory(
+    const factory = createTestFactory(
       { config: makeTestConfig(), toolRegistry: registry },
       { approvalGate, feishuClient, approvalTimeoutMs: 100 },
     );
