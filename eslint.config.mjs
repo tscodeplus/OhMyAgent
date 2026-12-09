@@ -44,4 +44,40 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'warn',
     },
   },
+  {
+    // Layering: the kernel must not depend on a concrete channel extension.
+    // Shared primitives belong in src/channel/ (ChatQueue and the rate limiter
+    // used to live in channel-feishu / channel-telegram, so disabling one
+    // channel broke three others at compile time).
+    //
+    // Feishu is the known exception: it is still wired into the core directly
+    // (bootstrap, composers, WebUI routes), so the files that consume it are
+    // listed instead of pretending the rule already holds for it. A NEW file
+    // importing channel-feishu fails here -- which is exactly the review we
+    // want when the coupling spreads.
+    files: ['src/**/*.ts'],
+    ignores: [
+      'src/app/bootstrap.ts',
+      'src/app/types.ts',
+      'src/app/composers/feishu-services.ts',
+      'src/app/composers/agent-services.ts',
+      'src/app/composers/policy-services.ts',
+      'src/app/composers/channel-services.ts',
+      'src/app/feishu/ws-card-action-handler.ts',
+    ],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/extensions/channel-*/**'],
+              message:
+                '内核不得依赖具体通道扩展：通用能力放 src/channel/，通道自身逻辑留在 extensions/。',
+            },
+          ],
+        },
+      ],
+    },
+  },
 );

@@ -20,7 +20,7 @@ import type { CronService } from '../../cron/service.js';
 import type { FeishuClient } from '../../../extensions/channel-feishu/feishu-client.js';
 import type { AgentManager } from '../../agent/agent-manager.js';
 import type { ExtensionManager } from '../../extensions/extension-manager.js';
-import type { ChatQueue } from '../../../extensions/channel-feishu/chat-queue.js';
+import type { ChatQueue } from '../../channel/chat-queue.js';
 import type { ConversationSessions } from '../../memory/conversation-sessions.js';
 import type { NotesService } from '../../notes/service-contract.js';
 import type { Logger } from 'pino';

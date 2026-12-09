@@ -34,7 +34,7 @@ import { isSenderAllowed } from '../../src/shared/access-control.js';
 import type { UserQuestionSender } from '../../src/agent/user-question-port.js';
 import { resolveWechatErrorNotice } from './wechat-error.js';
 import { i18n } from '../../src/i18n/index.js';
-import { ChatQueue } from '../channel-feishu/chat-queue.js';
+import { ChatQueue } from '../../src/channel/chat-queue.js';
 
 /** 24-hour TTL for context tokens. */
 const CONTEXT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;

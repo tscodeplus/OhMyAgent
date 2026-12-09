@@ -21,7 +21,7 @@ import type { ToolRunRepository } from '../memory/repositories/tool-run-reposito
 import type { FeishuClient } from '../../extensions/channel-feishu/feishu-client.js';
 import type { FeishuRouter } from '../../extensions/channel-feishu/feishu-router.js';
 import type { FeishuWSClient } from '../../extensions/channel-feishu/feishu-ws-client.js';
-import type { ChatQueue } from '../../extensions/channel-feishu/chat-queue.js';
+import type { ChatQueue } from '../channel/chat-queue.js';
 import type { AgentTool } from '../pi-mono/agent/types.js';
 import type { ResolvedSkill } from '../skills/skill-router.js';
 import type { CronService } from '../cron/service.js';

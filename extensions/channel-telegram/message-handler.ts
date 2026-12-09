@@ -29,7 +29,7 @@ import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { i18n } from '../../src/i18n/index.js';
-import { ChatQueue } from '../channel-feishu/chat-queue.js';
+import { ChatQueue } from '../../src/channel/chat-queue.js';
 
 export function setupMessageHandlers(
   bot: Bot,

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ChatQueue } from '../../extensions/channel-feishu/chat-queue.js';
+import { ChatQueue } from '../../src/channel/chat-queue.js';
 
 describe('ChatQueue', () => {
   let queue: ChatQueue;

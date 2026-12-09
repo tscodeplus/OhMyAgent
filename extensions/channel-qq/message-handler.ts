@@ -32,7 +32,7 @@ import { isSenderAllowed } from '../../src/shared/access-control.js';
 import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatQueue } from '../channel-feishu/chat-queue.js';
+import { ChatQueue } from '../../src/channel/chat-queue.js';
 
 export function setupMessageHandlers(
   gateway: QQGateway,

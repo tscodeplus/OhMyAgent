@@ -15,7 +15,7 @@ import type { BotIdentityRegistry } from '../../src/channel/bot-identity.js';
 import { createTelegramBot, setupWebhook, stopBot } from './telegram-bot.js';
 import { setupMessageHandlers } from './message-handler.js';
 import { sendReply } from './send-message.js';
-import { SlidingWindowRateLimiter } from './rate-limiter.js';
+import { SlidingWindowRateLimiter } from '../../src/channel/rate-limiter.js';
 import { registerWebhookHandler } from './webhook-handler.js';
 import { registerTelegramQrRoute } from './telegram-qr.js';
 import { createTelegramUserQuestionSender } from './user-question-sender.js';

@@ -9,7 +9,7 @@ import type { Bot } from 'grammy';
 type TelegramUpdate = Parameters<Bot['handleUpdate']>[0];
 import type { Logger } from 'pino';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import type { SlidingWindowRateLimiter } from './rate-limiter.js';
+import type { SlidingWindowRateLimiter } from '../../src/channel/rate-limiter.js';
 import { safeEqual } from '../../src/shared/safe-equal.js';
 
 export interface WebhookHandlerOptions {

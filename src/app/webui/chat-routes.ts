@@ -33,7 +33,7 @@ import { safeEqual } from '../../shared/safe-equal.js';
 // Reuse the gateway's existing sliding-window limiter rather than a second
 // implementation. (Ideally this class lives in src/shared — src/ should not
 // depend on extensions/ — but moving it is out of scope for these routes.)
-import { SlidingWindowRateLimiter } from '../../../extensions/channel-telegram/rate-limiter.js';
+import { SlidingWindowRateLimiter } from '../../channel/rate-limiter.js';
 import { createSendMediaTool } from '../../tools/builtins/multimodal/send-media-tool.js';
 import fs from 'node:fs';
 import { readFile } from 'node:fs/promises';

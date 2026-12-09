@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import Fastify from 'fastify';
 import type { Bot } from 'grammy';
 import { registerWebhookHandler } from '../../extensions/channel-telegram/webhook-handler';
-import { SlidingWindowRateLimiter } from '../../extensions/channel-telegram/rate-limiter';
+import { SlidingWindowRateLimiter } from '../../src/channel/rate-limiter.js';
 
 /**
  * Regression tests for report #2: an unconfigured webhook secret used to

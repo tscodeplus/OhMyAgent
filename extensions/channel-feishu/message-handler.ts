@@ -22,7 +22,7 @@
  * sees them.
  */
 
-import type { ChatQueue } from './chat-queue.js';
+import type { ChatQueue } from '../../src/channel/chat-queue.js';
 import type { FeishuMessageContext } from './feishu-context.js';
 import type { ImageContent } from '../../src/pi-mono/ai/types.js';
 import type { AttachmentResolver } from '../../src/multimodal/attachments/attachment-resolver.js';

@@ -37,7 +37,7 @@ import { SkillRegistry } from '../skills/skill-registry.js';
 import { FeishuRouter } from '../../extensions/channel-feishu/feishu-router.js';
 import { createFeishuServer } from '../../extensions/channel-feishu/feishu-server.js';
 import { FeishuWSClient } from '../../extensions/channel-feishu/feishu-ws-client.js';
-import { ChatQueue } from '../../extensions/channel-feishu/chat-queue.js';
+import { ChatQueue } from '../channel/chat-queue.js';
 import { registerWebUIRoutes } from './webui-routes.js';
 import { createSkillLintTool } from '../tools/builtins/skills/skill-lint-definition.js';
 import { createSkillCreateTool } from '../tools/builtins/skills/skill-create-definition.js';
