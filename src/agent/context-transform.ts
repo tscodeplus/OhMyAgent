@@ -203,88 +203,27 @@ const INJECTED_BLOCK_PREFIXES = [
 /** How many unlocked tool names the trailing block spells out before "+N more". */
 const MAX_UNLOCKED_TOOLS_IN_CONTEXT = 20;
 
-// Per-session cache signatures — bounded LRU so long-running gateways don't
-// accumulate an entry per session forever.
-const deepseekMemorySignatureBySession = new LRUCache<string, string>({
-  max: 2000,
-  ttl: 1000 * 60 * 60 * 24,
-});
-const deepseekCanvasSignatureBySession = new LRUCache<string, string>({
-  max: 2000,
-  ttl: 1000 * 60 * 60 * 24,
-});
-
-// ── Session-scoped caches (module-level, bounded) ───────────────────────────
+// ── Session-scoped caches ───────────────────────────────────────────────────
 // A fresh Agent + transformContext is created PER TURN on the channel hot path
 // (see agent-service.ts), so closure-level caches never hit across turns —
 // snapshot 'first' mode re-retrieved every turn and incremental compression
-// lost its previous summary. These live at module level instead.
+// lost its previous summary. These live at process level instead.
 // All are bounded LRUs so a long-running gateway doesn't accumulate an entry
 // per session forever. ALL keys are namespaced by agentId (nsSessionKey) so
 // agents sharing a sessionKey never read each other's injected state.
+//
+// They are fields of ONE injectable object rather than thirteen module
+// bindings: a test (or a second gateway in one process) builds an isolated
+// instance with `createTurnContextState()` instead of inheriting whatever the
+// previous test left behind. Production keeps the shared instance, which is
+// what preserves the cross-turn behavior the hoisting exists for.
 
-/** Sessions that already had classic auto-recall triggered ('first' mode). */
-const autoRecalledSessions = new LRUCache<string, true>({ max: 2000 });
-/**
- * What this session's last prompt build injected, per lane, for the reference
- * check (plan §6 K0 item 3, ②「是否被引用」).
- *
- * The transform's per-invocation state dies before the model's next tool call
- * runs, so the offer has to be published somewhere the caller can read it: one
- * entry per build, replaced on the next build, with a short TTL and
- * consume-on-hit (an id is credited to the build that offered it, once, and a
- * stale offer is dropped rather than handed to a later turn).
- *
- * Bounded four ways, because this lives as long as the process does: one LRU
- * entry per session (`max`), a 15-minute TTL, each lane's array capped by that
- * lane's item cap at build time, and at most two ≤60-character evidence
- * fragments per item (see `referenceFragments`) — ~1 KB per session, never a
- * copy of the injected text.
- */
 interface InjectedOffer {
   memories: InjectionOfferItem[];
   messages: InjectionOfferItem[];
   notes: InjectionOfferItem[];
 }
-const injectedOfferBySession = new LRUCache<string, InjectedOffer>({
-  max: 2000,
-  ttl: 15 * 60_000,
-});
-/**
- * The scope key each session's last build published under.
- *
- * The turn-end reader (`readInjectionReferences`) is called from agent-service,
- * which knows the session but not the effective agent id — the factory derives
- * that from the resolved agent config, and `options.agentId` is unset on the
- * ordinary IM path. Rather than guess, the build records the key it used and the
- * reader resolves through it. Same bounds as the registry it points into.
- */
-const publishedInjectionScope = new LRUCache<string, string>({
-  max: 2000,
-  ttl: 15 * 60_000,
-});
 
-/** Snapshot-mode memory retrieval results, keyed by agentId:session. */
-const snapshotMemoryCache = new LRUCache<string, RetrievedMemory[]>({
-  max: 500,
-  ttl: 10 * 60_000,
-});
-const personaTextBySession = new LRUCache<string, string>({ max: 2000 });
-/**
- * Pre-warmed compression summaries ("compute early, use later", review P3).
- *
- * When the calibrated estimate enters the band just under the trigger, the
- * (multi-second) aux-LLM summary is generated in the background and parked
- * here; when the real threshold crosses, the pending summary is consumed
- * instead of paying the LLM latency on the hot path. The trigger threshold and
- * its timing are unchanged — only the latency of the compressing build moves.
- *
- * Validity is an IDENTITY check, not a re-measurement: `lastMessageRef` is the
- * transcript message object at `cutPoint - 1` when the prewarm ran, and a
- * pending summary is trusted only while `transcript[cutPoint - 1] ===
- * lastMessageRef` (message objects are immutable once in the transcript, see
- * compress.ts's memo note — so identity is proof the prefix is unchanged).
- */
 interface PendingCompression {
   summary: string;
   cutPoint: number;
@@ -293,36 +232,149 @@ interface PendingCompression {
   /** Splice generation the prewarm ran against (see spliceGenerationBySession). */
   gen: number;
 }
-const pendingCompressionBySession = new LRUCache<string, PendingCompression>({
-  max: 500,
-  ttl: 30 * 60_000,
-});
-/** Sessions with a prewarm in flight; a real trigger during one goes sync. */
-const prewarmInFlightBySession = new LRUCache<string, true>({
-  max: 500,
-  ttl: 5 * 60_000,
-});
-/** v9: last compressed index + summary per session for incremental updates. */
-const lastCompressedIndexBySession = new LRUCache<string, number>({ max: 500 });
-const lastCompressionSummaryBySession = new LRUCache<string, string>({ max: 500 });
 
 /**
- * The pending prewarm summary band (`review 2026-12-07 #P3`). Gen protects
- * against an ABA-shaped race: a prewarm in flight while a synchronous splice
- * rewrites the transcript would land a pending keyed to the OLD transcript;
- * the identity anchor can coincidentally still hold (a judged prune keeps
- * message objects), so every splice bumps the session's generation and a
- * pending from an earlier generation is never consumed.
+ * Every cache the transform keeps across turns, in one injectable value.
+ *
+ * Field docs live on the factory below, next to the bound each cache is sized
+ * with. `createTransformContext({ turnState })` accepts a private instance;
+ * omitting it uses the shared one.
  */
-const spliceGenerationBySession = new LRUCache<string, number>({ max: 500 });
+export interface TurnContextState {
+  deepseekMemorySignatureBySession: LRUCache<string, string>;
+  deepseekCanvasSignatureBySession: LRUCache<string, string>;
+  autoRecalledSessions: LRUCache<string, true>;
+  injectedOfferBySession: LRUCache<string, InjectedOffer>;
+  publishedInjectionScope: LRUCache<string, string>;
+  snapshotMemoryCache: LRUCache<string, RetrievedMemory[]>;
+  personaTextBySession: LRUCache<string, string>;
+  pendingCompressionBySession: LRUCache<string, PendingCompression>;
+  prewarmInFlightBySession: LRUCache<string, true>;
+  lastCompressedIndexBySession: LRUCache<string, number>;
+  lastCompressionSummaryBySession: LRUCache<string, string>;
+  spliceGenerationBySession: LRUCache<string, number>;
+  memoryInjectVerdictByTurn: LRUCache<string, readonly string[]>;
+}
+
+/** A fresh, empty state: no session has any cached entry yet. */
+export function createTurnContextState(): TurnContextState {
+  return {
+    // Per-session cache signatures — bounded LRU so long-running gateways don't
+    // accumulate an entry per session forever.
+    deepseekMemorySignatureBySession: new LRUCache<string, string>({
+      max: 2000,
+      ttl: 1000 * 60 * 60 * 24,
+    }),
+    deepseekCanvasSignatureBySession: new LRUCache<string, string>({
+      max: 2000,
+      ttl: 1000 * 60 * 60 * 24,
+    }),
+    /** Sessions that already had classic auto-recall triggered ('first' mode). */
+    autoRecalledSessions: new LRUCache<string, true>({ max: 2000 }),
+    /**
+     * What this session's last prompt build injected, per lane, for the reference
+     * check (plan §6 K0 item 3, ②「是否被引用」).
+     *
+     * The transform's per-invocation state dies before the model's next tool call
+     * runs, so the offer has to be published somewhere the caller can read it: one
+     * entry per build, replaced on the next build, with a short TTL and
+     * consume-on-hit (an id is credited to the build that offered it, once, and a
+     * stale offer is dropped rather than handed to a later turn).
+     *
+     * Bounded four ways, because this lives as long as the process does: one LRU
+     * entry per session (`max`), a 15-minute TTL, each lane's array capped by that
+     * lane's item cap at build time, and at most two ≤60-character evidence
+     * fragments per item (see `referenceFragments`) — ~1 KB per session, never a
+     * copy of the injected text.
+     */
+    injectedOfferBySession: new LRUCache<string, InjectedOffer>({
+      max: 2000,
+      ttl: 15 * 60_000,
+    }),
+    /**
+     * The scope key each session's last build published under.
+     *
+     * The turn-end reader (`readInjectionReferences`) is called from agent-service,
+     * which knows the session but not the effective agent id — the factory derives
+     * that from the resolved agent config, and `options.agentId` is unset on the
+     * ordinary IM path. Rather than guess, the build records the key it used and the
+     * reader resolves through it. Same bounds as the registry it points into.
+     */
+    publishedInjectionScope: new LRUCache<string, string>({
+      max: 2000,
+      ttl: 15 * 60_000,
+    }),
+    /** Snapshot-mode memory retrieval results, keyed by agentId:session. */
+    snapshotMemoryCache: new LRUCache<string, RetrievedMemory[]>({
+      max: 500,
+      ttl: 10 * 60_000,
+    }),
+    personaTextBySession: new LRUCache<string, string>({ max: 2000 }),
+    /**
+     * Pre-warmed compression summaries ("compute early, use later", review P3).
+     *
+     * When the calibrated estimate enters the band just under the trigger, the
+     * (multi-second) aux-LLM summary is generated in the background and parked
+     * here; when the real threshold crosses, the pending summary is consumed
+     * instead of paying the LLM latency on the hot path. The trigger threshold and
+     * its timing are unchanged — only the latency of the compressing build moves.
+     *
+     * Validity is an IDENTITY check, not a re-measurement: `lastMessageRef` is the
+     * transcript message object at `cutPoint - 1` when the prewarm ran, and a
+     * pending summary is trusted only while `transcript[cutPoint - 1] ===
+     * lastMessageRef` (message objects are immutable once in the transcript, see
+     * compress.ts's memo note — so identity is proof the prefix is unchanged).
+     */
+    pendingCompressionBySession: new LRUCache<string, PendingCompression>({
+      max: 500,
+      ttl: 30 * 60_000,
+    }),
+    /** Sessions with a prewarm in flight; a real trigger during one goes sync. */
+    prewarmInFlightBySession: new LRUCache<string, true>({
+      max: 500,
+      ttl: 5 * 60_000,
+    }),
+    /** v9: last compressed index + summary per session for incremental updates. */
+    lastCompressedIndexBySession: new LRUCache<string, number>({ max: 500 }),
+    lastCompressionSummaryBySession: new LRUCache<string, string>({ max: 500 }),
+    /**
+     * The pending prewarm summary band (`review 2026-12-07 #P3`). Gen protects
+     * against an ABA-shaped race: a prewarm in flight while a synchronous splice
+     * rewrites the transcript would land a pending keyed to the OLD transcript;
+     * the identity anchor can coincidentally still hold (a judged prune keeps
+     * message objects), so every splice bumps the session's generation and a
+     * pending from an earlier generation is never consumed.
+     */
+    spliceGenerationBySession: new LRUCache<string, number>({ max: 500 }),
+    /**
+     * `memory.inject` verdicts, keyed by build scope AND the turn's own text.
+     *
+     * Without this, a tool-using turn asks the judge once per prompt build for the
+     * same (request, candidates) pair. With the session key alone it would be worse
+     * than that: snapshot mode `first` serves one retrieved set for the whole
+     * session, so a session-keyed verdict would freeze the FIRST turn's exclusions
+     * onto every later turn — a memory dropped for being off-topic at 10:00 would
+     * stay dropped at 11:00 when it is the point. Keying on the request text makes
+     * the verdict a property of the pair being judged, which is the only thing a
+     * cached verdict is allowed to be.
+     */
+    memoryInjectVerdictByTurn: new LRUCache<string, readonly string[]>({
+      max: 500,
+      ttl: 10 * 60_000,
+    }),
+  };
+}
+
+/** The process-wide state every caller shares unless it injects its own. */
+const sharedTurnContextState = createTurnContextState();
 
 /** Every transcript rewrite invalidates pendings parked against the old shape. */
-function bumpSpliceGeneration(nsSessionKey: string): void {
-  spliceGenerationBySession.set(
+function bumpSpliceGeneration(state: TurnContextState, nsSessionKey: string): void {
+  state.spliceGenerationBySession.set(
     nsSessionKey,
-    (spliceGenerationBySession.get(nsSessionKey) ?? 0) + 1,
+    (state.spliceGenerationBySession.get(nsSessionKey) ?? 0) + 1,
   );
-  pendingCompressionBySession.delete(nsSessionKey);
+  state.pendingCompressionBySession.delete(nsSessionKey);
 }
 
 /**
@@ -337,6 +389,7 @@ function bumpSpliceGeneration(nsSessionKey: string): void {
  * unhandled rejection and take the gateway down.
  */
 function startCompressionPrewarm(input: {
+  state: TurnContextState;
   nsSessionKey: string;
   sessionKey: string;
   /** Splice generation captured AT START: a summary that lands after a
@@ -358,7 +411,7 @@ function startCompressionPrewarm(input: {
   previousSummary?: string;
   logger?: Pick<Logger, 'debug' | 'warn' | 'info'>;
 }): void {
-  prewarmInFlightBySession.set(input.nsSessionKey, true);
+  input.state.prewarmInFlightBySession.set(input.nsSessionKey, true);
   const run = async (): Promise<void> => {
     try {
       const prewarmed = await prewarmCompressionSummary({
@@ -382,7 +435,7 @@ function startCompressionPrewarm(input: {
         logger: input.logger,
       });
       if (prewarmed) {
-        pendingCompressionBySession.set(input.nsSessionKey, {
+        input.state.pendingCompressionBySession.set(input.nsSessionKey, {
           summary: prewarmed.summary,
           cutPoint: prewarmed.cutPoint,
           lastMessageRef: prewarmed.lastMessage,
@@ -400,7 +453,7 @@ function startCompressionPrewarm(input: {
         'Compression prewarm failed — the real trigger will compress synchronously',
       );
     } finally {
-      prewarmInFlightBySession.delete(input.nsSessionKey);
+      input.state.prewarmInFlightBySession.delete(input.nsSessionKey);
     }
   };
   run().catch((err) => {
@@ -437,23 +490,6 @@ async function archiveTruncatedFallback(input: {
     return null;
   }
 }
-
-/**
- * `memory.inject` verdicts, keyed by build scope AND the turn's own text.
- *
- * Without this, a tool-using turn asks the judge once per prompt build for the
- * same (request, candidates) pair. With the session key alone it would be worse
- * than that: snapshot mode `first` serves one retrieved set for the whole
- * session, so a session-keyed verdict would freeze the FIRST turn's exclusions
- * onto every later turn — a memory dropped for being off-topic at 10:00 would
- * stay dropped at 11:00 when it is the point. Keying on the request text makes
- * the verdict a property of the pair being judged, which is the only thing a
- * cached verdict is allowed to be.
- */
-const memoryInjectVerdictByTurn = new LRUCache<string, readonly string[]>({
-  max: 500,
-  ttl: 10 * 60_000,
-});
 
 // ── Reference tracking: what "an injected item was used" means ──────────────
 
@@ -692,6 +728,7 @@ function memoryLaneCandidates(
  * engine, returns no exclusions, and the lane is returned untouched.
  */
 async function excludeUnrelatedMemories(input: {
+  state: TurnContextState;
   request: string;
   candidates: InjectionCandidate[];
   /** Session-scoped prefix of the verdict cache key. */
@@ -711,7 +748,7 @@ async function excludeUnrelatedMemories(input: {
     }));
 
   const cacheKey = `${input.scopeKey}\u0000${input.request}`;
-  let excluded = memoryInjectVerdictByTurn.get(cacheKey);
+  let excluded = input.state.memoryInjectVerdictByTurn.get(cacheKey);
   if (excluded === undefined) {
     const result = await judgeInjectionExclusions({
       request: input.request,
@@ -729,7 +766,7 @@ async function excludeUnrelatedMemories(input: {
     // A real answer is worth reusing for the rest of the turn; "nobody looked"
     // is not (the mode may be turned on between two builds of the same turn).
     excluded = result.excludedIds;
-    if (result.answered) memoryInjectVerdictByTurn.set(cacheKey, excluded);
+    if (result.answered) input.state.memoryInjectVerdictByTurn.set(cacheKey, excluded);
   }
 
   if (excluded.length === 0) return { kept: candidates, judgedMs: performance.now() - started };
@@ -917,6 +954,11 @@ export interface TransformOptions {
   injectDate?: boolean;
   /** Session key for scoped memory retrieval. */
   sessionKey?: string;
+  /**
+   * Cross-turn caches to use. Defaults to the shared process state; a test
+   * passes `createTurnContextState()` so it starts from an empty one.
+   */
+  turnState?: TurnContextState;
   /**
    * Agent ID for agent-scoped snapshot memory injection (V2).
    * When set, uses retrieveGrouped with 3-pool retrieval (current/shared/other)
@@ -1435,6 +1477,7 @@ function recordInjectedLane(
  * effective agent id, can resolve back to this entry.
  */
 function reportTurnInjection(
+  state: TurnContextState,
   injection: TurnInjection,
   scopeKey: string,
   sessionKey: string | undefined,
@@ -1445,10 +1488,10 @@ function reportTurnInjection(
     notes: injection.offer.notes,
   };
   if (offer.memories.length + offer.messages.length + offer.notes.length > 0) {
-    injectedOfferBySession.set(scopeKey, offer);
-    publishedInjectionScope.set(sessionKey || 'default', scopeKey);
+    state.injectedOfferBySession.set(scopeKey, offer);
+    state.publishedInjectionScope.set(sessionKey || 'default', scopeKey);
   } else {
-    injectedOfferBySession.delete(scopeKey);
+    state.injectedOfferBySession.delete(scopeKey);
   }
   if (injection.blocks === 0) return;
   const totalTokens =
@@ -1498,10 +1541,13 @@ export function recordInjectionReference(params: {
   refs: string[];
   /** Which lane's offer these refs may match. */
   lane?: InjectedBlockLane;
+  /** Defaults to the shared process state; tests inject their own. */
+  state?: TurnContextState;
 }): void {
+  const state = params.state ?? sharedTurnContextState;
   const lane = params.lane ?? 'messages';
   const scopeKey = injectionScopeKey(params.agentId, params.sessionKey);
-  const offer = injectedOfferBySession.get(scopeKey);
+  const offer = state.injectedOfferBySession.get(scopeKey);
   if (!offer) return;
   const offered = offer[lane];
   if (offered.length === 0) return;
@@ -1516,7 +1562,7 @@ export function recordInjectionReference(params: {
   }
   if (referenced.size === 0) return;
 
-  recordReferencedIds(scopeKey, offer, lane, params.toolName, Array.from(referenced));
+  recordReferencedIds(state, scopeKey, offer, lane, params.toolName, Array.from(referenced));
 }
 
 /**
@@ -1527,6 +1573,7 @@ export function recordInjectionReference(params: {
  * fragments it found in the answer.
  */
 function recordReferencedIds(
+  state: TurnContextState,
   scopeKey: string,
   offer: InjectedOffer,
   lane: InjectedBlockLane,
@@ -1538,7 +1585,7 @@ function recordReferencedIds(
 
   // Consume: one reference per offer, so reading the same item twice in a turn
   // is one reference, and an id offered again next build can be credited again.
-  injectedOfferBySession.set(scopeKey, {
+  state.injectedOfferBySession.set(scopeKey, {
     ...offer,
     [lane]: offered.filter((item) => !referenced.has(item.id)),
   });
@@ -1573,9 +1620,14 @@ function emitInjectionReference(lane: InjectedBlockLane, toolName: string, ids: 
  * Guessing `*:<session>` there would silently never match, so the published key
  * is the resolution and the caller's own key is only the fallback.
  */
-function resolveOfferScope(agentId: string | undefined, sessionKey: string | undefined): string {
+function resolveOfferScope(
+  state: TurnContextState,
+  agentId: string | undefined,
+  sessionKey: string | undefined,
+): string {
   return (
-    publishedInjectionScope.get(sessionKey || 'default') ?? injectionScopeKey(agentId, sessionKey)
+    state.publishedInjectionScope.get(sessionKey || 'default') ??
+    injectionScopeKey(agentId, sessionKey)
   );
 }
 
@@ -1605,14 +1657,17 @@ export function readInjectionReferences(params: {
   agentId?: string;
   sessionKey?: string;
   answerText: string;
+  /** Defaults to the shared process state; tests inject their own. */
+  state?: TurnContextState;
 }): void {
+  const state = params.state ?? sharedTurnContextState;
   const answer = params.answerText;
   if (!answer) return;
   const haystack = normalizeReferenceText(answer.slice(0, REFERENCE_MAX_ANSWER_CHARS));
   if (haystack === '') return;
-  const scopeKey = resolveOfferScope(params.agentId, params.sessionKey);
+  const scopeKey = resolveOfferScope(state, params.agentId, params.sessionKey);
 
-  const offer = injectedOfferBySession.get(scopeKey);
+  const offer = state.injectedOfferBySession.get(scopeKey);
   if (offer) {
     // A lane is deliberately absent here when its reference is an id the model
     // asked for by name, which is proof, not a likeness
@@ -1623,7 +1678,7 @@ export function readInjectionReferences(params: {
         .filter((item) => isReferenced(item, haystack))
         .map((item) => item.id);
       if (matched.length === 0) continue;
-      recordReferencedIds(scopeKey, offer, lane, ANSWER_REFERENCE_CONSUMER, matched);
+      recordReferencedIds(state, scopeKey, offer, lane, ANSWER_REFERENCE_CONSUMER, matched);
     }
   }
 }
@@ -1669,6 +1724,7 @@ export const MAX_CONTEXT_MESSAGES = CONTEXT_MESSAGE_GUARDRAIL;
  * Create a context transform function.
  */
 export function createTransformContext(options?: TransformOptions) {
+  const state = options?.turnState ?? sharedTurnContextState;
   const maxMessages = options?.maxMessages ?? MAX_CONTEXT_MESSAGES;
   const memoryRetriever = options?.memoryRetriever;
   const autoRecall = options?.autoRecall ?? false;
@@ -1688,7 +1744,7 @@ export function createTransformContext(options?: TransformOptions) {
   // and a `*:session` key would never be read. Symmetric with the
   // `persistContextSummary` write side, which is also driven by this closure.
   if (options?.compressionSummarySeed?.trim()) {
-    lastCompressionSummaryBySession.set(nsSessionKey, options.compressionSummarySeed);
+    state.lastCompressionSummaryBySession.set(nsSessionKey, options.compressionSummarySeed);
   }
   const snapshotMode =
     options?.snapshotMode ?? (autoRecallFrequency === 'every' ? 'every' : 'first');
@@ -1829,8 +1885,8 @@ export function createTransformContext(options?: TransformOptions) {
           try {
             const cacheKey = nsSessionKey;
             let memories: RetrievedMemory[];
-            if (snapshotMode === 'first' && snapshotMemoryCache.has(cacheKey)) {
-              memories = snapshotMemoryCache.get(cacheKey)!;
+            if (snapshotMode === 'first' && state.snapshotMemoryCache.has(cacheKey)) {
+              memories = state.snapshotMemoryCache.get(cacheKey)!;
             } else {
               memories = await memoryRetriever.retrieveGrouped({
                 query,
@@ -1842,14 +1898,16 @@ export function createTransformContext(options?: TransformOptions) {
                 scopeKey: sessionKey,
               });
               if (snapshotMode === 'first') {
-                snapshotMemoryCache.set(cacheKey, memories);
+                state.snapshotMemoryCache.set(cacheKey, memories);
               }
             }
 
             if (memories.length > 0) {
               const lane = memoryLaneCandidates(memories, query);
               const memoryKey = nsSessionKey;
-              const previous = lane ? deepseekMemorySignatureBySession.get(memoryKey) : undefined;
+              const previous = lane
+                ? state.deepseekMemorySignatureBySession.get(memoryKey)
+                : undefined;
               const shouldInjectMemory =
                 lane !== null &&
                 (cacheProfile !== 'deepseek' ||
@@ -1877,7 +1935,7 @@ export function createTransformContext(options?: TransformOptions) {
       const shouldRecall =
         autoRecall &&
         memoryRetriever &&
-        (autoRecallFrequency === 'every' || !autoRecalledSessions.has(nsSessionKey));
+        (autoRecallFrequency === 'every' || !state.autoRecalledSessions.has(nsSessionKey));
 
       if (shouldRecall) {
         const lastUserMsg = [...result].reverse().find((m: any) => m.role === 'user');
@@ -1897,7 +1955,9 @@ export function createTransformContext(options?: TransformOptions) {
               if (memories.length > 0) {
                 const lane = memoryLaneCandidates(memories, query);
                 const memoryKey = nsSessionKey;
-                const previous = lane ? deepseekMemorySignatureBySession.get(memoryKey) : undefined;
+                const previous = lane
+                  ? state.deepseekMemorySignatureBySession.get(memoryKey)
+                  : undefined;
                 const shouldInjectMemory =
                   lane !== null &&
                   (cacheProfile !== 'deepseek' ||
@@ -1921,7 +1981,7 @@ export function createTransformContext(options?: TransformOptions) {
                 'Memory retrieval failed — continuing without memory context',
               );
             }
-            autoRecalledSessions.set(nsSessionKey, true);
+            state.autoRecalledSessions.set(nsSessionKey, true);
           }
         }
       }
@@ -1955,6 +2015,7 @@ export function createTransformContext(options?: TransformOptions) {
         memoryLane.candidates.length === 0
           ? { kept: memoryLane.candidates, judgedMs: 0 }
           : await excludeUnrelatedMemories({
+              state,
               request: query,
               candidates: memoryLane.candidates,
               scopeKey: nsSessionKey,
@@ -2067,7 +2128,7 @@ export function createTransformContext(options?: TransformOptions) {
           memoryLane.signature !== null &&
           allocation.kept.memories.length > 0
         ) {
-          deepseekMemorySignatureBySession.set(nsSessionKey, memoryLane.signature);
+          state.deepseekMemorySignatureBySession.set(nsSessionKey, memoryLane.signature);
         }
         if (appendedBlocks.length > 0) {
           for (const block of appendedBlocks) appendTrailing(block?.text);
@@ -2088,7 +2149,7 @@ export function createTransformContext(options?: TransformOptions) {
         const currentUserText = lastUserMsg ? getUserQueryText(lastUserMsg.content) : '';
         const canvasKey = nsSessionKey;
         const canvasSignature = `${total}:${completed}:${currentPhase}`;
-        const previousCanvasSignature = deepseekCanvasSignatureBySession.get(canvasKey);
+        const previousCanvasSignature = state.deepseekCanvasSignatureBySession.get(canvasKey);
         const shouldSkipCanvas =
           cacheProfile === 'deepseek' &&
           total > 0 &&
@@ -2124,7 +2185,7 @@ export function createTransformContext(options?: TransformOptions) {
               // injected — otherwise a skipped injection would suppress
               // future injections of the same canvas.
               if (cacheProfile === 'deepseek')
-                deepseekCanvasSignatureBySession.set(canvasKey, canvasSignature);
+                state.deepseekCanvasSignatureBySession.set(canvasKey, canvasSignature);
             }
           }
         } else {
@@ -2144,7 +2205,7 @@ export function createTransformContext(options?: TransformOptions) {
               'Mermaid canvas compact progress injected into context',
             );
             if (cacheProfile === 'deepseek')
-              deepseekCanvasSignatureBySession.set(canvasKey, canvasSignature);
+              state.deepseekCanvasSignatureBySession.set(canvasKey, canvasSignature);
           }
         }
       } catch (err) {
@@ -2211,7 +2272,7 @@ export function createTransformContext(options?: TransformOptions) {
             // Re-rendered on EVERY build (review P1): the trailing block dies
             // with the turn, so a once-per-session gate made persona invisible
             // from turn 2 on. The cached text is only a change-detection log.
-            const previousPersonaText = personaTextBySession.get(nsSessionKey);
+            const previousPersonaText = state.personaTextBySession.get(nsSessionKey);
             if (previousPersonaText !== undefined && previousPersonaText !== personaText) {
               options?.logger?.debug(
                 { sessionKey, changed: true },
@@ -2223,7 +2284,7 @@ export function createTransformContext(options?: TransformOptions) {
               'Persona injected into context',
             );
             appendTrailing(`<persona>\n${neutralizePromptTags(personaText)}\n</persona>\n`);
-            personaTextBySession.set(nsSessionKey, personaText);
+            state.personaTextBySession.set(nsSessionKey, personaText);
           }
         } catch {
           options?.logger?.debug('Persona injection failed — continuing without persona context');
@@ -2372,13 +2433,14 @@ export function createTransformContext(options?: TransformOptions) {
         estimatedTokens > 0.8 * triggerThreshold &&
         estimatedTokens <= triggerThreshold &&
         !judgedCompactActive &&
-        !pendingCompressionBySession.has(nsSessionKey) &&
-        !prewarmInFlightBySession.has(nsSessionKey)
+        !state.pendingCompressionBySession.has(nsSessionKey) &&
+        !state.prewarmInFlightBySession.has(nsSessionKey)
       ) {
         startCompressionPrewarm({
+          state,
           nsSessionKey,
           sessionKey,
-          gen: spliceGenerationBySession.get(nsSessionKey) ?? 0,
+          gen: state.spliceGenerationBySession.get(nsSessionKey) ?? 0,
           messages: result as any,
           messageWindow,
           reserveTokens: compressCfg.config.reserveTokens,
@@ -2390,7 +2452,7 @@ export function createTransformContext(options?: TransformOptions) {
           apiKeys: compressCfg.apiKeys,
           baseUrls: compressCfg.baseUrls,
           baseUrl: compressCfg.baseUrl,
-          previousSummary: lastCompressionSummaryBySession.get(nsSessionKey),
+          previousSummary: state.lastCompressionSummaryBySession.get(nsSessionKey),
           logger: options?.logger,
         });
       }
@@ -2399,7 +2461,7 @@ export function createTransformContext(options?: TransformOptions) {
         // Consume or discard the pending summary: an APPLIED one is spent, and
         // an invalid one (the transcript moved past its identity anchor — a
         // judged prune, another rewrite) must never be reused.
-        const pending = pendingCompressionBySession.get(nsSessionKey);
+        const pending = state.pendingCompressionBySession.get(nsSessionKey);
         const pendingValid =
           pending !== undefined &&
           pending.cutPoint > 0 &&
@@ -2408,8 +2470,8 @@ export function createTransformContext(options?: TransformOptions) {
           // A splice since the prewarm (judged prune, sync compression) means
           // the summary no longer describes this transcript region — even if
           // the identity anchor survived the rewrite by coincidence.
-          pending.gen === (spliceGenerationBySession.get(nsSessionKey) ?? 0);
-        pendingCompressionBySession.delete(nsSessionKey);
+          pending.gen === (state.spliceGenerationBySession.get(nsSessionKey) ?? 0);
+        state.pendingCompressionBySession.delete(nsSessionKey);
         let compressResult: CompressContextOutput;
         if (pending && pendingValid && !judgedCompactActive) {
           // The prewarmed summary stands in for the sync LLM call: same
@@ -2445,7 +2507,7 @@ export function createTransformContext(options?: TransformOptions) {
             apiKeys: compressCfg.apiKeys,
             baseUrls: compressCfg.baseUrls,
             baseUrl: compressCfg.baseUrl,
-            previousSummary: lastCompressionSummaryBySession.get(nsSessionKey),
+            previousSummary: state.lastCompressionSummaryBySession.get(nsSessionKey),
             // Kernel M2 `context.compact`: judged pre-compaction prune — only
             // with `features.compact: 'judged'` (the point mode is gated inside
             // the hook; default 'llm' passes undefined → current behavior).
@@ -2476,8 +2538,8 @@ export function createTransformContext(options?: TransformOptions) {
             messages.push(...transcriptKept);
             options?.onCompressed?.(messages);
             compressedThisCall = true;
-            lastCompressedIndexBySession.set(nsSessionKey, result.length);
-            bumpSpliceGeneration(nsSessionKey);
+            state.lastCompressedIndexBySession.set(nsSessionKey, result.length);
+            bumpSpliceGeneration(state, nsSessionKey);
             options?.logger?.info(
               {
                 sessionKey,
@@ -2516,10 +2578,10 @@ export function createTransformContext(options?: TransformOptions) {
             messages.push(compressResult.summaryMessage, ...transcriptRecent);
             options?.onCompressed?.(messages);
             compressedThisCall = true;
-            lastCompressedIndexBySession.set(nsSessionKey, result.length);
-            bumpSpliceGeneration(nsSessionKey);
+            state.lastCompressedIndexBySession.set(nsSessionKey, result.length);
+            bumpSpliceGeneration(state, nsSessionKey);
             if (compressResult.summary) {
-              lastCompressionSummaryBySession.set(nsSessionKey, compressResult.summary);
+              state.lastCompressionSummaryBySession.set(nsSessionKey, compressResult.summary);
               try {
                 options?.persistContextSummary?.({
                   summary: compressResult.summary,
@@ -2732,7 +2794,7 @@ export function createTransformContext(options?: TransformOptions) {
 
     // Single exit: every lane above either recorded its block here or already
     // set `degraded`, so this is the one place the turn's facts are emitted.
-    reportTurnInjection(injection, nsSessionKey, sessionKey);
+    reportTurnInjection(state, injection, nsSessionKey, sessionKey);
     // Prefix fingerprint (cache-head.ts): the head covers system + declarations,
     // this covers the replayed MESSAGE CHAIN, which is where the trim window and
     // compaction act. The relay anchors a cache entry on `[system] + the first

@@ -2,7 +2,10 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createTransformContext } from '../../src/agent/context-transform.js';
+import {
+  createTransformContext,
+  createTurnContextState,
+} from '../../src/agent/context-transform.js';
 import { clearPendingReflection, setPendingReflection } from '../../src/agent/turn-counter.js';
 import { forgetMidTurnUnlocks } from '../../src/agent/cache-head.js';
 
@@ -58,6 +61,25 @@ function trailingText(result: any[]): string {
 }
 
 describe('createTransformContext', () => {
+  it('writes cross-turn state into the injected instance, not a global', () => {
+    // The transform used to keep thirteen module-level LRUs, so a test could
+    // only inherit whatever the previous one left behind. An injected state is
+    // the isolation seam: this seed lands in `mine` and nowhere else.
+    const mine = createTurnContextState();
+    createTransformContext({
+      agentId: 'agent-a',
+      sessionKey: 'session-a',
+      compressionSummarySeed: 'summary from a cold recovery',
+      turnState: mine,
+    });
+    expect(mine.lastCompressionSummaryBySession.get('agent-a:session-a')).toBe(
+      'summary from a cold recovery',
+    );
+
+    const other = createTurnContextState();
+    expect(other.lastCompressionSummaryBySession.has('agent-a:session-a')).toBe(false);
+  });
+
   it('keeps all messages when fewer than maxMessages', async () => {
     const transform = createTransformContext({ maxMessages: 5 });
     const messages = [makeMessage('user', 1), makeMessage('assistant', 2), makeMessage('user', 3)];
