@@ -560,6 +560,54 @@ const CONFIG_LEAVES: readonly ConfigLeaf[] = [
     fallback: 30000,
   },
   { yaml: 'web_search.max_results', js: 'webSearch.maxResults', kind: 'number', fallback: 5 },
+
+  // ── memory (top-level scalars; nested sections stay in buildMemorySection) ──
+  { yaml: 'memory.auto_recall', js: 'memory.autoRecall', kind: 'boolean', fallback: false },
+  {
+    yaml: 'memory.auto_recall_frequency',
+    js: 'memory.autoRecallFrequency',
+    kind: 'string',
+    fallback: 'first',
+  },
+  { yaml: 'memory.auto_capture', js: 'memory.autoCapture', kind: 'boolean', fallback: false },
+  { yaml: 'memory.recall_top_k', js: 'memory.recallTopK', kind: 'number', fallback: 3 },
+  { yaml: 'memory.recall_min_score', js: 'memory.recallMinScore', kind: 'number', fallback: 0.01 },
+  {
+    yaml: 'memory.capture.durable_only',
+    js: 'memory.capture.durable_only',
+    kind: 'boolean',
+    fallback: true,
+  },
+  {
+    yaml: 'memory.summarize_interval',
+    js: 'memory.summarizeInterval',
+    kind: 'number',
+    fallback: 20,
+  },
+  {
+    yaml: 'memory.output_language',
+    js: 'memory.outputLanguage',
+    kind: 'string',
+    fallback: 'Auto',
+  },
+  {
+    yaml: 'memory.decay_half_life_days',
+    js: 'memory.decayHalfLifeDays',
+    kind: 'number',
+    fallback: 30,
+  },
+  {
+    yaml: 'memory.embedding_cache_max_entries',
+    js: 'memory.embeddingCacheMaxEntries',
+    kind: 'number',
+    fallback: 10000,
+  },
+  {
+    yaml: 'memory.query_embedding_timeout_ms',
+    js: 'memory.queryEmbeddingTimeoutMs',
+    kind: 'number',
+    fallback: 10_000,
+  },
 ];
 
 /** Top-level AppConfig keys the table owns; the reverse default branch skips them. */
@@ -576,40 +624,11 @@ function buildMemorySection(memCfg: YamlNode): Record<string, unknown> {
   const mermaidCfg = memCfg?.mermaid_canvas as YamlNode;
   const personaCfg = memCfg?.persona as YamlNode;
   const sceneCfg = memCfg?.scene_clustering as YamlNode;
-  const captureCfg = memCfg?.capture as YamlNode;
   const provenanceBackfillCfg = memCfg?.provenance_backfill as YamlNode;
   const compressCfg = memCfg?.auto_compress as YamlNode;
   const compressModelCfg = compressCfg?.model as YamlNode;
 
   return {
-    autoRecall: yamlBool(memCfg?.auto_recall, false, 'memCfg?.auto_recall'),
-    autoRecallFrequency: str(
-      memCfg?.auto_recall_frequency,
-      'first',
-      'memCfg?.auto_recall_frequency',
-    ),
-    autoCapture: yamlBool(memCfg?.auto_capture, false, 'memCfg?.auto_capture'),
-    recallTopK: num(memCfg?.recall_top_k, 3, 'memCfg?.recall_top_k'),
-    recallMinScore: num(memCfg?.recall_min_score, 0.01, 'memCfg?.recall_min_score'),
-    // Write-side capture gates (`memory.capture.durable_only`). Snake_case inner
-    // key, declared snake_case in the config schema, so the YAML spelling is
-    // what `AppConfig` carries — no camelCase mapping to drift from.
-    capture: {
-      durable_only: yamlBool(captureCfg?.durable_only, true, 'memCfg.capture.durable_only'),
-    },
-    summarizeInterval: num(memCfg?.summarize_interval, 20, 'memCfg?.summarize_interval'),
-    outputLanguage: str(memCfg?.output_language, 'Auto', 'memCfg?.output_language'),
-    decayHalfLifeDays: num(memCfg?.decay_half_life_days, 30, 'memCfg?.decay_half_life_days'),
-    embeddingCacheMaxEntries: num(
-      memCfg?.embedding_cache_max_entries,
-      10000,
-      'memCfg?.embedding_cache_max_entries',
-    ),
-    queryEmbeddingTimeoutMs: num(
-      memCfg?.query_embedding_timeout_ms,
-      10_000,
-      'memCfg?.query_embedding_timeout_ms',
-    ),
     queryPlanner: {
       enabled: yamlBool(memCfg?.query_planner?.enabled, true, 'memCfg?.query_planner?.enabled'),
       commonalityCoverage: yamlBool(
