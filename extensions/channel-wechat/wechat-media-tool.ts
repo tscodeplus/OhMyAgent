@@ -7,7 +7,7 @@
 import { mkdtemp, rm, writeFile } from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { isDeniedByPattern } from '../../src/shared/glob.js';
+import { resolveMediaPath } from '../../src/channel/media-source.js';
 import { Type } from 'typebox';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 import { uploadMedia } from './wechat-media.js';
@@ -43,31 +43,18 @@ export function createWechatMediaTool(options: WechatMediaToolOptions): AgentToo
     }),
     execute: async (_toolCallId: string, params: { filePath: string }) => {
       try {
-        const rawPath = params.filePath;
-
-        let filePath: string;
-        if (rawPath.startsWith('~')) {
-          filePath = path.resolve(os.homedir(), rawPath.slice(rawPath.startsWith('~/') ? 2 : 1));
-        } else {
-          filePath = path.resolve(rawPath);
+        const resolved = resolveMediaPath(params.filePath, deniedPatterns);
+        if (!resolved.ok) {
+          return { content: [{ type: 'text' as const, text: resolved.error }] };
         }
+        const { filePath, kind } = resolved;
 
-        for (const pattern of deniedPatterns) {
-          if (isDeniedByPattern(filePath, path.basename(filePath), pattern)) {
-            return { content: [{ type: 'text' as const, text: `Access denied: ${rawPath}` }] };
-          }
-        }
-
-        // Allowed roots check handled by before-tool-call approval hooks
-
-        const ext = path.extname(filePath).toLowerCase();
-        const imageExts = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'];
-        const videoExts = ['.mp4', '.webm', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.m4v'];
-        const mediaType = imageExts.includes(ext)
-          ? UploadMediaType.IMAGE
-          : videoExts.includes(ext)
-            ? UploadMediaType.VIDEO
-            : UploadMediaType.FILE;
+        const mediaType =
+          kind === 'image'
+            ? UploadMediaType.IMAGE
+            : kind === 'video'
+              ? UploadMediaType.VIDEO
+              : UploadMediaType.FILE;
 
         const mediaParam = await uploadMedia(
           apiBase,
@@ -79,11 +66,12 @@ export function createWechatMediaTool(options: WechatMediaToolOptions): AgentToo
           logger,
         );
 
-        const msgType = imageExts.includes(ext)
-          ? MessageItemType.IMAGE
-          : videoExts.includes(ext)
-            ? MessageItemType.VIDEO
-            : MessageItemType.FILE;
+        const msgType =
+          kind === 'image'
+            ? MessageItemType.IMAGE
+            : kind === 'video'
+              ? MessageItemType.VIDEO
+              : MessageItemType.FILE;
 
         const itemList: unknown[] =
           msgType === MessageItemType.IMAGE

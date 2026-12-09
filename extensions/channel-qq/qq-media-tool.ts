@@ -5,10 +5,7 @@
  * msg_type=7 with media.file_info.
  */
 
-import { readFile } from 'fs/promises';
-import path from 'path';
-import os from 'os';
-import { isDeniedByPattern } from '../../src/shared/glob.js';
+import { readMediaBuffer, resolveMediaPath } from '../../src/channel/media-source.js';
 import { Type } from 'typebox';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 import type { QQGateway } from './qq-gateway.js';
@@ -44,42 +41,19 @@ export function createQqMediaTool(options: QqMediaToolOptions): AgentTool<any> {
     }),
     execute: async (_toolCallId: string, params: { filePath: string }) => {
       try {
-        const rawPath = params.filePath;
-
-        let filePath: string;
-        if (rawPath.startsWith('~')) {
-          filePath = path.resolve(os.homedir(), rawPath.slice(rawPath.startsWith('~/') ? 2 : 1));
-        } else {
-          filePath = path.resolve(rawPath);
+        const resolved = resolveMediaPath(params.filePath, deniedPatterns);
+        if (!resolved.ok) {
+          return { content: [{ type: 'text' as const, text: resolved.error }] };
+        }
+        const read = await readMediaBuffer(resolved.filePath);
+        if (!read.ok) {
+          return { content: [{ type: 'text' as const, text: read.error }] };
         }
 
-        for (const pattern of deniedPatterns) {
-          if (isDeniedByPattern(filePath, path.basename(filePath), pattern)) {
-            return { content: [{ type: 'text' as const, text: `Access denied: ${rawPath}` }] };
-          }
-        }
+        const { fileName, kind } = resolved;
+        const fileType = kind === 'image' ? 1 : kind === 'video' ? 2 : 4;
 
-        // Allowed roots check handled by before-tool-call approval hooks
-
-        let buffer: Buffer;
-        try {
-          buffer = await readFile(filePath);
-        } catch (err: any) {
-          if (err.code === 'ENOENT') {
-            return { content: [{ type: 'text' as const, text: `File not found: ${filePath}` }] };
-          }
-          return {
-            content: [{ type: 'text' as const, text: `Error reading file: ${err.message}` }],
-          };
-        }
-
-        const fileName = path.basename(filePath);
-        const ext = path.extname(fileName).toLowerCase();
-        const imageExts = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'];
-        const videoExts = ['.mp4', '.webm', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.3gp', '.m4v'];
-        const fileType = imageExts.includes(ext) ? 1 : videoExts.includes(ext) ? 2 : 4;
-
-        await sendQQMediaBuffer(gateway, buffer, fileName, fileType, target, options.logger);
+        await sendQQMediaBuffer(gateway, read.buffer, fileName, fileType, target, options.logger);
 
         return { content: [{ type: 'text' as const, text: `File sent: ${fileName}` }] };
       } catch (err: any) {
