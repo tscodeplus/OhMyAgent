@@ -409,7 +409,7 @@ export const conversationSearchSectionSchema = z
 export type NotesSectionConfig = z.infer<typeof notesSectionSchema>;
 export type ConversationSearchSectionConfig = z.infer<typeof conversationSearchSectionSchema>;
 
-const configSchema = z.object({
+export const configSchema = z.object({
   // NOTE: judgeSectionSchema has all-section defaults; `.optional()` keeps a
   // config.yaml without `judge:` fully inert.
   // Same reasoning as `judge` above: the section has defaults, `.optional()`

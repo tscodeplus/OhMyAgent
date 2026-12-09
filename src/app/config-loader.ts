@@ -946,6 +946,13 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     // v5: Pass multimodal config through (keys match zod schema directly)
     multimodal: root.multimodal,
 
+    // Both are consumed at runtime (remote-trigger tool, tool-search assembly)
+    // but had no mapping at all, so a value written in config.yaml -- or saved by
+    // the WebUI through jsConfigToYaml, which passes them through -- was silently
+    // dropped on the way back in and the defaults applied instead.
+    toolSearch: root.tool_search ?? root.toolSearch,
+    remoteTriggers: root.remote_triggers ?? root.remoteTriggers,
+
     // Legacy: kept for backward-compat; prefer multimodal.image.bridge
     visionBridge: vbCfg
       ? {
