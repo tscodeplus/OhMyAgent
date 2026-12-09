@@ -11,7 +11,8 @@ export interface ExtensionAPIDeps {
   toolRegistry: ToolRegistry;
   toolPlatformRegistry: ToolPlatformRegistry;
   commandRegistry: CommandRegistry;
-  extensionManager: ExtensionManager;
+  /** Late-bound: the manager is constructed with this API. */
+  getExtensionManager: () => ExtensionManager;
   hooks: ExtensionHooks[]; // shared mutable array
   config: AppConfig;
   logger: Logger;
@@ -41,7 +42,7 @@ export function createExtensionAPI(deps: ExtensionAPIDeps): ExtensionAPI {
     },
 
     registerChannel(adapter: ChannelAdapter): void {
-      deps.extensionManager.registerChannel(adapter);
+      deps.getExtensionManager().registerChannel(adapter);
     },
 
     registerHook(hooks: ExtensionHooks): void {

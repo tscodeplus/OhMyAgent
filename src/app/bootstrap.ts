@@ -73,7 +73,7 @@ import { FreeJevMonitor } from '../judge/free-jev.js';
 import { setJudgeEngineResolver } from '../judge/engine-lookup.js';
 import { createFreeJevNoticeSender } from '../judge/hooks/free-jev-notice.js';
 import { DECISION_POINT_IDS } from '../judge/decisions/registry.js';
-import { createFeishuServices } from './composers/feishu-services.js';
+import { createCommandDeps, createFeishuServices } from './composers/feishu-services.js';
 import { SubscriptionService } from './subscription/subscription-service.js';
 import { configEventBus } from './config-event-bus.js';
 import { configManager } from './config-manager.js';
@@ -490,8 +490,10 @@ async function runBootstrap(): Promise<BootstrapResult> {
   cronServiceRef.current = cronService;
   servicesMap.set('cronService', cronService);
 
-  // 14. Wire up Feishu event routing (extracted to composers/feishu-services.ts)
-  const feishuServices = createFeishuServices({
+  // 14. Slash-command dependencies are channel-agnostic: they must exist even
+  // when Feishu is disabled, because qq / telegram / wechat read them from the
+  // services map.
+  const commandDeps = createCommandDeps({
     config,
     logger,
     agentService,
@@ -500,15 +502,32 @@ async function runBootstrap(): Promise<BootstrapResult> {
     feishuClient,
     agentManager,
     extensionManager,
-    chatQueue,
     servicesMap,
     notesService: notesServices.notesService,
   });
-  const { messageHandler } = feishuServices;
+  servicesMap.set('commandDeps', commandDeps);
 
-  feishuRouter.on('im.message.receive_v1', async (context) => {
-    await messageHandler.handle(context);
-  });
+  // 15. Wire up Feishu event routing (extracted to composers/feishu-services.ts).
+  // Only when the channel actually has a client: the handler sends replies
+  // through it, so registering it without one would turn a Feishu webhook into
+  // a TypeError instead of a clean no-op.
+  if (feishuClient) {
+    const { messageHandler } = createFeishuServices({
+      config,
+      logger,
+      agentService,
+      feishuClient,
+      chatQueue,
+      servicesMap,
+      commandDeps,
+    });
+
+    feishuRouter.on('im.message.receive_v1', async (context) => {
+      await messageHandler.handle(context);
+    });
+  } else {
+    logger.info('Feishu channel disabled (no credentials) — message routing not registered');
+  }
 
   // 14. Create HTTP server
   const serverPort = parseInt(process.env.OHMYAGENT_PORT || process.env.PORT || '9191', 10);

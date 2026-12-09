@@ -54,7 +54,8 @@ export interface AgentServicesInput {
   computerUseHost?: import('../../computer-use/computer-host.js').ComputerUseHost;
   approvalGate: import('../types.js').ApprovalGate;
   policyCenter?: import('../../policy/policy-center.js').PolicyCenter;
-  feishuClient: any;
+  /** Undefined when the Feishu channel is disabled or has no credentials. */
+  feishuClient?: import('../../../extensions/channel-feishu/feishu-client.js').FeishuClient;
   replyApprovalRegistry: any;
   approvalRequestRepo: any;
   approvalDecisionRepository: any;
@@ -120,13 +121,11 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
   // context from a bare tail it cannot know was already summarized.
   const contextSummaryRepository = new SessionContextSummaryRepository(db);
 
-  const approvalPort = createFeishuApprovalUiPort({
-    feishuClient: feishuClient as {
-      sendApprovalCard(chatId: string, card: Record<string, unknown>): Promise<string>;
-      recallMessage?(messageId: string): Promise<void>;
-    },
-    registry: replyApprovalRegistry,
-  });
+  // The port is only useful with a client; without one there is nothing to
+  // render approvals into and the agent layer falls back to its own path.
+  const approvalPort = feishuClient
+    ? createFeishuApprovalUiPort({ feishuClient, registry: replyApprovalRegistry })
+    : undefined;
 
   // ── User Question Store (shared across all channels for ask_user_question tool) ──
   // Questions wait indefinitely — no auto-timeout. Escape hatches: any new

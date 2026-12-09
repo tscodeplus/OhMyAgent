@@ -18,7 +18,8 @@ import type { MemoryServices } from './memory-services.js';
 import type { ToolServices } from './tool-services.js';
 
 export interface ChannelServices {
-  feishuClient: FeishuClient;
+  /** Undefined when the Feishu channel is disabled or has no credentials. */
+  feishuClient: FeishuClient | undefined;
   commandRegistry: CommandRegistry;
   channelManager: ChannelManager;
   extensionManager: ExtensionManager;
@@ -27,7 +28,12 @@ export interface ChannelServices {
     toolRegistry: ToolServices['toolRegistry'];
     toolPlatformRegistry: ToolServices['toolPlatformRegistry'];
     commandRegistry: CommandRegistry;
-    extensionManager: ExtensionManager;
+    /**
+     * Late-bound accessor. ExtensionManager is constructed WITH the API, so it
+     * cannot exist when the API is created; a getter keeps both sides typed
+     * instead of casting `undefined as any` through the cycle.
+     */
+    getExtensionManager: () => ExtensionManager;
     hooks: import('../../extensions/types.js').ExtensionHooks[];
     config: AppConfig;
     logger: AppServices['logger'];
@@ -100,9 +106,9 @@ export function createChannelServices(input: {
   // Only create FeishuClient when the channel is enabled AND has credentials.
   // Creating it with empty appId/appSecret triggers lark SDK errors.
   const feishuEnabled = config.feishu.enabled && config.feishu.appId && config.feishu.appSecret;
-  // SAFETY: the ternary guarantees the undefined branch only runs when the
-  // channel is disabled; downstream code null-checks feishuClient before use.
-  const feishuClient = feishuEnabled
+  // Genuinely undefined when the channel is off: the type says so, so the
+  // compiler lists every consumer that has to handle it.
+  const feishuClient: FeishuClient | undefined = feishuEnabled
     ? new FeishuClient(
         {
           appId: config.feishu.appId,
@@ -111,7 +117,7 @@ export function createChannelServices(input: {
         },
         logger,
       )
-    : (undefined as unknown as FeishuClient);
+    : undefined;
 
   const commandRegistry = new CommandRegistry();
   const channelManager = new ChannelManager();
@@ -121,7 +127,7 @@ export function createChannelServices(input: {
   const servicesMap = new Map<string, unknown>();
   servicesMap.set('db', db);
   servicesMap.set('logger', logger);
-  if (feishuEnabled) {
+  if (feishuClient) {
     servicesMap.set('feishuClient', feishuClient);
   }
   servicesMap.set('processedMessageRepository', memory.processedMessageRepository);
@@ -141,15 +147,21 @@ export function createChannelServices(input: {
 
   const cronDeliveryRegistry = new CronDeliveryRegistry();
   servicesMap.set('cronDeliveryRegistry', cronDeliveryRegistry);
-  if (feishuEnabled) {
+  if (feishuClient) {
     cronDeliveryRegistry.register('feishu', createFeishuCronDelivery(feishuClient, config.footer));
   }
 
+  let extensionManagerRef: ExtensionManager | undefined;
   const apiDeps = {
     toolRegistry: tools.toolRegistry,
     toolPlatformRegistry: tools.toolPlatformRegistry,
     commandRegistry,
-    extensionManager: undefined as any,
+    getExtensionManager: (): ExtensionManager => {
+      if (!extensionManagerRef) {
+        throw new Error('ExtensionManager was used before it was constructed');
+      }
+      return extensionManagerRef;
+    },
     hooks: extensionHooks,
     config,
     logger,
@@ -157,7 +169,7 @@ export function createChannelServices(input: {
   };
   const extensionAPI = createExtensionAPI(apiDeps);
   const extensionManager = new ExtensionManager(extensionLoader, extensionAPI, logger);
-  apiDeps.extensionManager = extensionManager;
+  extensionManagerRef = extensionManager;
 
   const agents = config.agents ?? [];
   logger.info({ agentCount: agents.length }, 'V2 agents loaded');

@@ -26,7 +26,6 @@ import type { Logger } from 'pino';
 
 export interface FeishuServicesResult {
   messageHandler: MessageHandler;
-  commandDeps: CommandDeps;
 }
 
 /** Operator shape the admin check receives (subset of CommandOperator). */
@@ -79,20 +78,29 @@ export function createChannelIsAdmin(config: AppConfig) {
   };
 }
 
-export function createFeishuServices(options: {
+/**
+ * Build the slash-command dependency bag shared by EVERY channel.
+ *
+ * It used to be assembled inside createFeishuServices, which meant the other
+ * channels only had a CommandDeps because the Feishu composer happened to run.
+ * That made "Feishu disabled" and "slash commands work" impossible to combine,
+ * and it forced an absent Feishu client to be faked as present.
+ * `feishuClient` is optional here because CommandDeps already treats it that way
+ * (only Feishu-specific commands use it).
+ */
+export function createCommandDeps(options: {
   config: AppConfig;
   logger: Logger;
   agentService: AgentService;
   skillRegistry: SkillRegistry;
   cronService: CronService;
-  feishuClient: FeishuClient;
+  feishuClient?: FeishuClient;
   agentManager: AgentManager;
   extensionManager: ExtensionManager;
-  chatQueue: ChatQueue;
   servicesMap: Map<string, unknown>;
-  /** Absent when `notes.enabled` is false — `/note` then replies instead of distilling. */
+  /** Absent when `notes.enabled` is false. */
   notesService?: NotesService;
-}): FeishuServicesResult {
+}): CommandDeps {
   const {
     config,
     logger,
@@ -102,25 +110,9 @@ export function createFeishuServices(options: {
     feishuClient,
     agentManager,
     extensionManager,
-    chatQueue,
     servicesMap,
     notesService,
   } = options;
-
-  // STT transcriber — lazy init on first audio message
-  const sttCfg = config.multimodal?.stt;
-  const getSttTranscriber = (): ((path: string, lang?: string) => Promise<string>) | undefined => {
-    if (!sttCfg?.enabled || !sttCfg.providers?.length) return undefined;
-    const sttProviders = createSTTProviders(sttCfg.providers);
-    if (sttProviders.length === 0) return undefined;
-    return async (audioPath: string, language?: string) => {
-      const result = await transcribeWithFallback(sttProviders, {
-        audioPath,
-        language: language ?? sttCfg.language ?? 'auto',
-      });
-      return result.text;
-    };
-  };
 
   // Config path for slash commands that modify config (e.g. /permission)
   const configPath = process.env.CONFIG_FILE || './config.yaml';
@@ -128,8 +120,7 @@ export function createFeishuServices(options: {
   // Chat-slot → transcript bookkeeping, registered by createChannelServices.
   const conversations = servicesMap.get('conversations') as ConversationSessions | undefined;
 
-  // Shared CommandDeps for slash commands
-  const commandDeps: CommandDeps = {
+  return {
     agentService,
     conversations,
     skillRegistry: {
@@ -154,7 +145,38 @@ export function createFeishuServices(options: {
     // differs, and the review gate is identical (everything still lands `draft`).
     notes: notesService,
   };
-  servicesMap.set('commandDeps', commandDeps);
+}
+
+export function createFeishuServices(options: {
+  config: AppConfig;
+  logger: Logger;
+  agentService: AgentService;
+  feishuClient: FeishuClient;
+  chatQueue: ChatQueue;
+  servicesMap: Map<string, unknown>;
+  /** Built by createCommandDeps() regardless of whether Feishu is enabled. */
+  commandDeps: CommandDeps;
+}): FeishuServicesResult {
+  const { config, logger, agentService, feishuClient, chatQueue, servicesMap, commandDeps } =
+    options;
+
+  // STT transcriber — lazy init on first audio message
+  const sttCfg = config.multimodal?.stt;
+  const getSttTranscriber = (): ((path: string, lang?: string) => Promise<string>) | undefined => {
+    if (!sttCfg?.enabled || !sttCfg.providers?.length) return undefined;
+    const sttProviders = createSTTProviders(sttCfg.providers);
+    if (sttProviders.length === 0) return undefined;
+    return async (audioPath: string, language?: string) => {
+      const result = await transcribeWithFallback(sttProviders, {
+        audioPath,
+        language: language ?? sttCfg.language ?? 'auto',
+      });
+      return result.text;
+    };
+  };
+
+  // Chat-slot → transcript bookkeeping, registered by createChannelServices.
+  const conversations = servicesMap.get('conversations') as ConversationSessions | undefined;
 
   const sendTextReply = async (chatId: string, text: string) => {
     // Send as an interactive card so **bold**, *italic*, ~~strikethrough~~
@@ -203,5 +225,5 @@ export function createFeishuServices(options: {
     allowedUsers: config.feishu.allowedUsers,
   });
 
-  return { messageHandler, commandDeps };
+  return { messageHandler };
 }

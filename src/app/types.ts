@@ -1115,7 +1115,8 @@ export interface AppServices {
   proposalGenerator?: import('../skills/skill-evolution/proposal-generator.js').ProposalGenerator;
 
   // ── Feishu / Channel ──
-  feishuClient: FeishuClient;
+  /** Undefined when the Feishu channel is disabled or unconfigured. */
+  feishuClient: FeishuClient | undefined;
   feishuRouter: FeishuRouter;
   chatQueue: ChatQueue;
   wsClient?: FeishuWSClient;
