@@ -36,6 +36,15 @@ class FakeDispatcher extends BaseReplyDispatcher {
   }
 }
 
+/** A channel that streams every append, like Telegram. */
+class StreamingDispatcher extends FakeDispatcher {
+  streamed: string[] = [];
+  protected deliver(text: string): void {
+    super.deliver(text);
+    this.streamed.push(text);
+  }
+}
+
 const prompt = (id: string): HarnessImprovementPrompt =>
   ({
     id,
@@ -80,8 +89,19 @@ describe('BaseReplyDispatcher', () => {
     expect(dispatcher.text).toMatch(/^> ⚡️ .+ \u2014 \*\*notes \| capture\*\*\n\n$/);
   });
 
+  it('routes every append through deliver so a streaming channel can forward it', () => {
+    const streaming = new StreamingDispatcher();
+    streaming.onTextDelta('hello');
+    streaming.onSkillActivated('my-skill');
+
+    expect(streaming.streamed[0]).toBe('hello');
+    expect(streaming.streamed[1]?.startsWith('> ⚡️ ')).toBe(true);
+    expect(streaming.streamed).toHaveLength(2);
+    expect(streaming.text).toBe(streaming.streamed.join(''));
+  });
+
   it('assembles the footer from the values the turn reported', () => {
-    dispatcher['startTime'] = Date.now();
+    dispatcher.onStart();
     dispatcher.setAgentName('OhMy');
     dispatcher.setModel('test/model');
     dispatcher.setReasoningStrength({ policy: 'high', level: 'high' });
