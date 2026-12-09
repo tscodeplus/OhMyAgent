@@ -1020,13 +1020,6 @@ const AX_TEXT_ROLES = new Set([
 ]);
 
 /** AX scroll action per direction (attached to AXScrollArea elements). */
-const SCROLL_AX_ACTIONS: Record<'up' | 'down' | 'left' | 'right', string> = {
-  up: 'AXScrollUpByLine',
-  down: 'AXScrollDownByLine',
-  left: 'AXScrollLeftByLine',
-  right: 'AXScrollRightByLine',
-};
-
 function mapAxRole(role: string): string {
   return AX_ROLE_MAP[role] ?? role.toLowerCase();
 }

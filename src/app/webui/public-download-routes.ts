@@ -16,7 +16,7 @@
 import type { FastifyInstance } from 'fastify';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve, sep, extname, basename } from 'node:path';
+import { extname, basename } from 'node:path';
 import { verifyDownloadToken } from '../../shared/download-token.js';
 import { dataPath } from '../../shared/agent-home.js';
 import { isWithinRoot } from '../../shared/path-utils.js';

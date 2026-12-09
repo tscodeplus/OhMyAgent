@@ -14,7 +14,7 @@ import type { MediaResource, ReplyContent, CardData } from '../../src/channel/ty
 import type { QQGateway } from './qq-gateway.js';
 import type { QQConfig, QQKeyboard } from './qq-types.js';
 import { INLINE_MEDIA_REGEX } from './qq-types.js';
-import { buildApprovalKeyboard, parseApprovalCallback } from './qq-keyboard.js';
+import { buildApprovalKeyboard } from './qq-keyboard.js';
 import { fixCjkEmphasis } from '../../src/shared/markdown-cjk.js';
 import { i18n } from '../../src/i18n/index.js';
 

@@ -9,7 +9,6 @@
 import { i18n } from '../i18n/index.js';
 import type { ConversationSessions } from '../memory/conversation-sessions.js';
 import type { CaptureResult, NotesService } from '../notes/service-contract.js';
-import { inferChannel } from '../memory/session-channel.js';
 import { truncate } from '../shared/truncation.js';
 import { teamModeStore } from '../agent/team-mode-store.js';
 import { existsSync, readFileSync } from 'node:fs';
@@ -344,7 +343,7 @@ function handleSteer(
   sessionKey: string,
   args: string,
   deps: CommandDeps,
-  messageId?: string,
+  _messageId?: string,
 ): CommandResult {
   if (!args) return {};
   if (!deps.agentService.isRunning(sessionKey)) {
@@ -358,8 +357,8 @@ function handleSteer(
 async function handleQueue(
   sessionKey: string,
   args: string,
-  deps: CommandDeps,
-  messageId?: string,
+  _deps: CommandDeps,
+  _messageId?: string,
 ): Promise<CommandResult> {
   if (!args) return {};
   // Always route through forwardText — ChatQueue serializes per-session

@@ -49,7 +49,7 @@ export async function stopBot(bot: Bot, config: TelegramConfig, logger: Logger):
 export async function setupWebhook(
   bot: Bot,
   config: TelegramConfig,
-  logger: Logger,
+  _logger: Logger,
 ): Promise<void> {
   if (config.webhookUrl) {
     await bot.api.setWebhook(config.webhookUrl, {

@@ -1,6 +1,5 @@
 import { Type } from 'typebox';
 import type { ToolDefinition } from '../../src/tools/platform/tool-definition.js';
-import type { ToolExecutionContext } from '../../src/tools/platform/tool-context.js';
 import type { ToolCapabilityDescriptor } from '../../src/tools/platform/tool-capabilities.js';
 import { textResult, errorResult } from '../../src/tools/platform/tool-result.js';
 import { i18n } from '../../src/i18n/index.js';
@@ -444,22 +443,6 @@ class AnySearchProvider implements SearchProvider {
       })),
     };
   }
-}
-
-interface AnySearchResponse {
-  results?: Array<{
-    title?: string;
-    url?: string;
-    description?: string;
-    content?: string;
-    score?: number;
-    quality_score?: number;
-    published_at?: string;
-  }>;
-  metadata?: {
-    total_results?: number;
-    search_time_ms?: number;
-  };
 }
 
 // ---------------------------------------------------------------------------

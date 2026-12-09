@@ -9,7 +9,6 @@ import { readFile, unlink, writeFile, mkdir } from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { isDeniedByPattern } from '../../src/shared/glob.js';
-import { allowedRootsWithFallback } from '../../src/shared/path-utils.js';
 import { dataPath } from '../../src/shared/agent-home.js';
 import { execSync } from 'child_process';
 import { Type } from 'typebox';
@@ -42,7 +41,6 @@ export interface FeishuMediaToolOptions {
 export function createFeishuMediaTool(options: FeishuMediaToolOptions) {
   const { feishuClient, chatId } = options;
 
-  const allowedRoots = allowedRootsWithFallback(options.allowedRoots);
   const deniedPatterns = options.deniedPatterns ?? [];
 
   return {
@@ -295,7 +293,6 @@ export function createFeishuDownloadTool(options: FeishuDownloadToolOptions) {
         // Ensure unique path
         let destPath = path.join(downloadDir, fileName);
         let suffix = 0;
-        const originalDest = destPath;
         while (true) {
           try {
             await writeFile(destPath, buffer, { flag: 'wx' }); // wx = write, exclusive

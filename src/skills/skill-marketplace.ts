@@ -9,7 +9,7 @@
  *   - skillhub.cn API (top 10 by download count)
  */
 
-import { resolve, join, basename } from 'node:path';
+import { resolve, join } from 'node:path';
 import { mkdir, writeFile, readdir, cp, rm } from 'node:fs/promises';
 import { runNpx } from './npx-runner.js';
 import AdmZip from 'adm-zip';

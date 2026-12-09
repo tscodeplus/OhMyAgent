@@ -23,7 +23,7 @@ import { createQqMediaTool, sendQQMediaBuffer } from './qq-media-tool.js';
 import { isGroupMessage, isAllowedGroup } from './group-handler.js';
 import type { QQGateway, ReplyTracker } from './qq-gateway.js';
 import { createReplyTracker } from './qq-gateway.js';
-import { isMessageEvent, isInteractionEvent, type QQInteractionEvent } from './qq-types.js';
+import { isMessageEvent, type QQInteractionEvent } from './qq-types.js';
 import { createQQApprovalSender } from './send-message.js';
 import { handleApprovalInteraction } from './qq-approval-handler.js';
 import { parseQuestionCallback } from './qq-keyboard.js';

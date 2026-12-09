@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { request } from 'node:http';
 import { execSync } from 'node:child_process';
-import { PID_FILE, PORT, PROJECT_DIR, DIST_INDEX } from './config.js';
+import { PID_FILE, PORT, DIST_INDEX } from './config.js';
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -35,27 +35,6 @@ const SECRET_FIELDS = [
   'anysearchApiKey',
 ];
 
-function redactSecrets(obj: unknown, depth = 0): unknown {
-  if (depth > 10) return obj;
-  if (Array.isArray(obj)) return obj.map((v) => redactSecrets(v, depth + 1));
-  if (obj && typeof obj === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      if (
-        SECRET_FIELDS.includes(key) &&
-        typeof value === 'string' &&
-        (value as string).length > 0
-      ) {
-        result[key] = '';
-      } else {
-        result[key] = redactSecrets(value, depth + 1);
-      }
-    }
-    return result;
-  }
-  return obj;
-}
-
 function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(source)) {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -71,52 +50,7 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 }
 
 /** Map provider_keys inner entries from camelCase (used by WebUI) to snake_case (YAML convention). */
-function mapProviderKeysToSnake(keys: Record<string, unknown>): Record<string, unknown> {
-  const mapped: Record<string, unknown> = {};
-  for (const [name, entry] of Object.entries(keys)) {
-    const e = entry as Record<string, unknown>;
-    mapped[name] = {
-      api_key: e.apiKey || e.api_key || undefined,
-      base_url: e.baseUrl || e.base_url || undefined,
-    };
-  }
-  return mapped;
-}
-
 /** Map CustomProvider array from camelCase (WebUI) to snake_case (YAML convention). */
-function mapCustomProvidersToSnake(
-  providers: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  return providers.map((cp) => ({
-    provider: cp.provider,
-    api_key: cp.apiKey || cp.api_key,
-    base_url: cp.baseUrl || cp.base_url,
-    models: (cp.models as Array<Record<string, unknown>>)?.map((m) => ({
-      id: m.id,
-      name: m.name,
-      api: m.api,
-      reasoning: m.reasoning,
-      context_window: m.contextWindow || m.context_window,
-      max_tokens: m.maxTokens || m.max_tokens,
-      input: m.input,
-      cost: m.cost
-        ? {
-            input: (m.cost as Record<string, unknown>).input,
-            output: (m.cost as Record<string, unknown>).output,
-            cache_read:
-              (m.cost as Record<string, unknown>).cacheRead ??
-              (m.cost as Record<string, unknown>).cache_read ??
-              0,
-            cache_write:
-              (m.cost as Record<string, unknown>).cacheWrite ??
-              (m.cost as Record<string, unknown>).cache_write ??
-              0,
-          }
-        : undefined,
-    })),
-  }));
-}
-
 /**
  * Expand dot-notation keys into nested objects.
  * Example: { "piAi.provider": "deepseek" } → { piAi: { provider: "deepseek" } }
@@ -590,7 +524,7 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
 
   // Test model connection
   app.post('/api/config/test-model-connection', async (request, reply) => {
-    const { provider, model, apiKey, baseUrl } = request.body as {
+    const { provider, apiKey, baseUrl } = request.body as {
       provider?: string;
       model?: string;
       apiKey?: string;

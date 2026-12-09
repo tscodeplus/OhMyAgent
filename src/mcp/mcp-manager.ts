@@ -71,9 +71,6 @@ import type {
   McpSectionConfig,
   McpServerConfig,
   McpServerState,
-  ListResourceTemplatesResult,
-  ListResourcesResult,
-  ReadResourceResult,
 } from './types.js';
 
 /** Advertised client identity — matches the design's default OAuth client name. */

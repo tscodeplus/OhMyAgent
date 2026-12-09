@@ -72,7 +72,7 @@ export function migrateV28(db: Database.Database): MigrateV28Result {
   const result: MigrateV28Result = { scanned: 0, redacted: 0, kinds: [] };
   if (!tableExists(db, 'memories')) return result;
 
-  const where = SECRET_HINTS.map((hint) => 'content LIKE ?').join(' OR ');
+  const where = SECRET_HINTS.map((_hint) => 'content LIKE ?').join(' OR ');
   const rows = db
     .prepare(`SELECT id, kind, scope, scope_key, content, created_at FROM memories WHERE ${where}`)
     .all(...SECRET_HINTS) as Array<{

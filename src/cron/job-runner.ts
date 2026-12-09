@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import type { CronJob, JobRunResult, RunStatus } from './types.js';
+import type { CronJob, JobRunResult } from './types.js';
 import type { CronDeliveryRegistry } from './delivery-registry.js';
 import type { FooterConfig } from '../app/types.js';
 import { withTimeout } from '../shared/with-timeout.js';

@@ -114,7 +114,6 @@ export function assembleTools(
 
   if (deferrableKept.length === 0) return passthrough();
 
-  let deferredExtraTokens = 0;
   const deferredTokens =
     estimateTokens(deferrableKept) +
     (forcedDeferredTools?.length

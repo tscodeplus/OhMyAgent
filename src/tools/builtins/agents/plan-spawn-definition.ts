@@ -13,7 +13,6 @@
 import { Type } from 'typebox';
 import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
-import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { DAGExecutor, type DAGExecutorDeps } from '../../../orchestrator/dag-executor.js';
 import type { PlanAndSpawnInput } from '../../../orchestrator/dag-types.js';

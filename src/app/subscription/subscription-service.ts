@@ -19,11 +19,7 @@ import {
   getOAuthProviders,
   getOAuthApiKey,
 } from '../../pi-mono/ai/utils/oauth/index.js';
-import type {
-  OAuthCredentials,
-  OAuthProviderInterface,
-  OAuthLoginCallbacks,
-} from '../../pi-mono/ai/utils/oauth/types.js';
+import type { OAuthCredentials, OAuthLoginCallbacks } from '../../pi-mono/ai/utils/oauth/types.js';
 import type { AppConfig } from '../types.js';
 
 // ─── Types ───

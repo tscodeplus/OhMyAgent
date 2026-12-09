@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { SubscriptionService, SubscriptionProgressEvent } from './subscription-service.js';
 import type { WebSocketManager } from '../webui/websocket.js';
-import { getOAuthProvider, getOAuthProviders } from '../../pi-mono/ai/utils/oauth/index.js';
+import { getOAuthProvider } from '../../pi-mono/ai/utils/oauth/index.js';
 import type {
   OAuthLoginCallbacks,
   OAuthPrompt,

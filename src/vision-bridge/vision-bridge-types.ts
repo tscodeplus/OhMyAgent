@@ -1,4 +1,4 @@
-import type { ImageContent, Model } from '../pi-mono/ai/types.js';
+import type { Model } from '../pi-mono/ai/types.js';
 
 // ─── Config ───
 

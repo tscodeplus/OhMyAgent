@@ -22,13 +22,10 @@ import {
 import { isRecord } from '../pi-mono/ai/api/classifier-shared.js';
 import {
   DEFAULT_GRAY_BAND,
-  type ChoiceQ,
   type GrayBand,
   type JudgeAnswer,
   type JudgeEntryConfig,
   type JudgeQuestion,
-  type NoulQ,
-  type ScoreQ,
 } from './types.js';
 
 // ─── Custom relay judges (plan §8.1 `judge.judges`, milestone M5) ──────────

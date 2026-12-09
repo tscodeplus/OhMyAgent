@@ -2,7 +2,6 @@ import { readdir, readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
 import pino from 'pino';
 import type { Manifest, SkillDependencies, ToolsConfig, MemoryPolicy } from './skill-schema.js';
 import type { ApprovalOverride, ToolProfileId } from '../app/types.js';
@@ -191,17 +190,6 @@ function buildMemoryPolicy(oma: Record<string, unknown>): MemoryPolicy {
  * generates a deterministic short hash so the same name always produces the
  * same slug — essential for skill_create → reload consistency.
  */
-function toKebabCase(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '');
-  if (slug) return slug;
-  // Deterministic fallback: short hash of the name, prefixed for readability
-  const hash = createHash('sha256').update(name).digest('hex').slice(0, 8);
-  return `sk-${hash}`;
-}
-
 // ── Dependency Validation ────────────────────────────────────────────────────
 
 export interface DependencyValidationResult {

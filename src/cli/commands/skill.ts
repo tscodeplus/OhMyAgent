@@ -17,7 +17,6 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { PROJECT_DIR } from '../config.js';
 
 const SKILLS_DIR = resolve(PROJECT_DIR, 'skills');

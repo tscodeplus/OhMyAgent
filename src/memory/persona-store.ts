@@ -70,9 +70,6 @@ function cleanName(name: string): string {
  *          between the verb and the name.
  */
 export function extractPreferredName(content: string): string | null {
-  const Q = /[""'']?/; // optional quote: ", ", ', '
-  const N = /([^"'""''\s，,;。.]{1,24})/; // name capture (no quotes, whitespace, CJK punctuation)
-
   const patterns: RegExp[] = [
     /(?:称呼|称谓)偏好(?:是|为|[:：])?\s*[""'']*([^"'""''\s，,;。.]{1,24})/,
     /(?:我|用户)(?:希望|想|要|偏好|喜欢)被称呼为\s*[""'']*([^"'""''\s，,;。.]{1,12})/,

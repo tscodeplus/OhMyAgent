@@ -8,7 +8,6 @@ import { readFile } from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { isDeniedByPattern } from '../../src/shared/glob.js';
-import { isWithinRoot, allowedRootsWithFallback } from '../../src/shared/path-utils.js';
 import { Type } from 'typebox';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 import { InputFile } from 'grammy';
@@ -24,7 +23,6 @@ export interface TelegramMediaToolOptions {
 export function createTelegramMediaTool(options: TelegramMediaToolOptions): AgentTool<any> {
   const { bot, chatId } = options;
 
-  const allowedRoots = allowedRootsWithFallback(options.allowedRoots);
   const deniedPatterns = options.deniedPatterns ?? [];
 
   return {

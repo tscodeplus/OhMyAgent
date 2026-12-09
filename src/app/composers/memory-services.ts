@@ -219,7 +219,7 @@ export async function createMemoryServices(
   }
   embeddingRepository.saveEmbeddingMeta(embProvider, embModel, embDim);
 
-  const vecBackfilled = embeddingRepository.backfillVec();
+  embeddingRepository.backfillVec();
 
   // Backfill jieba FTS index for memories created before jieba support.
   // Only runs once: checks if any jieba entries already exist (from a prior

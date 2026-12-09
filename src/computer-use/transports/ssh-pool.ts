@@ -243,8 +243,6 @@ export class SSHPool {
     await this.acquireConnection();
 
     try {
-      let lastError: Error | undefined;
-
       for (let attempt = 0; ; attempt++) {
         if (attempt > 0) {
           this.logger?.debug({ attempt, command }, 'ssh-pool retrying command');
@@ -259,7 +257,6 @@ export class SSHPool {
           if (error instanceof SSHExitError && !FATAL_EXIT_CODES.has(error.exitCode)) {
             // Non-fatal exit code — retry if attempts remain
             if (attempt < this.config.retryCount) {
-              lastError = error;
               continue;
             }
           }

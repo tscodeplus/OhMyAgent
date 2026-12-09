@@ -42,6 +42,25 @@ export default tseslint.config(
       // would only produce 94 rewrites with no runtime effect.
       '@typescript-eslint/consistent-type-imports': ['error', { disallowTypeAnnotations: false }],
       '@typescript-eslint/no-explicit-any': 'warn',
+      // Dead bindings are the cheapest kind of debt to find: an import that
+      // nothing uses keeps a module graph alive, a local that is never read is
+      // a leftover from a deleted branch. TS's own noUnusedLocals is off (it
+      // would fail the build on every WIP), so the lint rule is the only gate.
+      //
+      // caughtErrors stays 'none' on purpose: 122 catch bindings are currently
+      // unused, and rewriting them to `catch {` would be churn that finds no
+      // dead code -- a swallowed error is a separate review question, not an
+      // unused variable.
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          args: 'after-used',
+          argsIgnorePattern: '^_',
+          varsIgnorePattern: '^_',
+          caughtErrors: 'none',
+          ignoreRestSiblings: true,
+        },
+      ],
     },
   },
   {

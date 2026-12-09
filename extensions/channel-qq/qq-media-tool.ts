@@ -9,7 +9,6 @@ import { readFile } from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { isDeniedByPattern } from '../../src/shared/glob.js';
-import { isWithinRoot, allowedRootsWithFallback } from '../../src/shared/path-utils.js';
 import { Type } from 'typebox';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 import type { QQGateway } from './qq-gateway.js';
@@ -26,7 +25,6 @@ export interface QqMediaToolOptions {
 export function createQqMediaTool(options: QqMediaToolOptions): AgentTool<any> {
   const { gateway, openid, groupOpenid } = options;
 
-  const allowedRoots = allowedRootsWithFallback(options.allowedRoots);
   const deniedPatterns = options.deniedPatterns ?? [];
 
   const target: { openid?: string; groupOpenid?: string } = {};

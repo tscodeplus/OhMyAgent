@@ -16,7 +16,6 @@ import { createMaintenanceHistoryPruneJob } from '../../memory/maintenance/jobs/
 import { loadConfig } from '../config.js';
 import { DreamCycle } from '../../memory/dream-cycle.js';
 import type { MergeConfig } from '../../memory/memory-merge.js';
-import type { AuxModelConfig } from '../../memory/aux-llm-client.js';
 import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
 import { CronStore } from '../../cron/store.js';
 import { JobRunner, type AgentRunner } from '../../cron/job-runner.js';

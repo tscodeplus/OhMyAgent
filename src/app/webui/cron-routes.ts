@@ -8,7 +8,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import { type CronService, parseSchedule } from '../../cron/service.js';
-import type { CronJob, CronSchedule } from '../../cron/types.js';
+import type { CronJob } from '../../cron/types.js';
 
 /** Shape the WebUI frontend expects. */
 interface CronJobDTO {

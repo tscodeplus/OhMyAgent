@@ -293,7 +293,6 @@ export class OpenAIVideoGenerationProvider implements VideoGenerationProvider {
       });
 
       const status = getByPath(rawStatus, this.respMap.statusField);
-      const progress = getByPath(rawStatus, this.respMap.progressField) ?? 0;
 
       // Check for failure
       if (this.respMap.failureValues.includes(String(status))) {

@@ -7,8 +7,6 @@
 
 import type { MediaResource, ReplyContent, CardData } from '../../src/channel/types.js';
 import { markdownToHtml } from './markdown-to-html.js';
-import type { TelegramConfig } from './telegram-types.js';
-
 // ---------------------------------------------------------------------------
 // Abstractions
 // ---------------------------------------------------------------------------

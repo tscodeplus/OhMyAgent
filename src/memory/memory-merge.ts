@@ -24,7 +24,6 @@ import {
   MERGE_UNRELATED,
   type MemoryMergeRelation,
 } from '../judge/decisions/memory-merge.js';
-import { currentJudgeEngine } from '../judge/engine-lookup.js';
 import type { JudgeEngine } from '../judge/engine.js';
 
 /**

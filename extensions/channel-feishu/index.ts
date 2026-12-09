@@ -47,7 +47,7 @@ export default function (api: ExtensionAPI) {
     stop: async () => {
       logger.info('channel-feishu stopped');
     },
-    onReceive: (handler) => {
+    onReceive: (_handler) => {
       // The actual event routing is set up in bootstrap.ts via feishuRouter.on()
       // which directly calls commandHandler / messageHandler / agentService.
       // This onReceive provides a hook for ChannelManager's alternative path.

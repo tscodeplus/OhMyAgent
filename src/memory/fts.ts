@@ -263,7 +263,6 @@ export function rebuildJiebaFts(db: Database.Database): number {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
-    let failed = 0;
     const tx = db.transaction(() => {
       let indexed = 0;
       for (const row of rows) {
@@ -283,7 +282,6 @@ export function rebuildJiebaFts(db: Database.Database): number {
           // Skip the individual row but keep the failure observable — silent
           // per-row drift between memories and the jieba index degrades
           // recall quality invisibly.
-          failed++;
           memoryObservability.record('memory.fts.failed', {
             operation: 'rebuildJiebaFts',
             memoryId: row.id,

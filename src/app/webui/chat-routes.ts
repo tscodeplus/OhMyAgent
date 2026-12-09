@@ -20,7 +20,6 @@ import type { CommandRegistry } from '../../commands/command-registry.js';
 import type { WebSocketManager } from './websocket.js';
 import type { ChatStreamEvent, ChatStreamHub } from './chat-stream-hub.js';
 import { handleCommand } from '../../commands/command-handler.js';
-import { computeCacheHitRate } from '../../channel/usage-summary.js';
 import { createWebUIApprovalSender } from './approval-sender.js';
 import { createWebUIUserQuestionSender } from './user-question-sender.js';
 import { MessageRepository } from '../../memory/repositories/message-repository.js';

@@ -22,9 +22,6 @@ const PURE_SYMBOL_PATTERN = /^[\s\p{S}\p{P}\p{Emoji}]+$/u;
 const CODE_BLOCK_PATTERN = /```[\s\S]*?```/;
 
 // Only numeric/punctuation content (no meaningful words)
-const NUMERIC_ONLY_PATTERN =
-  /^[\s\d.,;:!?()（）\[\]【】{}，。！？；：""''「」『』、·\-+/=*%^&|@#$~`一-鿿]*$/u;
-
 // Noise ratio: if > 60% of the string is symbols/punctuation/numbers,
 // it's not meaningful natural language
 function symbolRatio(text: string): number {

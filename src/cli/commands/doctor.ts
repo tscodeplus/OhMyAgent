@@ -4,7 +4,7 @@ import { freemem, totalmem, platform, arch } from 'node:os';
 import { execSync } from 'node:child_process';
 import { resolve as dnsResolve } from 'node:dns';
 import { join } from 'node:path';
-import { PROJECT_DIR, DATA_DIR, DIST_INDEX, PORT, DB_PATH } from '../config.js';
+import { PROJECT_DIR, DATA_DIR, DIST_INDEX, PORT } from '../config.js';
 import {
   isProcessAlive,
   readPidFile,

@@ -2,7 +2,7 @@
 //
 // Pattern matching against normalized shell commands.
 
-import type { PatternType, NormalizedShellCommand } from './types.js';
+import type { NormalizedShellCommand } from './types.js';
 
 export function matchesExact(pattern: string, command: NormalizedShellCommand): boolean {
   return command.raw.trim().replace(/\s+/g, ' ') === pattern;

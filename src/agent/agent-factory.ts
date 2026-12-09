@@ -80,7 +80,7 @@ import { SkillComplianceTracker } from '../skills/skill-compliance.js';
 import { resolveModel } from './model-resolver.js';
 import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
 import { attachHeadFingerprint, computeHeadFingerprint, rememberHead } from './cache-head.js';
-import { detectIntentDomain, isToolVisibleForIntent, type IntentDomain } from './intent.js';
+import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
 import type { CreateChildAgent } from './tool-pipeline.js';
 

@@ -26,44 +26,10 @@ import { Key, Button, Point } from '@nut-tree-fork/shared';
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
-import { truncateToolOutput } from '../../shared/truncation.js';
-
 /**
  * macOS key code mapping for use with osascript (AppleScript key code).
  * Included here for reference and potential SSH macOS integration.
  */
-const MAC_KEY_CODES: Record<string, number> = {
-  Return: 36,
-  Enter: 36,
-  Escape: 53,
-  Esc: 53,
-  Tab: 48,
-  BackSpace: 51,
-  Delete: 117,
-  Home: 115,
-  End: 119,
-  Page_Up: 116,
-  Page_Down: 121,
-  Up: 126,
-  Down: 125,
-  Left: 123,
-  Right: 124,
-  F1: 122,
-  F2: 120,
-  F3: 99,
-  F4: 118,
-  F5: 96,
-  F6: 97,
-  F7: 98,
-  F8: 100,
-  F9: 101,
-  F10: 109,
-  F11: 103,
-  F12: 111,
-  space: 49,
-  Space: 49,
-};
-
 // ─── Provider ──────────────────────────────────────────────────────────────
 
 export class NutJSProvider implements ComputerUseProvider {

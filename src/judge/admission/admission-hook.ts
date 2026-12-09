@@ -54,11 +54,6 @@ export interface AdmitToolResultInput {
   logger?: Logger;
 }
 
-interface JudgedPart {
-  id: string;
-  text: string;
-}
-
 /** Split sequential decideMany batches so each state stays under STATE_CHAR_CAP. */
 function splitBatches(
   parts: Array<{ id: string; text: string }>,

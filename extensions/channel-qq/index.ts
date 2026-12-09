@@ -19,7 +19,6 @@
 //   qq-config.ts      — Configuration defaults
 // ---------------------------------------------------------------------------
 
-import type { Logger } from 'pino';
 import type { ExtensionAPI } from '../../src/extensions/types.js';
 import type { CommandDeps } from '../../src/commands/command-handler.js';
 import type { ChannelAdapter, ChannelContext, ReplyContent } from '../../src/channel/types.js';

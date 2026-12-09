@@ -2,13 +2,11 @@ import type { Logger } from 'pino';
 import type { AgentTool } from '../pi-mono/agent/types.js';
 import type { ToolDefinition } from '../tools/platform/tool-definition.js';
 import type { ToolPlatformRegistry } from '../tools/platform/registry.js';
-import type { ExtensionAPI, ExtensionHooks, CommandHandler, LoadedExtension } from './types.js';
+import type { ExtensionAPI, ExtensionHooks, CommandHandler } from './types.js';
 import type { ChannelAdapter } from '../channel/types.js';
 import type { AppConfig, ToolRegistry } from '../app/types.js';
 import type { ExtensionManager } from './extension-manager.js';
 import type { CommandRegistry } from '../commands/command-registry.js';
-import type { ResolvedAgentConfig } from '../agent/config-types.js';
-
 export interface ExtensionAPIDeps {
   toolRegistry: ToolRegistry;
   toolPlatformRegistry: ToolPlatformRegistry;

@@ -517,7 +517,7 @@ export function checkDemotionGate(
   window: PointStats,
   minSamples = 10,
   maxGrayRate = 0.4,
-  maxServiceFailureRate = 0.4,
+  _maxServiceFailureRate = 0.4,
   minAgreement = 0.7,
 ): GateVerdict {
   const reasons: GateReason[] = [];

@@ -49,7 +49,7 @@ export class WebSocketManager {
   /**
    * Register a new WebSocket connection.
    */
-  register(socket: WebSocket, token: string): boolean {
+  register(socket: WebSocket, _token: string): boolean {
     // Token verified already by the upgrade handler
     const client: WSClient = {
       socket,

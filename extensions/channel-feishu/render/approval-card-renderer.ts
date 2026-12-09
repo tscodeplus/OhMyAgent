@@ -37,12 +37,6 @@ export { assessCommandRisk };
 
 // ─── Card Rendering (Feishu card JSON 2.0) ───
 
-const RISK_HEADER_TEMPLATE: Record<string, string> = {
-  low: 'green',
-  medium: 'orange',
-  high: 'red',
-};
-
 const RISK_LABEL: Record<string, () => string> = {
   low: () => i18n.t('feishu-cards:approval.riskLow'),
   medium: () => i18n.t('feishu-cards:approval.riskMedium'),

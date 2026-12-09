@@ -7,7 +7,7 @@
  */
 
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lintSkill, type LintResult } from './skill-linter.js';
 import type { SkillRegistry } from '../app/types.js';

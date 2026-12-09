@@ -10,7 +10,7 @@
 
 import type { FastifyInstance } from 'fastify';
 import { readFile } from 'node:fs/promises';
-import { resolve, relative, join } from 'node:path';
+import { resolve, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
 const TEMPLATES_DIR = resolve('./templates');
@@ -80,10 +80,6 @@ function parseFrontmatter(
   }
 
   return { attrs, body };
-}
-
-function safeResolve(base: string, ...segments: string[]): string {
-  return resolve(join(base, ...segments));
 }
 
 // ── Routes ──────────────────────────────────────────────────────────

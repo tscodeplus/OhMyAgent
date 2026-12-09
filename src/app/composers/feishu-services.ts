@@ -9,7 +9,6 @@ import { createSTTProviders, transcribeWithFallback } from '../../media-provider
 import { MessageHandler } from '../../../extensions/channel-feishu/message-handler.js';
 import { fixFeishuMarkdown } from '../../../extensions/channel-feishu/render/markdown-sanitizer.js';
 import { buildSimpleMarkdownCard } from '../../../extensions/channel-feishu/render/cardkit-builder.js';
-import { loadConfig, resetConfig } from '../config.js';
 import { configManager } from '../config-manager.js';
 import { isSenderAllowed } from '../../shared/access-control.js';
 import type { AppConfig } from '../types.js';

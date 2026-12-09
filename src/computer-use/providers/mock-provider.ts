@@ -86,7 +86,7 @@ export function createMockComputerProvider(options?: {
       // no-op
     },
 
-    async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+    async getAppState(_ctx: Ctx, _lease: Lease): Promise<AppState> {
       return {
         mode: 'vision-native',
         screenshot: {

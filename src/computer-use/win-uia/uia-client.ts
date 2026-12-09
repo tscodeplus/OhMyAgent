@@ -17,7 +17,6 @@ import {
   UIA_GET_STATE_TIMEOUT_MS,
   UIA_LAUNCH_TIMEOUT_MS,
   UIA_IDLE_EXIT_MS,
-  buildWinUiaServerScript,
   writeUiaServerScript,
 } from './win-uia-scripts.js';
 

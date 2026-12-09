@@ -97,7 +97,6 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
     feishuClient,
     replyApprovalRegistry,
     approvalRequestRepo,
-    approvalDecisionRepository,
     approvalResolution,
     promptManager,
     sessionRepository,

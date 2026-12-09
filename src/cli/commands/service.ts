@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync, mkdirSync, unlinkSync, rmdirSync, readFileSync } from 'node:fs';
+import { existsSync, writeFileSync, mkdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { execSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';

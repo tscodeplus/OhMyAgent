@@ -4,13 +4,11 @@
  * Uses the existing iLink CDN upload pipeline (uploadMedia + sendMessage).
  */
 
-import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdtemp, rm, writeFile } from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { isDeniedByPattern } from '../../src/shared/glob.js';
 import { Type } from 'typebox';
-import { i18n } from '../../src/i18n/index.js';
-import { isWithinRoot, allowedRootsWithFallback } from '../../src/shared/path-utils.js';
 import type { AgentTool } from '../../src/pi-mono/agent/types.js';
 import { uploadMedia } from './wechat-media.js';
 import { sendMessage } from './wechat-sender.js';
@@ -31,7 +29,6 @@ export interface WechatMediaToolOptions {
 export function createWechatMediaTool(options: WechatMediaToolOptions): AgentTool<any> {
   const { apiBase, botToken, toUserId, contextToken, logger } = options;
 
-  const allowedRoots = allowedRootsWithFallback(options.allowedRoots);
   const deniedPatterns = options.deniedPatterns ?? [];
 
   return {

@@ -1,5 +1,5 @@
-import { readdir, stat } from 'fs/promises';
-import { basename, join, relative, resolve } from 'path';
+import { readdir } from 'fs/promises';
+import { join, relative, resolve } from 'path';
 import { Type } from 'typebox';
 import { i18n } from '../../i18n/index.js';
 import { isWithinRoot, allowedRootsWithFallback } from '../../shared/path-utils.js';
