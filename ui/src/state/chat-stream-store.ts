@@ -2089,7 +2089,7 @@ function tr(key: string, options: Record<string, unknown>): string {
  * Registered on the module (not in React context) on purpose: the streams must
  * outlive route changes, including leaving the chat screen entirely.
  */
-class ChatStreamStore {
+export class ChatStreamStore {
   private sessions = new Map<string, SessionStream>();
   private aliveTimer: ReturnType<typeof setInterval> | null = null;
   private visibilityBound = false;
