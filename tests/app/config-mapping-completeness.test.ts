@@ -62,6 +62,19 @@ describe('config mapping completeness', () => {
     expect(missing).toEqual([]);
   });
 
+  it('reads a leaf from any accepted spelling and writes the canonical one', () => {
+    // `tools.shell_enabled` is the legacy spelling of `tools.shell.enabled`.
+    // One table entry owns the pair: both spellings read, only the canonical
+    // path is written.
+    const raw = yamlToAppConfigRaw({ tools: { shell_enabled: false } });
+    expect((raw.tools as Record<string, unknown>).shellEnabled).toBe(false);
+
+    const yaml = jsConfigToYaml({ tools: { shellEnabled: false } }, {});
+    expect((yaml.tools as Record<string, unknown>).shell).toEqual(
+      expect.objectContaining({ enabled: false }),
+    );
+  });
+
   it('round-trips a config through YAML without losing values', () => {
     const config = configSchema.parse(yamlToAppConfigRaw(minimalYaml)) as Record<string, unknown>;
 

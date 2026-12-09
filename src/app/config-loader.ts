@@ -200,6 +200,344 @@ function yamlBool(val: unknown, defaultVal: boolean, key = ''): boolean {
   return defaultVal;
 }
 
+// ─── Declarative leaf mappings ───
+//
+// The two mappers in this file are inverses written by hand, one field at a
+// time, in two different styles (a giant object literal forward, a switch with
+// nested merges backward). Adding one config option therefore means editing
+// four places, and forgetting one is silent: the value is accepted and then
+// replaced by the schema default.
+//
+// A leaf listed in CONFIG_LEAVES is mapped in both directions by the loops
+// below: `yaml` is the canonical YAML path (snake_case, what a hand-edited file
+// and the WebUI writer both use), `js` is the AppConfig path, and `aliases` are
+// extra YAML spellings accepted on read only (camelCase saves from older WebUI
+// versions, legacy keys). Structural cases -- a section that only exists when
+// enabled, a value derived from two others, array-of-model providers -- cannot
+// be a path pair and stay hand-written.
+
+interface ConfigLeaf {
+  /** Canonical YAML path, e.g. 'channels.feishu.app_id'. */
+  yaml: string;
+  /** AppConfig path, e.g. 'feishu.appId'. */
+  js: string;
+  /** Alternate YAML spellings accepted on read, highest priority first. */
+  aliases?: string[];
+  kind: 'string' | 'number' | 'boolean' | 'stringList';
+  /** Forward-side value when the YAML key is absent. */
+  fallback?: string | number | boolean;
+  /**
+   * Leave the JS key out instead of writing a fallback: 'absent' when YAML has
+   * nothing, 'falsy' also for '' / 0 / false (the `x ? ... : undefined` idiom).
+   */
+  omit?: 'absent' | 'falsy';
+  /** Error label. Defaults to the JS path; set it to keep a historical text. */
+  label?: string;
+}
+
+/** Read a dotted path, treating null like a missing key (the old `??` chains). */
+function readPath(root: unknown, path: string): unknown {
+  let node: unknown = root;
+  for (const part of path.split('.')) {
+    if (node == null || typeof node !== 'object') return undefined;
+    node = (node as Record<string, unknown>)[part];
+  }
+  return node ?? undefined;
+}
+
+/** Write a dotted path, creating objects on the way. */
+function setPath(target: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split('.');
+  let node = target;
+  for (const part of parts.slice(0, -1)) {
+    const next = node[part];
+    if (next == null || typeof next !== 'object') node[part] = {};
+    node = node[part] as Record<string, unknown>;
+  }
+  node[parts[parts.length - 1]!] = value;
+}
+
+/**
+ * Write a dotted path while keeping everything the current YAML already has.
+ *
+ * The reverse mapper is a partial update: it receives only the changed JS keys
+ * but must not drop unrelated YAML keys (a save from the WebUI wrote one
+ * section). Each level is merged -- existing YAML first, then anything already
+ * written into `target` by an earlier case -- so a later leaf never erases an
+ * earlier one.
+ */
+function mergePath(
+  target: Record<string, unknown>,
+  path: string,
+  value: unknown,
+  existing?: Record<string, unknown>,
+): void {
+  const parts = path.split('.');
+  let node = target;
+  let source: unknown = existing;
+  for (const part of parts.slice(0, -1)) {
+    const src =
+      source != null && typeof source === 'object'
+        ? (source as Record<string, unknown>)[part]
+        : undefined;
+    const written = node[part];
+    const merged = {
+      ...(src != null && typeof src === 'object' ? src : {}),
+      ...(written != null && typeof written === 'object' ? written : {}),
+    };
+    node[part] = merged;
+    node = merged;
+    source = src;
+  }
+  node[parts[parts.length - 1]!] = value;
+}
+
+/** The first spelling present in the YAML, camelCase aliases before snake_case. */
+function readLeaf(root: Record<string, unknown>, leaf: ConfigLeaf): unknown {
+  for (const path of [...(leaf.aliases ?? []), leaf.yaml]) {
+    const value = readPath(root, path);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/** Coerce one YAML value exactly like the hand-written call it replaced. */
+function coerceLeaf(leaf: ConfigLeaf, value: unknown): unknown {
+  // The YAML path by default: it is the key the user actually wrote, and the
+  // error printer passes it through `yamlKeyFromLabel` untouched.
+  const label = leaf.label ?? leaf.yaml;
+  switch (leaf.kind) {
+    case 'string':
+      return str(value, (leaf.fallback as string | undefined) ?? '', label);
+    case 'number':
+      return num(value, (leaf.fallback as number | undefined) ?? 0, label);
+    case 'boolean':
+      return yamlBool(value, (leaf.fallback as boolean | undefined) ?? false, label);
+    case 'stringList':
+      return strList(value, (leaf.fallback as string | undefined) ?? '', label);
+  }
+}
+
+/** Forward half: write every table leaf into the raw AppConfig shape. */
+function applyConfigLeaves(root: Record<string, unknown>, raw: Record<string, unknown>): void {
+  for (const leaf of CONFIG_LEAVES) {
+    const value = readLeaf(root, leaf);
+    if (leaf.omit === 'absent' && value === undefined) continue;
+    if (leaf.omit === 'falsy' && !value) continue;
+    setPath(raw, leaf.js, coerceLeaf(leaf, value));
+  }
+}
+
+/** Reverse half: write every defined JS leaf back to its YAML path. */
+function writeConfigLeaves(
+  jsConfig: Record<string, unknown>,
+  yaml: Record<string, unknown>,
+  existingYaml: Record<string, unknown>,
+): void {
+  for (const leaf of CONFIG_LEAVES) {
+    const value = readPath(jsConfig, leaf.js);
+    if (value === undefined) continue;
+    mergePath(yaml, leaf.yaml, value, existingYaml);
+  }
+}
+
+/**
+ * The leaves both mappers share. Grouped by section; a field with a condition,
+ * a derived value or a custom shape stays in the hand-written code instead.
+ */
+const CONFIG_LEAVES: readonly ConfigLeaf[] = [
+  // ── Top level ──
+  { yaml: 'log_level', js: 'logging.level', kind: 'string', fallback: 'info' },
+  { yaml: 'ui_language', js: 'uiLanguage', kind: 'string', fallback: 'en' },
+  { yaml: 'show_reasoning', js: 'showReasoning', kind: 'boolean', fallback: true },
+  { yaml: 'expand_work_trace', js: 'expandWorkTrace', kind: 'boolean', fallback: true },
+  { yaml: 'fallback_models', js: 'fallbackModels', kind: 'stringList', fallback: '' },
+  {
+    yaml: 'default_reasoning_level',
+    js: 'defaultReasoningLevel',
+    kind: 'string',
+    fallback: 'high',
+  },
+
+  // ── embedding ──
+  { yaml: 'embedding.base_url', js: 'embedding.baseUrl', kind: 'string', fallback: '' },
+  { yaml: 'embedding.api_key', js: 'embedding.apiKey', kind: 'string', fallback: '' },
+  { yaml: 'embedding.model', js: 'embedding.model', kind: 'string', fallback: '' },
+  { yaml: 'embedding.dimension', js: 'embedding.dimension', kind: 'number', fallback: 0 },
+  {
+    yaml: 'embedding.max_input_chars',
+    js: 'embedding.maxInputChars',
+    kind: 'number',
+    fallback: 8000,
+  },
+
+  // ── database / rate_limit / extensions ──
+  {
+    yaml: 'database.path',
+    js: 'database.path',
+    kind: 'string',
+    fallback: '~/.ohmyagent/data/app.db',
+  },
+  {
+    yaml: 'rate_limit.webhook_max',
+    js: 'rateLimit.webhookMaxRequests',
+    kind: 'number',
+    fallback: 100,
+  },
+  {
+    yaml: 'rate_limit.webhook_window_ms',
+    js: 'rateLimit.webhookWindowMs',
+    kind: 'number',
+    fallback: 60000,
+  },
+  {
+    yaml: 'extensions.directory',
+    js: 'extensions.directory',
+    kind: 'string',
+    fallback: 'extensions',
+  },
+
+  // ── cron ──
+  { yaml: 'cron.enabled', js: 'cron.enabled', kind: 'boolean', fallback: true },
+  { yaml: 'cron.tick_interval_ms', js: 'cron.tickIntervalMs', kind: 'number', fallback: 30000 },
+  { yaml: 'cron.data_dir', js: 'cron.dataDir', kind: 'string', fallback: './cron' },
+  {
+    yaml: 'cron.execution_timeout_ms',
+    js: 'cron.executionTimeoutMs',
+    kind: 'number',
+    fallback: 600_000,
+  },
+  { yaml: 'cron.max_concurrency', js: 'cron.maxConcurrency', kind: 'number', fallback: 4 },
+
+  // ── footer ──
+  { yaml: 'footer.show_agent_name', js: 'footer.showAgentName', kind: 'boolean', fallback: true },
+  { yaml: 'footer.show_model', js: 'footer.showModel', kind: 'boolean', fallback: true },
+  { yaml: 'footer.show_completed', js: 'footer.showCompleted', kind: 'boolean', fallback: false },
+  { yaml: 'footer.show_elapsed', js: 'footer.showElapsed', kind: 'boolean', fallback: true },
+  { yaml: 'footer.show_usage', js: 'footer.showUsage', kind: 'boolean', fallback: false },
+  {
+    yaml: 'footer.show_cache_hit_rate',
+    js: 'footer.showCacheHitRate',
+    kind: 'boolean',
+    fallback: false,
+  },
+  { yaml: 'footer.show_reasoning', js: 'footer.showReasoning', kind: 'boolean', fallback: false },
+
+  // ── tools.file_read ──
+  {
+    yaml: 'tools.file_read.allowed_roots',
+    js: 'tools.fileRead.allowedRoots',
+    kind: 'stringList',
+    fallback: '',
+  },
+  {
+    yaml: 'tools.file_read.denied_patterns',
+    js: 'tools.fileRead.deniedPatterns',
+    kind: 'stringList',
+    fallback: '.env,*.pem,/etc/passwd,*/.ssh/*',
+  },
+
+  // ── tools.shell (scalars; enabled has a legacy sibling key) ──
+  {
+    yaml: 'tools.shell.enabled',
+    aliases: ['tools.shell_enabled'],
+    js: 'tools.shellEnabled',
+    kind: 'boolean',
+    fallback: true,
+  },
+  {
+    yaml: 'tools.shell.command_timeout_ms',
+    js: 'tools.defaultTimeoutMs',
+    kind: 'number',
+    fallback: 60000,
+  },
+  {
+    yaml: 'tools.shell.max_output_chars',
+    js: 'tools.maxOutputLength',
+    kind: 'number',
+    fallback: 12000,
+  },
+  {
+    yaml: 'tools.shell.exec_mode',
+    js: 'tools.shellExecMode',
+    kind: 'string',
+    fallback: 'balanced',
+  },
+  {
+    yaml: 'tools.shell.allowlist',
+    js: 'tools.shellAllowlist',
+    kind: 'stringList',
+    fallback: '',
+  },
+  {
+    yaml: 'tools.shell.approval_mode',
+    js: 'tools.shellApprovalMode',
+    kind: 'string',
+    fallback: 'balanced',
+  },
+  {
+    yaml: 'tools.shell.approval_whitelist',
+    js: 'tools.shellApprovalWhitelist',
+    kind: 'stringList',
+    fallback: 'date,ls,pwd,whoami,uname,echo,cat,head,tail,wc,grep,find,which,env,printenv',
+  },
+  {
+    yaml: 'tools.shell.approval_timeout_sec',
+    aliases: ['tools.shellApprovalTimeoutSec'],
+    js: 'tools.shellApprovalTimeoutSec',
+    kind: 'number',
+    fallback: 600,
+  },
+  {
+    yaml: 'tools.shell.approval_timeout_action',
+    js: 'tools.shellApprovalTimeoutAction',
+    kind: 'string',
+    fallback: 'deny',
+  },
+
+  // ── web_search ──
+  {
+    yaml: 'web_search.provider_order',
+    js: 'webSearch.providerOrder',
+    kind: 'stringList',
+    fallback: 'anysearch, tavily, exa, baidu',
+  },
+  {
+    yaml: 'web_search.tavily_api_key',
+    js: 'webSearch.tavilyApiKey',
+    kind: 'string',
+    omit: 'falsy',
+  },
+  {
+    yaml: 'web_search.exa_api_key',
+    js: 'webSearch.exaApiKey',
+    kind: 'string',
+    omit: 'falsy',
+  },
+  {
+    yaml: 'web_search.baidu_api_key',
+    js: 'webSearch.baiduApiKey',
+    kind: 'string',
+    omit: 'falsy',
+  },
+  {
+    yaml: 'web_search.anysearch_api_key',
+    js: 'webSearch.anysearchApiKey',
+    kind: 'string',
+    omit: 'falsy',
+  },
+  {
+    yaml: 'web_search.timeout_ms',
+    js: 'webSearch.searchTimeoutMs',
+    kind: 'number',
+    fallback: 30000,
+  },
+  { yaml: 'web_search.max_results', js: 'webSearch.maxResults', kind: 'number', fallback: 5 },
+];
+
+/** Top-level AppConfig keys the table owns; the reverse default branch skips them. */
+const TABLE_TOP_KEYS = new Set(CONFIG_LEAVES.map((leaf) => leaf.js.split('.')[0]!));
+
 // ─── YAML → AppConfig raw object ───
 
 // ── Section builders (extracted from yamlToAppConfigRaw) ──
@@ -851,22 +1189,11 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const wechat = channels?.wechat as YamlNode;
   const qq = channels?.qq as YamlNode;
 
-  // Tools
-  const toolsCfg = root.tools as YamlNode;
-  const shellCfg = toolsCfg?.shell as YamlNode;
-  const fileReadCfg = toolsCfg?.file_read as YamlNode;
-
   // Memory (section builder extracted to buildMemorySection)
   const memCfg = root.memory as YamlNode;
 
   // Sub-configs
   const vbCfg = root.vision_bridge as YamlNode;
-  const wsCfg = root.web_search as YamlNode;
-  const rlCfg = root.rate_limit as YamlNode;
-  const cronCfg = root.cron as YamlNode;
-  const embCfg = root.embedding as YamlNode;
-  const dbCfg = root.database as YamlNode;
-  const extCfg = root.extensions as YamlNode;
   const memAuxCfg = root.memory_aux_models as YamlNode;
   const cuCfg = root.computer_use as YamlNode;
   const mcpCfg = root.mcp as YamlNode;
@@ -874,11 +1201,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const cuNode = cuCfg?.node as YamlNode;
 
   const raw: Record<string, unknown> = {
-    logging: { level: str(root.log_level, 'info', 'root.log_level') },
-    uiLanguage: str(root.ui_language, 'en', 'root.ui_language'),
     setupWizardDone: root.setup_wizard_done === true,
-    showReasoning: yamlBool(root.show_reasoning, true, 'root.show_reasoning'),
-    expandWorkTrace: yamlBool(root.expand_work_trace, true, 'root.expand_work_trace'),
 
     feishu: {
       enabled: yamlBool(feishu?.enabled, false, 'feishu?.enabled'),
@@ -933,14 +1256,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
         ? mapProviderKeys(root.provider_keys || root.providerKeys)
         : undefined,
 
-    fallbackModels: strList(root.fallback_models, '', 'root.fallback_models'),
-
-    defaultReasoningLevel: str(
-      root.default_reasoning_level,
-      'high',
-      'root.default_reasoning_level',
-    ),
-
     memoryAuxModels: buildMemoryAuxModels(memAuxCfg),
 
     // v5: Pass multimodal config through (keys match zod schema directly)
@@ -966,96 +1281,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
         }
       : undefined,
 
-    embedding: {
-      baseUrl: str(embCfg?.base_url, '', 'embCfg?.base_url'),
-      apiKey: str(embCfg?.api_key, '', 'embCfg?.api_key'),
-      model: str(embCfg?.model, '', 'embCfg?.model'),
-      dimension: num(embCfg?.dimension, 0, 'embCfg?.dimension'),
-      maxInputChars: num(embCfg?.max_input_chars, 8000, 'embCfg?.max_input_chars'),
-    },
-
-    database: {
-      path: str(dbCfg?.path, '~/.ohmyagent/data/app.db', 'dbCfg?.path'),
-    },
-
-    rateLimit: {
-      webhookMaxRequests: num(rlCfg?.webhook_max, 100, 'rlCfg?.webhook_max'),
-      webhookWindowMs: num(rlCfg?.webhook_window_ms, 60000, 'rlCfg?.webhook_window_ms'),
-    },
-
-    tools: {
-      // Review 2026-12-07 A/B: where active-skill prompt layers render. Must
-      // be mapped here or the yaml value is silently dropped (this loader
-      // rebuilds the tools object field-by-field; unknown keys never reach
-      // the zod schema).
-      shellEnabled: yamlBool(
-        shellCfg?.enabled ?? toolsCfg?.shell_enabled,
-        true,
-        'shellCfg?.enabled??toolsCfg?.shell_enabled',
-      ),
-      defaultTimeoutMs: num(shellCfg?.command_timeout_ms, 60000, 'shellCfg?.command_timeout_ms'),
-      maxOutputLength: num(shellCfg?.max_output_chars, 12000, 'shellCfg?.max_output_chars'),
-      shellExecMode: str(shellCfg?.exec_mode, 'balanced', 'shellCfg?.exec_mode'),
-      shellAllowlist: strList(shellCfg?.allowlist, '', 'shellCfg?.allowlist'),
-      shellApprovalMode: str(shellCfg?.approval_mode, 'balanced', 'shellCfg?.approval_mode'),
-      shellApprovalWhitelist: strList(
-        shellCfg?.approval_whitelist,
-        'date,ls,pwd,whoami,uname,echo,cat,head,tail,wc,grep,find,which,env,printenv',
-        'tools.shell.approval_whitelist',
-      ),
-      shellApprovalTimeoutSec: num(
-        toolsCfg?.shellApprovalTimeoutSec ?? shellCfg?.approval_timeout_sec,
-        600,
-        'tools.shell.approval_timeout_sec',
-      ),
-      shellApprovalTimeoutAction: str(
-        shellCfg?.approval_timeout_action,
-        'deny',
-        'shellCfg?.approval_timeout_action',
-      ),
-      fileRead: {
-        allowedRoots: strList(fileReadCfg?.allowed_roots, '', 'fileReadCfg?.allowed_roots'),
-        deniedPatterns: strList(
-          fileReadCfg?.denied_patterns,
-          '.env,*.pem,/etc/passwd,*/.ssh/*',
-          'fileReadCfg?.denied_patterns',
-        ),
-      },
-    },
-
     memory: buildMemorySection(memCfg),
-
-    cron: {
-      enabled: yamlBool(cronCfg?.enabled, true, 'cronCfg?.enabled'),
-      tickIntervalMs: num(cronCfg?.tick_interval_ms, 30000, 'cronCfg?.tick_interval_ms'),
-      dataDir: str(cronCfg?.data_dir, './cron', 'cronCfg?.data_dir'),
-      executionTimeoutMs: num(
-        cronCfg?.execution_timeout_ms,
-        600_000,
-        'cronCfg?.execution_timeout_ms',
-      ),
-      maxConcurrency: num(cronCfg?.max_concurrency, 4, 'cronCfg?.max_concurrency'),
-    },
-
-    webSearch: {
-      providerOrder: strList(
-        wsCfg?.provider_order,
-        'anysearch, tavily, exa, baidu',
-        'wsCfg?.provider_order',
-      ),
-      tavilyApiKey: wsCfg?.tavily_api_key
-        ? str(wsCfg.tavily_api_key, '', 'wsCfg.tavily_api_key')
-        : undefined,
-      exaApiKey: wsCfg?.exa_api_key ? str(wsCfg.exa_api_key, '', 'wsCfg.exa_api_key') : undefined,
-      baiduApiKey: wsCfg?.baidu_api_key
-        ? str(wsCfg.baidu_api_key, '', 'wsCfg.baidu_api_key')
-        : undefined,
-      anysearchApiKey: wsCfg?.anysearch_api_key
-        ? str(wsCfg.anysearch_api_key, '', 'wsCfg.anysearch_api_key')
-        : undefined,
-      searchTimeoutMs: num(wsCfg?.timeout_ms, 30000, 'wsCfg?.timeout_ms'),
-      maxResults: num(wsCfg?.max_results, 5, 'wsCfg?.max_results'),
-    },
 
     telegram:
       yamlBool(telegram?.enabled, false, 'telegram?.enabled') &&
@@ -1229,10 +1455,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
           }
         : undefined,
 
-    extensions: {
-      directory: str(extCfg?.directory, 'extensions', 'extCfg?.directory'),
-    },
-
     mcp: buildMcpSection(mcpCfg),
 
     judge: buildJudgeSection(root.judge),
@@ -1294,19 +1516,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
             : undefined,
         }
       : undefined,
-
-    footer: (() => {
-      const ftCfg = root.footer as YamlNode;
-      return {
-        showAgentName: yamlBool(ftCfg?.show_agent_name, true, 'ftCfg?.show_agent_name'),
-        showModel: yamlBool(ftCfg?.show_model, true, 'ftCfg?.show_model'),
-        showCompleted: yamlBool(ftCfg?.show_completed, false, 'ftCfg?.show_completed'),
-        showElapsed: yamlBool(ftCfg?.show_elapsed, true, 'ftCfg?.show_elapsed'),
-        showUsage: yamlBool(ftCfg?.show_usage, false, 'ftCfg?.show_usage'),
-        showCacheHitRate: yamlBool(ftCfg?.show_cache_hit_rate, false, 'ftCfg?.show_cache_hit_rate'),
-        showReasoning: yamlBool(ftCfg?.show_reasoning, false, 'ftCfg?.show_reasoning'),
-      };
-    })(),
 
     // ── v4 sections (orchestrator, smart_agent_team, multimodal, policy) ──
     orchestrator: root.orchestrator
@@ -1410,6 +1619,8 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
       };
     })(),
   };
+
+  applyConfigLeaves(root, raw);
 
   if (configIssues.length > 0) {
     const details = configIssues
@@ -1623,21 +1834,6 @@ export function jsConfigToYaml(
       }
 
       // ─── Simple renames ───
-      case 'fallbackModels':
-        yaml.fallback_models = value;
-        break;
-      case 'defaultReasoningLevel':
-        yaml.default_reasoning_level = value;
-        break;
-      case 'expandWorkTrace':
-        yaml.expand_work_trace = value;
-        break;
-      case 'showReasoning':
-        yaml.show_reasoning = value;
-        break;
-      case 'uiLanguage':
-        yaml.ui_language = value;
-        break;
       case 'setupWizardDone':
         yaml.setup_wizard_done = value;
         break;
@@ -1710,44 +1906,6 @@ export function jsConfigToYaml(
         break;
       }
 
-      // ─── embedding (baseUrl/apiKey → base_url/api_key) ───
-      case 'embedding': {
-        const emb = value as Record<string, unknown>;
-        yaml.embedding = {
-          ...((existingYaml.embedding as Record<string, unknown>) || {}),
-        };
-        const e = yaml.embedding as Record<string, unknown>;
-        if (emb.baseUrl !== undefined) e.base_url = emb.baseUrl;
-        if (emb.apiKey !== undefined) e.api_key = emb.apiKey;
-        if (emb.model !== undefined) e.model = emb.model;
-        if (emb.dimension !== undefined) e.dimension = emb.dimension;
-        break;
-      }
-
-      // ─── logging.level → log_level ───
-      case 'logging': {
-        const log = value as Record<string, unknown>;
-        if (log.level !== undefined) yaml.log_level = log.level;
-        break;
-      }
-
-      // ─── database ───
-      case 'database':
-        yaml.database = value;
-        break;
-
-      // ─── rateLimit → rate_limit ───
-      case 'rateLimit': {
-        const rl = value as Record<string, unknown>;
-        yaml.rate_limit = {
-          ...((existingYaml.rate_limit as Record<string, unknown>) || {}),
-        };
-        const r = yaml.rate_limit as Record<string, unknown>;
-        if (rl.webhookMaxRequests !== undefined) r.webhook_max = rl.webhookMaxRequests;
-        if (rl.webhookWindowMs !== undefined) r.webhook_window_ms = rl.webhookWindowMs;
-        break;
-      }
-
       // ─── multimodal.image.bridge → multimodal.image.bridge ───
       case 'multimodal.image.bridge':
       case 'visionBridge': {
@@ -1767,23 +1925,6 @@ export function jsConfigToYaml(
         if (vb.maxNoteChars !== undefined) v.max_note_chars = vb.maxNoteChars;
         // Remove old vision_bridge key if it exists (migration)
         delete yaml.vision_bridge;
-        break;
-      }
-
-      // ─── webSearch → web_search ───
-      case 'webSearch': {
-        const ws = value as Record<string, unknown>;
-        yaml.web_search = {
-          ...((existingYaml.web_search as Record<string, unknown>) || {}),
-        };
-        const w = yaml.web_search as Record<string, unknown>;
-        if (ws.providerOrder !== undefined) w.provider_order = ws.providerOrder;
-        if (ws.searchTimeoutMs !== undefined) w.timeout_ms = ws.searchTimeoutMs;
-        if (ws.maxResults !== undefined) w.max_results = ws.maxResults;
-        if (ws.tavilyApiKey !== undefined) w.tavily_api_key = ws.tavilyApiKey;
-        if (ws.exaApiKey !== undefined) w.exa_api_key = ws.exaApiKey;
-        if (ws.baiduApiKey !== undefined) w.baidu_api_key = ws.baiduApiKey;
-        if (ws.anysearchApiKey !== undefined) w.anysearch_api_key = ws.anysearchApiKey;
         break;
       }
 
@@ -1963,23 +2104,6 @@ export function jsConfigToYaml(
         yaml.multimodal = value;
         break;
 
-      // ─── footer → footer ───
-      case 'footer': {
-        const ft = value as Record<string, unknown>;
-        yaml.footer = {
-          ...((existingYaml.footer as Record<string, unknown>) || {}),
-        };
-        const f = yaml.footer as Record<string, unknown>;
-        if (ft.showAgentName !== undefined) f.show_agent_name = ft.showAgentName;
-        if (ft.showModel !== undefined) f.show_model = ft.showModel;
-        if (ft.showCompleted !== undefined) f.show_completed = ft.showCompleted;
-        if (ft.showElapsed !== undefined) f.show_elapsed = ft.showElapsed;
-        if (ft.showUsage !== undefined) f.show_usage = ft.showUsage;
-        if (ft.showCacheHitRate !== undefined) f.show_cache_hit_rate = ft.showCacheHitRate;
-        if (ft.showReasoning !== undefined) f.show_reasoning = ft.showReasoning;
-        break;
-      }
-
       // ─── Channels ───
       case 'feishu':
       case 'telegram':
@@ -2085,38 +2209,6 @@ export function jsConfigToYaml(
       }
 
       // ─── tools → tools (with shell sub-section) ───
-      case 'tools': {
-        const tools = value as Record<string, unknown>;
-        yaml.tools = {
-          ...((existingYaml.tools as Record<string, unknown>) || {}),
-        };
-        const t = yaml.tools as Record<string, unknown>;
-        const toolsTopMap: Record<string, string> = {
-          shellEnabled: 'shell_enabled',
-          shellExecMode: 'shell_exec_mode',
-          shellApprovalMode: 'shell_approval_mode',
-          shellApprovalTimeoutSec: 'shell_approval_timeout_sec',
-          shellApprovalTimeoutAction: 'shell_approval_timeout_action',
-        };
-        for (const [jsKey, yamlKey] of Object.entries(toolsTopMap)) {
-          if (tools[jsKey] !== undefined) t[yamlKey] = tools[jsKey];
-        }
-        if (tools.defaultTimeoutMs !== undefined || tools.maxOutputLength !== undefined) {
-          t.shell = { ...((t.shell as Record<string, unknown>) || {}) };
-          const s = t.shell as Record<string, unknown>;
-          if (tools.defaultTimeoutMs !== undefined) s.command_timeout_ms = tools.defaultTimeoutMs;
-          if (tools.maxOutputLength !== undefined) s.max_output_chars = tools.maxOutputLength;
-        }
-        if (tools.fileRead) {
-          const fr = tools.fileRead as Record<string, unknown>;
-          t.file_read = { ...((t.file_read as Record<string, unknown>) || {}) };
-          const f = t.file_read as Record<string, unknown>;
-          if (fr.allowedRoots !== undefined) f.allowed_roots = fr.allowedRoots;
-          if (fr.deniedPatterns !== undefined) f.denied_patterns = fr.deniedPatterns;
-        }
-        break;
-      }
-
       // ─── harness → harness (camelCase JS → snake_case YAML) ───
       case 'harness': {
         const h = value as Record<string, unknown>;
@@ -2167,10 +2259,16 @@ export function jsConfigToYaml(
       }
 
       // ─── Unknown key — pass through as-is ───
+      // A key with at least one table leaf is never "unknown": the table
+      // already wrote its canonical YAML paths above, and passing the JS-shaped
+      // value through as well would add a camelCase twin the loader cannot read
+      // (e.g. `tools.shellEnabled` next to `tools.shell.enabled`).
       default:
-        yaml[key] = value;
+        if (!TABLE_TOP_KEYS.has(key)) yaml[key] = value;
     }
   }
+
+  writeConfigLeaves(jsConfig, yaml, existingYaml);
 
   return yaml;
 }
