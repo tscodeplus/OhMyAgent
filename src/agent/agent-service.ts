@@ -608,7 +608,14 @@ export class AgentService {
     // last: it is independent of the judgement below, and both are bounded by
     // 5s, so running them back to back could put 10s in front of the first
     // token where the maximum of the two will do.
-    const mcpReady = this.waitForMcpReady();
+    //
+    // The catch is attached NOW, not at the await below: the judgement can take
+    // seconds, and a rejection in that window would be an unhandled rejection --
+    // which src/index.ts turns into process.exit(1). A failed MCP wait must
+    // degrade to "no MCP tools this turn", never to a gateway outage.
+    const mcpReady = this.waitForMcpReady().catch((err: unknown) => {
+      this.getServices?.()?.logger?.warn({ err }, 'MCP ready wait failed — continuing without it');
+    });
 
     // ── Jev judgment kernel: turn-start judged skills disclosure ──
     // Awaited INSIDE this async turn-assembly flow so the synchronous tool
