@@ -119,7 +119,7 @@ const Select = forwardRef(function Select(
     let idx = active;
     for (let i = 0; i < flat.length; i++) {
       idx = (idx + delta + flat.length) % flat.length;
-      if (!flat[idx].disabled) break;
+      if (!flat[idx]?.disabled) break;
     }
     setActive(idx);
   };

@@ -202,6 +202,9 @@ function buildSegmentGroups(segments: MessageSegment[]): SegmentRenderGroup[] {
   let i = 0;
   while (i < segments.length) {
     const seg = segments[i];
+    // The loop condition guarantees the index exists; this keeps the compiler
+    // agreeing without an assertion.
+    if (!seg) break;
     if (seg.type === 'tool_call' && seg.toolCall) {
       const calls: ToolCall[] = [seg.toolCall];
       let j = i + 1;
@@ -209,6 +212,7 @@ function buildSegmentGroups(segments: MessageSegment[]): SegmentRenderGroup[] {
       // [tool_call, "\n\n", tool_call] count as consecutive and fold.
       while (j < segments.length) {
         const nxt = segments[j];
+        if (!nxt) break;
         if (nxt.type === 'tool_call' && nxt.toolCall) {
           calls.push(nxt.toolCall);
           j++;
@@ -562,7 +566,12 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                 <div className="space-y-2">
                   {buildSegmentGroups(visibleSegments ?? []).map((g) => {
                     if (g.type === 'toolGroup') {
-                      return <ToolCallsGroup key={g.toolCalls[0].id} toolCalls={g.toolCalls} />;
+                      return (
+                        <ToolCallsGroup
+                          key={g.toolCalls[0]?.id ?? 'tool-group'}
+                          toolCalls={g.toolCalls}
+                        />
+                      );
                     }
                     const seg = g.seg;
                     const i = g.i;
@@ -670,8 +679,8 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                           <ToolCallsGroup toolCalls={message.tool_calls} />
                         ) : (
                           <ToolCallCard
-                            key={message.tool_calls[0].id}
-                            toolCall={message.tool_calls[0]}
+                            key={message.tool_calls[0]?.id ?? 0}
+                            toolCall={message.tool_calls[0]!}
                           />
                         )}
                       </div>
@@ -752,7 +761,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               let m: RegExpExecArray | null;
               while ((m = imgRegex.exec(message.content)) !== null) {
                 const url = m[2];
-                if (isChatMediaUrl(url)) {
+                if (url && isChatMediaUrl(url)) {
                   extracted.push({ alt: m[1] || undefined, url });
                 }
               }

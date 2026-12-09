@@ -186,7 +186,7 @@ export default function MessageList({
           let m: RegExpExecArray | null;
           while ((m = imgRegex.exec(text)) !== null) {
             const url = m[2];
-            if (!isChatMediaUrl(url)) continue;
+            if (!url || !isChatMediaUrl(url)) continue;
             if (!seen.has(url)) {
               seen.add(url);
               images.push({ alt: m[1] || undefined, url });
@@ -216,9 +216,9 @@ export default function MessageList({
         let ufm: RegExpExecArray | null;
         while ((ufm = fileLinkRegex.exec(msg.content)) !== null) {
           const url = ufm[2];
-          if (!ufSeen.has(url)) {
+          if (url && !ufSeen.has(url)) {
             ufSeen.add(url);
-            userFiles.push({ name: ufm[1], path: url });
+            userFiles.push({ name: ufm[1] ?? url, path: url });
           }
         }
         if (userFiles.length > 0) {
@@ -257,9 +257,10 @@ export default function MessageList({
       });
       setMessages(data.messages || []);
       setHasMore(data.hasMore ?? false);
-      if (data.messages && data.messages.length > 0) {
-        setOldestCreatedAt(data.messages[0].created_at);
-        setOldestMessageId(data.messages[0].id);
+      const newest = data.messages?.[0];
+      if (newest) {
+        setOldestCreatedAt(newest.created_at);
+        setOldestMessageId(newest.id);
       } else {
         setOldestCreatedAt(undefined);
         setOldestMessageId(undefined);
@@ -300,9 +301,10 @@ export default function MessageList({
       const older = data.messages || [];
       setMessages((prev) => [...older, ...prev]);
       setHasMore(data.hasMore ?? false);
-      if (older.length > 0) {
-        setOldestCreatedAt(older[0].created_at);
-        setOldestMessageId(older[0].id);
+      const firstOlder = older[0];
+      if (firstOlder) {
+        setOldestCreatedAt(firstOlder.created_at);
+        setOldestMessageId(firstOlder.id);
       }
     } catch (e) {
       devLog('[MessageList] loadMore FAILED', e);
@@ -340,7 +342,7 @@ export default function MessageList({
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMoreRef.current && !loadingMoreRef.current) {
+        if (entries[0]?.isIntersecting && hasMoreRef.current && !loadingMoreRef.current) {
           loadMoreRef.current();
         }
       },

@@ -140,7 +140,7 @@ function isUsableRef(ref: string, judges: Record<string, unknown>, keyStatus: un
     return asString(apiKey) !== '' || asString(apiKeyEnv) !== '';
   }
   const provider = ref.split('/')[0];
-  if (!JUDGE_PROVIDERS.has(provider)) return true;
+  if (!provider || !JUDGE_PROVIDERS.has(provider)) return true;
   return providerKeyPresent(keyStatus, provider);
 }
 

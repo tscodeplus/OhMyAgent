@@ -110,7 +110,9 @@ function ModeBadge({ mode }: { mode?: string }) {
         : 'bg-neutral-500 text-white'
     : 'bg-neutral-200 text-neutral-600 dark:bg-neutral-700 dark:text-neutral-300';
   const label = known
-    ? t(`settings.judge.mode${(mode as JudgeMode)[0].toUpperCase()}${(mode as JudgeMode).slice(1)}`)
+    ? t(
+        `settings.judge.mode${(mode as JudgeMode).charAt(0).toUpperCase()}${(mode as JudgeMode).slice(1)}`,
+      )
     : (mode ?? '—');
   return (
     <span className={cn('shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium', tone)}>
@@ -288,7 +290,7 @@ export default function JudgeLedger() {
               },
               ...JUDGE_MODES.map((m) => ({
                 value: m,
-                label: t(`settings.judge.mode${m[0].toUpperCase()}${m.slice(1)}`),
+                label: t(`settings.judge.mode${m.charAt(0).toUpperCase()}${m.slice(1)}`),
               })),
             ]}
             compact

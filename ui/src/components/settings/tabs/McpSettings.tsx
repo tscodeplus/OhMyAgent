@@ -215,6 +215,7 @@ export default function McpSettings() {
         const frontmatter = extractFrontmatter(contents[i] ?? '');
         for (const match of frontmatter.matchAll(/mcp__([A-Za-z0-9_-]+)__/g)) {
           const server = match[1];
+          if (!server) continue;
           refs[server] = [...(refs[server] ?? []), skill.name || skill.slug];
         }
       });

@@ -769,7 +769,9 @@ function StringListEditor({
       .filter((line) => line.length > 0);
     if (lines.length === 0) return;
     const next = [...rows];
-    next[i] = lines[0];
+    const first = lines[0];
+    if (!first) return;
+    next[i] = first;
     if (lines.length > 1) next.splice(i + 1, 0, ...lines.slice(1));
     onChange(next);
     requestAnimationFrame(() => inputRefs.current[i + 1]?.focus());

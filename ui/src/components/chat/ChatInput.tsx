@@ -1201,7 +1201,8 @@ export default function ChatInput({
       }
       if ((e.key === 'Enter' || e.key === 'Tab') && !e.nativeEvent.isComposing) {
         e.preventDefault();
-        applySlash(filteredSlash[Math.min(slashIndex, filteredSlash.length - 1)]);
+        const picked = filteredSlash[Math.min(slashIndex, filteredSlash.length - 1)];
+        if (picked) applySlash(picked);
         return;
       }
       if (e.key === 'Escape') {

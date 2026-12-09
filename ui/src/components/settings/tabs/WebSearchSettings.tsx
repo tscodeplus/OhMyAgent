@@ -109,6 +109,7 @@ export default function WebSearchSettings({
       }
       const next = [...selectedProviders];
       const [moved] = next.splice(dragIdx, 1);
+      if (!moved) return;
       next.splice(dropIdx, 0, moved);
       updateOrder(next);
       setDragIdx(null);

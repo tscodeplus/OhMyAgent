@@ -295,8 +295,9 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
           missingByTab.push({ tabId, labels: missing.map((m) => m.label) });
         }
       }
-      if (missingByTab.length > 0) {
-        setActiveGroup(missingByTab[0].tabId);
+      const firstMissing = missingByTab[0];
+      if (firstMissing) {
+        setActiveGroup(firstMissing.tabId);
         showToast(
           t('settings.validation.missingFields', {
             fields: missingByTab.flatMap((m) => m.labels).join(listSeparator),

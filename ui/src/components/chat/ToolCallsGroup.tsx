@@ -23,7 +23,8 @@ export default function ToolCallsGroup({ toolCalls }: ToolCallsGroupProps) {
 
   if (toolCalls.length < 2) {
     // Defensive: should never happen — callers only use this for 2+ calls.
-    return <ToolCallCard toolCall={toolCalls[0]} />;
+    const only = toolCalls[0];
+    return only ? <ToolCallCard toolCall={only} /> : null;
   }
 
   return (

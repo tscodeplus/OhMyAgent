@@ -185,9 +185,9 @@ export default function NotesFloatingBall() {
    */
   const sessionId = useMemo(() => {
     const match = location.pathname.match(/^\/p\/[^/]+\/s\/([^/?#]+)/);
-    if (match) return decodeURIComponent(match[1]);
+    if (match?.[1]) return decodeURIComponent(match[1]);
     const inbox = location.pathname.match(/^\/inbox\/([^/?#]+)/);
-    if (inbox) return decodeURIComponent(inbox[1]);
+    if (inbox?.[1]) return decodeURIComponent(inbox[1]);
     return null;
   }, [location.pathname]);
 

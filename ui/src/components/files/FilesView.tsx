@@ -709,10 +709,11 @@ export default function FilesView() {
   const findInsertIndex = (parentPath: string): number => {
     if (!parentPath) return flat.length;
     const parentIdx = flat.findIndex((f) => f.node.path === parentPath);
-    if (parentIdx === -1) return flat.length;
-    const parentDepth = flat[parentIdx].depth;
+    const parent = flat[parentIdx];
+    if (!parent) return flat.length;
+    const parentDepth = parent.depth;
     let i = parentIdx + 1;
-    while (i < flat.length && flat[i].depth > parentDepth) i++;
+    while (i < flat.length && (flat[i]?.depth ?? 0) > parentDepth) i++;
     return i;
   };
 

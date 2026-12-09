@@ -1200,6 +1200,8 @@ function differsFromNote(note: Note, draft: Partial<Note>): boolean {
     if (
       draft.fields.some((field, index) => {
         const current = note.fields[index];
+        // A field the note does not have yet is a change by definition.
+        if (!current) return true;
         return (
           field.key !== current.key ||
           field.value !== current.value ||

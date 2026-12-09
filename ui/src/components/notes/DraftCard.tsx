@@ -160,7 +160,7 @@ export default function DraftCard({
    * here is also what makes the tab survive 放大阅读 — the drawer is the same
    * component, so the draft picked in the compact card is still picked in the sheet.
    */
-  const [activeId, setActiveId] = useState(drafts[0].id);
+  const [activeId, setActiveId] = useState(drafts[0]?.id ?? '');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   /**
@@ -198,7 +198,7 @@ export default function DraftCard({
    */
   useEffect(() => {
     if (drafts.some((item) => item.id === activeId)) return;
-    setActiveId(drafts[0].id);
+    setActiveId(drafts[0]?.id ?? '');
     setSaving(false);
     setSaved(false);
     setRefused(false);
@@ -271,6 +271,12 @@ export default function DraftCard({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [expanded, onClose]);
+
+  // The parent only mounts this card while the group is non-empty, but that is
+  // a caller contract, not a type: `drafts[0]` is `Note | undefined` to the
+  // compiler. Guard after every hook (so hook order is stable) and before the
+  // closures that read `draft`.
+  if (!draft) return null;
 
   const approve = () => {
     if (saving) return;
@@ -470,7 +476,8 @@ export default function DraftCard({
               event.preventDefault();
               const delta = event.key === 'ArrowRight' ? 1 : -1;
               const next = (index + delta + drafts.length) % drafts.length;
-              selectDraft(drafts[next].id);
+              const target = drafts[next];
+              if (target) selectDraft(target.id);
               tabRefs.current[next]?.focus();
             }}
             className={cn(

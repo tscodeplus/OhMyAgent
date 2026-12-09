@@ -1815,8 +1815,9 @@ class SessionStream {
       while ((match = imgRegex.exec(text)) !== null) {
         // Only locally-served chat media renders as images — arbitrary external
         // URLs (e.g. from web_search snippets) must not flood the chat.
-        if (isChatMediaUrl(match[2])) {
-          images.push({ alt: match[1] || undefined, url: match[2] });
+        const url = match[2];
+        if (url && isChatMediaUrl(url)) {
+          images.push({ alt: match[1] || undefined, url });
         }
       }
     };
@@ -1840,9 +1841,9 @@ class SessionStream {
       /\[([^\[\]]+)\]\((\/(?:api\/files\/(?:serve|download)\?[^)\s]+|dl\/[^)\s]+|desktop-bridge-download\?[^)\s]+))\)/g;
     let linkMatch: RegExpExecArray | null;
     while ((linkMatch = linkRegex.exec(finalText)) !== null) {
-      const label = linkMatch[1].trim();
+      const label = (linkMatch[1] ?? '').trim();
       const url = linkMatch[2];
-      if (!seenFiles.has(url)) {
+      if (url && !seenFiles.has(url)) {
         seenFiles.add(url);
         files.push({ name: label, path: url });
       }
@@ -1852,9 +1853,9 @@ class SessionStream {
         linkRegex.lastIndex = 0;
         while ((linkMatch = linkRegex.exec(tc.output)) !== null) {
           const url = linkMatch[2];
-          if (!seenFiles.has(url)) {
+          if (url && !seenFiles.has(url)) {
             seenFiles.add(url);
-            files.push({ name: linkMatch[1].trim(), path: url });
+            files.push({ name: (linkMatch[1] ?? '').trim(), path: url });
           }
         }
       }
@@ -2041,6 +2042,7 @@ function extractMediaSegment(output: string): MessageSegment | null {
   if (!match) return null;
   const alt = match[1] || '';
   const serveUrl = match[2];
+  if (!serveUrl) return null;
   const fileName = (() => {
     try {
       if (serveUrl.startsWith('/dl/')) {

@@ -249,7 +249,8 @@ export default function ModelSettings({
   };
 
   const openCopyModelModal = (pIdx: number, mIdx: number) => {
-    const modelToCopy = customProviders[pIdx].models[mIdx];
+    const modelToCopy = customProviders[pIdx]?.models[mIdx];
+    if (!modelToCopy) return;
     setModalProviderIdx(pIdx);
     setModalModel({ ...modelToCopy, id: '', name: '' });
     setModalOpen(true);
