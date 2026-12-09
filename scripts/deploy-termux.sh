@@ -956,7 +956,12 @@ echo "[2/7] Extracting source..."
 # Clean stale compiled output and source directories. extensions/ must also
 # be cleaned — stale .js files from previous builds are NOT in the git tarball
 # and would be copied by copy-extension-resources.js over fresh tsc output.
-rm -rf dist src extensions
+# ui/src and ui/public are cleaned for the same reason: extraction only
+# overwrites, so a file deleted upstream lingers forever and then fails the
+# WebUI build (a stale component that no longer exists in the repo broke tsc
+# once ui got noUncheckedIndexedAccess). ui/node_modules is kept: it is not in
+# the tarball and is reinstalled separately.
+rm -rf dist src extensions ui/src ui/public ui/tsconfig.tsbuildinfo
 tar xzf ~/ohmyagent-deploy.tar.gz
 rm ~/ohmyagent-deploy.tar.gz
 
