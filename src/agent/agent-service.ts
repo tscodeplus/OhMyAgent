@@ -559,10 +559,6 @@ export class AgentService {
   ) {}
 
   /**
-   * Execute a prompt — reuses the existing Agent for conversation continuity.
-   * Creates a new Agent only on the first call or when the session changes.
-   */
-  /**
    * Skill self-evolution feedback loop, satisfaction half.
    *
    * Runs before the runtime build so it only picks up entries left over from a
@@ -715,6 +711,10 @@ export class AgentService {
     return { historyMessages, compressionSummarySeed };
   }
 
+  /**
+   * Execute a prompt — reuses the existing Agent for conversation continuity.
+   * Creates a new Agent only on the first call or when the session changes.
+   */
   async execute(input: string, options?: AgentServiceOptions): Promise<Agent> {
     const sessionId = options?.sessionId ?? 'default';
     let runtime = this.runtimes.get(sessionId);

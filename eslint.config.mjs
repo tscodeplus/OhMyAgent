@@ -36,6 +36,14 @@ export default tseslint.config(
       '**/*.d.ts',
     ],
   },
+  // Type-aware rules for the three adopted directories, applied BEFORE the
+  // server block below on purpose: that block is the repo's tuned policy and
+  // must win wherever both define a rule (severity and options), otherwise
+  // every future tuning would have to be repeated in a restore block here.
+  ...tseslint.configs.recommendedTypeChecked.map((config) => ({
+    ...config,
+    files: TYPE_CHECKED_DIRS,
+  })),
   {
     files: ['src/**/*.ts', 'extensions/**/*.ts'],
     languageOptions: {
@@ -74,18 +82,9 @@ export default tseslint.config(
       '@typescript-eslint/no-unused-vars': ['error', UNUSED_VARS_OPTIONS],
     },
   },
-  // Type-aware rules for the three adopted directories. The preset is appended
-  // after the server block, so the restore block below re-states every rule
-  // whose severity or options the repo had already tuned.
-  ...tseslint.configs.recommendedTypeChecked.map((config) => ({
-    ...config,
-    files: TYPE_CHECKED_DIRS,
-  })),
   {
     files: TYPE_CHECKED_DIRS,
     rules: {
-      '@typescript-eslint/no-explicit-any': 'warn',
-      '@typescript-eslint/no-unused-vars': ['error', UNUSED_VARS_OPTIONS],
       // Warnings, not errors, until each site is narrowed: the counts are the
       // debt record, and the ratchet fails on growth.
       '@typescript-eslint/no-unsafe-assignment': 'warn',

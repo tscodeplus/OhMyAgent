@@ -31,7 +31,7 @@ describe('MessageBubble', () => {
     expect(screen.queryByText(/\*\*bold\*\*/)).not.toBeInTheDocument();
   });
 
-  it('turns a plan block into a labelled blockquote while streaming', () => {
+  it('turns a plan block into a labelled blockquote when the turn is not folded', () => {
     render(
       <MessageBubble
         message={msg({
@@ -48,7 +48,7 @@ describe('MessageBubble', () => {
     expect(screen.getByText(/After the plan/)).toBeInTheDocument();
   });
 
-  it('keeps a still-streaming plan visible without its closing tag', () => {
+  it('keeps a plan visible when its closing tag has not arrived', () => {
     render(<MessageBubble message={msg({ id: 'a3', content: 'before <plan>- step two' })} />);
 
     expect(screen.queryByText(/<plan>/)).not.toBeInTheDocument();
