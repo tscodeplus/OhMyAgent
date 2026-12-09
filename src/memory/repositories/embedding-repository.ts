@@ -220,6 +220,11 @@ export class EmbeddingRepository {
    * unsearchable through vec0 until backfillVec() runs. When the counts agree,
    * an empty vec result is the answer, and re-scoring every candidate in JS
    * only repeats it more slowly.
+   *
+   * It is a count heuristic: rows for memories that are no longer active can
+   * mask a missing active row. Startup runs backfillVec() over the active
+   * embeddings, which repairs exactly that case, so this catches a gap that
+   * appears mid-run.
    */
   vecIndexIncomplete(): boolean {
     if (!sqliteVecTableReady(this.db)) return true;
