@@ -604,39 +604,22 @@ export class AgentService {
     const agentIdFromSession = this.sessionAgentMap.get(sessionId);
 
     // First Agent build: let the MCP servers settle before the tool array is
-    // frozen (bounded — see MCP_READY_TIMEOUT_MS).
-    await this.waitForMcpReady();
+    // frozen (bounded -- see MCP_READY_TIMEOUT_MS). Started FIRST but awaited
+    // last: it is independent of the judgement below, and both are bounded by
+    // 5s, so running them back to back could put 10s in front of the first
+    // token where the maximum of the two will do.
+    const mcpReady = this.waitForMcpReady();
 
     // ── Jev judgment kernel: turn-start judged skills disclosure ──
     // Awaited INSIDE this async turn-assembly flow so the synchronous tool
     // pipeline (`isToolVisibleForIntent`) never becomes async. Strict no-op
     // when the engine is absent (bootstrap guarantees judge === undefined);
     // the point's mode gates the call.
-    let judgedSkillIds: string[] | undefined;
-    const judgeEngine = this.getServices?.()?.judge;
-    if (judgeEngine) {
-      try {
-        setTurnTaskHint(sessionId, input.slice(0, 200));
-        const skillRegistryForJudge = this.getServices?.()?.skillRegistry;
-        const resolvedCandidates =
-          skillRegistryForJudge && judgeEngine.modeFor(SKILLS_DISCLOSURE_POINT_ID) !== 'off'
-            ? skillRegistryForJudge.resolve(input)
-            : [];
-        const disclosure = await judgeSkillsDisclosure({
-          engine: judgeEngine,
-          message: input,
-          resolved: resolvedCandidates,
-          explicitToolsActive: Array.isArray(options?.tools) && options.tools.length > 0,
-          sessionId,
-        });
-        judgedSkillIds = disclosure.allowIds;
-      } catch (err) {
-        this.persistence?.logger?.debug(
-          { err, sessionId },
-          'Judge turn-start hooks failed — current behavior stands',
-        );
-      }
-    }
+    const judgedSkillIds = await this.judgeTurnSkills(input, sessionId, options);
+
+    // The tool array is frozen at Agent construction, so MCP still has to be
+    // settled before we get there -- it just no longer adds its wait on top.
+    await mcpReady;
 
     // ── Tool preselection: judge-assisted shortlist of deferred tools ──
     // Same shape and same reason as the skills precompute above: pi-mono bakes
@@ -1848,6 +1831,43 @@ export class AgentService {
    * Wait for the MCP manager's initial connect pass, capped at
    * {@link MCP_READY_TIMEOUT_MS}. No manager (MCP off) resolves immediately.
    */
+  /**
+   * Turn-start judged skills disclosure.
+   *
+   * Never throws and never rejects: a judge failure is not a reason for a turn
+   * to fail, so every error comes back as `undefined` (current behavior stands).
+   */
+  private async judgeTurnSkills(
+    input: string,
+    sessionId: string,
+    options?: AgentServiceOptions,
+  ): Promise<string[] | undefined> {
+    const judgeEngine = this.getServices?.()?.judge;
+    if (!judgeEngine) return undefined;
+    try {
+      setTurnTaskHint(sessionId, input.slice(0, 200));
+      const skillRegistryForJudge = this.getServices?.()?.skillRegistry;
+      const resolvedCandidates =
+        skillRegistryForJudge && judgeEngine.modeFor(SKILLS_DISCLOSURE_POINT_ID) !== 'off'
+          ? skillRegistryForJudge.resolve(input)
+          : [];
+      const disclosure = await judgeSkillsDisclosure({
+        engine: judgeEngine,
+        message: input,
+        resolved: resolvedCandidates,
+        explicitToolsActive: Array.isArray(options?.tools) && options.tools.length > 0,
+        sessionId,
+      });
+      return disclosure.allowIds;
+    } catch (err) {
+      this.persistence?.logger?.debug(
+        { err, sessionId },
+        'Judge turn-start hooks failed — current behavior stands',
+      );
+      return undefined;
+    }
+  }
+
   private waitForMcpReady(): Promise<void> {
     this.mcpReadyWait ??= this.runMcpReadyWait();
     return this.mcpReadyWait;
