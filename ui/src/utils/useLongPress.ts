@@ -1,4 +1,5 @@
-import React, { useCallback, useRef } from 'react';
+import type React from 'react';
+import { useCallback, useRef } from 'react';
 
 /**
  * Long-press (touch) and right-click (mouse) trigger for row context menus.

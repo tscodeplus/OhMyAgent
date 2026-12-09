@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Search,
-  Filter,
   ChevronDown,
   ChevronRight,
   Pencil,
@@ -19,7 +18,6 @@ import Select from '../ui/Select';
 import Button from '../ui/Button';
 import Textarea from '../ui/Textarea';
 import Spinner from '../ui/Spinner';
-import Toggle from '../ui/Toggle';
 import { formatRelativeTime } from '../../lib/utils';
 
 interface MemoryItem {

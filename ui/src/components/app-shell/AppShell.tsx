@@ -292,7 +292,9 @@ export default function AppShell() {
       }
     };
     load();
-    const timer = setInterval(load, 30000);
+    const timer = setInterval(() => {
+      void load();
+    }, 30000);
     return () => {
       cancelled = true;
       clearInterval(timer);

@@ -27,7 +27,7 @@ export default function GeneralSettings({
 }: GeneralSettingsProps) {
   const { t } = useTranslation('common');
   const { themeMode, setThemeMode } = useTheme();
-  const { config, loading, dirtyCount, getField, setField, save, cancel } = useConfigDirty(
+  const { config, loading, dirtyCount, getField, setField } = useConfigDirty(
     tabId,
     registerHandle,
     onDirtyChange,

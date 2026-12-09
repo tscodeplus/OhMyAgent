@@ -143,7 +143,13 @@ export default function SkillsView() {
       0, // sticky — won't auto-dismiss
       [
         { label: t('common.cancel') as string, onClick: () => {} },
-        { label: t('common.confirm') as string, onClick: performDelete, danger: true },
+        {
+          label: t('common.confirm') as string,
+          onClick: () => {
+            void performDelete();
+          },
+          danger: true,
+        },
       ],
     );
   }, [activeSlug, fetchSkills, showToast, t]);

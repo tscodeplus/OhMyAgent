@@ -133,7 +133,7 @@ export default function GatewaySettings({ registerHandle, onDirtyChange }: Gatew
 
   useEffect(() => {
     const handle: SettingsTabHandle = {
-      save: (opts) => saveRef.current(),
+      save: () => saveRef.current(),
       cancel: () => cancelRef.current(),
       isDirty: () => isDirtyRef.current,
       needsRestart: () => isDirtyRef.current,

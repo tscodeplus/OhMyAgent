@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronRight, QrCode } from 'lucide-react';
-import { useConfigDirty, SettingsTabHandle } from '../useConfigDirty';
+import type { SettingsTabHandle } from '../useConfigDirty';
+import { useConfigDirty } from '../useConfigDirty';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import Toggle from '../../ui/Toggle';

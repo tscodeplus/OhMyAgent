@@ -13,7 +13,6 @@ import {
   Wrench,
   BrainCircuit,
   NotebookPen,
-  BookOpen,
   Network,
   SlidersHorizontal,
   Settings2,
@@ -136,23 +135,6 @@ export const SETTINGS_GROUP_DEFS: Record<SettingsGroupId, { labelKey: string; ic
     integration: { labelKey: 'settings.groups.groupIntegration', icon: Plug },
     system: { labelKey: 'settings.groups.groupSystem', icon: Settings2 },
   };
-
-const COMPONENT_MAP: Record<string, React.ComponentType<any>> = {
-  general: GeneralSettings,
-  models: ModelSettings,
-  channels: ChannelsSettings,
-  agents: AgentSettings,
-  harness: HarnessSettings,
-  tools: ToolsPolicySettings,
-  websearch: WebSearchSettings,
-  memory: MemorySettings,
-  notes: NotesSettings,
-  multimodal: MultimodalSettings,
-  computer: ComputerUseSettings,
-  mcp: McpSettings,
-  gateway: GatewaySettings,
-  about: DesktopSettings,
-};
 
 export default function SettingsModal({ onClose, initialTab, initialSubTab }: SettingsModalProps) {
   const { t, i18n } = useTranslation('common');
@@ -349,7 +331,9 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
           // goes through the server-side restart endpoint.
           const restartNow: ToastAction = {
             label: t('settings.restartNow'),
-            onClick: canRestartService() ? handleRestart : handleServerRestart,
+            onClick: () => {
+              void (canRestartService() ? handleRestart() : handleServerRestart());
+            },
           };
           showToast(t('settings.restartNeeded'), 'info', 0, [restartNow]);
         } else {

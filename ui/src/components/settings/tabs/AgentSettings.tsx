@@ -25,7 +25,7 @@ export default function AgentSettings({
   const { t } = useTranslation('common');
   const { showToast } = useToast();
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [agentsLoading, setAgentsLoading] = useState(true);
+  const [, setAgentsLoading] = useState(true);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [isNew, setIsNew] = useState(false);
   // Whether the AgentEditor pane is visible. After clicking "back" the editor

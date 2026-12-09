@@ -23,7 +23,7 @@ import Input from '../../ui/Input';
 import Modal from '../../ui/Modal';
 import Spinner from '../../ui/Spinner';
 import { apiRequest } from '../../../utils/api';
-import { fetchConfig as readConfig, putConfig } from '../../../utils/config-cache';
+import { fetchConfig as readConfig } from '../../../utils/config-cache';
 import { useToast } from '../../ui/Toast';
 import { copyTextToClipboard } from '../../../utils/clipboard';
 import McpServerCard, {

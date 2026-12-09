@@ -5,7 +5,6 @@ import Button from '../ui/Button';
 import Input from '../ui/Input';
 import Select from '../ui/Select';
 import PasswordInput from '../ui/PasswordInput';
-import { apiRequest } from '../../utils/api';
 import { putConfig } from '../../utils/config-cache';
 import { useTheme } from '../../contexts/ThemeContext';
 

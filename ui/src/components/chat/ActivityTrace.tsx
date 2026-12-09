@@ -517,7 +517,9 @@ function JudgeRow({
     <Wrapper
       {...(openLedger
         ? {
-            onClick: openLedger,
+            onClick: () => {
+              void openLedger();
+            },
             title: t('chat.trace.judgeLedger'),
             className:
               'no-min-tap flex w-full items-center gap-1.5 px-1 py-0.5 text-left text-xs text-neutral-500 hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200',

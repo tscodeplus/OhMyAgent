@@ -29,7 +29,7 @@ export default function HarnessSettings({
 }: HarnessSettingsProps) {
   const { t } = useTranslation('common');
   const { showToast } = useToast();
-  const { config, loading, dirtyCount, getField, setField, save, cancel } = useConfigDirty(
+  const { config, loading, dirtyCount, getField, setField } = useConfigDirty(
     tabId,
     registerHandle,
     onDirtyChange,

@@ -409,7 +409,6 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
       if (href && href.startsWith('/desktop-bridge-download')) {
         try {
           const q = new URL(href, window.location.origin).searchParams;
-          const filePath = q.get('path') || '';
           const fileName = q.get('name') || String(children ?? 'download');
           return (
             <button
@@ -561,7 +560,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                 // Render segments in chronological order so tool calls appear
                 // interleaved with text rather than all at the bottom.
                 <div className="space-y-2">
-                  {buildSegmentGroups(visibleSegments ?? []).map((g, gi) => {
+                  {buildSegmentGroups(visibleSegments ?? []).map((g) => {
                     if (g.type === 'toolGroup') {
                       return <ToolCallsGroup key={g.toolCalls[0].id} toolCalls={g.toolCalls} />;
                     }

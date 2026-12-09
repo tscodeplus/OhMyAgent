@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Bot } from 'lucide-react';
@@ -224,7 +224,6 @@ export default function ChatView() {
             projectId={projectId}
             sessionId={sessionId}
             streamingMessages={stream.messages}
-            isStreaming={stream.live}
             isThinking={stream.thinking}
             activity={stream.activity}
             retryStatus={stream.retryStatus}

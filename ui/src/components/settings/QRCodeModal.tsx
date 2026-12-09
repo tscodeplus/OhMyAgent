@@ -2,7 +2,8 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import Modal from '../ui/Modal';
 import Spinner from '../ui/Spinner';
-import { apiRequest, ApiError } from '../../utils/api';
+import type { ApiError } from '../../utils/api';
+import { apiRequest } from '../../utils/api';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -126,12 +127,16 @@ export default function QRCodeModal({
 
       // Continue polling
       if (mountedRef.current) {
-        pollTimerRef.current = setTimeout(doPoll, 2000);
+        pollTimerRef.current = setTimeout(() => {
+          void doPoll();
+        }, 2000);
       }
     } catch {
       // Network error — retry after delay
       if (mountedRef.current) {
-        pollTimerRef.current = setTimeout(doPoll, 3000);
+        pollTimerRef.current = setTimeout(() => {
+          void doPoll();
+        }, 3000);
       }
     }
   }, [channel]);
@@ -184,7 +189,9 @@ export default function QRCodeModal({
       // Start polling
       setPhase('polling');
       setPollStatus('waiting');
-      pollTimerRef.current = setTimeout(doPoll, 1500);
+      pollTimerRef.current = setTimeout(() => {
+        void doPoll();
+      }, 1500);
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       const msg =

@@ -1,7 +1,6 @@
 import { useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WifiOff, ArrowLeft, RefreshCw, Settings } from 'lucide-react';
-import { useAuth } from '../../contexts/AuthContext';
 import { isElectron } from '../../utils/env';
 import { useDesktopPlatform } from '../../utils/desktop';
 import DesktopCaption from '../app-shell/DesktopCaption';

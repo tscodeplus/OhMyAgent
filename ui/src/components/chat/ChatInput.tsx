@@ -651,7 +651,7 @@ export default function ChatInput({
         status: 'done' as const,
       })),
     );
-  }, [projectId, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectId, sessionId]);
 
   /**
    * Mirror the uploaded attachments. `composerKeyRef` fences the switch: on the

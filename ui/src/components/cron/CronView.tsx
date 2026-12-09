@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Plus, Pencil, Trash2, Play, Pause, Clock, Search } from 'lucide-react';
+import { Plus, Pencil, Trash2, Play, Search } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import { useToast } from '../ui/Toast';
 import Button from '../ui/Button';
@@ -188,18 +188,6 @@ export default function CronView() {
       fetchJobs();
     } catch {
       showToast(t('project.deleteError'), 'error');
-    }
-  };
-
-  const handleToggle = async (job: CronJob) => {
-    try {
-      await apiRequest(`/api/cron/jobs/${job.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ enabled: !job.enabled }),
-      });
-      fetchJobs();
-    } catch {
-      showToast(t('cron.operError'), 'error');
     }
   };
 

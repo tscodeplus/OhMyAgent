@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { apiRequest } from '../../../utils/api';
 import { setNestedValue } from '../../../utils/nested-value';
 import { fetchConfig as readConfig, putConfig } from '../../../utils/config-cache';
 import { useToast } from '../../ui/Toast';

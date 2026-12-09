@@ -61,7 +61,7 @@ export default function DesktopSettings() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>('idle');
   const [latestVersion, setLatestVersion] = useState('');
   const [updateError, setUpdateError] = useState('');
-  const [releaseNotes, setReleaseNotes] = useState('');
+  const [, setReleaseNotes] = useState('');
   const [downloadPercent, setDownloadPercent] = useState(0);
   const [updateStep, setUpdateStep] = useState('');
   const [includeBeta, setIncludeBeta] = useState(loadIncludeBeta);
@@ -121,47 +121,49 @@ export default function DesktopSettings() {
 
       let pollCount = 0;
       const MAX_POLLS = 18; // 3 minutes with 10s interval
-      pollIntervalRef.current = setInterval(async () => {
-        pollCount++;
-        if (pollCount > MAX_POLLS) {
-          if (pollIntervalRef.current) {
-            clearInterval(pollIntervalRef.current);
-            pollIntervalRef.current = null;
-          }
-          setUpdateError(t('settings.about.updateTimeout'));
-          setUpdateStatus('error');
-          return;
-        }
-        try {
-          const statusRes = await fetch('/api/system/update-status');
-          const statusData = await statusRes.json();
-          setDownloadPercent(statusData.percent ?? 0);
-
-          // Map status code to i18n text; use raw step for error messages
-          const code = statusData.status;
-          const progressKey =
-            code && code !== 'complete' && code !== 'error'
-              ? t(`settings.about.updateProgress.${code}`, statusData.step || '')
-              : statusData.step || '';
-          setUpdateStep(progressKey);
-
-          if (code === 'complete') {
+      pollIntervalRef.current = setInterval(() => {
+        void (async () => {
+          pollCount++;
+          if (pollCount > MAX_POLLS) {
             if (pollIntervalRef.current) {
               clearInterval(pollIntervalRef.current);
               pollIntervalRef.current = null;
             }
-            setUpdateStatus('downloaded');
-          } else if (code === 'error') {
-            if (pollIntervalRef.current) {
-              clearInterval(pollIntervalRef.current);
-              pollIntervalRef.current = null;
-            }
-            setUpdateError(statusData.step || 'Update failed');
+            setUpdateError(t('settings.about.updateTimeout'));
             setUpdateStatus('error');
+            return;
           }
-        } catch {
-          // Server may be restarting — keep polling
-        }
+          try {
+            const statusRes = await fetch('/api/system/update-status');
+            const statusData = await statusRes.json();
+            setDownloadPercent(statusData.percent ?? 0);
+
+            // Map status code to i18n text; use raw step for error messages
+            const code = statusData.status;
+            const progressKey =
+              code && code !== 'complete' && code !== 'error'
+                ? t(`settings.about.updateProgress.${code}`, statusData.step || '')
+                : statusData.step || '';
+            setUpdateStep(progressKey);
+
+            if (code === 'complete') {
+              if (pollIntervalRef.current) {
+                clearInterval(pollIntervalRef.current);
+                pollIntervalRef.current = null;
+              }
+              setUpdateStatus('downloaded');
+            } else if (code === 'error') {
+              if (pollIntervalRef.current) {
+                clearInterval(pollIntervalRef.current);
+                pollIntervalRef.current = null;
+              }
+              setUpdateError(statusData.step || 'Update failed');
+              setUpdateStatus('error');
+            }
+          } catch {
+            // Server may be restarting — keep polling
+          }
+        })();
       }, 10_000);
     } catch (err: any) {
       setUpdateError(err.message || 'Update failed');
@@ -346,17 +348,6 @@ export default function DesktopSettings() {
     }
   }, [appVersion, showUpdateToast, showToast, t, includeBeta]);
 
-  // ── Download update (Electron only) ──
-  const handleDownloadUpdate = useCallback(async () => {
-    setUpdateStatus('downloading');
-    try {
-      await getElectronAPI()!.downloadUpdate();
-    } catch {
-      setUpdateError('Failed to download update');
-      setUpdateStatus('error');
-    }
-  }, []);
-
   // ── Cancel download / upgrade ──
   const handleCancelDownload = useCallback(async () => {
     if (isElectron()) {
@@ -396,7 +387,9 @@ export default function DesktopSettings() {
         showToast(t('settings.about.updateDownloaded'), 'success', 0, [
           {
             label: t('settings.about.installAndRestart'),
-            onClick: () => handleInstallUpdate(),
+            onClick: () => {
+              void handleInstallUpdate();
+            },
           },
         ]);
       } else {

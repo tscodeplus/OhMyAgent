@@ -109,7 +109,6 @@ export default function NotesView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const {
     notes: rows,
-    drafts,
     counts,
     tags: tagFacets,
     channels: channelFacets,

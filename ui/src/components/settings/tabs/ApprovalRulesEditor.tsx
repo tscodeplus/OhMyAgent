@@ -1,9 +1,7 @@
 import { useState } from 'react';
-import { useTranslation } from 'react-i18next';
 import { Plus, Pencil, Trash2, Lock, User, Shield } from 'lucide-react';
 import Button from '../../ui/Button';
 import Input from '../../ui/Input';
-import Select from '../../ui/Select';
 import Toggle from '../../ui/Toggle';
 import Modal from '../../ui/Modal';
 
@@ -146,7 +144,6 @@ export default function ApprovalRulesEditor({
   onChange,
   readOnly = false,
 }: ApprovalRulesEditorProps) {
-  const { t } = useTranslation('common');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<ApprovalRule | null>(null);
   const [form, setForm] = useState<ApprovalRule>(createDefaultRule());

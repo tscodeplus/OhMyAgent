@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Search, ChevronDown, Check, Zap, AlertCircle, Loader2, RefreshCw } from 'lucide-react';
+import { ChevronDown, Check, Zap, AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import Select from '../ui/Select';
 

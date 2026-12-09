@@ -40,7 +40,7 @@ export default function AgentEditor({
   const { t } = useTranslation('common');
   const { showToast } = useToast();
   const isNew = !agent;
-  const [saving, setSaving] = useState(false);
+  const [, setSaving] = useState(false);
 
   const initialForm = {
     id: agent?.id || '',

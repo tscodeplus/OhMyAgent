@@ -19,7 +19,6 @@ export default function CreateProjectModal({ onClose, onCreated }: CreateProject
   const { t } = useTranslation('common');
   const { showToast } = useToast();
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');

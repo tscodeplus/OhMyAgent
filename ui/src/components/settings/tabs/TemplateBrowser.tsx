@@ -94,7 +94,9 @@ export default function TemplateBrowser({ open, onClose, onImport }: TemplateBro
   // Refetch when filters change
   useEffect(() => {
     if (open) {
-      const timer = setTimeout(fetchTemplates, 300);
+      const timer = setTimeout(() => {
+        void fetchTemplates();
+      }, 300);
       return () => clearTimeout(timer);
     }
   }, [source, division, search, open, fetchTemplates]);

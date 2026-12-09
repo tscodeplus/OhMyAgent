@@ -11,7 +11,6 @@ import {
   Plus,
   Pencil,
   Trash2,
-  MoreHorizontal,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { apiRequest, apiRequestShared, fetchProjectSessions } from '../../utils/api';
@@ -77,7 +76,7 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
   const [contextMenu, setContextMenu] = useState<{ project: Project; x: number; y: number } | null>(
     null,
   );
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
 
   // The space the operator asked for last — see `openEmptySpace`.

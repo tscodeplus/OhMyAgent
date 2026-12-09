@@ -41,7 +41,6 @@ interface MessageListProps {
   emptyStateText?: string;
   streamingMessages?: Message[];
   /** True while an SSE stream is active. */
-  isStreaming?: boolean;
   /** True while the gateway is thinking (turn_start received, no response yet). */
   isThinking?: boolean;
   /** Live agent activity of the running turn. The transcript does not render it
@@ -135,7 +134,6 @@ export default function MessageList({
   readOnly,
   emptyStateText,
   streamingMessages: externalMessages,
-  isStreaming,
   isThinking,
   activity,
   retryStatus,

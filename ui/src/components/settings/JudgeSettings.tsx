@@ -332,8 +332,6 @@ function draftFromPayload(payload: JudgeConfigPayload): JudgeDraft {
   const modes = payload.modes && typeof payload.modes === 'object' ? payload.modes : {};
   // Server truth: an unset entry runs the point's own default (`active`, except
   // SHADOW_BY_DEFAULT). The fallback chain exists only for an old server.
-  const pointDefaults =
-    payload.pointDefaults && typeof payload.pointDefaults === 'object' ? payload.pointDefaults : {};
   const defaultMode = isJudgeMode(modes.default)
     ? modes.default
     : isJudgeMode(payload.defaultMode)
