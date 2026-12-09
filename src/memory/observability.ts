@@ -6,6 +6,13 @@ export type MemoryObservationEvent =
   | 'memory.embedding.vec_insert_failed'
   | 'memory.vector.failed'
   | 'memory.vector.full_scan_skipped'
+  /**
+   * The cosine repair scan ran because the vec0 index does not cover every
+   * active embedding. Counted as a degradation on purpose: it means rows are
+   * missing from the index (failed vec inserts) until a backfill. Its details
+   * carry the candidate count, so the panel shows how expensive the repair was.
+   */
+  | 'memory.vector.cosine_repair'
   | 'memory.fts.failed'
   | 'memory.merge.failed'
   | 'memory.summary.parse_failed'

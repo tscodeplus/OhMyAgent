@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { MemoryRetriever, DEFAULT_RECALL_CONFIG } from '../../src/memory/memory-retriever.js';
 import type { Memory } from '../../src/memory/repositories/memory-repository.js';
 import type { RetrievedMemory } from '../../src/memory/memory-retriever.js';
+import { memoryObservability } from '../../src/memory/observability.js';
 
 // Spy on the LLM expansion entrypoint so gating tests can assert (a) whether it
 // runs at all and (b) the initialMaxScore the retriever computes from its probe.
@@ -909,6 +910,7 @@ describe('MemoryRetriever cosine fallback', () => {
   });
 
   it('still scans when the vec index is missing rows', async () => {
+    const record = vi.spyOn(memoryObservability, 'record');
     const cosineSearch = vi.fn(() => [{ memory_id: 'mem-1', score: 0.9 }]);
     const retriever = build({
       isVecAvailable: () => true,
@@ -921,6 +923,13 @@ describe('MemoryRetriever cosine fallback', () => {
     const results = await retriever.retrieve({ query: 'incomplete index probe', topK: 5 });
     expect(cosineSearch).toHaveBeenCalled();
     expect(results.map((r) => r.id)).toEqual(['mem-1']);
+    // The repair scan is a degradation: counted, with its candidate count, so
+    // the panel can show whether an index backfill is needed.
+    expect(record).toHaveBeenCalledWith(
+      'memory.vector.cosine_repair',
+      expect.objectContaining({ candidateCount: expect.any(Number) }),
+    );
+    record.mockRestore();
   });
 
   it('keeps the fallback when the repository cannot report index coverage', async () => {

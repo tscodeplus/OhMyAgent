@@ -629,6 +629,16 @@ export class MemoryRetriever {
       // 90-800ms per call depending on table size (scripts/bench-memory-read).
       const needsCosine =
         !vecAvailable || (this.embeddingRepository.vecIndexIncomplete?.() ?? true);
+      if (vecAvailable && needsCosine && vectorResults.length === 0) {
+        // Rare branch, so the synchronous observability write is cheap here:
+        // the index is short of rows and the JS scan is paying for it.
+        memoryObservability.record('memory.vector.cosine_repair', {
+          queryHash: hashForObservation(options.query),
+          candidateCount: candidateIds === null ? embeddingCount : candidateIds.length,
+          scope: options.scope,
+          kind: Array.isArray(options.kind) ? options.kind.join(',') : options.kind,
+        });
+      }
       const cosineResults =
         vectorResults.length > 0
           ? vectorResults
