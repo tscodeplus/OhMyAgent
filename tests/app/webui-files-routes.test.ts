@@ -14,7 +14,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { basename, join } from 'node:path';
-import { existsSync, readFileSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { canCreateSymlinks } from '../helpers/symlink-support.js';
 import {
   createFilesHarness,
@@ -346,16 +346,6 @@ describe('a link inside the root cannot reach outside it', () => {
     expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
   });
 
-  it('403s deleting through a linked directory', async () => {
-    const link = linkDirToOutside();
-    const res = await h.call('DELETE', '/api/files', { payload: { path: link } });
-
-    expect(res.statusCode).toBe(403);
-    // The target must survive: a recursive rm would have taken it out.
-    expect(existsSync(h.outsideSecretPath)).toBe(true);
-    expect(readFileSync(h.outsideSecretPath, 'utf-8')).toBe(OUTSIDE_SECRET_BODY);
-  });
-
   it('403s overwriting a file through a linked directory', async () => {
     const link = linkDirToOutside();
     const res = await h.call('PUT', '/api/files/content', {
@@ -376,6 +366,35 @@ describe('a link inside the root cannot reach outside it', () => {
     expect(existsSync(join(h.outsideDir, 'dropped.txt'))).toBe(false);
   });
 
+  it('allows deleting a link that points outside the root', async () => {
+    // fs.rm() unlinks a symlink and never descends into it, so removing the
+    // link touches nothing outside the root -- refusing it would be a false
+    // positive that leaves users unable to clean up a stray link.
+    const link = linkDirToOutside();
+
+    const res = await h.call('DELETE', '/api/files', { payload: { path: link } });
+
+    expect(res.statusCode).toBe(200);
+    expect(existsSync(link)).toBe(false);
+    expect(readFileSync(h.outsideSecretPath, 'utf-8')).toBe(OUTSIDE_SECRET_BODY);
+  });
+
+  it('403s deleting *through* a linked directory', async () => {
+    // The recursive delete would run outside the root: this is what the
+    // parent-path check is for.
+    const link = linkDirToOutside();
+    const victimDir = join(h.outsideDir, 'victim');
+    mkdirSync(victimDir, { recursive: true });
+    writeFileSync(join(victimDir, 'keep.txt'), 'keep');
+
+    const res = await h.call('DELETE', '/api/files', {
+      payload: { path: join(link, 'victim') },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(existsSync(join(victimDir, 'keep.txt'))).toBe(true);
+  });
+
   it('still serves through a link that stays inside the root', async () => {
     const link = join(h.fileRoot, 'inside-link');
     symlinkSync(h.fileRoot, link, process.platform === 'win32' ? 'junction' : 'dir');
@@ -384,6 +403,29 @@ describe('a link inside the root cannot reach outside it', () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.json().content).toBe('root file body');
+  });
+
+  it('does not zip out-of-root content through a nested link', async () => {
+    // The zip root is confined, but archiver walks the tree itself: readdir-glob
+    // lstat()s each entry and hands a link over as a file, which is then opened
+    // as one. Link entries are dropped so a confined zip cannot smuggle content.
+    const dir = join(h.fileRoot, 'tree');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'inside.txt'), 'inside');
+    symlinkSync(
+      h.outsideDir,
+      join(dir, 'nested-link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    const res = await h.call('GET', `/api/files/download-zip?path=${encodeURIComponent(dir)}`);
+
+    expect(res.statusCode).toBe(200);
+    // Entry names are stored uncompressed in a zip, so they are greppable in the
+    // raw body -- and the secret itself must never appear.
+    expect(res.body).toContain('inside.txt');
+    expect(res.body).not.toContain('nested-link');
+    expect(res.body).not.toContain(OUTSIDE_SECRET_BODY);
   });
 
   it.skipIf(!canCreateSymlinks)('403s a dangling file symlink (write-through target)', async () => {

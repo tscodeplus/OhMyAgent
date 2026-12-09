@@ -35,7 +35,19 @@ import { dataPath, resolveAgentPath } from '../../shared/agent-home.js';
 import { toolAllowedRoots } from '../../tools/platform/serve-roots.js';
 import { applyConfigObject, mutateConfigYaml, readConfigObject } from './yaml-mutation.js';
 import * as archiverModule from 'archiver';
-const archiver = archiverModule.default;
+import type { Archiver, EntryData } from 'archiver';
+
+/**
+ * archiver 8 is pure ESM and exports classes only -- the callable default
+ * export the v7 code used is gone, which made every zip request throw
+ * "archiver is not a function". @types/archiver still describes the v7 API
+ * (hence the local shape below), so the class is reached through the namespace.
+ */
+const ZipArchive = (
+  archiverModule as unknown as {
+    ZipArchive: new (options?: { zlib?: { level?: number } }) => Archiver;
+  }
+).ZipArchive;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -377,6 +389,10 @@ function nearestRealPath(target: string): string | null {
  * same path the I/O will use; it throws the same 'Path traversal denied' string
  * the route handlers already map to 403. It only *checks* — it does not rewrite
  * the path, so a legitimate in-root symlink keeps working.
+ * This is check-then-use: the link chain can be swapped between this call and
+ * the I/O it guards. That window is accepted for an agent-driven threat model;
+ * closing it needs O_NOFOLLOW/openat-style handles, which Node does not expose
+ * portably.
  */
 function assertRealPathWithin(candidate: string, roots: string[]): void {
   const real = nearestRealPath(candidate);
@@ -1072,13 +1088,22 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       const root = resolve(readFileRoot(cfg.configPath));
       const resolvedPath = safeResolve(root, filePath);
-      // rm -r through a symlinked directory deletes outside the root.
-      assertRealPathWithin(resolvedPath, [root]);
 
       // Refuse to delete the root itself
       if (resolvedPath === root) {
         return reply.status(400).send({ error: 'Cannot delete root directory' });
       }
+
+      // Deleting an entry never follows a link: fs.rm() unlinks a symlink, and
+      // its recursive walk uses lstat (verified: a junction's target survives
+      // `rm -r` of the tree containing it). A link that points outside the root
+      // is therefore a perfectly reasonable thing to delete, and checking the
+      // entry's own real path would refuse it for no reason.
+      //
+      // What must never happen is deleting *through* a linked parent --
+      // root/link/sub where link -> elsewhere. The parent's real path is the
+      // confinement check for that case.
+      assertRealPathWithin(dirname(resolvedPath), [root]);
 
       if (!existsSync(resolvedPath)) {
         return reply.status(404).send({ error: 'File not found' });
@@ -1149,7 +1174,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       return reply.send({ ok: true, path: destPath, size: buf.length });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return reply.status(500).send({ error: message });
+      // An upload aimed through a link is a policy refusal, not a server fault.
+      const status = message === 'Path traversal denied' ? 403 : 500;
+      return reply.status(status).send({ error: message });
     }
   });
 
@@ -1176,20 +1203,27 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         allowInline: false,
       });
 
-      const archive = archiver('zip', { zlib: { level: 1 } });
+      const archive = new ZipArchive({ zlib: { level: 1 } });
 
       archive.on('error', (err: Error) => {
         reply.raw.destroy(err);
       });
 
-      archive.pipe(reply.raw);
-
       if (s.isDirectory()) {
-        archive.directory(targetPath, dirName);
+        // The root is confined above, but archiver walks the tree itself and
+        // would read a link nested inside it: readdir-glob lstat()s each entry
+        // and hands the link over as a file, which is then opened as one -- on
+        // POSIX that streams the target's content into the archive.
+        // A zip whose root was confined must not smuggle out-of-root content
+        // through a child, so link entries are dropped.
+        archive.directory(targetPath, dirName, (entry: EntryData) =>
+          entry.stats?.isSymbolicLink() ? false : entry,
+        );
       } else {
         archive.file(targetPath, { name: dirName });
       }
 
+      archive.pipe(reply.raw);
       await archive.finalize();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
