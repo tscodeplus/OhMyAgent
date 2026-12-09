@@ -121,7 +121,7 @@ function httpGet(
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
           const data = decodeResponseBody(Buffer.concat(chunks), res.headers['content-encoding']);
-          resolve({ data, contentType: contentType.split(';')[0]!.trim() });
+          resolve({ data, contentType: contentType.split(';')[0].trim() });
         });
       },
     );

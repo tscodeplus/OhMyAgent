@@ -164,7 +164,7 @@ export function createConfigToolDefinition(): ToolDefinition {
 
       // Always redact before serialization — parent objects may contain
       // sensitive child fields even if the resolved key itself is not sensitive.
-      return textResult(JSON.stringify(redactSensitive(value as JsonValue), null, 2));
+      return textResult(JSON.stringify(redactSensitive(value), null, 2));
     },
   };
 }

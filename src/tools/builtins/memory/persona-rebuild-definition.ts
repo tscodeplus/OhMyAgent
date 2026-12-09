@@ -18,7 +18,7 @@ export const personaRebuildToolCapability: ToolCapabilityDescriptor = {
 
 const PersonaRebuildParams = Type.Object({});
 
-interface PersonaRebuildArgs {}
+type PersonaRebuildArgs = Record<string, never>;
 
 export function createPersonaRebuildToolDefinition(options: {
   personaDistiller: PersonaDistiller;

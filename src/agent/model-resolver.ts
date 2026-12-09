@@ -7,7 +7,7 @@
  * level, and builds the fallback model chain.
  */
 
-import { getModel, type Model, type KnownProvider } from '@earendil-works/pi-ai';
+import { getModel, type Model } from '@earendil-works/pi-ai';
 import type { Api } from '../pi-mono/ai/types.js';
 import { getDefaultModel, ensureModelRegistered } from '../provider/pi-ai-setup.js';
 import { ensureV1BaseUrl } from '../utils/base-url.js';
@@ -62,7 +62,7 @@ export function resolveModelRef(ref: string, config?: AppConfig): ModelInstance 
     const dynamic = ensureModelRegistered(config, provider, modelId);
     if (dynamic) return dynamic as ModelInstance;
   }
-  return getModel(provider as KnownProvider, modelId as never) as ModelInstance | undefined;
+  return getModel(provider, modelId);
 }
 
 /**

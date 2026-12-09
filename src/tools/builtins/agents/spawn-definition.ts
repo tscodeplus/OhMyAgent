@@ -53,13 +53,13 @@ export function createSpawnAgentToolDefinition(deps: SpawnAgentDeps): ToolDefini
       // Legacy path: existing code unchanged (progress + abort are forwarded so
       // a long child run behaves the same on both paths).
       const result = await legacyTool.execute(
-        '' as any,
+        '',
         args as any,
         ctx.signal,
         toolUpdateFromProgress(ctx.onProgress),
       );
       return {
-        content: (result.content ?? []) as any,
+        content: result.content ?? [],
         isError: !result.content?.length,
         metadata: result.details as Record<string, unknown> | undefined,
       };

@@ -226,8 +226,8 @@ export function createShellTool(options: ShellToolOptions = {}) {
           }
         };
 
-        child.stdout!.on('data', (chunk: Buffer) => stdout.push(chunk));
-        child.stderr!.on('data', (chunk: Buffer) => stderr.push(chunk));
+        child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
+        child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
 
         // Escalate to SIGKILL only *after* a SIGTERM went unanswered. Arming
         // this at spawn (as it once was) SIGKILLs every healthy command that

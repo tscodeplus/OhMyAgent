@@ -69,7 +69,7 @@ export function createTaskUpdateToolDefinition(): ToolDefinition {
       if (args.description !== undefined) patch.description = args.description;
       if (args.status !== undefined) patch.status = args.status;
 
-      const updated = await orchestrator.updateTask(args.taskId, patch as any);
+      const updated = await orchestrator.updateTask(args.taskId, patch);
       if (!updated) return errorResult(`Failed to update task "${args.taskId}".`);
 
       const lines: string[] = [

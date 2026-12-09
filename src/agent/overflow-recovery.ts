@@ -66,7 +66,7 @@ export async function recoverFromOverflow(opts: OverflowRecoveryOptions): Promis
   const lastMsg = messages[messages.length - 1];
   if (!lastMsg || lastMsg.role !== 'assistant') return false;
 
-  const assistantMsg = lastMsg as import('@earendil-works/pi-ai').AssistantMessage;
+  const assistantMsg = lastMsg;
   if (!isContextOverflow(assistantMsg, compressCfg.contextWindow)) return false;
 
   logger.info({ sessionId }, 'Context overflow detected, compacting and retrying');

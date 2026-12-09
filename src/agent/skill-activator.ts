@@ -160,17 +160,17 @@ export function activateSkill(
     }
   }
 
-  const skill = resolved[0]!.skill;
+  const skill = resolved[0].skill;
   const scope = {
     scope: 'skill' as const,
-    scopeKey: resolved[0]!.skill.manifest.id,
+    scopeKey: resolved[0].skill.manifest.id,
   };
 
   logger?.info(
     {
       skillId: skill.manifest.id,
-      matchType: resolved[0]!.matchType,
-      trigger: resolved[0]!.matchedTrigger,
+      matchType: resolved[0].matchType,
+      trigger: resolved[0].matchedTrigger,
     },
     '[skill-activator] skill activated',
   );

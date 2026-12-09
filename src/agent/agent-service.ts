@@ -287,7 +287,7 @@ function historyRowToItem(
   const blocks: Array<{ type: 'text'; text: string }> = [];
   let traces = 0;
   let runIndex = 0;
-  for (const seg of segments as any[]) {
+  for (const seg of segments) {
     if (seg?.type === 'text') {
       if (typeof seg.content === 'string' && seg.content.trim()) {
         blocks.push({ type: 'text', text: seg.content });
@@ -682,12 +682,12 @@ export class AgentService {
             // keeps the old "not after me" rule — that is what keeps a run
             // from a later turn (no row yet) out of this one.
             const isLast = i + 1 >= rowTimestamps.length;
-            const ownTs = rowTimestamps[i]!;
-            const nextTs = isLast ? Number.POSITIVE_INFINITY : rowTimestamps[i + 1]!;
+            const ownTs = rowTimestamps[i];
+            const nextTs = isLast ? Number.POSITIVE_INFINITY : rowTimestamps[i + 1];
             while (runCursor < runs.length) {
               const runTs = parseEpochMs((runs[runCursor] as { created_at?: string }).created_at);
               if (isLast ? runTs > ownTs : runTs >= nextTs) break;
-              turnRuns.push(runs[runCursor++]!);
+              turnRuns.push(runs[runCursor++]);
             }
           }
           return historyRowToItem(m, turnRuns);
@@ -1565,7 +1565,7 @@ export class AgentService {
       content: [{ type: 'text', text: parts.map((part) => part.text).join('\n\n') }],
       // The newest part stamps the message: the boundary a persist splits at is
       // where the user last spoke.
-      timestamp: parts[parts.length - 1]!.at,
+      timestamp: parts[parts.length - 1].at,
       ...(parts.length === 1 && clientMsgId ? { ohmyagentMessageId: clientMsgId } : {}),
       // Marks the row as a steer when it is persisted: the model answers it
       // inside the running turn, so the transcript has to say why this message
@@ -2174,7 +2174,7 @@ export class AgentService {
           const id = ref.slice(slashIdx + 1);
           if (model?.provider === provider && model?.id === id) continue; // primary already tried
           try {
-            const fb = getModel(provider as never, id as never) as unknown as
+            const fb = getModel(provider, id) as unknown as
               (Record<string, unknown> & { apiKey?: string }) | undefined;
             if (!fb) continue;
             const fbKey =

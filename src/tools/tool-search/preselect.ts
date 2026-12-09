@@ -121,7 +121,7 @@ function paramNamesOf(parameters: unknown): string {
   try {
     const props = (parameters as { properties?: unknown } | undefined)?.properties;
     if (!props || typeof props !== 'object') return '';
-    return Object.keys(props as Record<string, unknown>).join(' ');
+    return Object.keys(props).join(' ');
   } catch {
     return '';
   }
@@ -185,7 +185,7 @@ function toolPreselectPolicy(
   const candidates = Array.isArray(state.candidates) ? state.candidates : [];
   const unrelated = new Set<string>();
   for (const candidate of candidates) {
-    const entry = candidate as PreselectCandidate;
+    const entry = candidate;
     const answer = answers[String(entry?.key ?? '')] as
       { type?: string; probability?: number } | undefined;
     if (
@@ -200,7 +200,7 @@ function toolPreselectPolicy(
   return {
     action: 'keep',
     ids: candidates
-      .map((c) => String((c as PreselectCandidate)?.name ?? ''))
+      .map((c) => String(c?.name ?? ''))
       .filter((name) => name.length > 0 && !unrelated.has(name)),
   };
 }
@@ -226,12 +226,12 @@ export function createToolPreselectSpec(candidates: PreselectCandidate[]): Decis
         messageExcerpt:
           typeof input.messageExcerpt === 'string' ? input.messageExcerpt.slice(0, 300) : '',
         candidates: (Array.isArray(input.candidates) ? input.candidates : []).map((c) => ({
-          name: String((c as PreselectCandidate)?.name ?? ''),
-          key: String((c as PreselectCandidate)?.key ?? ''),
+          name: String(c?.name ?? ''),
+          key: String(c?.key ?? ''),
         })),
       };
     },
-    policy: toolPreselectPolicy as DecisionSpec['policy'],
+    policy: toolPreselectPolicy,
     fallback: TOOL_PRESELECT_FALLBACK,
   });
 }
@@ -271,7 +271,7 @@ export async function preselectTools(input: PreselectToolsInput): Promise<Presel
   const keys = preselectCandidateKeys(recalled.length);
   const candidates: PreselectCandidate[] = recalled.map((entry, index) => ({
     name: entry.name,
-    key: keys[index]!,
+    key: keys[index],
   }));
 
   let verdict: Verdict;

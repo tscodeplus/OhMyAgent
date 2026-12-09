@@ -65,11 +65,9 @@ export function createFileReadTool(param?: FileReadToolDeps | FileReadToolOption
 
   // Pre-compute the access rules from whichever form was passed. `resolveAccess`
   // (and the v4 `getConfig`) re-read them per call — see FileReadToolOptions.
-  const policyCenter: PolicyCenter | undefined = isNewStyle
-    ? (param as FileReadToolDeps).policyCenter
-    : undefined;
-  const staticOptions = isNewStyle ? undefined : ((param || {}) as FileReadToolOptions);
-  const newStyleDeps = isNewStyle ? (param as FileReadToolDeps) : undefined;
+  const policyCenter: PolicyCenter | undefined = isNewStyle ? param.policyCenter : undefined;
+  const staticOptions = isNewStyle ? undefined : param || {};
+  const newStyleDeps = isNewStyle ? param : undefined;
   const resolveAccess =
     staticOptions?.resolveAccess ??
     (newStyleDeps?.getConfig

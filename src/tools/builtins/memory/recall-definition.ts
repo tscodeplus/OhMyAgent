@@ -40,9 +40,9 @@ export function createMemoryRecallToolDefinition(options: {
         getAgentId: () => ctx.agentId,
         logger: options.logger,
       });
-      const result = await tool.execute('' as any, args as any);
+      const result = await tool.execute('', args as any);
       return {
-        content: (result.content ?? []) as any,
+        content: result.content ?? [],
         isError: !result.content?.length,
         metadata: result.details as Record<string, unknown> | undefined,
       };

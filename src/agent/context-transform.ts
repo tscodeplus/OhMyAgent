@@ -700,7 +700,7 @@ function memoryLaneCandidates(
       // the other two lanes normalise onto. Reporting it would make this lane
       // lose every comparison; reporting nothing orders it by position, which
       // is the honest reading of "the retriever ranked these".
-      text: lines[rank]!,
+      text: lines[rank],
       ids: [memory.id],
       referenceText: memory.content,
       pool: memory.sourcePool,
@@ -2301,13 +2301,13 @@ export function createTransformContext(options?: TransformOptions) {
     // set (createInitialSystemMessage), so reading it would list every core tool
     // as if it had been discovered. Only mid-transcript declarations are unlocks.
     for (const message of result.slice(1)) {
-      if ((message as any)?.role !== 'system') continue;
-      for (const tool of (message as any).toolsAdded ?? []) {
-        const name = String((tool as any)?.name ?? '').trim();
+      if (message?.role !== 'system') continue;
+      for (const tool of message.toolsAdded ?? []) {
+        const name = String(tool?.name ?? '').trim();
         if (name) unlockedToolNames.add(name);
       }
-      for (const tool of (message as any).toolsRemoved ?? []) {
-        const name = String((tool as any)?.name ?? '').trim();
+      for (const tool of message.toolsRemoved ?? []) {
+        const name = String(tool?.name ?? '').trim();
         if (name) unlockedToolNames.delete(name);
       }
     }
@@ -2551,9 +2551,7 @@ export function createTransformContext(options?: TransformOptions) {
             // persistence instant — rows written while the summary LLM was
             // running must stay discoverable by the cold-recovery `Since` read.
             // Captured before the splice below drops those messages.
-            const lastCompressedAt = Number(
-              (result[compressResult.compressedIndex - 1] as any)?.timestamp,
-            );
+            const lastCompressedAt = Number(result[compressResult.compressedIndex - 1]?.timestamp);
             const coveredThroughMs =
               Number.isFinite(lastCompressedAt) && lastCompressedAt > 0
                 ? lastCompressedAt

@@ -170,7 +170,7 @@ export function createVideoGenerationToolDefinition(
           prompt: args.prompt,
           seconds: args.seconds ?? genConfig.defaultSeconds,
           size: args.size ?? genConfig.defaultSize,
-          aspectRatio: args.aspectRatio as any,
+          aspectRatio: args.aspectRatio,
           seed: args.seed,
           modelRef,
           referenceImages: args.referenceImages,

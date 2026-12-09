@@ -138,9 +138,9 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
         }
       }
       // Fallback: legacy tool with its own path check
-      const result = await legacyTool.execute('' as any, args as any);
+      const result = await legacyTool.execute('', args as any);
       return {
-        content: (result.content ?? []) as any,
+        content: result.content ?? [],
         isError: (result as any).isError ?? !result.content?.length,
         metadata: result.details as Record<string, unknown> | undefined,
       };

@@ -128,7 +128,7 @@ export function startForTokenBudget(
 ): number {
   let used = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
-    const cost = estimateMessageTokensCached(messages[i] as AgentMessage);
+    const cost = estimateMessageTokensCached(messages[i]);
     if (used + cost > budgetTokens) return i + 1;
     used += cost;
   }
@@ -139,7 +139,7 @@ export function startForTokenBudget(
 export function tokensFrom(messages: readonly AgentMessage[], from: number): number {
   let used = 0;
   for (let i = Math.max(0, from); i < messages.length; i++) {
-    used += estimateMessageTokensCached(messages[i] as AgentMessage);
+    used += estimateMessageTokensCached(messages[i]);
   }
   return used;
 }

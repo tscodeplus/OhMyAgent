@@ -440,7 +440,7 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
         const kept: typeof tools = [];
         const narrowed: typeof tools = [];
         for (const t of tools) {
-          if (isToolVisibleForIntent(String(t.name), opts.intentDomain!)) kept.push(t);
+          if (isToolVisibleForIntent(String(t.name), opts.intentDomain)) kept.push(t);
           else narrowed.push(t);
         }
         tools = kept;

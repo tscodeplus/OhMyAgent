@@ -157,7 +157,7 @@ function levelForScore(score: number): ReasoningLevel | undefined {
 
 function supportedLevels(model: Model<Api> | undefined): ReasoningLevel[] {
   if (!model) return [...REASONING_LEVELS];
-  return getSupportedThinkingLevels(model) as ReasoningLevel[];
+  return getSupportedThinkingLevels(model);
 }
 
 /** Cap escalation at maxLevel; de-escalation is never capped. */
@@ -173,7 +173,7 @@ function capLevel(level: ReasoningLevel, maxLevel: ReasoningLevel): ReasoningLev
  */
 function clampToModel(model: Model<Api> | undefined, level: ReasoningLevel): ReasoningLevel {
   if (!model) return level;
-  return clampThinkingLevel(model, level) as ReasoningLevel;
+  return clampThinkingLevel(model, level);
 }
 
 function resolution(

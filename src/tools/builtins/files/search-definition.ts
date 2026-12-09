@@ -39,9 +39,9 @@ export function createFileSearchToolDefinition(options?: FileReadToolOptions): T
           args as { directory: string; pattern: string; maxResults?: number },
         );
       }
-      const result = await legacyTool.execute('' as any, args as any);
+      const result = await legacyTool.execute('', args as any);
       return {
-        content: (result.content ?? []) as any,
+        content: result.content ?? [],
         isError: !result.content?.length,
         metadata: result.details as Record<string, unknown> | undefined,
       };

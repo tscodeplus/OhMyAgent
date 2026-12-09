@@ -77,8 +77,12 @@ export function createLspToolDefinition(): ToolDefinition<LspArgs> {
             return handleReferencesLines(lines, line, column);
           case 'hover':
             return handleHoverLines(lines, line, column);
-          default:
-            return errorResult(`Unknown action: ${action}`);
+          default: {
+            // The switch is exhaustive, so `action` is `never` here; assigning
+            // it to a string keeps the message readable without a cast.
+            const unknownAction: string = action;
+            return errorResult(`Unknown action: ${unknownAction}`);
+          }
         }
       } catch (error: any) {
         return errorResult(`LSP error: ${error.message}`);

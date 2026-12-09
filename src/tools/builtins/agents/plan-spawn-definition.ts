@@ -97,7 +97,7 @@ export function createPlanAndSpawnToolDefinition(deps: DAGExecutorDeps): ToolDef
     capability: planSpawnToolCapability,
     execute: async (args, ctx) => {
       try {
-        const input = args as unknown as PlanAndSpawnInput;
+        const input = args as PlanAndSpawnInput;
 
         // Basic validation before delegating to executor
         if (!input.task || typeof input.task !== 'string') {

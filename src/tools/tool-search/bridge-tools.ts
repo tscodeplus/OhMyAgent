@@ -262,10 +262,7 @@ function createToolSearchTool(deps: BridgeToolDeps, unlockedNames: Set<string>):
           // 登记解锁集合:tool_search 的 description 据此提示模型直接调用。
           unlockedNames.add(bestName);
           try {
-            const forwardedArgs = resolveForwardedArgs(
-              params as unknown as Record<string, unknown>,
-              TOOL_SEARCH_OWN_KEYS,
-            );
+            const forwardedArgs = resolveForwardedArgs(params, TOOL_SEARCH_OWN_KEYS);
             const hasRequiredArgs = hasRequiredParams(realTool);
             if (hasRequiredArgs && Object.keys(forwardedArgs).length === 0) {
               return errorResult(
@@ -431,10 +428,7 @@ function createToolCallTool(deps: BridgeToolDeps, unlockedNames: Set<string>): A
       // so its execute wrapper contains beforeExecute/afterExecute policy hooks.
       // Those hooks fire for the REAL tool name (not "tool_call").
       try {
-        const forwardedArgs = resolveForwardedArgs(
-          params as unknown as Record<string, unknown>,
-          TOOL_CALL_OWN_KEYS,
-        );
+        const forwardedArgs = resolveForwardedArgs(params, TOOL_CALL_OWN_KEYS);
         const result = await realTool.execute(toolCallId, forwardedArgs, signal, onUpdate);
         // 动态解锁:与 tool_search invoke 一致,直接调用过的延迟工具
         // 后续保持完整 schema 可见,模型可直接按名调用。

@@ -634,7 +634,7 @@ export async function prewarmCompressionSummary(
   return {
     summary,
     cutPoint,
-    lastMessage: messages[cutPoint - 1]!,
+    lastMessage: messages[cutPoint - 1],
     estimatedTokens: estimateTokens(messages),
   };
 }

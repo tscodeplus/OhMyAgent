@@ -55,7 +55,7 @@ export interface ToolPolicyInputWithSkill extends ToolPolicyInput {
 
 /** Reads the optional skill tool policy attached to a {@link ToolPolicyInput}. */
 export function skillToolOverridesOf(input: ToolPolicyInput): SkillToolOverrides | undefined {
-  return (input as ToolPolicyInputWithSkill).skillToolOverrides;
+  return input.skillToolOverrides;
 }
 
 // ─── Implementation ─────────────────────────────────────────────────────────

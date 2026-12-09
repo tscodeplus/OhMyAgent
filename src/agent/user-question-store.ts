@@ -113,7 +113,7 @@ export class UserQuestionStore {
           : null;
 
       const handler = (answer: string) => {
-        if (timer) clearTimeout(timer as ReturnType<typeof setTimeout>);
+        if (timer) clearTimeout(timer);
         this.pending.delete(requestId);
         resolve(answer);
       };

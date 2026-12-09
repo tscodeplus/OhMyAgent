@@ -1,6 +1,25 @@
 import tseslint from 'typescript-eslint';
 import reactHooks from 'eslint-plugin-react-hooks';
 
+/** Shared so the server, WebUI and type-checked overrides cannot drift. */
+const UNUSED_VARS_OPTIONS = {
+  args: 'after-used',
+  argsIgnorePattern: '^_',
+  varsIgnorePattern: '^_',
+  caughtErrors: 'none',
+  ignoreRestSiblings: true,
+};
+
+/**
+ * Directories where the type-aware preset is adopted. It is applied by
+ * directory, not repo-wide: here the unsafe-* family points at real shape
+ * mistakes in the policy, turn-assembly and tool layers, while tests and the
+ * WebUI would mostly produce noise. A rule that still has findings is pinned in
+ * scripts/lint-budget.json, so the preset cannot add debt without the number
+ * moving in review.
+ */
+const TYPE_CHECKED_DIRS = ['src/policy/**/*.ts', 'src/agent/**/*.ts', 'src/tools/**/*.ts'];
+
 export default tseslint.config(
   {
     ignores: [
@@ -52,16 +71,33 @@ export default tseslint.config(
       // unused, and rewriting them to `catch {` would be churn that finds no
       // dead code -- a swallowed error is a separate review question, not an
       // unused variable.
-      '@typescript-eslint/no-unused-vars': [
-        'error',
-        {
-          args: 'after-used',
-          argsIgnorePattern: '^_',
-          varsIgnorePattern: '^_',
-          caughtErrors: 'none',
-          ignoreRestSiblings: true,
-        },
-      ],
+      '@typescript-eslint/no-unused-vars': ['error', UNUSED_VARS_OPTIONS],
+    },
+  },
+  // Type-aware rules for the three adopted directories. The preset is appended
+  // after the server block, so the restore block below re-states every rule
+  // whose severity or options the repo had already tuned.
+  ...tseslint.configs.recommendedTypeChecked.map((config) => ({
+    ...config,
+    files: TYPE_CHECKED_DIRS,
+  })),
+  {
+    files: TYPE_CHECKED_DIRS,
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'warn',
+      '@typescript-eslint/no-unused-vars': ['error', UNUSED_VARS_OPTIONS],
+      // Warnings, not errors, until each site is narrowed: the counts are the
+      // debt record, and the ratchet fails on growth.
+      '@typescript-eslint/no-unsafe-assignment': 'warn',
+      '@typescript-eslint/no-unsafe-member-access': 'warn',
+      '@typescript-eslint/no-unsafe-argument': 'warn',
+      '@typescript-eslint/no-unsafe-return': 'warn',
+      '@typescript-eslint/no-unsafe-call': 'warn',
+      '@typescript-eslint/no-base-to-string': 'warn',
+      '@typescript-eslint/no-unnecessary-type-assertion': 'warn',
+      // All 33 hits are interface methods with no await in the body; dropping
+      // async would churn the signatures for no signal.
+      '@typescript-eslint/require-await': 'off',
     },
   },
   {
@@ -90,19 +126,13 @@ export default tseslint.config(
       // JSX attributes are the exception: onClick={async () => ...} is the
       // idiomatic React shape, and the promise is consumed by React, not by
       // the component.
-      '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: { attributes: false } }],
+      '@typescript-eslint/no-misused-promises': [
+        'error',
+        { checksVoidReturn: { attributes: false } },
+      ],
       '@typescript-eslint/consistent-type-imports': ['error', { disallowTypeAnnotations: false }],
       '@typescript-eslint/no-explicit-any': 'warn',
-      '@typescript-eslint/no-unused-vars': [
-        'error',
-        {
-          args: 'after-used',
-          argsIgnorePattern: '^_',
-          varsIgnorePattern: '^_',
-          caughtErrors: 'none',
-          ignoreRestSiblings: true,
-        },
-      ],
+      '@typescript-eslint/no-unused-vars': ['error', UNUSED_VARS_OPTIONS],
     },
   },
   {

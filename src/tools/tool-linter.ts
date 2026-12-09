@@ -239,10 +239,10 @@ export function lintToolDescriptions(tools: LintableTool[]): ToolLintReport {
 
   // Pairwise near-duplicate descriptions
   for (let i = 0; i < tools.length; i++) {
-    const a = tools[i]!;
+    const a = tools[i];
     if (!(a.description ?? '').trim()) continue;
     for (let j = i + 1; j < tools.length; j++) {
-      const b = tools[j]!;
+      const b = tools[j];
       if (!(b.description ?? '').trim()) continue;
       const sim = descriptionSimilarity(a.description, b.description);
       if (sim >= SIMILARITY_THRESHOLD) {

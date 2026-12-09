@@ -18,7 +18,7 @@ export const personaAuditToolCapability: ToolCapabilityDescriptor = {
 
 const PersonaAuditParams = Type.Object({});
 
-interface PersonaAuditArgs {}
+type PersonaAuditArgs = Record<string, never>;
 
 export function createPersonaAuditToolDefinition(options: {
   auditService: PersonaAuditService;

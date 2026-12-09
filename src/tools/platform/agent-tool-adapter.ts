@@ -123,8 +123,7 @@ export class AgentToolAdapterImpl implements AgentToolAdapter {
             if (c.type === 'file') {
               return { type: 'text' as const, text: `[File: ${c.path}]` };
             }
-            return c as
-              { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+            return c;
           }),
           details: (result.metadata ?? {}) as any,
           // isError is not part of the pi-mono AgentToolResult contract; the

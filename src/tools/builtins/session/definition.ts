@@ -38,9 +38,9 @@ export function createSessionSummarizeToolDefinition(options: {
     parametersSchema: legacyTool.parameters,
     capability: sessionSummarizeToolCapability,
     execute: async (args, _ctx) => {
-      const result = await legacyTool.execute('' as any, args as any);
+      const result = await legacyTool.execute('', args as any);
       return {
-        content: (result.content ?? []) as any,
+        content: result.content ?? [],
         isError: !result.content?.length,
         metadata: result.details as Record<string, unknown> | undefined,
       };

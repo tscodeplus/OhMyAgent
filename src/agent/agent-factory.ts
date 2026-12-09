@@ -82,7 +82,6 @@ import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
 import { attachHeadFingerprint, computeHeadFingerprint, rememberHead } from './cache-head.js';
 import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
-import type { CreateChildAgent } from './tool-pipeline.js';
 
 // ─── Types ───
 
@@ -786,7 +785,7 @@ export function createAgentFactory(
       // Effective tools profile for this turn (skill override > explicit > global).
       // Computed before prompt assembly — used by the catalog filter inside the
       // assembly block AND by the runtime policy scope / tool pipeline below.
-      const skillProfile = compiled?.toolsProfile as ToolProfileId | undefined;
+      const skillProfile = compiled?.toolsProfile;
       const effectiveProfile: ToolProfileId =
         options?.toolsProfileOverride ?? skillProfile ?? 'standard';
       // P1: skill strict tool surface — replaces the profile baseline in the
@@ -1128,7 +1127,7 @@ export function createAgentFactory(
         approvalGate,
         getServices,
         orchestratorFactory,
-        createChildAgent: ((cfg, task, childOpts) => {
+        createChildAgent: (cfg, task, childOpts) => {
           const childTools = agentManager!
             .resolveTools(cfg, undefined, mcpVisibility)
             .filter((t: any) => t.name !== 'spawn_agent');
@@ -1145,7 +1144,7 @@ export function createAgentFactory(
             isChildAgent: true,
             childTaskDescription: task,
           });
-        }) as CreateChildAgent,
+        },
         cronServiceFactory: factoryOptions.cronServiceFactory,
         agentName: agentConfig?.name,
         agentId: options?.agentId,
@@ -1230,8 +1229,7 @@ export function createAgentFactory(
       // Declared before construction so the transform closure can write
       // compression results back to state. The transform only runs during
       // agent.prompt(), by which time `agent` is assigned.
-      let agent: Agent;
-      agent = new Agent({
+      const agent: Agent = new Agent({
         initialState: {
           systemPrompt,
           model,
@@ -1241,7 +1239,7 @@ export function createAgentFactory(
             []) as import('@earendil-works/pi-agent-core').AgentMessage[],
         },
         streamFn: (() => {
-          const baseStreamFn = createRetryingStreamFn(streamSimple as any, {
+          const baseStreamFn = createRetryingStreamFn(streamSimple, {
             maxRetries: options?.maxRetries ?? configRef.current.agent?.max_retries ?? 2,
             // Mid-stream stall guard: request_timeout_ms only bounds connect +
             // headers, so a stream that dies after the first byte has no other
@@ -1307,7 +1305,7 @@ export function createAgentFactory(
           // current turn's skill. Mirrors the assembly's join (contents
           // '\n\n'-joined); the transform wraps and neutralizes.
           skillLayersProvider: compiled?.promptLayers?.length
-            ? () => compiled!.promptLayers!.map((l) => l.content).join('\n\n')
+            ? () => compiled.promptLayers.map((l) => l.content).join('\n\n')
             : undefined,
           reinforcementProvider: sessionId
             ? () => {

@@ -112,7 +112,7 @@ export function createImageToTextToolDefinition(): ToolDefinition {
 
       // Dynamically import pi-ai (avoids circular dependency at module level)
       const { getModel, completeSimple } = await import('@earendil-works/pi-ai');
-      const visionModel = getModel(provider as any, modelId as any) as any;
+      const visionModel = getModel(provider, modelId) as any;
       if (!visionModel) {
         return errorResult(`Vision model not found: ${modelRef}`);
       }

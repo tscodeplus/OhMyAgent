@@ -346,7 +346,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           toolCalls.push({
             id: block.id,
             name: block.name,
-            arguments: (block.arguments || {}) as Record<string, unknown>,
+            arguments: block.arguments || {},
             ...(durationMs !== undefined ? { durationMs } : {}),
           });
         }
@@ -493,8 +493,8 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     /** Flush the open group when a message was produced after a pause card. */
     const splitAtCard = (timestamp: unknown): void => {
       if (typeof timestamp !== 'number') return;
-      while (nextCard < cardTimes.length && cardTimes[nextCard]! <= timestamp) {
-        const cardAt = cardTimes[nextCard]!;
+      while (nextCard < cardTimes.length && cardTimes[nextCard] <= timestamp) {
+        const cardAt = cardTimes[nextCard];
         nextCard += 1;
         if (pendingAssistant !== null) {
           // The card's stamp is also the trace boundary: steps that began
