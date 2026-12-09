@@ -8,6 +8,7 @@
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
+  access,
   readFile,
   readdir,
   writeFile as fsWriteFile,
@@ -15,15 +16,10 @@ import {
   rm,
   stat,
   rename as fsRename,
+  realpath,
+  lstat,
 } from 'node:fs/promises';
-import {
-  existsSync,
-  readFileSync,
-  statSync,
-  createReadStream,
-  realpathSync,
-  lstatSync,
-} from 'node:fs';
+import { readFileSync, createReadStream } from 'node:fs';
 import { resolve, join, normalize, sep, extname, basename, dirname } from 'node:path';
 import { platform } from 'node:os';
 import crypto from 'node:crypto';
@@ -239,15 +235,25 @@ export function grantFileServeAccess(path: string): void {
   fileAccessAllowlist.set(resolve(path), Date.now() + APPROVAL_TTL_MS);
 }
 
+/** Non-blocking existsSync for the request path. */
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // fileRoot persistence (direct YAML read/write, avoids config-loader coupling)
 // ---------------------------------------------------------------------------
 
 const PLATFORM_INFO = detectPlatform();
 
-function readFileRoot(configPath: string): string {
+async function readFileRoot(configPath: string): Promise<string> {
   try {
-    const raw = readFileSync(configPath, 'utf-8');
+    const raw = await readFile(configPath, 'utf-8');
     const yaml = parseYaml(raw) as Record<string, unknown> | null;
     const root = (yaml?.webui as Record<string, unknown>)?.file_root as string | undefined;
     if (root && typeof root === 'string' && root.trim()) {
@@ -359,16 +365,16 @@ function strictResolveWithinRoot(root: string, userPath: string): string {
  * *dangling* symlink is the one case that cannot be proven confined (writing to
  * it creates the link target), so it returns null and the caller denies.
  */
-function nearestRealPath(target: string): string | null {
+async function nearestRealPath(target: string): Promise<string | null> {
   let current = target;
   for (;;) {
     try {
-      return realpathSync(current);
+      return await realpath(current);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') return null; // ELOOP / EACCES → deny
       try {
-        if (lstatSync(current).isSymbolicLink()) return null;
+        if ((await lstat(current)).isSymbolicLink()) return null;
       } catch {
         // Genuinely absent; keep walking up.
       }
@@ -394,18 +400,22 @@ function nearestRealPath(target: string): string | null {
  * closing it needs O_NOFOLLOW/openat-style handles, which Node does not expose
  * portably.
  */
-function assertRealPathWithin(candidate: string, roots: string[]): void {
-  const real = nearestRealPath(candidate);
+async function assertRealPathWithin(candidate: string, roots: string[]): Promise<void> {
+  const real = await nearestRealPath(candidate);
   if (real === null) throw new Error('Path traversal denied');
 
-  const confined = roots.some((root) => {
-    try {
-      return isWithinRoot(real, realpathSync(root));
-    } catch {
-      return false; // an unresolvable root confines nothing
-    }
-  });
-  if (!confined) throw new Error('Path traversal denied');
+  const realRoots = await Promise.all(
+    roots.map(async (root) => {
+      try {
+        return await realpath(root);
+      } catch {
+        return null; // an unresolvable root confines nothing
+      }
+    }),
+  );
+  if (!realRoots.some((root) => root !== null && isWithinRoot(real, root))) {
+    throw new Error('Path traversal denied');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -555,7 +565,7 @@ async function buildFileTree(dirPath: string, depth: number): Promise<FileTreeNo
 export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig): void {
   // ---- GET /api/files/roots ----
   app.get('/api/files/roots', async (_request, reply) => {
-    const currentRoot = readFileRoot(cfg.configPath);
+    const currentRoot = await readFileRoot(cfg.configPath);
     return reply.send({
       ...PLATFORM_INFO,
       currentRoot,
@@ -575,11 +585,11 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
     }
 
     const resolved = resolve(root);
-    if (!existsSync(resolved)) {
+    if (!(await pathExists(resolved))) {
       return reply.status(400).send({ error: `Directory not found: ${resolved}` });
     }
 
-    const s = statSync(resolved);
+    const s = await stat(resolved);
     if (!s.isDirectory()) {
       return reply.status(400).send({ error: `Not a directory: ${resolved}` });
     }
@@ -605,13 +615,13 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       // unconfined root is a whole-filesystem listing. Everything outside
       // webui.file_root must go through PUT /api/files/root first, exactly like
       // the read/write/delete siblings of this route.
-      const fileRoot = resolve(readFileRoot(cfg.configPath));
+      const fileRoot = resolve(await readFileRoot(cfg.configPath));
       const root = query.root ? strictResolveWithinRoot(fileRoot, query.root) : fileRoot;
 
-      if (!existsSync(root)) {
+      if (!(await pathExists(root))) {
         return reply.status(404).send({ error: `Directory not found: ${root}` });
       }
-      if (!statSync(root).isDirectory()) {
+      if (!(await stat(root)).isDirectory()) {
         return reply.status(400).send({ error: `Not a directory: ${root}` });
       }
 
@@ -632,12 +642,12 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(400).send({ error: 'path is required' });
       }
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const filePath = safeResolve(root, query.path);
       // A symlink inside the root is not inside the root.
-      assertRealPathWithin(filePath, [root]);
+      await assertRealPathWithin(filePath, [root]);
 
-      if (!existsSync(filePath)) {
+      if (!(await pathExists(filePath))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
@@ -681,12 +691,12 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(400).send({ error: 'path and content are required' });
       }
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const resolvedPath = safeResolve(root, filePath);
       // Writing *through* a symlink would escape just as a read would.
-      assertRealPathWithin(resolvedPath, [root]);
+      await assertRealPathWithin(resolvedPath, [root]);
 
-      if (!existsSync(resolvedPath)) {
+      if (!(await pathExists(resolvedPath))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
@@ -715,7 +725,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       // Resolve path against multiple allowed roots (shared with webui_send_media)
       const appConfig = cfg.getConfig();
-      const fileRoot = resolve(readFileRoot(cfg.configPath));
+      const fileRoot = resolve(await readFileRoot(cfg.configPath));
       const allowedRoots = computeServeAllowedRoots(appConfig, fileRoot);
 
       let filePath: string | null = null;
@@ -738,7 +748,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         // Relative path: try each root
         for (const root of allowedRoots) {
           const candidate = resolve(root, normalized);
-          if (existsSync(candidate)) {
+          if (await pathExists(candidate)) {
             if (isWithinRoot(candidate, root)) {
               filePath = candidate;
               break;
@@ -753,9 +763,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       // Multi-root serve: the roots are string prefixes, the file behind the
       // name may not be.
-      assertRealPathWithin(filePath, allowedRoots);
+      await assertRealPathWithin(filePath, allowedRoots);
 
-      if (!existsSync(filePath)) {
+      if (!(await pathExists(filePath))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
@@ -800,7 +810,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       // 2. The webui.file_root (Files Browser root)
       // 3. Shared tool roots: /tmp, homedir, cwd (must match webui_send_media)
       const appConfig = cfg.getConfig();
-      const fileRoot = resolve(readFileRoot(cfg.configPath));
+      const fileRoot = resolve(await readFileRoot(cfg.configPath));
       const allowedRoots = computeServeAllowedRoots(appConfig, fileRoot);
 
       // Try to resolve the path against each allowed root
@@ -845,7 +855,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         // Relative path: try each root
         for (const root of allowedRoots) {
           const candidate = resolve(root, normalized);
-          if (existsSync(candidate)) {
+          if (await pathExists(candidate)) {
             // Security check: must be within this root
             if (isWithinRoot(candidate, root)) {
               filePath = candidate;
@@ -859,9 +869,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         }
       }
 
-      if (!grantedByApproval) assertRealPathWithin(filePath!, allowedRoots);
+      if (!grantedByApproval) await assertRealPathWithin(filePath!, allowedRoots);
 
-      if (!existsSync(filePath!)) {
+      if (!(await pathExists(filePath!))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
@@ -1006,14 +1016,14 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(400).send({ error: 'Invalid name' });
       }
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const parentDir = parentPath ? safeResolve(root, parentPath) : root;
       // The parent must already exist, so its real path is the confinement
       // check that matters for the new entry.
-      assertRealPathWithin(parentDir, [root]);
+      await assertRealPathWithin(parentDir, [root]);
       const fullPath = join(parentDir, name);
 
-      if (existsSync(fullPath)) {
+      if (await pathExists(fullPath)) {
         return reply.status(409).send({ error: `Already exists: ${name}` });
       }
 
@@ -1047,23 +1057,24 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(400).send({ error: 'Invalid new name' });
       }
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const resolvedOld = safeResolve(root, oldPath);
       // Confine the directory being renamed *within*, not the entry itself: a
       // symlink in the root is a legitimate file to rename, but renaming inside
       // a symlinked directory would move the entry out of the tree.
-      assertRealPathWithin(resolvedOld.substring(0, resolvedOld.lastIndexOf(sep)) || resolvedOld, [
-        root,
-      ]);
+      await assertRealPathWithin(
+        resolvedOld.substring(0, resolvedOld.lastIndexOf(sep)) || resolvedOld,
+        [root],
+      );
 
-      if (!existsSync(resolvedOld)) {
+      if (!(await pathExists(resolvedOld))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
       const parentDir = resolvedOld.substring(0, resolvedOld.lastIndexOf(sep));
       const newPath = join(parentDir, newName);
 
-      if (existsSync(newPath) && newPath !== resolvedOld) {
+      if ((await pathExists(newPath)) && newPath !== resolvedOld) {
         return reply.status(409).send({ error: `Already exists: ${newName}` });
       }
 
@@ -1086,7 +1097,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         return reply.status(400).send({ error: 'path is required' });
       }
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const resolvedPath = safeResolve(root, filePath);
 
       // Refuse to delete the root itself
@@ -1103,9 +1114,9 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       // What must never happen is deleting *through* a linked parent --
       // root/link/sub where link -> elsewhere. The parent's real path is the
       // confinement check for that case.
-      assertRealPathWithin(dirname(resolvedPath), [root]);
+      await assertRealPathWithin(dirname(resolvedPath), [root]);
 
-      if (!existsSync(resolvedPath)) {
+      if (!(await pathExists(resolvedPath))) {
         return reply.status(404).send({ error: 'File not found' });
       }
 
@@ -1141,7 +1152,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
       const sanitizedFilename = basename(data.filename);
       const relativePath = relativePaths[0] ? basename(relativePaths[0]) : sanitizedFilename;
 
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       let destDir: string;
 
       if (targetPath) {
@@ -1149,14 +1160,14 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
         destDir = safeResolve(root, targetPath);
         // The directory may not exist yet; the helper checks the deepest
         // existing ancestor, which is what a `mkdir -p` would create through.
-        assertRealPathWithin(destDir, [root]);
+        await assertRealPathWithin(destDir, [root]);
       } else {
         // Chat attachment upload — use guaranteed-writable directory
         // (file_root may not be writable, e.g. /home)
         destDir = dataPath('chat-uploads');
       }
 
-      if (!existsSync(destDir)) {
+      if (!(await pathExists(destDir))) {
         await mkdir(destDir, { recursive: true });
       }
 
@@ -1164,7 +1175,7 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
 
       // Ensure parent directory exists (no-op if destDir already created above)
       const destParent = destPath.substring(0, destPath.lastIndexOf(sep));
-      if (!existsSync(destParent)) {
+      if (!(await pathExists(destParent))) {
         await mkdir(destParent, { recursive: true });
       }
 
@@ -1184,16 +1195,16 @@ export function registerFilesRoutes(app: FastifyInstance, cfg: FilesRouteConfig)
   app.get('/api/files/download-zip', async (request, reply) => {
     try {
       const query = request.query as { path: string };
-      const root = resolve(readFileRoot(cfg.configPath));
+      const root = resolve(await readFileRoot(cfg.configPath));
       const targetPath = query.path ? safeResolve(root, query.path) : root;
       // archiver follows the path it is handed, symlinks included.
-      assertRealPathWithin(targetPath, [root]);
+      await assertRealPathWithin(targetPath, [root]);
 
-      if (!existsSync(targetPath)) {
+      if (!(await pathExists(targetPath))) {
         return reply.status(404).send({ error: 'Not found' });
       }
 
-      const s = statSync(targetPath);
+      const s = await stat(targetPath);
       const dirName = targetPath.split(sep).pop() || 'download';
 
       applyFileResponseHeaders(reply, {

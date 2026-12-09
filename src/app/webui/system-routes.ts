@@ -3,25 +3,39 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { execSync, spawn } from 'node:child_process';
-import fs from 'node:fs';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppVersion, isNewerVersion } from '../version.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** Resolve the project root directory (walk up from __dirname). */
-function findProjectRoot(): string {
-  let dir = __dirname;
-  for (let i = 0; i < 10; i++) {
-    if (fs.existsSync(path.join(dir, 'package.json'))) {
-      return dir;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+/** Non-blocking existsSync for the request path. */
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
   }
-  return process.cwd();
+}
+
+/** Resolve the project root directory (walk up from __dirname).
+ *  Memoized as a promise: the walk is async I/O now, and every request shares
+ *  the one resolution instead of repeating it. */
+let projectRootPromise: Promise<string> | undefined;
+function findProjectRoot(): Promise<string> {
+  projectRootPromise ??= (async () => {
+    let dir = __dirname;
+    for (let i = 0; i < 10; i++) {
+      if (await pathExists(path.join(dir, 'package.json'))) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return process.cwd();
+  })();
+  return projectRootPromise;
 }
 
 // ── macOS proxy detection ──────────────────────────────────────────────────────
@@ -362,7 +376,7 @@ export function registerSystemRoutes(app: FastifyInstance): void {
     }
     lastRestartRequestAt = Date.now();
 
-    const projectRoot = findProjectRoot();
+    const projectRoot = await findProjectRoot();
     const mainPid = process.pid;
 
     if (process.platform === 'win32') {
@@ -382,7 +396,7 @@ ${windowsRestartServerBlock(projectRoot)}
 `;
 
       try {
-        fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+        await writeFile(scriptPath, script, { mode: 0o700 });
       } catch {
         return reply.status(500).send({ ok: false, error: 'failed to write restart script' });
       }
@@ -469,7 +483,7 @@ ${windowsRestartServerBlock(projectRoot)}
   `;
 
     try {
-      fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+      await writeFile(scriptPath, script, { mode: 0o700 });
     } catch {
       return reply.status(500).send({ ok: false, error: 'failed to write restart script' });
     }
@@ -606,11 +620,11 @@ ${windowsRestartServerBlock(projectRoot)}
 
   // ── Poll update progress (no auth needed — just reads a local file) ──
   app.get('/api/system/update-status', async (_request, reply) => {
-    const projectRoot = findProjectRoot();
+    const projectRoot = await findProjectRoot();
     const statusPath = path.join(projectRoot, 'data', 'update-status.json');
     try {
-      if (fs.existsSync(statusPath)) {
-        const content = fs.readFileSync(statusPath, 'utf-8');
+      if (await pathExists(statusPath)) {
+        const content = await readFile(statusPath, 'utf-8');
         return reply.send(JSON.parse(content));
       }
       return reply.send({ status: 'idle', step: '', percent: 0 });
@@ -621,19 +635,19 @@ ${windowsRestartServerBlock(projectRoot)}
 
   // ── Perform update (WebUI only) ───────────────────────────────────────
   app.post('/api/system/perform-update', async (_request, reply) => {
-    const projectRoot = findProjectRoot();
+    const projectRoot = await findProjectRoot();
 
     // Safety: only allow if running from a git repo
-    if (!fs.existsSync(path.join(projectRoot, '.git'))) {
+    if (!(await pathExists(path.join(projectRoot, '.git')))) {
       return reply.status(400).send({ ok: false, error: 'not a git repository' });
     }
 
     // Guard against concurrent updates: check if an update script is
     // already running by reading the status file.
     const statusPath = path.join(projectRoot, 'data', 'update-status.json');
-    if (fs.existsSync(statusPath)) {
+    if (await pathExists(statusPath)) {
       try {
-        const cur = JSON.parse(fs.readFileSync(statusPath, 'utf-8'));
+        const cur = JSON.parse(await readFile(statusPath, 'utf-8'));
         if (cur.status && cur.status !== 'complete' && cur.status !== 'error') {
           return reply.status(409).send({ ok: false, error: 'Update already in progress' });
         }
@@ -643,7 +657,7 @@ ${windowsRestartServerBlock(projectRoot)}
     }
 
     const mainPid = process.pid;
-    const hasPnpm = fs.existsSync(path.join(projectRoot, 'pnpm-lock.yaml'));
+    const hasPnpm = await pathExists(path.join(projectRoot, 'pnpm-lock.yaml'));
     const isWindows = process.platform === 'win32';
 
     if (isWindows) {
@@ -707,7 +721,7 @@ Remove-Item -Force '${scriptPath.replace(/'/g, "''")}'
 `;
 
       try {
-        fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+        await writeFile(scriptPath, script, { mode: 0o700 });
       } catch {
         return reply.status(500).send({ ok: false, error: 'failed to write update script' });
       }
@@ -906,7 +920,7 @@ rm -f '${escScriptPath}'
 `;
 
     try {
-      fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+      await writeFile(scriptPath, script, { mode: 0o700 });
     } catch {
       return reply.status(500).send({ ok: false, error: 'failed to write update script' });
     }
