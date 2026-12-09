@@ -41,7 +41,7 @@ export class QQReplyDispatcher extends BaseReplyDispatcher {
   // ReplyDispatcher interface
   // ------------------------------------------------------------------
 
-  onStart(): void {
+  override onStart(): void {
     this.markStart();
   }
 

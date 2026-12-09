@@ -39,7 +39,7 @@ class FakeDispatcher extends BaseReplyDispatcher {
 /** A channel that streams every append, like Telegram. */
 class StreamingDispatcher extends FakeDispatcher {
   streamed: string[] = [];
-  protected deliver(text: string): void {
+  protected override deliver(text: string): void {
     super.deliver(text);
     this.streamed.push(text);
   }

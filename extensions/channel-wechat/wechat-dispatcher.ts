@@ -61,7 +61,7 @@ export class WechatReplyDispatcher extends BaseReplyDispatcher {
   // ReplyDispatcher interface
   // -------------------------------------------------------------------------
 
-  onStart(): void {
+  override onStart(): void {
     this.markStart();
 
     // Typing indicators and the placeholder are cosmetic, and none of them is

@@ -42,18 +42,18 @@ export class TelegramReplyDispatcher extends BaseReplyDispatcher {
   // ReplyDispatcher interface
   // ------------------------------------------------------------------
 
-  async onStart(): Promise<void> {
+  override async onStart(): Promise<void> {
     this.markStart();
     await this.streamCtrl.start(this.chatId);
   }
 
   /** Streaming channel: every append also goes to the live message. */
-  protected deliver(text: string): void {
+  protected override deliver(text: string): void {
     this.buffer += text;
     this.streamCtrl.onDelta(text);
   }
 
-  onReasoningDelta(_delta: string): void {
+  override onReasoningDelta(_delta: string): void {
     // Reasoning output is deliberately suppressed in Telegram — it would
     // consume message space and is not useful in the chat UI.
   }
@@ -61,7 +61,7 @@ export class TelegramReplyDispatcher extends BaseReplyDispatcher {
   /** Track tool args keyed by toolCallId — only flush on completion. */
   private pendingToolArgs = new Map<string, { name: string; args: unknown }>();
 
-  onToolStart(name: string, args: unknown, toolCallId?: string): void {
+  override onToolStart(name: string, args: unknown, toolCallId?: string): void {
     if (!this.showToolCalls) return;
     // Don't stream ⏳ — only show completed tool lines to avoid
     // duplicate lines (⏳ + ✅) and keep the Markdown output clean.
@@ -69,7 +69,7 @@ export class TelegramReplyDispatcher extends BaseReplyDispatcher {
     this.pendingToolArgs.set(key, { name, args });
   }
 
-  onToolEnd(name: string, _result: unknown, isError?: boolean, toolCallId?: string): void {
+  override onToolEnd(name: string, _result: unknown, isError?: boolean, toolCallId?: string): void {
     if (!this.showToolCalls) return;
     const key = toolCallId ?? name;
     const entry = this.pendingToolArgs.get(key);
