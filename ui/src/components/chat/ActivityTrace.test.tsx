@@ -1,10 +1,10 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import i18n from '../../i18n/config';
 import type { ActivityEntry, ChatActivity } from '../../state/chat-stream-store';
-import ActivityTrace from './ActivityTrace';
+import ActivityTrace, { TraceSummaryLine } from './ActivityTrace';
 
 beforeAll(async () => {
   // Pin the language: the assertion strings are the English resources, and the
@@ -92,10 +92,62 @@ describe('ActivityTrace', () => {
     expect(screen.getAllByText('Judge · tool.risk')).toHaveLength(2);
   });
 
+  it('renders only the tail of a long reasoning run', () => {
+    const text = `${'a'.repeat(5_000)}THE-END`;
+    renderTrace(
+      activity({
+        phase: 'reasoning',
+        entries: [{ kind: 'reasoning', startedAt: Date.now(), lastAt: Date.now(), text }],
+      }),
+    );
+
+    const tail = screen.getByText(/THE-END/);
+    // '…' + the last REASONING_TAIL_CHARS (4000) characters: the beginning is
+    // dropped, not merely visually clipped.
+    expect(tail.textContent).toHaveLength(4_001);
+    expect(tail.textContent?.startsWith('…')).toBe(true);
+  });
+
+  it('shows a skill activation as a timeline step', () => {
+    renderTrace(activity({ entries: [{ kind: 'skill', name: 'deploy', startedAt: Date.now() }] }));
+
+    // Once in the header (newest step) and once in the timeline.
+    expect(screen.getAllByText('deploy')).toHaveLength(2);
+  });
+
   it('tells the user the turn is paused while a card awaits an answer', () => {
     renderTrace(activity({ phase: 'awaiting_user' }));
 
     expect(screen.getByText(/Waiting for you/)).toBeInTheDocument();
     expect(screen.getByText('Paused until you answer the card above')).toBeInTheDocument();
+  });
+});
+
+describe('TraceSummaryLine', () => {
+  function LocationProbe() {
+    const location = useLocation();
+    return <span data-testid="location">{location.pathname + location.search}</span>;
+  }
+
+  it('opens the ledger for a settled judge step', async () => {
+    render(
+      <MemoryRouter>
+        <TraceSummaryLine
+          trace={{
+            reasoningMs: 0,
+            toolCount: 0,
+            judgeCount: 1,
+            steps: [{ type: 'judge', id: 'tool.risk' }],
+          }}
+          sessionId="s 1"
+        />
+        <LocationProbe />
+      </MemoryRouter>,
+    );
+
+    await userEvent.click(screen.getByRole('button', { expanded: false }));
+    await userEvent.click(screen.getByRole('button', { name: /tool\.risk/ }));
+
+    expect(screen.getByTestId('location')).toHaveTextContent('/dashboard?session=s%201');
   });
 });

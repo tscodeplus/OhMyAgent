@@ -17,7 +17,7 @@
     "test:smoke:webui": "vitest run --config vitest.smoke.config.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.scripts.json && tsc --noEmit -p ui/tsconfig.json",
     "typecheck:tests": "tsc --noEmit -p tsconfig.test.json",
-    "lint": "eslint src extensions ui --max-warnings 716",
+    "lint": "node scripts/lint-ratchet.mjs",
     "lint:fix": "eslint src extensions ui --fix",
     "lint:all": "pnpm lint && pnpm typecheck",
     "eval:memory": "tsx src/memory/eval/eval-runner.ts",

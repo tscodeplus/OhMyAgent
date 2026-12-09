@@ -218,13 +218,13 @@ const MAX_UNLOCKED_TOOLS_IN_CONTEXT = 20;
 // previous test left behind. Production keeps the shared instance, which is
 // what preserves the cross-turn behavior the hoisting exists for.
 
-interface InjectedOffer {
+export interface InjectedOffer {
   memories: InjectionOfferItem[];
   messages: InjectionOfferItem[];
   notes: InjectionOfferItem[];
 }
 
-interface PendingCompression {
+export interface PendingCompression {
   summary: string;
   cutPoint: number;
   lastMessageRef: unknown;
@@ -1541,10 +1541,8 @@ export function recordInjectionReference(params: {
   refs: string[];
   /** Which lane's offer these refs may match. */
   lane?: InjectedBlockLane;
-  /** Defaults to the shared process state; tests inject their own. */
-  state?: TurnContextState;
 }): void {
-  const state = params.state ?? sharedTurnContextState;
+  const state = sharedTurnContextState;
   const lane = params.lane ?? 'messages';
   const scopeKey = injectionScopeKey(params.agentId, params.sessionKey);
   const offer = state.injectedOfferBySession.get(scopeKey);
@@ -1657,10 +1655,8 @@ export function readInjectionReferences(params: {
   agentId?: string;
   sessionKey?: string;
   answerText: string;
-  /** Defaults to the shared process state; tests inject their own. */
-  state?: TurnContextState;
 }): void {
-  const state = params.state ?? sharedTurnContextState;
+  const state = sharedTurnContextState;
   const answer = params.answerText;
   if (!answer) return;
   const haystack = normalizeReferenceText(answer.slice(0, REFERENCE_MAX_ANSWER_CHARS));

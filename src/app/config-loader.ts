@@ -210,30 +210,39 @@ function yamlBool(val: unknown, defaultVal: boolean, key = ''): boolean {
 //
 // A leaf listed in CONFIG_LEAVES is mapped in both directions by the loops
 // below: `yaml` is the canonical YAML path (snake_case, what a hand-edited file
-// and the WebUI writer both use), `js` is the AppConfig path, and `aliases` are
-// extra YAML spellings accepted on read only (camelCase saves from older WebUI
-// versions, legacy keys). Structural cases -- a section that only exists when
-// enabled, a value derived from two others, array-of-model providers -- cannot
-// be a path pair and stay hand-written.
+// and the WebUI writer both use) and `js` is the AppConfig path. `read` lists
+// extra YAML spellings accepted on read (camelCase saves from older WebUI
+// versions, legacy keys) in the exact priority order the old hand-written code
+// used -- the order differed per field, so it cannot be a global convention.
+// Structural cases -- a section that only exists when enabled, a value derived
+// from two others, array-of-model providers -- cannot be a path pair and stay
+// hand-written.
 
-interface ConfigLeaf {
+interface ConfigLeafBase {
   /** Canonical YAML path, e.g. 'channels.feishu.app_id'. */
   yaml: string;
   /** AppConfig path, e.g. 'feishu.appId'. */
   js: string;
-  /** Alternate YAML spellings accepted on read, highest priority first. */
-  aliases?: string[];
-  kind: 'string' | 'number' | 'boolean' | 'stringList';
-  /** Forward-side value when the YAML key is absent. */
-  fallback?: string | number | boolean;
   /**
-   * Leave the JS key out instead of writing a fallback: 'absent' when YAML has
-   * nothing, 'falsy' also for '' / 0 / false (the `x ? ... : undefined` idiom).
+   * Every YAML spelling accepted on read, highest priority first. Defaults to
+   * `[yaml]`; include `yaml` itself when adding legacy spellings.
    */
-  omit?: 'absent' | 'falsy';
-  /** Error label. Defaults to the JS path; set it to keep a historical text. */
+  read?: string[];
+  /** Skip the JS key when the YAML value is falsy (the `x ? ... : undefined` idiom). */
+  omitWhenFalsy?: boolean;
+  /** Error label. Defaults to the YAML path, the key the user actually wrote. */
   label?: string;
 }
+
+/**
+ * `kind` and `fallback` are one union so a wrong default type (a boolean on a
+ * string leaf) is a compile error instead of a cast that lies at runtime.
+ */
+type ConfigLeaf =
+  | (ConfigLeafBase & { kind: 'string'; fallback?: string })
+  | (ConfigLeafBase & { kind: 'number'; fallback?: number })
+  | (ConfigLeafBase & { kind: 'boolean'; fallback?: boolean })
+  | (ConfigLeafBase & { kind: 'stringList'; fallback?: string });
 
 /** Read a dotted path, treating null like a missing key (the old `??` chains). */
 function readPath(root: unknown, path: string): unknown {
@@ -243,6 +252,16 @@ function readPath(root: unknown, path: string): unknown {
     node = (node as Record<string, unknown>)[part];
   }
   return node ?? undefined;
+}
+
+/** Whether a dotted path exists, even when its value is undefined. */
+function hasPath(root: unknown, path: string): boolean {
+  let node: unknown = root;
+  for (const part of path.split('.')) {
+    if (node == null || typeof node !== 'object' || !(part in node)) return false;
+    node = (node as Record<string, unknown>)[part];
+  }
+  return true;
 }
 
 /** Write a dotted path, creating objects on the way. */
@@ -292,9 +311,9 @@ function mergePath(
   node[parts[parts.length - 1]!] = value;
 }
 
-/** The first spelling present in the YAML, camelCase aliases before snake_case. */
+/** The first spelling present in the YAML, in the leaf's declared order. */
 function readLeaf(root: Record<string, unknown>, leaf: ConfigLeaf): unknown {
-  for (const path of [...(leaf.aliases ?? []), leaf.yaml]) {
+  for (const path of leaf.read ?? [leaf.yaml]) {
     const value = readPath(root, path);
     if (value !== undefined) return value;
   }
@@ -308,22 +327,30 @@ function coerceLeaf(leaf: ConfigLeaf, value: unknown): unknown {
   const label = leaf.label ?? leaf.yaml;
   switch (leaf.kind) {
     case 'string':
-      return str(value, (leaf.fallback as string | undefined) ?? '', label);
+      return str(value, leaf.fallback ?? '', label);
     case 'number':
-      return num(value, (leaf.fallback as number | undefined) ?? 0, label);
+      return num(value, leaf.fallback ?? 0, label);
     case 'boolean':
-      return yamlBool(value, (leaf.fallback as boolean | undefined) ?? false, label);
+      return yamlBool(value, leaf.fallback ?? false, label);
     case 'stringList':
-      return strList(value, (leaf.fallback as string | undefined) ?? '', label);
+      return strList(value, leaf.fallback ?? '', label);
   }
 }
 
 /** Forward half: write every table leaf into the raw AppConfig shape. */
 function applyConfigLeaves(root: Record<string, unknown>, raw: Record<string, unknown>): void {
   for (const leaf of CONFIG_LEAVES) {
+    // The two conventions coexist while the migration is in progress. A leaf
+    // that is already in the raw object means the hand-written mapper still
+    // sets it: the two definitions would drift silently, so fail loudly and
+    // make the author delete the old line.
+    if (hasPath(raw, leaf.js)) {
+      throw new Error(
+        `config-loader: '${leaf.js}' is mapped twice (hand-written and CONFIG_LEAVES)`,
+      );
+    }
     const value = readLeaf(root, leaf);
-    if (leaf.omit === 'absent' && value === undefined) continue;
-    if (leaf.omit === 'falsy' && !value) continue;
+    if (leaf.omitWhenFalsy && !value) continue;
     setPath(raw, leaf.js, coerceLeaf(leaf, value));
   }
 }
@@ -440,7 +467,7 @@ const CONFIG_LEAVES: readonly ConfigLeaf[] = [
   // ── tools.shell (scalars; enabled has a legacy sibling key) ──
   {
     yaml: 'tools.shell.enabled',
-    aliases: ['tools.shell_enabled'],
+    read: ['tools.shell.enabled', 'tools.shell_enabled'],
     js: 'tools.shellEnabled',
     kind: 'boolean',
     fallback: true,
@@ -483,7 +510,7 @@ const CONFIG_LEAVES: readonly ConfigLeaf[] = [
   },
   {
     yaml: 'tools.shell.approval_timeout_sec',
-    aliases: ['tools.shellApprovalTimeoutSec'],
+    read: ['tools.shellApprovalTimeoutSec', 'tools.shell.approval_timeout_sec'],
     js: 'tools.shellApprovalTimeoutSec',
     kind: 'number',
     fallback: 600,
@@ -506,25 +533,25 @@ const CONFIG_LEAVES: readonly ConfigLeaf[] = [
     yaml: 'web_search.tavily_api_key',
     js: 'webSearch.tavilyApiKey',
     kind: 'string',
-    omit: 'falsy',
+    omitWhenFalsy: true,
   },
   {
     yaml: 'web_search.exa_api_key',
     js: 'webSearch.exaApiKey',
     kind: 'string',
-    omit: 'falsy',
+    omitWhenFalsy: true,
   },
   {
     yaml: 'web_search.baidu_api_key',
     js: 'webSearch.baiduApiKey',
     kind: 'string',
-    omit: 'falsy',
+    omitWhenFalsy: true,
   },
   {
     yaml: 'web_search.anysearch_api_key',
     js: 'webSearch.anysearchApiKey',
     kind: 'string',
-    omit: 'falsy',
+    omitWhenFalsy: true,
   },
   {
     yaml: 'web_search.timeout_ms',

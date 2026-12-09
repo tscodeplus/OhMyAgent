@@ -1,0 +1,5 @@
+{
+  "@typescript-eslint/no-explicit-any": 597,
+  "@typescript-eslint/no-floating-promises": 101,
+  "react-hooks/exhaustive-deps": 18
+}
