@@ -880,6 +880,63 @@ describe('MemoryRetriever — commonality coverage path', () => {
   });
 });
 
+describe('MemoryRetriever cosine fallback', () => {
+  function build(embeddingRepo: Record<string, unknown>) {
+    const memory = createMockMemory({ id: 'mem-1', content: 'candidate' });
+    return new MemoryRetriever({
+      memoryRepository: createMockMemoryRepository([memory]) as any,
+      embeddingRepository: embeddingRepo as any,
+      embeddingClient: createMockEmbeddingClient() as any,
+      embeddingCacheRepo: createMockEmbeddingCacheRepo(),
+      db: createMockDb(),
+    });
+  }
+
+  it('skips the cosine scan when the vec index is complete', async () => {
+    // An empty vec result then means "no match", not "index gap": re-scoring
+    // every candidate in JS would repeat the same answer at 90-800ms a call.
+    const cosineSearch = vi.fn(() => [{ memory_id: 'mem-1', score: 0.9 }]);
+    const retriever = build({
+      isVecAvailable: () => true,
+      vecSearch: vi.fn(() => []),
+      vecIndexIncomplete: () => false,
+      count: () => 1,
+      cosineSearch,
+    });
+
+    await retriever.retrieve({ query: 'complete index probe', topK: 5 });
+    expect(cosineSearch).not.toHaveBeenCalled();
+  });
+
+  it('still scans when the vec index is missing rows', async () => {
+    const cosineSearch = vi.fn(() => [{ memory_id: 'mem-1', score: 0.9 }]);
+    const retriever = build({
+      isVecAvailable: () => true,
+      vecSearch: vi.fn(() => []),
+      vecIndexIncomplete: () => true,
+      count: () => 1,
+      cosineSearch,
+    });
+
+    const results = await retriever.retrieve({ query: 'incomplete index probe', topK: 5 });
+    expect(cosineSearch).toHaveBeenCalled();
+    expect(results.map((r) => r.id)).toEqual(['mem-1']);
+  });
+
+  it('keeps the fallback when the repository cannot report index coverage', async () => {
+    const cosineSearch = vi.fn(() => [{ memory_id: 'mem-1', score: 0.9 }]);
+    const retriever = build({
+      isVecAvailable: () => true,
+      vecSearch: vi.fn(() => []),
+      count: () => 1,
+      cosineSearch,
+    });
+
+    await retriever.retrieve({ query: 'unknown coverage probe', topK: 5 });
+    expect(cosineSearch).toHaveBeenCalled();
+  });
+});
+
 function dot(a: Float32Array, b: Float32Array): number {
   let s = 0;
   for (let i = 0; i < a.length; i++) s += a[i] * b[i];

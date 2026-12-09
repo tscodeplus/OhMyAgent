@@ -212,6 +212,30 @@ export class EmbeddingRepository {
     return sqliteVecAvailable(this.db);
   }
 
+  /**
+   * True when the vec0 index does not cover every active embedding.
+   *
+   * The JS cosine scan is a repair path for exactly this case: an embedding
+   * whose vec insert failed (logged as memory.embedding.vec_insert_failed) is
+   * unsearchable through vec0 until backfillVec() runs. When the counts agree,
+   * an empty vec result is the answer, and re-scoring every candidate in JS
+   * only repeats it more slowly.
+   */
+  vecIndexIncomplete(): boolean {
+    if (!sqliteVecTableReady(this.db)) return true;
+    const indexed = this.db.prepare('SELECT count(*) AS n FROM vec_memory_embeddings').get() as {
+      n: number;
+    };
+    const active = this.db
+      .prepare(
+        `SELECT count(*) AS n FROM memory_embeddings me
+         JOIN memories m ON m.id = me.memory_id
+         WHERE m.status = 'active'`,
+      )
+      .get() as { n: number };
+    return indexed.n < active.n;
+  }
+
   backfillVec(limit: number = 10000): number {
     const rows = this.db
       .prepare(

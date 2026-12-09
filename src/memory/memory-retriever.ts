@@ -622,10 +622,19 @@ export class MemoryRetriever {
       const vectorResults = vecAvailable
         ? this.embeddingRepository.vecSearch(queryEmbedding, limit, candidateIds)
         : [];
+      // The cosine scan is a repair path, not a second opinion: it exists for
+      // embeddings missing from the vec0 index (failed inserts before a
+      // backfill). When the index is complete an empty vec result IS the
+      // answer, and re-scoring every candidate in JS only repeats it -- at
+      // 90-800ms per call depending on table size (scripts/bench-memory-read).
+      const needsCosine =
+        !vecAvailable || (this.embeddingRepository.vecIndexIncomplete?.() ?? true);
       const cosineResults =
         vectorResults.length > 0
           ? vectorResults
-          : this.embeddingRepository.cosineSearch(queryEmbedding, limit, candidateIds);
+          : needsCosine
+            ? this.embeddingRepository.cosineSearch(queryEmbedding, limit, candidateIds)
+            : [];
       return this.toSourceResults(
         cosineResults.map((r) => ({ memoryId: r.memory_id, distance: 1 - r.score })),
         vectorResults.length > 0 ? 'vector' : 'cosine',
