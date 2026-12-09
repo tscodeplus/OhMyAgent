@@ -40,7 +40,8 @@
     "dist:desktop:mac": "cd desktop && npm run tauri:build:mac",
     "bundle:sidecar-deps": "cd desktop && npm run bundle-deps",
     "format": "prettier --write src tests extensions ui/src scripts",
-    "format:check": "prettier --check src tests extensions ui/src scripts"
+    "format:check": "prettier --check src tests extensions ui/src scripts",
+    "test:ui": "pnpm -C ui test"
   },
   "engines": {
     "node": ">=22"

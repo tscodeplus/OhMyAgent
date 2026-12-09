@@ -57,6 +57,11 @@ jobs:
       - name: Test with coverage
         run: pnpm test:coverage
 
+      # The WebUI has its own package and lockfile, so its tests are run
+      # through its own vitest (jsdom + Testing Library).
+      - name: Test WebUI
+        run: pnpm test:ui
+
   # Formatting gate: cheap (seconds) and eliminates style-churn diffs.
   # Scope + ignores live in .prettierignore (src/pi-mono is upstream-replaced
   # and must never be reformatted).

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 /**
  * Long-press (touch) and right-click (mouse) trigger for row context menus.
@@ -30,6 +30,10 @@ export function useLongPress(
       timerRef.current = null;
     }
   }, []);
+
+  // A pending press must not fire after the row unmounts (it would call
+  // onLongPress on a component that no longer exists).
+  useEffect(() => clear, [clear]);
 
   const onTouchStart = useCallback(
     (e: React.TouchEvent) => {
