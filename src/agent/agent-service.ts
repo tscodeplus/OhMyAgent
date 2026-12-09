@@ -562,6 +562,159 @@ export class AgentService {
    * Execute a prompt — reuses the existing Agent for conversation continuity.
    * Creates a new Agent only on the first call or when the session changes.
    */
+  /**
+   * Skill self-evolution feedback loop, satisfaction half.
+   *
+   * Runs before the runtime build so it only picks up entries left over from a
+   * previous turn (same-turn activations are consumed at completion). The
+   * activator Map has no cleanup of its own, so the entry is taken and deleted
+   * here; a pending feedback id is credited with this message's inferred
+   * satisfaction and then dropped.
+   */
+  private inferTurnSatisfaction(sessionId: string, input: string): void {
+    const leftoverFeedback = activeSkillFeedbackIds.get(sessionId);
+    if (leftoverFeedback) {
+      this.pendingSatisfaction.set(sessionId, leftoverFeedback.feedbackId);
+      activeSkillFeedbackIds.delete(sessionId);
+    }
+    // Infer the previous turn's user satisfaction from this new message.
+    const pendingFeedbackId = this.pendingSatisfaction.get(sessionId);
+    if (!pendingFeedbackId) return;
+    const sat = inferSatisfaction(input);
+    if (sat === null) return;
+    this.sessionSatisfaction.set(sessionId, sat === 1 ? 'satisfied' : 'dissatisfied');
+    try {
+      this.getServices?.()?.skillMetricsService?.recordSatisfaction(pendingFeedbackId, sat);
+    } catch (err) {
+      // Non-fatal — best-effort metrics recording must never break the turn
+      this.persistence?.logger?.debug(
+        { err, sessionId },
+        'recordSatisfaction failed — best-effort',
+      );
+    }
+    this.pendingSatisfaction.delete(sessionId);
+  }
+
+  /**
+   * Rebuild a cold session's history from the database.
+   *
+   * "Cold" is not only a restart: the runtime is also gone after an idle/TTL
+   * eviction, LRU eviction, a turn error on an unresumable transcript, or
+   * `invalidateRuntimes()` sweeping idle sessions when the MCP tool set
+   * changed. The caller's explicit historyMessages and a session cleared by
+   * /new or /clear both skip the read.
+   *
+   * The row cap is at most the structural guardrail; the real bound on what
+   * reaches the model is the transform's token budget, which runs on the first
+   * call of the reloaded session exactly as for a warm one (context-budget.ts).
+   * Reading the guardrail -- not the old 100 -- keeps the cold path from
+   * silently loading less history than a warm path would have kept: 100 was a
+   * message count and one tool turn can exceed it.
+   *
+   * Returns the rows (with a leading summary message when one exists) and the
+   * stored compression summary the rebuilt transform resumes from (review
+   * #P4): without the seed its next compression re-summarizes the transcript
+   * from scratch instead of continuing from the summary it already begins
+   * with. The scope key is resolved inside the factory, so the seed rides
+   * through create() options rather than a module-level setter.
+   */
+  private loadColdHistory(args: {
+    sessionId: string;
+    agentIdFromSession?: string;
+    options?: AgentServiceOptions;
+  }): {
+    historyMessages?: AgentServiceOptions['historyMessages'];
+    compressionSummarySeed?: string;
+  } {
+    const { sessionId, agentIdFromSession, options } = args;
+    let historyMessages = options?.historyMessages;
+    let compressionSummarySeed: string | undefined;
+    const wasCleared = this.clearedSessions.has(sessionId);
+    if (wasCleared) this.clearedSessions.delete(sessionId);
+    if (!historyMessages && this.persistence && sessionId !== 'default' && !wasCleared) {
+      try {
+        // A stored compression summary already speaks for everything before
+        // it, so read only the rows written after it — otherwise the reload
+        // would replay material the summary replaced.
+        const summary = this.persistence.contextSummaryRepository?.find(
+          sessionId,
+          agentIdFromSession ?? options?.agentId ?? 'default',
+        );
+        // Review 2026-12-07 #P4: seed the rebuilt transform's
+        // incremental-compression state with the stored summary. The new
+        // transform starts with an empty `lastCompressionSummaryBySession`,
+        // so without this its next compression re-summarizes everything from
+        // scratch (full SUMMARIZATION_PROMPT) instead of continuing from the
+        // summary the transcript already begins with (UPDATE_PROMPT) — an
+        // information-preserving path either way, but the incremental one is
+        // cheaper and structurally better. The seed rides through
+        // `factory.create()` options (`compressionSummarySeed` below): the
+        // scope key is resolved inside the factory (runtimeAgentId is not
+        // known here), so a module-level setter would write a key the
+        // transform never reads. Observability and state only: no request
+        // bytes change.
+        compressionSummarySeed = summary?.summary?.trim() ? summary.summary : undefined;
+        const rows = summary
+          ? this.persistence.messageRepository.findBySessionIdSince(
+              sessionId,
+              summary.covered_through_ms,
+              MAX_CONTEXT_MESSAGES,
+            )
+          : this.persistence.messageRepository
+              .findBySessionIdDesc(sessionId, MAX_CONTEXT_MESSAGES)
+              .reverse();
+
+        // created_at is a TEXT epoch-ms digit string — new Date() yields NaN
+        // for it, which poisoned every downstream timestamp compare.
+        const runs =
+          this.persistence.toolRunRepository?.findBySessionId(sessionId, TOOL_RUN_RELOAD_LIMIT) ??
+          [];
+        let runCursor = 0;
+        const rowTimestamps = rows.map((m) => parseEpochMs(m.created_at));
+        const parsed: HistoryItem[] = rows.map((m, i) => {
+          const turnRuns: typeof runs = [];
+          if (m.role === 'assistant') {
+            // A tool executes AFTER the message that requested it, so this
+            // row's runs are the ones that started before the NEXT row's
+            // content. Rows are stamped with the time their content was
+            // produced, which makes that window the only correct pairing.
+            // The last row of the session has no next row to bound it, so it
+            // keeps the old "not after me" rule — that is what keeps a run
+            // from a later turn (no row yet) out of this one.
+            const isLast = i + 1 >= rowTimestamps.length;
+            const ownTs = rowTimestamps[i]!;
+            const nextTs = isLast ? Number.POSITIVE_INFINITY : rowTimestamps[i + 1]!;
+            while (runCursor < runs.length) {
+              const runTs = parseEpochMs((runs[runCursor] as { created_at?: string }).created_at);
+              if (isLast ? runTs > ownTs : runTs >= nextTs) break;
+              turnRuns.push(runs[runCursor++]!);
+            }
+          }
+          return historyRowToItem(m, turnRuns);
+        });
+        if (this.persistence.offloadDir) {
+          attachArchivedToolResults(parsed, sessionId, this.persistence.offloadDir);
+        }
+
+        historyMessages = summary
+          ? [contextSummaryMessage(summary.summary, summary.covered_through_ms), ...parsed]
+          : parsed;
+
+        this.persistence.logger.debug(
+          { sessionId, loaded: parsed.length, fromSummary: Boolean(summary) },
+          'History reloaded for a cold session',
+        );
+      } catch {
+        // Non-fatal — start with empty history if the DB read fails
+        this.persistence?.logger?.debug(
+          { sessionId },
+          'History load failed — starting with empty history',
+        );
+      }
+    }
+    return { historyMessages, compressionSummarySeed };
+  }
+
   async execute(input: string, options?: AgentServiceOptions): Promise<Agent> {
     const sessionId = options?.sessionId ?? 'default';
     let runtime = this.runtimes.get(sessionId);
@@ -573,33 +726,7 @@ export class AgentService {
       throw new SessionBusyError(sessionId);
     }
 
-    // ---- Skill self-evolution feedback loop: satisfaction inference ----
-    // Runs before the runtime build so it only picks up entries left over
-    // from a previous turn (same-turn activations are consumed at completion).
-    // The activator Map has no cleanup of its own — take-and-delete here.
-    const leftoverFeedback = activeSkillFeedbackIds.get(sessionId);
-    if (leftoverFeedback) {
-      this.pendingSatisfaction.set(sessionId, leftoverFeedback.feedbackId);
-      activeSkillFeedbackIds.delete(sessionId);
-    }
-    // Infer the previous turn's user satisfaction from this new message.
-    const pendingFeedbackId = this.pendingSatisfaction.get(sessionId);
-    if (pendingFeedbackId) {
-      const sat = inferSatisfaction(input);
-      if (sat !== null) {
-        this.sessionSatisfaction.set(sessionId, sat === 1 ? 'satisfied' : 'dissatisfied');
-        try {
-          this.getServices?.()?.skillMetricsService?.recordSatisfaction(pendingFeedbackId, sat);
-        } catch (err) {
-          // Non-fatal — best-effort metrics recording must never break the turn
-          this.persistence?.logger?.debug(
-            { err, sessionId },
-            'recordSatisfaction failed — best-effort',
-          );
-        }
-        this.pendingSatisfaction.delete(sessionId);
-      }
-    }
+    this.inferTurnSatisfaction(sessionId, input);
 
     const agentIdFromSession = this.sessionAgentMap.get(sessionId);
 
@@ -678,106 +805,13 @@ export class AgentService {
         setSessionAgent(sessionId, agentIdFromSession);
       }
 
-      // Rebuild context for a cold session. "Cold" is not only a restart: the
-      // runtime is also gone after an idle/TTL eviction, LRU eviction, a turn
-      // error on an unresumable transcript, or `invalidateRuntimes()` sweeping
-      // idle sessions when the MCP tool set changed. Skip when the caller already
-      // provided historyMessages explicitly, or when the session was cleared by
-      // /new or /clear.
-      //
-      // The row cap reads at most the structural guardrail; the actual bound on
-      // what reaches the model is the transform's token budget, which runs on
-      // the first call of the reloaded session exactly as it does for a warm
-      // one (context-budget.ts). Reading the guardrail — not the old 100 — keeps
-      // the cold path from silently loading less history than a warm path would
-      // have kept: the 100 was a message count, and one tool turn can exceed it.
-      let historyMessages = options?.historyMessages;
-      /** Cold-recovery seed (review #P4): the stored compression summary the
-       *  rebuilt transform resumes from; assigned in the DB read below. */
-      let compressionSummarySeed: string | undefined;
-      const wasCleared = this.clearedSessions.has(sessionId);
-      if (wasCleared) this.clearedSessions.delete(sessionId);
-      if (!historyMessages && this.persistence && sessionId !== 'default' && !wasCleared) {
-        try {
-          // A stored compression summary already speaks for everything before
-          // it, so read only the rows written after it — otherwise the reload
-          // would replay material the summary replaced.
-          const summary = this.persistence.contextSummaryRepository?.find(
-            sessionId,
-            agentIdFromSession ?? options?.agentId ?? 'default',
-          );
-          // Review 2026-12-07 #P4: seed the rebuilt transform's
-          // incremental-compression state with the stored summary. The new
-          // transform starts with an empty `lastCompressionSummaryBySession`,
-          // so without this its next compression re-summarizes everything from
-          // scratch (full SUMMARIZATION_PROMPT) instead of continuing from the
-          // summary the transcript already begins with (UPDATE_PROMPT) — an
-          // information-preserving path either way, but the incremental one is
-          // cheaper and structurally better. The seed rides through
-          // `factory.create()` options (`compressionSummarySeed` below): the
-          // scope key is resolved inside the factory (runtimeAgentId is not
-          // known here), so a module-level setter would write a key the
-          // transform never reads. Observability and state only: no request
-          // bytes change.
-          compressionSummarySeed = summary?.summary?.trim() ? summary.summary : undefined;
-          const rows = summary
-            ? this.persistence.messageRepository.findBySessionIdSince(
-                sessionId,
-                summary.covered_through_ms,
-                MAX_CONTEXT_MESSAGES,
-              )
-            : this.persistence.messageRepository
-                .findBySessionIdDesc(sessionId, MAX_CONTEXT_MESSAGES)
-                .reverse();
-
-          // created_at is a TEXT epoch-ms digit string — new Date() yields NaN
-          // for it, which poisoned every downstream timestamp compare.
-          const runs =
-            this.persistence.toolRunRepository?.findBySessionId(sessionId, TOOL_RUN_RELOAD_LIMIT) ??
-            [];
-          let runCursor = 0;
-          const rowTimestamps = rows.map((m) => parseEpochMs(m.created_at));
-          const parsed: HistoryItem[] = rows.map((m, i) => {
-            const turnRuns: typeof runs = [];
-            if (m.role === 'assistant') {
-              // A tool executes AFTER the message that requested it, so this
-              // row's runs are the ones that started before the NEXT row's
-              // content. Rows are stamped with the time their content was
-              // produced, which makes that window the only correct pairing.
-              // The last row of the session has no next row to bound it, so it
-              // keeps the old "not after me" rule — that is what keeps a run
-              // from a later turn (no row yet) out of this one.
-              const isLast = i + 1 >= rowTimestamps.length;
-              const ownTs = rowTimestamps[i]!;
-              const nextTs = isLast ? Number.POSITIVE_INFINITY : rowTimestamps[i + 1]!;
-              while (runCursor < runs.length) {
-                const runTs = parseEpochMs((runs[runCursor] as { created_at?: string }).created_at);
-                if (isLast ? runTs > ownTs : runTs >= nextTs) break;
-                turnRuns.push(runs[runCursor++]!);
-              }
-            }
-            return historyRowToItem(m, turnRuns);
-          });
-          if (this.persistence.offloadDir) {
-            attachArchivedToolResults(parsed, sessionId, this.persistence.offloadDir);
-          }
-
-          historyMessages = summary
-            ? [contextSummaryMessage(summary.summary, summary.covered_through_ms), ...parsed]
-            : parsed;
-
-          this.persistence.logger.debug(
-            { sessionId, loaded: parsed.length, fromSummary: Boolean(summary) },
-            'History reloaded for a cold session',
-          );
-        } catch {
-          // Non-fatal — start with empty history if the DB read fails
-          this.persistence?.logger?.debug(
-            { sessionId },
-            'History load failed — starting with empty history',
-          );
-        }
-      }
+      // Rebuild context for a cold session (see loadColdHistory for what
+      // "cold" covers).
+      const { historyMessages, compressionSummarySeed } = this.loadColdHistory({
+        sessionId,
+        agentIdFromSession,
+        options,
+      });
 
       const turnContext: AgentTurnContext = {
         judgedSkillIds,
