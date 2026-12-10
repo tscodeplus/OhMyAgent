@@ -26,6 +26,7 @@ import { migrateV38 } from './migration-v38.js';
 import { migrateV39 } from './migration-v39.js';
 import { migrateV40 } from './migration-v40.js';
 import { migrateV41 } from './migration-v41.js';
+import { migrateV42 } from './migration-v42.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -365,6 +366,19 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V41] bot tables migration failed — continuing');
+  }
+
+  // v42: `bot_bindings.source` — who wrote a binding, so the config sync can
+  // reclaim its own rows and leave a chat claimed from the WebUI inbox alone.
+  // Runs after v41, which creates the table it alters; the default 'user' keeps
+  // the first post-upgrade sync from unbinding rows that predate the column.
+  try {
+    const v42Result = migrateV42(db);
+    if (v42Result.added.length > 0) {
+      logger.info(`[V42] Bot binding provenance: added columns: ${v42Result.added.join(', ')}`);
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V42] bot_bindings.source migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

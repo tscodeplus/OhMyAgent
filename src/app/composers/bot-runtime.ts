@@ -9,11 +9,13 @@
  * at boot:
  *
  *   1. **config → registry sync** (§5.1): `bots.items[]` and `workers[]` are
- *      upserted so the hot path can read a table instead of parsing YAML, and a
- *      bot the config no longer lists is deleted (with its bindings, through the
- *      schema's cascade) so "removed from config.yaml" lasts past the next boot.
- *      A chat *claimed* from the WebUI's inbox (§16.6) is a binding without a
- *      config entry, so it survives every restart for as long as its bot does.
+ *      upserted so the hot path can read a table instead of parsing YAML, a bot
+ *      the config no longer lists is deleted (with its bindings, through the
+ *      schema's cascade), and a *chat* dropped from a bot's `channels:` list loses
+ *      the binding that made it route — so "removed from config.yaml" lasts past
+ *      the next boot for chats as well as bots. The sync only reclaims rows it
+ *      wrote itself (`source='config'`); a chat *claimed* from the WebUI's inbox
+ *      (§16.6) carries `source='user'` and survives every reload and restart.
  *   2. **cross-reference validation**: a bot whose `agent:` id is not in
  *      `agents:`, or whose `workers:` id is not in `workers:`, fails here, at
  *      boot, naming both ids. Discovering it at the first message would put a
@@ -156,7 +158,12 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
 
   const synced = syncRegistry(config, botServices, resolveAgent);
   logger.info(
-    { bots: synced.bots, workers: synced.workers, removed: synced.removed.length },
+    {
+      bots: synced.bots,
+      workers: synced.workers,
+      removed: synced.removed.length,
+      reclaimed: synced.reclaimed,
+    },
     '[bots] registry synced from config.yaml',
   );
 
@@ -259,6 +266,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
             bots: synced.bots,
             workers: synced.workers,
             removed: synced.removed,
+            reclaimed: synced.reclaimed,
             live: botServices.workerJobRepository.listLive().length,
           },
           '[bots] runtime reloaded',
@@ -300,13 +308,17 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
 /**
  * Materialise `bots:` / `workers:` into their tables (§5.1).
  *
- * Upsert for both, plus one delete: a bot the config no longer lists is removed,
- * because the table is a *materialised copy* of `bots.items[]` and a removed bot
- * must stop answering — on a hot reload and after a restart alike, or "removed
- * from config.yaml" would only last until the next boot. `bot_bindings` follows
- * through the schema's `ON DELETE CASCADE`, so the chats that bot claimed become
- * unbound; a binding the config never listed still survives every boot as long as
- * its bot does (that is the WebUI's "claim this chat" flow, §16.6).
+ * Upsert for both, plus two deletes, and the pair is what makes "removed from
+ * config.yaml" mean something: a bot the config no longer lists is removed (with
+ * its bindings, through the schema's `ON DELETE CASCADE`), and a chat dropped from
+ * a bot's `channels:` list loses its binding through the reconcile below. Without
+ * the second delete the row outlives the config entry — the row is what the router
+ * resolves, so the chat kept answering as that bot after a restart while
+ * `/api/bots/bindings` reported the row as no longer coming from the config.
+ *
+ * The reconcile only ever touches `source='config'` rows: a chat claimed from the
+ * WebUI inbox (§16.6) is a `'user'` row, so it survives every reload and restart
+ * even though `bots.items[].channels` never listed it.
  *
  * Every write happens after the whole section has been validated: a reload is
  * all-or-nothing. Failing halfway would leave the table holding part of the new
@@ -317,7 +329,7 @@ function syncRegistry(
   config: AppConfig,
   botServices: BotServices,
   resolveAgent: BotRuntimeInput['resolveAgent'],
-): { bots: number; workers: number; removed: string[] } {
+): { bots: number; workers: number; removed: string[]; reclaimed: number } {
   const configured = config.bots?.items ?? [];
   const workers = config.workers ?? [];
 
@@ -353,6 +365,7 @@ function syncRegistry(
     });
   }
 
+  let reclaimed = 0;
   for (const bot of configured) {
     botServices.botRepository.upsert({
       id: bot.id,
@@ -367,8 +380,19 @@ function syncRegistry(
         channel: binding.channel,
         chatId: binding.chat,
         botId: bot.id,
+        // Provenance is what lets the reconcile below delete this row later: a
+        // binding written here belongs to the file, not to a person.
+        source: 'config',
       });
     }
+    // The reconcile: the bot's config-sourced bindings that `channels:` no longer
+    // lists are exactly the chats this sync has released. A claimed chat is not a
+    // candidate (it is `'user'`), and a chat the config lists for another bot was
+    // just moved there by the `bind` above, so it is not in this bot's list either.
+    reclaimed += botServices.botRepository.removeStaleConfigBindings(
+      bot.id,
+      bot.channels.map((binding) => ({ channel: binding.channel, chatId: binding.chat })),
+    );
   }
 
   // A bot the file no longer lists stops routing here: the row is what the
@@ -380,7 +404,7 @@ function syncRegistry(
     if (botServices.botRepository.remove(row.id)) removed.push(row.id);
   }
 
-  return { bots: configured.length, workers: config.workers?.length ?? 0, removed };
+  return { bots: configured.length, workers: config.workers?.length ?? 0, removed, reclaimed };
 }
 
 /**

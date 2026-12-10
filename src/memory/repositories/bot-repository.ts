@@ -21,11 +21,22 @@ export interface BotRow {
   created_at: number;
 }
 
+/**
+ * Who wrote a binding (migration-v42).
+ *
+ * `'config'` rows are a materialised copy of `bots.items[].channels` and are
+ * reclaimed when the file stops listing them; `'user'` rows are a human claim
+ * (§16.6, `POST /api/bots/:botId/bindings`) that no sync may delete.
+ */
+export type BotBindingSource = 'config' | 'user';
+
 /** A row of `bot_bindings` — one chat answered by one bot. */
 export interface BotBindingRow {
   channel: string;
   chat_id: string;
   bot_id: string;
+  /** Who created the row; see {@link BotBindingSource}. */
+  source: BotBindingSource;
   /** Epoch ms. */
   created_at: number;
 }
@@ -44,6 +55,14 @@ export interface BindBotInput {
   channel: string;
   chatId: string;
   botId: string;
+  /** Default `'user'`: a write nobody declared comes from a human, not the config. */
+  source?: BotBindingSource;
+}
+
+/** A binding's primary key, as the reconciler compares it. */
+export interface BindBotKey {
+  channel: string;
+  chatId: string;
 }
 
 function toBotRow(raw: Record<string, unknown>): BotRow {
@@ -63,8 +82,16 @@ function toBindingRow(raw: Record<string, unknown>): BotBindingRow {
     channel: raw.channel as string,
     chat_id: raw.chat_id as string,
     bot_id: raw.bot_id as string,
+    // A database whose v42 has not run reads as a human claim. That is the side
+    // that is never deleted by a sync, which is the only safe way to be wrong.
+    source: raw.source === 'config' ? 'config' : 'user',
     created_at: parseEpochMs(raw.created_at),
   };
+}
+
+/** Composite-key spelling for the (channel, chat_id) primary key, for set lookups. */
+function bindingKey(channel: string, chatId: string): string {
+  return `${channel}\u0000${chatId}`;
 }
 
 /**
@@ -120,23 +147,57 @@ export class BotRepository {
   }
 
   /**
-   * Bind a chat to a bot. Rebinding is an update rather than an error: §5.1 keeps
-   * bindings the config no longer lists, and the WebUI's "claim this chat" flow
-   * (§16.6) has to be able to move one.
+   * Bind a chat to a bot. Rebinding is an update rather than an error: the WebUI's
+   * "claim this chat" flow (§16.6) has to be able to move one, and a config entry
+   * has to be able to re-assert its own row.
+   *
+   * The conflict clause rewrites `source` too, because the last writer decides who
+   * owns the row: a config entry for a chat a human had claimed makes it a config
+   * binding (and so reclaimable), and a human claiming a chat the config lists
+   * makes it theirs (and so permanent until they unlink it).
    */
   bind(input: BindBotInput): void {
     this.db
       .prepare(
-        `INSERT INTO bot_bindings (channel, chat_id, bot_id, created_at)
-         VALUES (@channel, @chat_id, @bot_id, @created_at)
-         ON CONFLICT(channel, chat_id) DO UPDATE SET bot_id = excluded.bot_id`,
+        `INSERT INTO bot_bindings (channel, chat_id, bot_id, source, created_at)
+         VALUES (@channel, @chat_id, @bot_id, @source, @created_at)
+         ON CONFLICT(channel, chat_id) DO UPDATE SET
+           bot_id = excluded.bot_id,
+           source = excluded.source`,
       )
       .run({
         channel: input.channel,
         chat_id: input.chatId,
         bot_id: input.botId,
+        source: input.source ?? 'user',
         created_at: Date.now(),
       });
+  }
+
+  /**
+   * Delete this bot's `source = 'config'` bindings that `keep` no longer lists —
+   * the reclaiming half of the config sync (§5.1).
+   *
+   * Only config rows are considered, so a chat a human claimed (§16.6) survives
+   * every reload and every restart even when `bots.items[].channels` never listed
+   * it. `keep: []` clears the bot's config bindings, which is what an entry with
+   * an empty `channels:` list means.
+   */
+  removeStaleConfigBindings(botId: string, keep: readonly BindBotKey[]): number {
+    const listed = new Set(keep.map((binding) => bindingKey(binding.channel, binding.chatId)));
+    const stale = this.listBindings(botId).filter(
+      (row) => row.source === 'config' && !listed.has(bindingKey(row.channel, row.chat_id)),
+    );
+    if (stale.length === 0) return 0;
+
+    const remove = this.db.prepare('DELETE FROM bot_bindings WHERE channel = ? AND chat_id = ?');
+    // One statement per row, one transaction for the set: a half-applied reconcile
+    // would leave the routing table disagreeing with the config it was built from.
+    return this.db.transaction(() => {
+      let removed = 0;
+      for (const row of stale) removed += remove.run(row.channel, row.chat_id).changes;
+      return removed;
+    })();
   }
 
   /** The router's one lookup: which bot answers this chat, if any. */
@@ -174,7 +235,8 @@ export class BotRepository {
    * Returns whether a row was removed. A binding `config.yaml` lists comes back
    * at the next boot (§5.1 re-applies `bots.items[].channels`), which the route
    * reports as `fromConfig` so the UI can say so instead of pretending the unlink
-   * sticks.
+   * sticks. Deleting a config row here does not change its provenance: the row is
+   * gone and the next sync re-inserts it as `'config'` from the file.
    */
   unbind(channel: string, chatId: string): boolean {
     return (

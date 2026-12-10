@@ -276,6 +276,64 @@ describe('createBotRuntime registry sync', () => {
     expect(runtime!.router.resolve('feishu', 'oc_123')?.id).toBe('dev');
   });
 
+  it('drops the binding of a chat the config no longer lists, so the router misses it', () => {
+    const { db, runtime } = build();
+    expect(runtime!.router.resolve('feishu', 'oc_123')?.id).toBe('dev');
+
+    // `bots.items[].channels` loses one chat and gains another — the config-level
+    // edit the production install reported: the row used to survive it, and the
+    // chat kept routing to the bot while the API said it was not from the config.
+    runtime!.reload(config({ items: [bot({ channels: [{ channel: 'qq', chat: 'group_1' }] })] }));
+
+    const bindings = new BotRepository(db);
+    expect(bindings.findBinding('feishu', 'oc_123')).toBeUndefined();
+    expect(runtime!.router.resolve('feishu', 'oc_123')).toBeUndefined();
+    // The chat the file still lists is bound, and as a config row: the sync owns
+    // what it writes, which is why it could reclaim the other one.
+    expect(bindings.findBinding('qq', 'group_1')).toMatchObject({
+      bot_id: 'dev',
+      source: 'config',
+    });
+    expect(runtime!.router.resolve('qq', 'group_1')?.id).toBe('dev');
+  });
+
+  it('brings a chat the config lists again back as a config-sourced binding', () => {
+    const { db, runtime } = build();
+    runtime!.reload(config({ items: [bot({ channels: [] })] }));
+    expect(new BotRepository(db).findBinding('feishu', 'oc_123')).toBeUndefined();
+
+    runtime!.reload(config());
+
+    // Re-inserted, not resurrected: the row is a fresh config binding with its
+    // provenance intact, so a later removal can reclaim it again.
+    expect(new BotRepository(db).findBinding('feishu', 'oc_123')).toMatchObject({
+      bot_id: 'dev',
+      source: 'config',
+    });
+    expect(runtime!.router.resolve('feishu', 'oc_123')?.id).toBe('dev');
+  });
+
+  it('keeps a human-claimed binding across a reload and a restart', () => {
+    const db = openMemoryDb();
+    const { runtime } = build({ db });
+    // Claimed from the inbox (§16.6) after boot: no `bots.items[].channels` entry.
+    runtime!.botRepository.bind({ channel: 'telegram', chatId: '777', botId: 'dev' });
+    expect(runtime!.botRepository.findBinding('telegram', '777')?.source).toBe('user');
+
+    runtime!.reload(
+      config({ items: [bot({ channels: [{ channel: 'feishu', chat: 'oc_123' }] })] }),
+    );
+    expect(runtime!.router.resolve('telegram', '777')?.id).toBe('dev');
+
+    // A restart is a second runtime over the same database, running the same sync.
+    const restarted = build({ db });
+    expect(restarted.runtime!.router.resolve('telegram', '777')?.id).toBe('dev');
+    expect(new BotRepository(db).findBinding('telegram', '777')).toMatchObject({
+      bot_id: 'dev',
+      source: 'user',
+    });
+  });
+
   it('fails at boot, naming both ids, when a bot points at an unknown agent', () => {
     const db = openMemoryDb();
     expect(() =>

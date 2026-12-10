@@ -100,7 +100,12 @@ export interface BotBindingView {
   botId: string;
   channel: string;
   chatId: string;
-  /** Re-applied by the next boot's `bots.items[].channels` sync (§5.1). */
+  /**
+   * The row's own provenance (`bot_bindings.source`, migration-v42), not a
+   * recomputation from the current config: a config binding the file has since
+   * dropped is *deleted* by the sync, so a surviving row's source is the honest
+   * answer to "would unlinking this stick".
+   */
   fromConfig: boolean;
 }
 
@@ -253,18 +258,12 @@ function toJobDetail(config: AppConfig, row: WorkerJobRow): BotJobDetail {
   };
 }
 
-/** `bots.items[].channels` as `(channel, chatId)` pairs — the config side of a binding. */
-function configBindingKeys(config: AppConfig, botId: string): Set<string> {
-  const bot = (config.bots?.items ?? []).find((item) => item.id === botId);
-  return new Set((bot?.channels ?? []).map((binding) => `${binding.channel}\u0000${binding.chat}`));
-}
-
-function toBindingView(config: AppConfig, row: BotBindingRow): BotBindingView {
+function toBindingView(row: BotBindingRow): BotBindingView {
   return {
     botId: row.bot_id,
     channel: row.channel,
     chatId: row.chat_id,
-    fromConfig: configBindingKeys(config, row.bot_id).has(`${row.channel}\u0000${row.chat_id}`),
+    fromConfig: row.source === 'config',
   };
 }
 
@@ -294,9 +293,7 @@ function toOverview(config: AppConfig, runtime: BotRuntime, row: BotRow): BotOve
     agentId: row.agent_id,
     memoryScope: row.memory_scope,
     workers: botWorkers(config, row.id),
-    bindings: runtime.botRepository
-      .listBindings(row.id)
-      .map((binding) => toBindingView(config, binding)),
+    bindings: runtime.botRepository.listBindings(row.id).map(toBindingView),
     running: live.filter((job) => job.status === 'running').length,
     queued: live.filter((job) => job.status === 'queued').length,
     needsYou: live.filter((job) => job.needs_approval).length,
@@ -398,10 +395,9 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       bindings: [],
     });
     if (!runtime) return reply;
-    const config = cfg.getConfig();
     return reply.send({
       enabled: true,
-      bindings: runtime.botRepository.listAllBindings().map((row) => toBindingView(config, row)),
+      bindings: runtime.botRepository.listAllBindings().map(toBindingView),
     });
   });
 

@@ -545,6 +545,21 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(runtime?.botRepository.findBinding('feishu', 'oc_123')).toBeDefined();
   });
 
+  it('stops listing a binding the config no longer carries', async () => {
+    const { app, runtime } = await setup();
+
+    // The reported symptom: the chat was removed from `bots.items[].channels` and
+    // the settings table kept showing it as a row flagged `fromConfig: false` —
+    // the API recomputed provenance from the file instead of reading the row, so
+    // it described a binding the config had already released.
+    runtime!.reload(appConfig([botConfig({ channels: [{ channel: 'qq', chat: 'group_1' }] })]));
+
+    const list = (await app.inject({ method: 'GET', url: '/api/bots/bindings' })).json();
+    expect(list.bindings).toEqual([
+      { botId: 'dev', channel: 'qq', chatId: 'group_1', fromConfig: true },
+    ]);
+  });
+
   it('probes a worker over the health endpoint', async () => {
     const transport = new FakeTransport({
       lines: ['v22.4.0', 'OMA-HEALTH-ok-node', 'codex-cli 0.9', 'OMA-HEALTH-ok-codex'],
