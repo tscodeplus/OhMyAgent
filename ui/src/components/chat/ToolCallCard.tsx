@@ -30,7 +30,10 @@ function ToolCallDetails({ toolCall }: { toolCall: ToolCall }) {
           <span className="font-semibold text-neutral-500 dark:text-neutral-400">Parameters:</span>
           <CopyIconButton value={JSON.stringify(toolCall.arguments, null, 2)} className="ml-auto" />
         </div>
-        <pre className="mt-1 whitespace-pre-wrap text-neutral-900 dark:text-neutral-100">
+        {/* `break-words` is load-bearing for URLs and base64 blobs: a
+            pre-wrap block still overflows on a phone when the value has no
+            break opportunity of its own. */}
+        <pre className="mt-1 whitespace-pre-wrap break-words text-neutral-900 dark:text-neutral-100">
           {JSON.stringify(toolCall.arguments, null, 2)}
         </pre>
       </div>
@@ -40,7 +43,7 @@ function ToolCallDetails({ toolCall }: { toolCall: ToolCall }) {
             <span className="font-semibold text-neutral-500 dark:text-neutral-400">Output:</span>
             <CopyIconButton value={toolCall.output} className="ml-auto" />
           </div>
-          <pre className="mt-1 whitespace-pre-wrap text-neutral-900 dark:text-neutral-100">
+          <pre className="mt-1 whitespace-pre-wrap break-words text-neutral-900 dark:text-neutral-100">
             {toolCall.output}
           </pre>
         </div>
