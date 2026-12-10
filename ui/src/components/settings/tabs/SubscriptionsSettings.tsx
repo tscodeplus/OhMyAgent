@@ -10,6 +10,7 @@ import PromptModal from '../../subscription/PromptModal';
 import SelectModal from '../../subscription/SelectModal';
 import ManualCodeModal from '../../subscription/ManualCodeModal';
 import GoogleClientModal from '../../subscription/GoogleClientModal';
+import { translateApiError, translateAuthError } from '../../subscription/oauthMessages';
 
 interface SubscriptionState {
   providerId: string;
@@ -68,8 +69,7 @@ export default function SubscriptionsSettings() {
       setSubscriptions(data.subscriptions);
       setError(null);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : t('settings.subscriptions.loadError');
-      setError(msg);
+      setError(translateApiError(err, t, 'settings.subscriptions.loadError'));
     } finally {
       setLoading(false);
     }
@@ -164,7 +164,7 @@ export default function SubscriptionsSettings() {
             showToast(
               t('settings.subscriptions.loginError', {
                 provider: providerId,
-                error: innerData.message as string,
+                error: translateAuthError(innerData.message as string, t),
               }),
               'error',
               5000,
@@ -216,7 +216,7 @@ export default function SubscriptionsSettings() {
       try {
         await startLogin(providerId);
       } catch (err: unknown) {
-        const msg = errorMessage(err) ?? t('settings.subscriptions.loginFailed');
+        const msg = translateApiError(err, t, 'settings.subscriptions.loginFailed');
         setLoginStage((prev) => ({
           ...prev,
           [providerId]: { type: 'error', message: msg },
@@ -255,7 +255,7 @@ export default function SubscriptionsSettings() {
         showToast(t('settings.subscriptions.logoutSuccess', { provider: providerId }), 'success');
         fetchStatuses();
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t('settings.subscriptions.logoutFailed');
+        const msg = translateApiError(err, t, 'settings.subscriptions.logoutFailed');
         showToast(msg, 'error');
       }
     },
@@ -331,7 +331,7 @@ export default function SubscriptionsSettings() {
                     <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
                       ·{' '}
                       {t('settings.subscriptions.expiresIn', {
-                        time: formatRelativeTime(sub.expiresAt),
+                        time: formatRelativeTime(sub.expiresAt, t),
                       })}
                     </span>
                   )}
@@ -431,23 +431,16 @@ export default function SubscriptionsSettings() {
 
 // ── Helpers ───────────────────────────────────────────────────────────
 
-/** `apiRequest` throws plain `{status, message}` objects, not `Error`s. */
-function errorMessage(err: unknown): string | null {
-  if (err instanceof Error) return err.message;
-  if (err && typeof err === 'object' && 'message' in err) {
-    const message = (err as { message?: unknown }).message;
-    if (typeof message === 'string' && message.length > 0) return message;
-  }
-  return null;
-}
-
-function formatRelativeTime(expiresAt: number): string {
+function formatRelativeTime(
+  expiresAt: number,
+  t: (key: string, options?: Record<string, number>) => string,
+): string {
   const remaining = Math.max(0, expiresAt - Date.now());
   const days = Math.floor(remaining / 86400000);
   const hours = Math.floor((remaining % 86400000) / 3600000);
 
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h`;
-  const mins = Math.floor((remaining % 3600000) / 60000);
-  return `${mins}m`;
+  if (days > 0) return t('settings.subscriptions.duration.daysHours', { days, hours });
+  if (hours > 0) return t('settings.subscriptions.duration.hours', { hours });
+  const minutes = Math.floor((remaining % 3600000) / 60000);
+  return t('settings.subscriptions.duration.minutes', { minutes });
 }

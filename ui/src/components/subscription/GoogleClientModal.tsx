@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import Button from '../ui/Button';
 import Input from '../ui/Input';
+import { translateApiError } from './oauthMessages';
 
 interface GoogleClientModalProps {
   providerName: string;
@@ -10,16 +11,6 @@ interface GoogleClientModalProps {
   configured: boolean;
   onSubmit: (clientId: string, clientSecret: string) => Promise<void>;
   onClose: () => void;
-}
-
-/** Error objects thrown by `apiRequest` carry `message`, but are not `Error`s. */
-function errorMessage(err: unknown): string | null {
-  if (err instanceof Error) return err.message;
-  if (err && typeof err === 'object' && 'message' in err) {
-    const message = (err as { message?: unknown }).message;
-    if (typeof message === 'string' && message.length > 0) return message;
-  }
-  return null;
 }
 
 /**
@@ -58,7 +49,7 @@ export default function GoogleClientModal({
       try {
         await onSubmit(id, secret);
       } catch (err: unknown) {
-        setError(errorMessage(err) ?? t('settings.subscriptions.googleClient.saveFailed'));
+        setError(translateApiError(err, t, 'settings.subscriptions.googleClient.saveFailed'));
         setSubmitting(false);
       }
     },

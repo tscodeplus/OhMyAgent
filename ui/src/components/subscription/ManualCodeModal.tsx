@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import Button from '../ui/Button';
+import { translateApiError } from './oauthMessages';
 
 interface ManualCodeModalProps {
   providerName: string;
@@ -39,8 +40,7 @@ export default function ManualCodeModal({
         });
         onClose();
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t('common.submitError');
-        setError(msg);
+        setError(translateApiError(err, t, 'common.submitError'));
         setSubmitting(false);
       }
     },

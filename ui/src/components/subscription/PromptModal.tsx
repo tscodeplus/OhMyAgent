@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import Button from '../ui/Button';
 import Input from '../ui/Input';
+import { translateApiError, translateAuthPrompt } from './oauthMessages';
 
 interface PromptModalProps {
   providerName: string;
@@ -12,21 +13,6 @@ interface PromptModalProps {
   placeholder?: string;
   allowEmpty?: boolean;
   onClose: () => void;
-}
-
-/** Map hardcoded English OAuth prompt messages to i18n keys. */
-const PROMPT_I18N_MAP: Record<string, string> = {
-  'GitHub Enterprise URL/domain (blank for github.com)':
-    'settings.subscriptions.oauthPrompt.githubEnterprise',
-  'Paste the authorization code or full redirect URL:':
-    'settings.subscriptions.oauthPrompt.pasteAuthCode',
-  'Paste the authorization code (or full redirect URL):':
-    'settings.subscriptions.oauthPrompt.pasteAuthCode',
-};
-
-function translatePrompt(message: string, t: (key: string) => string): string {
-  const key = PROMPT_I18N_MAP[message];
-  return key ? t(key) : message;
 }
 
 export default function PromptModal({
@@ -61,8 +47,7 @@ export default function PromptModal({
         });
         onClose();
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t('common.submitError');
-        setError(msg);
+        setError(translateApiError(err, t, 'common.submitError'));
         setSubmitting(false);
       }
     },
@@ -87,7 +72,7 @@ export default function PromptModal({
 
         {/* Message */}
         <p className="text-sm text-neutral-600 dark:text-neutral-400 mb-4">
-          {translatePrompt(message, t)}
+          {translateAuthPrompt(message, t)}
         </p>
 
         {/* Input */}
@@ -118,7 +103,8 @@ export default function PromptModal({
                       body: JSON.stringify({ requestId, response: '' }),
                     });
                     onClose();
-                  } catch {
+                  } catch (err: unknown) {
+                    setError(translateApiError(err, t, 'common.submitError'));
                     setSubmitting(false);
                   }
                 }}

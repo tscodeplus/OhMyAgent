@@ -257,6 +257,11 @@
       "loginError": "{{provider}} login failed: {{error}}",
       "logoutSuccess": "Logged out from {{provider}}",
       "expiresIn": "{{time}} remaining",
+      "duration": {
+        "daysHours": "{{days}}d {{hours}}h",
+        "hours": "{{hours}}h",
+        "minutes": "{{minutes}}m"
+      },
       "status": {
         "loggedIn": "Logged in",
         "loggedOut": "Logged out",
@@ -273,14 +278,66 @@
       "logoutFailed": "Logout failed",
       "oauthPrompt": {
         "githubEnterprise": "GitHub Enterprise URL/domain (blank for github.com)",
-        "pasteAuthCode": "Paste the authorization code or full redirect URL:"
+        "pasteAuthCode": "Paste the authorization code or full redirect URL:",
+        "completeLogin": "Complete login in your browser, or paste the authorization code / redirect URL here:",
+        "completeSignIn": "Complete sign-in in your browser, or paste the authorization code / redirect URL here:",
+        "finalRedirect": "Complete login in your browser, or paste the final redirect URL here:",
+        "anthropicCode": "Paste the code Anthropic shows after you sign in:",
+        "googleContinue": "Continue with Google in your browser. If the browser is on another machine, paste the final URL from its address bar here:",
+        "signInTo": "Sign in to {{provider}}:",
+        "enterValue": "Enter {{name}}"
       },
       "oauthSelect": {
-        "codexMethod": "Select OpenAI Codex login method:"
+        "codexMethod": "Select OpenAI Codex login method:",
+        "anthropicMethod": "Select Anthropic login method:",
+        "signInTo": "Sign in to {{provider}}:"
       },
       "oauthSelectOption": {
         "browser": "Browser login (default)",
-        "deviceCode": "Device code login (headless)"
+        "deviceCode": "Device code login (headless)",
+        "copyCode": "Copy code login (headless)",
+        "browserRecommended": "Sign in with browser (recommended)",
+        "deviceCodeOtherDevice": "Sign in with device code (when signing in from another device)"
+      },
+      "oauthError": {
+        "loginCancelled": "Login cancelled.",
+        "deviceFlowTimeout": "Device login timed out. Please try again.",
+        "deviceFlowSlowDownTimeout": "Device login timed out after repeated slow-down responses. This is usually clock drift in WSL or a VM; sync the clock and try again.",
+        "deviceAuthorizationExpired": "{{provider}} device authorization expired. Please log in again.",
+        "deviceAuthorizationExpiredGeneric": "Device authorization expired. Please log in again.",
+        "deviceAuthorizationDenied": "{{provider}} device authorization was denied.",
+        "deviceAuthorizationDeniedGeneric": "Device authorization was denied.",
+        "loginDenied": "{{provider}} login was denied.",
+        "deviceCodeExpired": "The device code expired. Please log in again.",
+        "deviceTokenRequestFailed": "{{provider}} device token request failed (HTTP {{status}}).",
+        "deviceFlowFailed": "Device login failed: {{detail}}",
+        "stateMismatch": "Login state verification failed (OAuth state mismatch). Please log in again.",
+        "missingAuthCode": "No authorization code was received. Please try again.",
+        "missingOAuthState": "No OAuth state was received. Please try again.",
+        "pasteFullCallbackUrl": "Paste the full callback URL from the browser.",
+        "callbackUrlPrefix": "The pasted URL must start with {{uri}}.",
+        "signInCancelled": "Sign-in was cancelled.",
+        "googlePlanDenied": "Google did not grant access to the Google AI Ultra plan. Please sign in again.",
+        "googleSignInAgain": "Your Google AI Ultra sign-in is no longer valid. Please sign in again.",
+        "googleSignInFailed": "Google sign-in failed: {{detail}}",
+        "invalidGithubEnterprise": "Invalid GitHub Enterprise domain.",
+        "invalidDeviceTokenResponse": "Invalid device token response. Please try again.",
+        "networkError": "Network request failed. Check your connection and try again.",
+        "httpFailed": "Request failed (HTTP {{status}}).",
+        "authorizationFailed": "Authorization failed: {{detail}}",
+        "unknownLoginMethod": "Unknown sign-in method: {{method}}"
+      },
+      "apiError": {
+        "invalidRequestId": "This login request is no longer valid. Please try again.",
+        "invalidResponse": "The submitted response is invalid. Please try again.",
+        "noPendingRequest": "This login request timed out or was already answered. Please log in again.",
+        "invalidProviderId": "Invalid provider id.",
+        "unknownProvider": "Unknown provider.",
+        "oauthClientIncomplete": "Both the OAuth Client ID and Client Secret are required.",
+        "oauthClientSaveFailed": "Could not save the OAuth client configuration.",
+        "oauthClientRequired": "This provider needs an OAuth client configured first.",
+        "oauthClientNotNeeded": "This provider does not use an OAuth client.",
+        "noCredentials": "No login credentials were found."
       },
       "googleClient": {
         "description": "Google AI Ultra requires your own Desktop OAuth client. Enter the Client ID and Client Secret from Google Cloud Console; they are saved to .env.",

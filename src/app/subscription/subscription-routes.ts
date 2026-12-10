@@ -196,18 +196,23 @@ export function registerSubscriptionRoutes(
     };
 
     if (!requestId || typeof requestId !== 'string') {
-      return reply.status(400).send({ error: 'Missing or invalid requestId' });
+      return reply
+        .status(400)
+        .send({ error: 'Missing or invalid requestId', code: 'invalid_request_id' });
     }
 
     if (typeof response !== 'string') {
-      return reply.status(400).send({ error: 'Missing or invalid response' });
+      return reply
+        .status(400)
+        .send({ error: 'Missing or invalid response', code: 'invalid_response' });
     }
 
     const found = resolvePendingRequest(requestId, response);
     if (!found) {
-      return reply
-        .status(404)
-        .send({ error: 'No pending request found (may have timed out or already been answered)' });
+      return reply.status(404).send({
+        error: 'No pending request found (may have timed out or already been answered)',
+        code: 'no_pending_request',
+      });
     }
 
     return reply.send({ accepted: true });
@@ -223,12 +228,16 @@ export function registerSubscriptionRoutes(
     };
 
     if (!providerId || typeof providerId !== 'string') {
-      return reply.status(400).send({ error: 'Missing or invalid providerId' });
+      return reply
+        .status(400)
+        .send({ error: 'Missing or invalid providerId', code: 'invalid_provider_id' });
     }
 
     const provider = getOAuthProvider(providerId);
     if (!provider) {
-      return reply.status(404).send({ error: `Unknown provider: ${providerId}` });
+      return reply
+        .status(404)
+        .send({ error: `Unknown provider: ${providerId}`, code: 'unknown_provider' });
     }
 
     const clientConfig = subscriptionService.getClientConfig(providerId);
@@ -241,6 +250,7 @@ export function registerSubscriptionRoutes(
         if (!cleanId || !cleanSecret) {
           return reply.status(400).send({
             error: 'Both the OAuth client ID and client secret are required',
+            code: 'oauth_client_incomplete',
           });
         }
         try {
@@ -249,6 +259,7 @@ export function registerSubscriptionRoutes(
           app.log.warn({ err, providerId }, '[subscription] Failed to save OAuth client config');
           return reply.status(500).send({
             error: `Could not save OAuth client config: ${sanitizeLoginError(err as Error)}`,
+            code: 'oauth_client_save_failed',
           });
         }
       } else if (!clientConfig.clientConfigured) {
@@ -256,6 +267,7 @@ export function registerSubscriptionRoutes(
           error:
             'Google AI Ultra needs an app-owned OAuth client. Enter the client ID and ' +
             'client secret to save them to .env.',
+          code: 'oauth_client_required',
         });
       }
     }
@@ -399,7 +411,10 @@ export function registerSubscriptionRoutes(
 
     const clientConfig = subscriptionService.getClientConfig(providerId);
     if (!clientConfig.requiresClient) {
-      return reply.status(400).send({ error: `Provider ${providerId} does not need a client` });
+      return reply.status(400).send({
+        error: `Provider ${providerId} does not need a client`,
+        code: 'oauth_client_not_needed',
+      });
     }
 
     const cleanId = cleanClientField(clientId);
@@ -408,9 +423,10 @@ export function registerSubscriptionRoutes(
       return reply.send({ ok: true, providerId, ...clientConfig });
     }
     if (!cleanId || !cleanSecret) {
-      return reply
-        .status(400)
-        .send({ error: 'Both the OAuth client ID and client secret are required' });
+      return reply.status(400).send({
+        error: 'Both the OAuth client ID and client secret are required',
+        code: 'oauth_client_incomplete',
+      });
     }
 
     try {
@@ -419,6 +435,7 @@ export function registerSubscriptionRoutes(
       app.log.warn({ err, providerId }, '[subscription] Failed to save OAuth client config');
       return reply.status(500).send({
         error: `Could not save OAuth client config: ${sanitizeLoginError(err as Error)}`,
+        code: 'oauth_client_save_failed',
       });
     }
 
@@ -449,7 +466,9 @@ export function registerSubscriptionRoutes(
 
     const credentials = await subscriptionService.refreshCredential(providerId);
     if (!credentials) {
-      return reply.status(404).send({ error: `No credentials found for ${providerId}` });
+      return reply
+        .status(404)
+        .send({ error: `No credentials found for ${providerId}`, code: 'no_credentials' });
     }
 
     return reply.send({

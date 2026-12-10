@@ -257,6 +257,11 @@
       "loginError": "{{provider}} 登录失败: {{error}}",
       "logoutSuccess": "已从 {{provider}} 登出",
       "expiresIn": "剩余 {{time}}",
+      "duration": {
+        "daysHours": "{{days}}天{{hours}}小时",
+        "hours": "{{hours}}小时",
+        "minutes": "{{minutes}}分钟"
+      },
       "status": {
         "loggedIn": "已登录",
         "loggedOut": "未登录",
@@ -273,14 +278,66 @@
       "logoutFailed": "登出失败",
       "oauthPrompt": {
         "githubEnterprise": "GitHub Enterprise 域名（留空则使用 github.com）",
-        "pasteAuthCode": "粘贴授权码或完整重定向链接："
+        "pasteAuthCode": "粘贴授权码或完整重定向链接：",
+        "completeLogin": "在浏览器中完成登录，或在此粘贴授权码 / 重定向链接：",
+        "completeSignIn": "在浏览器中完成登录，或在此粘贴授权码 / 重定向链接：",
+        "finalRedirect": "在浏览器中完成登录，或在此粘贴最终的重定向链接：",
+        "anthropicCode": "粘贴 Anthropic 登录后显示的授权码：",
+        "googleContinue": "请在浏览器中继续使用 Google 登录。如果浏览器在另一台设备上，请将其地址栏中的最终链接粘贴到这里：",
+        "signInTo": "登录 {{provider}}：",
+        "enterValue": "请输入 {{name}}"
       },
       "oauthSelect": {
-        "codexMethod": "选择 OpenAI Codex 登录方式："
+        "codexMethod": "选择 OpenAI Codex 登录方式：",
+        "anthropicMethod": "选择 Anthropic 登录方式：",
+        "signInTo": "登录 {{provider}}："
       },
       "oauthSelectOption": {
         "browser": "浏览器登录（默认）",
-        "deviceCode": "设备码登录（无头模式）"
+        "deviceCode": "设备码登录（无头模式）",
+        "copyCode": "复制授权码登录（无头模式）",
+        "browserRecommended": "在浏览器中登录（推荐）",
+        "deviceCodeOtherDevice": "使用设备码登录（在其他设备上登录时）"
+      },
+      "oauthError": {
+        "loginCancelled": "登录已取消。",
+        "deviceFlowTimeout": "设备登录超时，请重试。",
+        "deviceFlowSlowDownTimeout": "设备登录超时（服务器多次要求降低轮询频率）。这通常是 WSL 或虚拟机中的时钟漂移导致的，请同步时钟后重试。",
+        "deviceAuthorizationExpired": "{{provider}} 的设备授权已过期，请重新登录。",
+        "deviceAuthorizationExpiredGeneric": "设备授权已过期，请重新登录。",
+        "deviceAuthorizationDenied": "{{provider}} 的设备授权被拒绝。",
+        "deviceAuthorizationDeniedGeneric": "设备授权被拒绝。",
+        "loginDenied": "{{provider}} 登录被拒绝。",
+        "deviceCodeExpired": "设备码已过期，请重新登录。",
+        "deviceTokenRequestFailed": "{{provider}} 设备码请求失败（HTTP {{status}}）。",
+        "deviceFlowFailed": "设备登录失败：{{detail}}",
+        "stateMismatch": "登录状态校验失败（OAuth state 不匹配），请重新登录。",
+        "missingAuthCode": "未获取到授权码，请重试。",
+        "missingOAuthState": "未获取到 OAuth state，请重试。",
+        "pasteFullCallbackUrl": "请粘贴浏览器中的完整回调链接。",
+        "callbackUrlPrefix": "粘贴的链接必须以 {{uri}} 开头。",
+        "signInCancelled": "登录已取消。",
+        "googlePlanDenied": "Google 未授予 Google AI Ultra 套餐的访问权限，请重新登录。",
+        "googleSignInAgain": "Google AI Ultra 登录已失效，请重新登录。",
+        "googleSignInFailed": "Google 登录失败：{{detail}}",
+        "invalidGithubEnterprise": "GitHub Enterprise 域名无效。",
+        "invalidDeviceTokenResponse": "设备令牌响应无效，请重试。",
+        "networkError": "网络请求失败，请检查网络连接后重试。",
+        "httpFailed": "请求失败（HTTP {{status}}）。",
+        "authorizationFailed": "授权失败：{{detail}}",
+        "unknownLoginMethod": "未知的登录方式：{{method}}"
+      },
+      "apiError": {
+        "invalidRequestId": "登录请求已失效，请重试。",
+        "invalidResponse": "提交的内容无效，请重试。",
+        "noPendingRequest": "登录请求已超时或已处理，请重新登录。",
+        "invalidProviderId": "服务商标识无效。",
+        "unknownProvider": "未知的服务商。",
+        "oauthClientIncomplete": "OAuth Client ID 和 Client Secret 必须同时填写。",
+        "oauthClientSaveFailed": "保存 OAuth 客户端配置失败。",
+        "oauthClientRequired": "该服务商需要先配置 OAuth 客户端。",
+        "oauthClientNotNeeded": "该服务商不需要 OAuth 客户端配置。",
+        "noCredentials": "未找到登录凭据。"
       },
       "googleClient": {
         "description": "Google AI Ultra 需要应用自己的 Desktop OAuth 客户端。请填写 Google Cloud Console 中的 Client ID 和 Client Secret，保存后会写入 .env。",

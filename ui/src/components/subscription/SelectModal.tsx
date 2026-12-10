@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
 import Button from '../ui/Button';
+import { translateApiError, translateAuthOption, translateAuthSelect } from './oauthMessages';
 
 interface SelectOption {
   id: string;
@@ -15,27 +16,6 @@ interface SelectModalProps {
   message: string;
   options: SelectOption[];
   onClose: () => void;
-}
-
-/** Map hardcoded English OAuth select messages to i18n keys. */
-const SELECT_I18N_MAP: Record<string, string> = {
-  'Select OpenAI Codex login method:': 'settings.subscriptions.oauthSelect.codexMethod',
-};
-
-/** Map hardcoded English OAuth select option labels to i18n keys. */
-const SELECT_OPTION_I18N_MAP: Record<string, string> = {
-  'Browser login (default)': 'settings.subscriptions.oauthSelectOption.browser',
-  'Device code login (headless)': 'settings.subscriptions.oauthSelectOption.deviceCode',
-};
-
-function translateSelectMessage(message: string, t: (key: string) => string): string {
-  const key = SELECT_I18N_MAP[message];
-  return key ? t(key) : message;
-}
-
-function translateOptionLabel(label: string, t: (key: string) => string): string {
-  const key = SELECT_OPTION_I18N_MAP[label];
-  return key ? t(key) : label;
 }
 
 export default function SelectModal({
@@ -61,12 +41,11 @@ export default function SelectModal({
         });
         onClose();
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t('common.submitError');
-        setError(msg);
+        setError(translateApiError(err, t, 'common.submitError'));
         setSubmitting(false);
       }
     },
-    [requestId, onClose],
+    [requestId, onClose, t],
   );
 
   return (
@@ -87,7 +66,7 @@ export default function SelectModal({
 
         {/* Message */}
         <p className="text-sm text-neutral-600 dark:text-neutral-400 mb-4">
-          {translateSelectMessage(message, t)}
+          {translateAuthSelect(message, t)}
         </p>
 
         {/* Options */}
@@ -99,7 +78,7 @@ export default function SelectModal({
               disabled={submitting}
               className="w-full text-left px-4 py-3 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-700 disabled:opacity-50 text-sm font-medium text-neutral-900 dark:text-neutral-100 transition-colors"
             >
-              {translateOptionLabel(opt.label, t)}
+              {translateAuthOption(opt.label, t)}
             </button>
           ))}
         </div>
