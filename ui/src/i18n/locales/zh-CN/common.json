@@ -2077,7 +2077,8 @@
       "webuiOnlyShort": "仅 WebUI"
     },
     "bind": {
-      "fromInbox": "设为 {{name}} 的入口"
+      "fromInbox": "设为 {{name}} 的入口",
+      "fromSession": "将「{{project}}」空间设为 {{name}} 的入口"
     },
     "worker": {
       "test": "测试 SSH",

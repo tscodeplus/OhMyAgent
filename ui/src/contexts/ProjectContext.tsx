@@ -18,6 +18,14 @@ interface ProjectContextValue {
   setSelectedProjectId: (id: string | null) => void;
   selectedSessionId: string | null;
   setSelectedSessionId: (id: string | null) => void;
+  /**
+   * The space `ensure-default` settled on — the app's default project, named.
+   *
+   * A row that carries no project of its own (the inbox's WebUI conversations)
+   * resolves its project-scoped actions against this one, and its menu entry has
+   * to say which space that is.
+   */
+  defaultProject: Project | null;
   /** True after the initial ensure-default call completes (or fails safely). */
   initialized: boolean;
   /** Bump this when a session is created from outside SessionList so it refetches. */
@@ -30,6 +38,7 @@ const ProjectContext = createContext<ProjectContextValue>({
   setSelectedProjectId: () => {},
   selectedSessionId: null,
   setSelectedSessionId: () => {},
+  defaultProject: null,
   initialized: false,
   sessionsRefreshKey: 0,
   bumpSessionsRefreshKey: () => {},
@@ -40,6 +49,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const { token, isLoading } = useAuth();
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [defaultProject, setDefaultProject] = useState<Project | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [sessionsRefreshKey, setSessionsRefreshKey] = useState(0);
 
@@ -66,6 +76,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       .then((res) => {
         if (!cancelled) {
           setSelectedProjectId(res.project.id);
+          setDefaultProject(res.project);
           // The app's first paint needs this page twice (the sidebar lists it,
           // the home route opens its newest row), so it is fetched once here
           // rather than once per consumer.
@@ -88,6 +99,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
         setSelectedProjectId,
         selectedSessionId,
         setSelectedSessionId,
+        defaultProject,
         initialized,
         sessionsRefreshKey,
         bumpSessionsRefreshKey,

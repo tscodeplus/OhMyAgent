@@ -4,6 +4,13 @@ export interface Session {
   id: string;
   project_id: string;
   chat_id: string;
+  /**
+   * The channel that wrote this transcript (`webui`, `feishu`, …), and the
+   * transport handle a bot binding names for it. Both are null/absent on rows
+   * written before those columns existed.
+   */
+  channel?: string | null;
+  external_chat_id?: string | null;
   title?: string;
   /** INTEGER ms (from SQLite Date.now()) or legacy TEXT timestamp. */
   created_at: number | string;

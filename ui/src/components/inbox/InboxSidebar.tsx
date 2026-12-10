@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Archive, ChevronDown, Inbox as InboxIcon, Trash2 } from 'lucide-react';
 import { cn, formatRelativeTime } from '../../lib/utils';
-import { apiRequest, bindBotChat, deleteSessions, fetchInbox, setArchived } from '../../utils/api';
+import { apiRequest, deleteSessions, fetchInbox, setArchived } from '../../utils/api';
 import { useOnRefreshKey } from '../../utils/useOnRefreshKey';
 import { readList, rememberList } from '../../utils/list-cache';
 import { describeSkippedDeletes } from '../../utils/deleteFeedback';
@@ -16,6 +16,9 @@ import SessionContextMenu from '../app-shell/SessionContextMenu';
 import SelectionActionBar from '../app-shell/SelectionActionBar';
 import { useToast } from '../ui/Toast';
 import { useBotsOverview } from '../../state/bots-store';
+import { useProject } from '../../contexts/ProjectContext';
+import { useClaimBot } from '../bots/useClaimBot';
+import { claimableChatForSession, isWebuiSession, type ClaimableChat } from '../bots/claimableChat';
 import type {
   InboxChannel,
   InboxChannelCount,
@@ -193,30 +196,31 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
   // The same shared `/api/bots` read the shell makes — no extra request — and the
   // menu entry only exists while the layer has bots to claim it for.
   const { bots: claimableBots } = useBotsOverview();
+  const claimBot = useClaimBot();
+  /** The default space — what a WebUI row that names no project is claimed as. */
+  const { defaultProject } = useProject();
 
   const claimForBot = useCallback(
-    async (botId: string, item: InboxSessionSummary) => {
+    async (botId: string, chat: ClaimableChat) => {
       setContextMenu(null);
-      const channel = normalizeInboxChannel(item.channel);
-      const chatId = item.external_chat_id;
-      if (!chatId || channel === 'unknown') {
-        // A row without a transport chat (or one this build does not know) has
-        // nothing to bind; the settings form stays for those.
-        showToast(t('bots.job.actionFailed'), 'error');
-        return;
-      }
-      try {
-        await bindBotChat(botId, channel, chatId);
-        showToast(t('settings.bots.bound', { chat: chatId }), 'success');
-      } catch {
-        showToast(t('bots.job.actionFailed'), 'error');
-      } finally {
+      if (await claimBot(botId, chat)) {
         // The sidebar label depends on the binding, so pick it up immediately.
         void fetchFirstPage(false);
       }
     },
-    [fetchFirstPage, showToast, t],
+    [claimBot, fetchFirstPage],
   );
+
+  // The chat this row would be claimed as. A WebUI conversation is claimed by
+  // its project — the inbox lists conversations that carry none, so that is the
+  // default space — and an IM one by its transport handle. `null` means this row
+  // has no chat to bind, and the menu then shows no entry at all; a channel this
+  // build does not know is one of those, because a binding has to name a
+  // transport the bot router can resolve.
+  const contextClaim =
+    contextMenu && normalizeInboxChannel(contextMenu.item.channel) !== 'unknown'
+      ? claimableChatForSession(contextMenu.item, defaultProject?.id)
+      : null;
 
   // Close the row menu on any click elsewhere (and after scrolling the sidebar,
   // which would otherwise leave the menu pinned over a different row).
@@ -387,11 +391,22 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
             setRenameDraft(contextMenu.item.title ?? '');
             setContextMenu(null);
           }}
-          bindTargets={claimableBots.map((bot) => ({
-            id: bot.id,
-            label: t('bots.bind.fromInbox', { name: bot.name }),
-            onSelect: () => void claimForBot(bot.id, contextMenu.item),
-          }))}
+          bindTargets={
+            contextClaim
+              ? claimableBots.map((bot) => ({
+                  id: bot.id,
+                  // A WebUI binding covers the whole space, so only the IM rows
+                  // may read "this chat".
+                  label: isWebuiSession(contextMenu.item)
+                    ? t('bots.bind.fromSession', {
+                        project: defaultProject?.name ?? '',
+                        name: bot.name,
+                      })
+                    : t('bots.bind.fromInbox', { name: bot.name }),
+                  onSelect: () => void claimForBot(bot.id, contextClaim),
+                }))
+              : undefined
+          }
           onArchive={() => {
             const id = contextMenu.item.id;
             setContextMenu(null);

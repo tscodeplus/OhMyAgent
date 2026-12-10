@@ -2077,7 +2077,8 @@
       "webuiOnlyShort": "WebUI only"
     },
     "bind": {
-      "fromInbox": "Make this {{name}}'s entry point"
+      "fromInbox": "Make this {{name}}'s entry point",
+      "fromSession": "Make “{{project}}” an entry point for {{name}}"
     },
     "worker": {
       "test": "Test SSH",

@@ -47,6 +47,11 @@ function projectSessionRow(s: unknown): Record<string, unknown> {
     id: row.id,
     project_id: row.project_id,
     chat_id: row.chat_id,
+    // Which channel wrote this transcript, and the handle a bot binding would
+    // name for it: a project chat is claimed by its project (`chat_id`), an IM
+    // conversation by `external_chat_id` — the row menu reads both.
+    channel: row.channel ?? null,
+    external_chat_id: row.external_chat_id ?? null,
     title: row.metadata ? JSON.parse(String(row.metadata)).title : undefined,
     created_at: parseInt(String(row.created_at), 10),
     updated_at: parseInt(String(row.updated_at), 10),
@@ -145,15 +150,9 @@ export function registerSessionRoutes(
 
     const session = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as any;
 
-    return reply.status(201).send({
-      id: session.id,
-      project_id: session.project_id,
-      chat_id: session.chat_id,
-      title: session.metadata ? JSON.parse(String(session.metadata)).title : undefined,
-      created_at: parseInt(String(session.created_at), 10),
-      updated_at: parseInt(String(session.updated_at), 10),
-      metadata: session.metadata ? JSON.parse(String(session.metadata)) : {},
-    });
+    // The same projection the list returns: a row created here is rendered by the
+    // list's own menu before its next fetch, so the two must not differ.
+    return reply.status(201).send(projectSessionRow(session));
   });
 
   // List sessions for a project, newest activity first, paged by the same
