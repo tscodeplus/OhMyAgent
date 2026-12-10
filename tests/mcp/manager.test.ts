@@ -454,6 +454,41 @@ describe('McpManager', () => {
     await harness.manager.stop();
   });
 
+  it('never registers a tool whose input schema providers cannot declare', async () => {
+    const server = await createTestMcpServer();
+    server.setTools([
+      makeTool('search'),
+      makeTool('vector_search', {
+        inputSchema: {
+          type: 'object',
+          properties: { $vectorSearch: { type: 'object' } },
+          required: ['$vectorSearch'],
+        },
+      }),
+    ]);
+    const harness = createHarness({
+      config: sectionWith([stdioServer()]),
+      transports: { filesystem: server.clientTransport },
+    });
+
+    await harness.manager.ready();
+
+    // Declaring `$vectorSearch` makes providers reject the whole request, not
+    // just the tool, so it must not reach the registry. It stays cached for the
+    // WebUI (`declarable: false` explains why it is unavailable).
+    expect(harness.registry.names()).toEqual(['mcp__filesystem__search']);
+    expect(harness.manager.listTools('filesystem').map((tool) => tool.name)).toEqual([
+      'search',
+      'vector_search',
+    ]);
+    expect(
+      harness.logs.some((entry) => entry.level === 'warn' && entry.obj['tool'] === 'vector_search'),
+    ).toBe(true);
+
+    await server.close();
+    await harness.manager.stop();
+  });
+
   it('exposes direct tools through alwaysVisibleTools()', async () => {
     const server = await createTestMcpServer();
     server.setTools([makeTool('read_file'), makeTool('list_dir')]);

@@ -343,6 +343,7 @@ describe('MCP API routes', () => {
         description: 'read_file description',
         exposure: 'deferred',
         enabled: true,
+        declarable: true,
         approvalRisk: 'medium',
         annotations: { readOnlyHint: true },
         readOnly: true,
@@ -357,6 +358,7 @@ describe('MCP API routes', () => {
         description: 'write_file description',
         exposure: 'hidden',
         enabled: true,
+        declarable: true,
         approvalRisk: 'medium',
         annotations: { destructiveHint: true },
         readOnly: false,
@@ -373,12 +375,35 @@ describe('MCP API routes', () => {
         description: 'audit_log description',
         exposure: 'deferred',
         enabled: false,
+        declarable: true,
         approvalRisk: 'medium',
         readOnly: false,
         destructive: false,
         idempotent: false,
         openWorld: false,
       },
+    ]);
+  });
+
+  it('marks tools whose schema providers cannot declare', async () => {
+    writeServerEntry('filesystem', { command: 'npx' });
+    stub.tools.set('filesystem', [
+      makeTool('search'),
+      makeTool('vector_search', {
+        inputSchema: {
+          type: 'object',
+          properties: { $vectorSearch: { type: 'object' } },
+        },
+      }),
+    ]);
+
+    const res = await inject({ method: 'GET', url: '/api/mcp/servers/filesystem/tools' });
+
+    expect(res.statusCode).toBe(200);
+    const tools = res.json() as Array<{ serverToolName: string; declarable: boolean }>;
+    expect(tools.map((tool) => [tool.serverToolName, tool.declarable])).toEqual([
+      ['search', true],
+      ['vector_search', false],
     ]);
   });
 

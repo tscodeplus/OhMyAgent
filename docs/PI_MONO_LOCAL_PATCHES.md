@@ -184,7 +184,8 @@ leaves the handful of files with real local edits.
   re-sync `providers/data` (including the dot-file `.manifest.json`). `auth/oauth/load.ts` now
   imports flows through `importOAuthModule("./x.ts")` — include that pattern in the `.ts`→`.js`
   normalization or OAuth login fails at runtime. `pi-mcp` fixes stdio child cleanup and the OAuth
-  callback's 400 handling; no new subpath exports.
+  callback's 400 handling; no new subpath exports. App code now depends on
+  `isMcpInputSchemaDeclarable` (`src/mcp/mcp-manager.ts`), so keep that export when upgrading.
 
 - **v1.8.0** — `ai`'s OpenRouter image API was renamed (breaking): the former
   `openrouter-images` (chat completions) is now `openrouter-chat-images`, and

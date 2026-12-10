@@ -30,6 +30,7 @@ import {
   McpClient,
   StdioTransport,
   StreamableHttpTransport,
+  isMcpInputSchemaDeclarable,
   type AuthProvider,
   type CallToolResult,
   type McpFetch,
@@ -1283,6 +1284,20 @@ class McpManagerImpl implements McpManager {
       // register at all". Both stay in `rt.state.tools` so the WebUI can still
       // list them and switch them back on (§7.1, §13.7).
       if (exposure === 'hidden' || !isToolEnabled(rt.config, tool.name)) continue;
+
+      // A provider rejects the *whole request* when a declared tool's property
+      // name is outside what LLM tool APIs accept (`$vectorSearch`, a space,
+      // >64 chars). `direct` tools are declared on every request and a deferred
+      // tool is declared once tool_search unlocks it, so the only safe state is
+      // not registering it at all. It stays in `rt.state.tools` so the WebUI can
+      // explain why it is unavailable.
+      if (!isMcpInputSchemaDeclarable(tool.inputSchema)) {
+        this.deps.logger.warn(
+          { server: rt.config.name, tool: tool.name, exposure },
+          'MCP tool input schema has parameter names providers cannot accept — not registering it',
+        );
+        continue;
+      }
 
       const name = rt.toolNames.get(tool.name) ?? this.allocateToolName(rt, tool.name, reserved);
       if (name === undefined) continue;

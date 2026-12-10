@@ -131,6 +131,8 @@ export interface McpToolView {
   exposure: McpExposure;
   /** False when `tool_enabled` switched this tool off; it stays listed but unregistered. */
   enabled: boolean;
+  /** False when the schema's parameter names cannot be declared to a model; never registered. */
+  declarable: boolean;
   approvalRisk: McpApprovalRisk;
   annotations?: McpToolAnnotations;
   readOnly: boolean;
@@ -330,7 +332,7 @@ export function McpToolTable({
             <tr
               key={tool.name}
               className={`border-t border-neutral-100 align-top dark:border-neutral-800 ${
-                tool.enabled ? '' : 'opacity-50'
+                tool.enabled && tool.declarable ? '' : 'opacity-50'
               }`}
             >
               <td className="py-2 pr-3">
@@ -346,6 +348,14 @@ export function McpToolTable({
                 {!tool.enabled && (
                   <span className="mt-0.5 inline-block rounded border border-neutral-200 px-1.5 py-0.5 text-[10px] leading-none text-neutral-500 dark:border-neutral-700 dark:text-neutral-400">
                     {t('settings.mcp.state.disabled')}
+                  </span>
+                )}
+                {!tool.declarable && (
+                  <span
+                    className="mt-0.5 inline-block rounded border border-amber-200 px-1.5 py-0.5 text-[10px] leading-none text-amber-600 dark:border-amber-900 dark:text-amber-400"
+                    title={t('settings.mcp.state.notDeclarableHint')}
+                  >
+                    {t('settings.mcp.state.notDeclarable')}
                   </span>
                 )}
               </td>

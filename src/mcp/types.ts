@@ -192,6 +192,13 @@ export interface McpToolView {
    * model never sees it.
    */
   enabled: boolean;
+  /**
+   * False when the input schema uses parameter names providers reject (for
+   * example `$vectorSearch`). Such a tool is never registered: declaring it
+   * would make the provider reject the whole request. It stays listed so the
+   * UI can explain why it is unavailable.
+   */
+  declarable: boolean;
   approvalRisk: McpApprovalRisk;
   annotations?: ToolAnnotations;
   readOnly: boolean;

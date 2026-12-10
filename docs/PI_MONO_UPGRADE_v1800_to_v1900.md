@@ -70,15 +70,20 @@
 
 ## app 侧适配
 
-代码零改动：
+除下面这处 MCP 安全拦截与 UI 提示外，其余代码零改动：
 
 - `google-ai-ultra` 是新增 provider，现有配置与路由不受影响；默认 provider 列表不会
   自动包含它（上游 `builtinProviders()` 有意排除，需要宿主注入 Google 客户端）。
 - `rank` / `label` 是 `BaseModel` 可选字段，现有模型对象无需补齐。
 - Bedrock custom fetch 拒绝逻辑只影响显式传 `fetch` 的调用方；本项目未传。
-- MCP 的 `isMcpInputSchemaDeclarable()` 尚未接入 app 的 MCP 直连工具暴露层。
-  上游只在 code mode 中使用它；本项目的 MCP 工具若带 `$vectorSearch` 之类属性名，
-  仍可能被 Anthropic 拒绝。作为后续增强项记录，本次不引入行为变化。
+- MCP 的 `isMcpInputSchemaDeclarable()` 已接入 `src/mcp/mcp-manager.ts` 的
+  `registerTools()`：`direct` / `deferred` 工具若属性名不被 provider 接受
+  （`$vectorSearch`、空格、>64 字符等），**不注册**并记录 warning；工具仍留在
+  `rt.state.tools` 缓存中，`GET /api/mcp/servers/:name/tools` 返回
+  `declarable: false`，设置页显示“参数名不兼容”徽标与说明。
+  这样避免一个坏 schema 让整个请求（而不只是该工具）被 provider 400 拒绝。
+  上游把这类工具降级到 codemode；本项目没有 codemode，且 `tool_search` 解锁后仍会
+  声明 schema，所以“不注册”是唯一安全状态。
 
 ## 验证
 
@@ -88,7 +93,9 @@
 - 标记：**5 文件 / 37 标记**（agent-loop 23、agent 6、agent/types 5、ai/types 2、ai/compat 1）。
 - `pnpm typecheck`（src / scripts / ui）：**0 错误**。
 - `pnpm typecheck:tests`：**0 错误**。
-- `pnpm test` 全量：**389 文件 / 5551 测试通过**（5562 含 skip）。
+- `pnpm test` 全量：**389 文件 / 5553 测试通过**（5564 含 skip），新增 2 个 MCP 测试：
+  `tests/mcp/manager.test.ts`（`$vectorSearch` 工具不注册但仍缓存）、
+  `tests/app/mcp-routes.test.ts`（`declarable: false` 透出到 API）。
 - `pnpm lint`：**0 errors**（1108 warnings，ratchet ok）；`pnpm format:check` 通过。
 - `pnpm build` 成功；dist `PI_AI_VERSION = 1.9.0`。
 - 运行时：`getModels("google-ai-ultra")` 返回 4 个模型、API 为 `google-interactions`；

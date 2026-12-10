@@ -50,6 +50,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isMap, stringify as stringifyYaml, type YAMLMap } from 'yaml';
 import { z } from 'zod';
+import { isMcpInputSchemaDeclarable } from '@earendil-works/pi-mcp';
 
 import { DEFAULT_MCP_SECTION, MCP_SERVER_NAME_PATTERN } from '../../mcp/config.js';
 import { mcpAnnotationFlags } from '../../mcp/capability.js';
@@ -1487,6 +1488,10 @@ export function registerMcpRoutes(app: FastifyInstance, deps: McpRouteDeps): voi
         // (§13.6). A switched-off tool stays listed — the UI has to be able to
         // switch it back on — but the manager never registers it.
         enabled: server.toolEnabled?.[tool.name] !== false,
+        // Tools with property names providers reject are cached but never
+        // registered (see `McpManager.registerTools`). The UI shows the row so
+        // the reason is visible instead of the tool silently disappearing.
+        declarable: isMcpInputSchemaDeclarable(tool.inputSchema),
         // Derived from the capability registered for the *registered* name: the
         // manager keys its annotation-derived descriptor by exactly this name
         // (`capabilityFromAnnotations`, §8.2). A tool that is not registered

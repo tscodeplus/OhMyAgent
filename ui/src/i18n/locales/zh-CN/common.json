@@ -753,7 +753,9 @@
         "disconnected": "未连接",
         "authRequired": "需要登录",
         "error": "连接失败",
-        "disabled": "已停用"
+        "disabled": "已停用",
+        "notDeclarable": "参数名不兼容",
+        "notDeclarableHint": "该工具的参数名不符合模型工具规范（如 $vectorSearch、空格或超长名称），已保留在列表中但不会注册给模型。"
       },
       "transport": {
         "stdio": "stdio",

@@ -753,7 +753,9 @@
         "disconnected": "Not connected",
         "authRequired": "Login required",
         "error": "Connection failed",
-        "disabled": "Disabled"
+        "disabled": "Disabled",
+        "notDeclarable": "Incompatible schema",
+        "notDeclarableHint": "The tool's parameter names are not accepted by model tool APIs (for example $vectorSearch, spaces or overly long names). It stays listed but is not registered for the model."
       },
       "transport": {
         "stdio": "stdio",
