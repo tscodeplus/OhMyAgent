@@ -149,6 +149,19 @@ function sanitizeLoginError(err: Error): string {
 }
 
 /**
+ * Validate a client ID/secret coming from the browser. Returns `null` when the
+ * field is absent or unusable; an empty string stays `null` so "both fields
+ * blank" can mean "reuse the saved pair".
+ */
+function cleanClientField(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 512) return null;
+  if (/[\r\n\0]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
  * Push a subscription progress event to WebSocket subscribers on the
  * channel "subscription:{providerId}".
  */
@@ -203,7 +216,11 @@ export function registerSubscriptionRoutes(
   // ── POST /api/subscriptions/login — start login flow ─────────────────
 
   app.post('/api/subscriptions/login', async (request, reply) => {
-    const { providerId } = (request.body ?? {}) as { providerId?: string };
+    const { providerId, clientId, clientSecret } = (request.body ?? {}) as {
+      providerId?: string;
+      clientId?: string;
+      clientSecret?: string;
+    };
 
     if (!providerId || typeof providerId !== 'string') {
       return reply.status(400).send({ error: 'Missing or invalid providerId' });
@@ -214,6 +231,34 @@ export function registerSubscriptionRoutes(
       return reply.status(404).send({ error: `Unknown provider: ${providerId}` });
     }
 
+    const clientConfig = subscriptionService.getClientConfig(providerId);
+    if (clientConfig.requiresClient) {
+      const cleanId = cleanClientField(clientId);
+      const cleanSecret = cleanClientField(clientSecret);
+      const supplied = cleanId !== null || cleanSecret !== null;
+
+      if (supplied) {
+        if (!cleanId || !cleanSecret) {
+          return reply.status(400).send({
+            error: 'Both the OAuth client ID and client secret are required',
+          });
+        }
+        try {
+          subscriptionService.saveOAuthClient(providerId, cleanId, cleanSecret);
+        } catch (err) {
+          app.log.warn({ err, providerId }, '[subscription] Failed to save OAuth client config');
+          return reply.status(500).send({
+            error: `Could not save OAuth client config: ${sanitizeLoginError(err as Error)}`,
+          });
+        }
+      } else if (!clientConfig.clientConfigured) {
+        return reply.status(400).send({
+          error:
+            'Google AI Ultra needs an app-owned OAuth client. Enter the client ID and ' +
+            'client secret to save them to .env.',
+        });
+      }
+    }
     // Cancel any previous login flow for this provider
     if (activeLogins.has(providerId)) {
       activeLogins.delete(providerId);
@@ -341,6 +386,47 @@ export function registerSubscriptionRoutes(
     activeLogins.set(providerId, loginPromise);
 
     return reply.send({ accepted: true, providerId });
+  });
+
+  // ── PUT /api/subscriptions/:providerId/client — save OAuth client ─────
+
+  app.put('/api/subscriptions/:providerId/client', async (request, reply) => {
+    const { providerId } = request.params as { providerId: string };
+    const { clientId, clientSecret } = (request.body ?? {}) as {
+      clientId?: string;
+      clientSecret?: string;
+    };
+
+    const clientConfig = subscriptionService.getClientConfig(providerId);
+    if (!clientConfig.requiresClient) {
+      return reply.status(400).send({ error: `Provider ${providerId} does not need a client` });
+    }
+
+    const cleanId = cleanClientField(clientId);
+    const cleanSecret = cleanClientField(clientSecret);
+    if (!cleanId && !cleanSecret && clientConfig.clientConfigured) {
+      return reply.send({ ok: true, providerId, ...clientConfig });
+    }
+    if (!cleanId || !cleanSecret) {
+      return reply
+        .status(400)
+        .send({ error: 'Both the OAuth client ID and client secret are required' });
+    }
+
+    try {
+      subscriptionService.saveOAuthClient(providerId, cleanId, cleanSecret);
+    } catch (err) {
+      app.log.warn({ err, providerId }, '[subscription] Failed to save OAuth client config');
+      return reply.status(500).send({
+        error: `Could not save OAuth client config: ${sanitizeLoginError(err as Error)}`,
+      });
+    }
+
+    return reply.send({
+      ok: true,
+      providerId,
+      ...subscriptionService.getClientConfig(providerId),
+    });
   });
 
   // ── DELETE /api/subscriptions/:providerId — logout ───────────────────

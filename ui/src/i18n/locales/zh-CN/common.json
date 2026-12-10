@@ -281,6 +281,16 @@
       "oauthSelectOption": {
         "browser": "浏览器登录（默认）",
         "deviceCode": "设备码登录（无头模式）"
+      },
+      "googleClient": {
+        "description": "Google AI Ultra 需要应用自己的 Desktop OAuth 客户端。请填写 Google Cloud Console 中的 Client ID 和 Client Secret，保存后会写入 .env。",
+        "configuredHint": "已保存过客户端凭据。两栏留空则沿用已保存的值。",
+        "clientId": "Client ID",
+        "clientSecret": "Client Secret",
+        "required": "Client ID 和 Client Secret 不能为空。",
+        "bothRequired": "Client ID 和 Client Secret 必须同时填写。",
+        "continue": "保存并登录",
+        "saveFailed": "保存客户端配置失败。"
       }
     },
     "general": {

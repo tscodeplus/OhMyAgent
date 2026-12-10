@@ -281,6 +281,16 @@
       "oauthSelectOption": {
         "browser": "Browser login (default)",
         "deviceCode": "Device code login (headless)"
+      },
+      "googleClient": {
+        "description": "Google AI Ultra requires your own Desktop OAuth client. Enter the Client ID and Client Secret from Google Cloud Console; they are saved to .env.",
+        "configuredHint": "Credentials are already saved. Leave both fields blank to reuse them.",
+        "clientId": "Client ID",
+        "clientSecret": "Client Secret",
+        "required": "Client ID and Client Secret are required.",
+        "bothRequired": "Fill in both the Client ID and the Client Secret.",
+        "continue": "Save and log in",
+        "saveFailed": "Could not save the client configuration."
       }
     },
     "general": {

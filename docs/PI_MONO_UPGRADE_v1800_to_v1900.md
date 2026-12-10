@@ -78,7 +78,10 @@
   批准的 Desktop OAuth client（Google 不允许应用复用他人的 client）。
 - `src/pi-mono/ai/utils/oauth/index.ts`（本地 OAuth 兼容层）注册 `google-ai-ultra`：
   从 `GOOGLE_AI_ULTRA_CLIENT_ID` / `GOOGLE_AI_ULTRA_CLIENT_SECRET` 读取客户端；
-  未配置时登录返回可操作的错误，而不是静默失败。变量已写入 `.env.example`。
+  未配置时登录返回可操作的错误，而不是静默失败。
+- WebUI 点击登录会先弹出客户端配置框：输入两个值后写入项目根 `.env`
+  （`PUT /api/subscriptions/:providerId/client`），同时更新 `process.env`，无需重启；
+  已保存时留空两栏即沿用旧值。
 - `adaptOAuthAuth()` 现在保留凭据中的额外字段（`dpopKey` / `dpopNonce`）。Google 的
   刷新令牌绑定 DPoP 密钥，旧实现只返回 `access/refresh/expires` 会让第二次刷新失败。
 - `SubscriptionService.applyCredentialsToConfig()` 把 access token 写入
@@ -110,18 +113,21 @@
 - 标记：**5 文件 / 38 标记**（agent-loop 23、agent 6、agent/types 5、ai/types 2、ai/compat 2）。
 - `pnpm typecheck`（src / scripts / ui）：**0 错误**。
 - `pnpm typecheck:tests`：**0 错误**。
-- `pnpm test` 全量：**391 文件 / 5564 测试通过**（5575 含 skip）。新增 11 个测试：
+- `pnpm test` 全量：**393 文件 / 5571 测试通过**（5582 含 skip）。相较升级前新增 18 个测试：
   `tests/agent/google-interactions-auth.test.ts`（apiKey → Authorization 桥接）、
   `tests/app/subscription-service.test.ts`（OAuth 注册、token 注入、DPoP 字段保留、
-  缺少 client 时的错误）、`tests/mcp/tool-adapter.test.ts`（违规属性路径诊断），
-  并扩展了 MCP 注册/路由测试。
+  缺少 client 时的错误、client 配置状态与 `.env` 保存）、
+  `tests/app/env-file.test.ts`（保留注释/顺序、去重、CRLF、引号与换行校验）、
+  `tests/app/subscription-routes.test.ts`（未配置时拒绝登录、保存后状态透出）、
+  `tests/mcp/tool-adapter.test.ts`（违规属性路径诊断），并扩展了 MCP 注册/路由测试。
 - `pnpm lint`：**0 errors**（1108 warnings，ratchet ok）；`pnpm format:check` 通过。
 - `pnpm build` 成功；dist `PI_AI_VERSION = 1.9.0`。
 - 运行时：`getModels("google-ai-ultra")` 返回 4 个模型、API 为 `google-interactions`；
   `getOAuthProviders()` 包含 `google-ai-ultra`，未配置 client 时登录返回
   `GOOGLE_AI_ULTRA_CLIENT_ID` / `GOOGLE_AI_ULTRA_CLIENT_SECRET` 提示；
-  `/api/subscriptions` 列出该 provider；`getModel("deepseek","deepseek-flash")` 正常；
-  OpenRouter 420 个模型；`McpClient` 可导入；`loadAnthropicOAuth()` 动态加载成功
+  `/api/subscriptions` 列出该 provider（`requiresClient/clientConfigured`），
+  `PUT /api/subscriptions/google-ai-ultra/client` 写入 `.env` 并立即更新进程环境；
+  `getModel("deepseek","deepseek-flash")` 正常；OpenRouter 420 个模型；`McpClient` 可导入；`loadAnthropicOAuth()` 动态加载成功
   （验证 `.js` 归一化）。
 - **实流冒烟**（deepseek）：`stopReason=stop`、`"OK"`、usage 9/1、约 1.3s。
 - **judge 实机**（`POST /api/judge/test`，CommandCode-Jev）：`ok:true`、1202ms。

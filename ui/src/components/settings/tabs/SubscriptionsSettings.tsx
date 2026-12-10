@@ -9,12 +9,15 @@ import DeviceCodeModal from '../../subscription/DeviceCodeModal';
 import PromptModal from '../../subscription/PromptModal';
 import SelectModal from '../../subscription/SelectModal';
 import ManualCodeModal from '../../subscription/ManualCodeModal';
+import GoogleClientModal from '../../subscription/GoogleClientModal';
 
 interface SubscriptionState {
   providerId: string;
   providerName: string;
   loggedIn: boolean;
   expiresAt: number | null;
+  requiresClient?: boolean;
+  clientConfigured?: boolean;
 }
 
 interface DeviceCodeInfo {
@@ -44,6 +47,7 @@ type LoginStage =
     }
   | { type: 'select'; requestId: string; message: string; options: SelectOption[] }
   | { type: 'manual_code_input'; requestId: string }
+  | { type: 'client_config'; configured: boolean }
   | { type: 'error'; message: string };
 
 export default function SubscriptionsSettings() {
@@ -174,23 +178,45 @@ export default function SubscriptionsSettings() {
 
   // ── Login ───────────────────────────────────────────────────────────
 
+  /**
+   * Subscribe to the provider channel and ask the server to start the flow.
+   * Throws on a rejected request so the caller can keep the relevant modal
+   * open (the Google client dialog shows the validation error inline).
+   */
+  const startLogin = useCallback(
+    async (providerId: string) => {
+      // Subscribe to WebSocket channel first
+      if (connected) {
+        sendMessage({ type: 'subscribe', channel: `subscription:${providerId}` });
+      }
+
+      await apiRequest('/api/subscriptions/login', {
+        method: 'POST',
+        body: JSON.stringify({ providerId }),
+      });
+      // Response is { accepted: true } — real progress comes via WebSocket
+    },
+    [connected, sendMessage],
+  );
+
   const handleLogin = useCallback(
     async (providerId: string) => {
+      const sub = subscriptions.find((item) => item.providerId === providerId);
+
+      // Google AI Ultra needs an app-owned OAuth client; collect it first.
+      if (sub?.requiresClient) {
+        setLoginStage((prev) => ({
+          ...prev,
+          [providerId]: { type: 'client_config', configured: !!sub.clientConfigured },
+        }));
+        return;
+      }
+
       setLoginStage((prev) => ({ ...prev, [providerId]: { type: 'loading' } }));
-
       try {
-        // Subscribe to WebSocket channel first
-        if (connected) {
-          sendMessage({ type: 'subscribe', channel: `subscription:${providerId}` });
-        }
-
-        await apiRequest('/api/subscriptions/login', {
-          method: 'POST',
-          body: JSON.stringify({ providerId }),
-        });
-        // Response is { accepted: true } — real progress comes via WebSocket
+        await startLogin(providerId);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : t('settings.subscriptions.loginFailed');
+        const msg = errorMessage(err) ?? t('settings.subscriptions.loginFailed');
         setLoginStage((prev) => ({
           ...prev,
           [providerId]: { type: 'error', message: msg },
@@ -198,7 +224,26 @@ export default function SubscriptionsSettings() {
         showToast(msg, 'error', 5000);
       }
     },
-    [connected, sendMessage, showToast, t],
+    [startLogin, subscriptions, showToast, t],
+  );
+
+  const handleClientLogin = useCallback(
+    async (providerId: string, clientId: string, clientSecret: string) => {
+      // Persist first so a rejected pair leaves the login flow untouched. A
+      // rejection is rethrown to the modal; it keeps its own error state.
+      await apiRequest(`/api/subscriptions/${providerId}/client`, {
+        method: 'PUT',
+        body: JSON.stringify({ clientId, clientSecret }),
+      });
+      // A saved pair stays usable if the OAuth step itself fails afterwards.
+      setLoginStage((prev) => ({
+        ...prev,
+        [providerId]: { type: 'client_config', configured: true },
+      }));
+      await startLogin(providerId);
+      setLoginStage((prev) => ({ ...prev, [providerId]: { type: 'loading' } }));
+    },
+    [startLogin],
   );
 
   // ── Logout ──────────────────────────────────────────────────────────
@@ -248,7 +293,8 @@ export default function SubscriptionsSettings() {
     <div className="space-y-1.5">
       {subscriptions.map((sub) => {
         const stage = loginStage[sub.providerId] || { type: 'idle' };
-        const isBusy = stage.type !== 'idle' && stage.type !== 'error';
+        const isBusy =
+          stage.type !== 'idle' && stage.type !== 'error' && stage.type !== 'client_config';
 
         return (
           <div
@@ -363,6 +409,18 @@ export default function SubscriptionsSettings() {
                 onClose={() => dismissStage(providerId)}
               />
             );
+          case 'client_config':
+            return (
+              <GoogleClientModal
+                key={providerId}
+                providerName={providerName}
+                configured={stage.configured}
+                onSubmit={(clientId, clientSecret) =>
+                  handleClientLogin(providerId, clientId, clientSecret)
+                }
+                onClose={() => dismissStage(providerId)}
+              />
+            );
           default:
             return null;
         }
@@ -372,6 +430,16 @@ export default function SubscriptionsSettings() {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
+
+/** `apiRequest` throws plain `{status, message}` objects, not `Error`s. */
+function errorMessage(err: unknown): string | null {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === 'object' && 'message' in err) {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+  }
+  return null;
+}
 
 function formatRelativeTime(expiresAt: number): string {
   const remaining = Math.max(0, expiresAt - Date.now());

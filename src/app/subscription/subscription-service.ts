@@ -15,7 +15,7 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   getOAuthProvider,
   getOAuthProviders,
@@ -23,10 +23,26 @@ import {
 } from '../../pi-mono/ai/utils/oauth/index.js';
 import type { OAuthCredentials, OAuthLoginCallbacks } from '../../pi-mono/ai/utils/oauth/types.js';
 import type { AppConfig } from '../types.js';
+import { upsertEnvFile } from './env-file.js';
 
 // ─── Types ───
 
-export interface SubscriptionStatus {
+/** Providers that need deployment-level OAuth client credentials. */
+const OAUTH_CLIENT_ENV: Record<string, { clientId: string; clientSecret: string }> = {
+  'google-ai-ultra': {
+    clientId: 'GOOGLE_AI_ULTRA_CLIENT_ID',
+    clientSecret: 'GOOGLE_AI_ULTRA_CLIENT_SECRET',
+  },
+};
+
+export interface SubscriptionClientConfig {
+  /** Provider needs an app-owned OAuth client before login can start. */
+  requiresClient: boolean;
+  /** Both client variables are present in the environment. */
+  clientConfigured: boolean;
+}
+
+export interface SubscriptionStatus extends SubscriptionClientConfig {
   providerId: string;
   providerName: string;
   loggedIn: boolean;
@@ -63,10 +79,12 @@ interface SimpleLogger {
 export class SubscriptionService {
   private dataDir: string;
   private logger: SimpleLogger;
+  private envFile: string;
 
-  constructor(options: { dataDir: string; logger?: SimpleLogger }) {
+  constructor(options: { dataDir: string; logger?: SimpleLogger; envFile?: string }) {
     this.dataDir = options.dataDir;
     this.logger = options.logger ?? console;
+    this.envFile = options.envFile ?? resolve(process.cwd(), '.env');
   }
 
   /** Absolute path to auth.json. */
@@ -112,6 +130,39 @@ export class SubscriptionService {
 
   // ─── Status ──────────────────────────────────────────────────────────────
 
+  /**
+   * Whether a provider needs an app-owned OAuth client, and whether one is
+   * currently available through the environment (set at startup or through
+   * the WebUI, which updates `process.env` immediately).
+   */
+  getClientConfig(providerId: string): SubscriptionClientConfig {
+    const env = OAUTH_CLIENT_ENV[providerId];
+    if (!env) return { requiresClient: false, clientConfigured: false };
+    return {
+      requiresClient: true,
+      clientConfigured: Boolean(
+        process.env[env.clientId]?.trim() && process.env[env.clientSecret]?.trim(),
+      ),
+    };
+  }
+
+  /**
+   * Persist OAuth client credentials entered in the WebUI to `.env` and make
+   * them visible to the running process. Values are never logged.
+   */
+  saveOAuthClient(providerId: string, clientId: string, clientSecret: string): void {
+    const env = OAUTH_CLIENT_ENV[providerId];
+    if (!env) throw new Error(`Provider ${providerId} does not take OAuth client credentials`);
+    upsertEnvFile(this.envFile, {
+      [env.clientId]: clientId,
+      [env.clientSecret]: clientSecret,
+    });
+    this.logger.info(
+      { providerId, path: this.envFile },
+      '[subscription] Saved OAuth client config',
+    );
+  }
+
   /** Get status for a single provider. */
   async getStatus(providerId: string): Promise<SubscriptionStatus> {
     const provider = getOAuthProvider(providerId);
@@ -119,6 +170,7 @@ export class SubscriptionService {
     const creds = auth[providerId];
 
     const status: SubscriptionStatus = {
+      ...this.getClientConfig(providerId),
       providerId,
       providerName: provider?.name ?? providerId,
       loggedIn: !!creds,

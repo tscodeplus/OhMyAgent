@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -112,5 +112,62 @@ describe('Google AI Ultra subscription wiring', () => {
     const refreshed = await service.refreshCredential('google-ai-ultra');
     expect(refreshed?.dpopKey).toEqual(dpopKey);
     expect(refreshed?.dpopNonce).toBe('nonce-2');
+  });
+
+  it('reports whether the Google OAuth client is configured', async () => {
+    const saved = {
+      id: process.env.GOOGLE_AI_ULTRA_CLIENT_ID,
+      secret: process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET,
+    };
+    delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+    delete process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET;
+    try {
+      const service = new SubscriptionService({ dataDir: tempDir(), logger: silent });
+      expect(service.getClientConfig('google-ai-ultra')).toEqual({
+        requiresClient: true,
+        clientConfigured: false,
+      });
+      expect(service.getClientConfig('anthropic')).toEqual({
+        requiresClient: false,
+        clientConfigured: false,
+      });
+
+      process.env.GOOGLE_AI_ULTRA_CLIENT_ID = 'id';
+      expect(service.getClientConfig('google-ai-ultra').clientConfigured).toBe(false);
+      process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET = 'secret';
+      expect(service.getClientConfig('google-ai-ultra').clientConfigured).toBe(true);
+    } finally {
+      if (saved.id === undefined) delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+      else process.env.GOOGLE_AI_ULTRA_CLIENT_ID = saved.id;
+      if (saved.secret === undefined) delete process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET;
+      else process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET = saved.secret;
+    }
+  });
+
+  it('saves the Google OAuth client to .env and process.env', () => {
+    const dataDir = tempDir();
+    const envFile = path.join(dataDir, '.env');
+    const saved = {
+      id: process.env.GOOGLE_AI_ULTRA_CLIENT_ID,
+      secret: process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET,
+    };
+    delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+    delete process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET;
+    try {
+      const service = new SubscriptionService({ dataDir, envFile, logger: silent });
+      service.saveOAuthClient('google-ai-ultra', 'client-id', 'client-secret');
+
+      expect(process.env.GOOGLE_AI_ULTRA_CLIENT_ID).toBe('client-id');
+      expect(process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET).toBe('client-secret');
+      const content = readFileSync(envFile, 'utf-8');
+      expect(content).toContain('GOOGLE_AI_ULTRA_CLIENT_ID=client-id');
+      expect(content).toContain('GOOGLE_AI_ULTRA_CLIENT_SECRET=client-secret');
+      expect(service.getClientConfig('google-ai-ultra').clientConfigured).toBe(true);
+    } finally {
+      if (saved.id === undefined) delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+      else process.env.GOOGLE_AI_ULTRA_CLIENT_ID = saved.id;
+      if (saved.secret === undefined) delete process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET;
+      else process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET = saved.secret;
+    }
   });
 });
