@@ -18,6 +18,7 @@ export const piAdapter: HarnessAdapter = {
   id: 'pi',
   buildArgv: ({ resume }) => ['-p', '--mode', 'json', ...(resume ? ['--session-id', resume] : [])],
   parseLine: parsePiLine,
+  supportsResume: true,
   extractSessionId: lastSessionRef,
   summarize: summarizeTail,
 };

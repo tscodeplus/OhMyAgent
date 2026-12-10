@@ -9,7 +9,8 @@
     "files": "Files",
     "panels": "Panels",
     "main": "Navigation",
-    "notes": "Notes"
+    "notes": "Notes",
+    "bots": "Bot board"
   },
   "tabs": {
     "chat": "Chat",
@@ -19,7 +20,9 @@
     "skills": "Skills",
     "marketplace": "Marketplace",
     "files": "Files",
-    "notes": "Notes"
+    "notes": "Notes",
+    "bots": "Bots",
+    "experimental": "exp"
   },
   "sidebar": {
     "projects": "Chat",
@@ -246,7 +249,8 @@
       "groupSystem": "System",
       "unsavedBadge": "Unsaved changes",
       "searchPlaceholder": "Search settings...",
-      "notes": "Notes"
+      "notes": "Notes",
+      "bots": "Bot layer"
     },
     "subscriptions": {
       "description": "Sign in to use Claude Pro/Max, ChatGPT Plus/Pro, or GitHub Copilot models.",
@@ -1249,6 +1253,30 @@
         }
       },
       "noResults": "(no test answers returned)"
+    },
+    "bots": {
+      "bindings": "Entry points",
+      "bot": "Bot",
+      "channel": "Channel",
+      "chat": "Chat id",
+      "source": "Source",
+      "fromConfig": "config.yaml",
+      "claimed": "claimed",
+      "fromConfigHint": "This binding comes from config.yaml and is written again on the next start",
+      "unlink": "Unlink",
+      "unlinked": "Unlinked {{chat}}",
+      "claim": "Claim a chat",
+      "claimHint": "Bind a channel + chat id to a bot. Entry points listed in config.yaml are re-applied on the next start; a claimed one stays.",
+      "claimChatId": "Chat id (e.g. oc_xxx; use * for webui)",
+      "claimAction": "Bind",
+      "bound": "Bound {{chat}}",
+      "workers": "Workers and reachability",
+      "noWorkers": "No workers: in config.yaml",
+      "noBindings": "No entry points yet",
+      "testOk": "{{worker}} is reachable",
+      "testFailed": "Probing {{worker}} failed",
+      "disabled": "The bot layer is off (bots.enabled is false)",
+      "fileHint": "Bot identity, workers and policy live in config.yaml; this page only reports on them."
     }
   },
   "auth": {
@@ -1964,5 +1992,101 @@
     "repeat_failure": "A tool kept failing — the model was told to change approach",
     "repeat_success": "The same call kept succeeding — the model was told to change approach",
     "unknown": "A steering notice was injected"
+  },
+  "bots": {
+    "title": "Bots",
+    "running": "Running",
+    "done": "Recently finished",
+    "needsYou": "Needs you",
+    "empty": {
+      "title": "The bot layer is off",
+      "hint": "The bot layer is experimental and absent by default. Add a bots: section to config.yaml to switch it on (it needs workers: and agents: to point at)."
+    },
+    "board": {
+      "bindings": "{{count}} entry point(s) · {{channels}}",
+      "noWorker": "no worker",
+      "approvals": "{{count}} approval(s)",
+      "allBots": "All bots",
+      "idle": "Nothing is running",
+      "noDone": "Nothing has finished yet",
+      "lastDone": "Latest: {{id}} · {{status}}",
+      "failed": "Could not read the bot data",
+      "retry": "Retry",
+      "more": "Load older"
+    },
+    "overview": {
+      "runningCount": "{{count}} running",
+      "needsYouCount": "{{count}} need you",
+      "queuedCount": "{{count}} queued",
+      "idle": "Idle",
+      "channels": "{{count}} entry point(s): {{channels}}"
+    },
+    "jobStatus": {
+      "queued": "Queued",
+      "running": "Running",
+      "success": "Done",
+      "error": "Failed",
+      "timeout": "Timed out",
+      "cancelled": "Cancelled",
+      "orphaned": "Lost",
+      "rejected": "Refused"
+    },
+    "job": {
+      "stop": "Stop",
+      "stopHint": "Long-press to stop · no confirmation",
+      "stopped": "Stopped {{id}}",
+      "stopSettled": "{{id}} had already finished — nothing to stop",
+      "detail": "Details",
+      "notFound": "No such job",
+      "backToBoard": "Back to the bot board",
+      "timeline": "Timeline",
+      "started": "Started",
+      "finished": "Finished · {{status}} · {{elapsed}}",
+      "stillRunning": "Still running · {{elapsed}}",
+      "progressHint": "The progress line follows the job's pushes",
+      "lastLines": "Last lines",
+      "session": "Session",
+      "exitCode": "exit {{code}}",
+      "rejected": "Refused by a rule: {{reason}}",
+      "noOutput": "No output yet",
+      "loadingOutput": "Reading output…",
+      "outputError": "Could not read the output",
+      "scrollForMore": "Scroll for more",
+      "copyCommand": "Copy command",
+      "copyFailed": "Copy failed",
+      "export": "Export log",
+      "exported": "Log exported",
+      "exportTruncated": "Log was large — exported the first 4 MB",
+      "continue": "Continue session",
+      "continueStarted": "Continuing in a new job",
+      "continueRefused": "Continue was refused",
+      "continueNoSession": "This job has no session to continue",
+      "rerun": "Rerun",
+      "rerunStarted": "Rerun started",
+      "rerunRefused": "Rerun was refused",
+      "actionFailed": "That did not work"
+    },
+    "chat": {
+      "title": "Chat",
+      "open": "Open",
+      "openInbox": "Go to the inbox",
+      "readOnly": "read-only",
+      "empty": "No messages in this conversation yet",
+      "failed": "Could not read the conversation",
+      "webuiOnly": "This bot only answers in WebUI chats, so there is no separate transcript to show",
+      "webuiOnlyShort": "WebUI only"
+    },
+    "bind": {
+      "fromInbox": "Make this {{name}}'s entry point"
+    },
+    "worker": {
+      "test": "Test SSH",
+      "testing": "Testing…",
+      "reachable": "reachable",
+      "unreachable": "unreachable",
+      "unknown": "not probed",
+      "lastSeen": "last reached {{ago}}",
+      "neverSeen": "never reached"
+    }
   }
 }

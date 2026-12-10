@@ -1,13 +1,22 @@
 /**
- * `/bot` — the chat-side control surface for the bot layer (§11 MVP-0 item 5).
+ * `/bot` — the chat-side control surface for the bot layer (§11).
  *
- * Four verbs, all of them reads of state the layer already persists, plus one
- * write (`switch` rebinds this chat):
+ * Verbs, all of them reads of state the layer already persists, plus two writes
+ * (`switch` rebinds this chat, `continue` dispatches one more job):
  *
- *   /bot list              which bots exist, and which one owns this chat
- *   /bot switch <id>       rebind this chat
- *   /bot job <id>          one job's state and last lines
- *   /bot kill <id|--all>   stop a job (or every job this chat has running)
+ *   /bot list                          which bots exist, and which one owns this chat
+ *   /bot switch <id>                   rebind this chat
+ *   /bot job <id>                      one job's state and last lines
+ *   /bot continue <id> [prompt]        run another turn of that job's harness session
+ *   /bot kill <id|--all>               stop a job (or every job this chat has running)
+ *   /bot health [worker]               one ssh probe per worker: node + each harness CLI
+ *
+ * `/bot health` is the one verb that leaves the phone (§13 step 0). It is still a
+ * read: nothing is started on the worker, and the only write is `workers.status`
+ * / `last_seen_at`, which is what makes the next question cheap. `/bot continue`
+ * is the one verb that starts work, and it starts it exactly the way `worker_run`
+ * does — same plane, same guards, same policy budget — so a resumed job is
+ * indistinguishable from a dispatched one in the ledger.
  *
  * The dependencies are passed in (`CommandDeps.bots`) rather than imported as
  * singletons: with `bots:` absent the whole layer is never constructed, and the
@@ -24,15 +33,27 @@ import { formatElapsed } from '../channel/reply-dispatcher-base.js';
 import { inferChannel } from '../memory/session-channel.js';
 import type { BotRouter } from '../channel/bot-router.js';
 import type { WorkerPlane } from '../bots/worker-plane.js';
+import type { WorkerHealthProbe, WorkerProbeResult } from '../bots/health.js';
+import { getHarnessAdapter } from '../bots/adapter-registry.js';
 import type { WorkerJobRepository } from '../memory/repositories/worker-job-repository.js';
 
 /**
- * What `/bot` needs from the layer. All three are absent while `bots.enabled` is
+ * The prompt a bare `/bot continue <id>` sends.
+ *
+ * Not localized: it is an instruction to the harness on the worker, not copy the
+ * user reads, and a harness conversation is one language of work whichever
+ * locale this deployment renders in.
+ */
+const CONTINUE_PROMPT = 'Continue the previous task from where you left off.';
+
+/**
+ * What `/bot` needs from the layer. All four are absent while `bots.enabled` is
  * false — the layer builds them in one guarded mount block (bootstrap §17.2).
  */
 export interface BotCommandDeps {
   router: BotRouter;
   plane: WorkerPlane;
+  health: WorkerHealthProbe;
   jobs: WorkerJobRepository;
 }
 
@@ -41,6 +62,11 @@ export interface BotCommandContext {
   chatId?: string;
   /** Channel id as the adapter reported it; derived from the session key when absent. */
   channel?: string;
+  /**
+   * The triggering message's id. `/bot continue` records it as the new job's
+   * `trigger_msg`, which is what opens QQ's passive window for that job's updates.
+   */
+  messageId?: string;
 }
 
 /** The channel this command was typed in, or `undefined` when it cannot be told. */
@@ -72,9 +98,17 @@ export async function handleBotCommand(
     case 'job':
     case 'status':
       return { reply: describeJob(deps, rest[0], channel, chatId) };
+    case 'continue':
+    case 'resume':
+      return {
+        reply: await continueJob(deps, rest, channel, chatId, ctx.messageId),
+      };
     case 'kill':
     case 'cancel':
       return { reply: await killJobs(deps, rest[0], channel, chatId) };
+    case 'health':
+    case 'ping':
+      return { reply: await describeHealth(deps, rest[0], channel, chatId) };
     default:
       return { reply: i18n.t('bots:usage') };
   }
@@ -110,6 +144,66 @@ function switchBot(
   return i18n.t('bots:switch.done', { name: bot.name, id: bot.id });
 }
 
+/**
+ * `/bot continue <jobId> [prompt]` — one more turn of an earlier job's session.
+ *
+ * The resume machinery already exists: the harness adapters translate
+ * `session_ref` into `--resume` / `--session-id` (§7.3), so this verb only has to
+ * answer the two questions that would otherwise start a *fresh* session and look
+ * like a resume: does the job have a session, and can its harness continue one?
+ * It then dispatches through the same plane as `worker_run`, which means the
+ * policy budget, the `(worker, cwd)` lock and the chat updates all apply.
+ */
+async function continueJob(
+  deps: BotCommandDeps,
+  rest: string[],
+  channel: string | undefined,
+  chatId: string | undefined,
+  messageId: string | undefined,
+): Promise<string> {
+  const jobId = rest[0];
+  if (!jobId) return i18n.t('bots:continue.usage');
+  if (!channel || !chatId) return i18n.t('bots:continue.notBound');
+  const bot = deps.router.resolve(channel, chatId);
+  if (!bot) return i18n.t('bots:continue.notBound');
+
+  // Another bot's job is reported as unknown, not continued: the same scoping
+  // `/bot job` and `/bot kill` apply.
+  const row = deps.jobs.findById(jobId);
+  if (!row || row.bot_id !== bot.id) return i18n.t('bots:continue.notFound', { id: jobId });
+  if (!row.session_ref) return i18n.t('bots:continue.noSession', { id: jobId });
+
+  const adapter = getHarnessAdapter(row.harness);
+  if (!adapter?.supportsResume) {
+    return i18n.t('bots:continue.unsupported', { harness: row.harness });
+  }
+
+  const prompt = rest.slice(1).join(' ').trim() || CONTINUE_PROMPT;
+  const result = await deps.plane.run({
+    botId: bot.id,
+    harness: row.harness,
+    prompt,
+    cwd: row.cwd,
+    workerId: row.worker_id,
+    channel,
+    chatId,
+    requestedBy: row.requested_by,
+    sessionRef: row.session_ref,
+    triggerMsg: messageId ?? null,
+  });
+
+  if (result.status === 'rejected') {
+    return i18n.t('bots:continue.refused', {
+      reason: result.rejection?.reason ?? 'unknown',
+    });
+  }
+  return i18n.t('bots:continue.started', {
+    id: jobId,
+    ref: row.session_ref,
+    job: result.jobId,
+  });
+}
+
 function describeJob(
   deps: BotCommandDeps,
   jobId: string | undefined,
@@ -141,6 +235,70 @@ function describeJob(
     lines.push(i18n.t('bots:job.live', { id: view.jobId }));
   }
   return lines.join('\n');
+}
+
+/**
+ * One probe per worker, rendered as one line each (§13 step 0 in a chat).
+ *
+ * A bound chat only probes the workers its bot may dispatch to — the probe is
+ * scoped exactly like `worker_run` (§9.1). An unbound chat has no bot to scope
+ * by, and `/bot list` already shows the whole deployment, so it sees every
+ * configured worker.
+ */
+async function describeHealth(
+  deps: BotCommandDeps,
+  workerId: string | undefined,
+  channel: string | undefined,
+  chatId: string | undefined,
+): Promise<string> {
+  const bot = channel && chatId ? deps.router.resolve(channel, chatId) : undefined;
+  const results = workerId
+    ? [await deps.health.probe(workerId, bot?.id)]
+    : await deps.health.probeAll(bot?.id);
+
+  if (results.length === 0) return i18n.t('bots:health.empty');
+  // `unknown` is the probe's answer to an id that is not in `workers:` (or not in
+  // this bot's allowlist), not a health verdict — report it as the bad id it is.
+  const unknown = results.find((result) => result.status === 'unknown');
+  if (unknown) return i18n.t('bots:health.unknownWorker', { id: unknown.workerId });
+
+  const lines = results.map((result) => {
+    const details = harnessDetails(result);
+    if (result.status !== 'ok') {
+      const lastSeenAt = deps.health.lastSeenAt(result.workerId);
+      details.push(
+        result.timedOut
+          ? i18n.t('bots:health.timedOut', { ms: result.elapsedMs })
+          : lastSeenAt === null
+            ? i18n.t('bots:health.neverSeen')
+            : i18n.t('bots:health.seen', { ago: formatElapsed(Date.now() - lastSeenAt) }),
+      );
+      if (result.error) details.push(i18n.t('bots:health.reason', { error: result.error }));
+    }
+    return i18n.t('bots:health.item', {
+      worker: result.workerId,
+      status: i18n.t(`bots:health.status.${result.status}`),
+      details: details.join(' · '),
+    });
+  });
+  return [i18n.t('bots:health.header'), ...lines].join('\n');
+}
+
+/** `node` plus one fragment per harness — the part of the line that is not the verdict. */
+function harnessDetails(result: WorkerProbeResult): string[] {
+  return [
+    result.nodePresent
+      ? i18n.t('bots:health.node', { version: result.nodeVersion ?? '?' })
+      : i18n.t('bots:health.nodeMissing'),
+    ...result.harnesses.map((harness) =>
+      harness.present
+        ? i18n.t('bots:health.harnessOk', {
+            harness: harness.harness,
+            version: harness.version ?? '?',
+          })
+        : i18n.t('bots:health.harnessMissing', { harness: harness.harness }),
+    ),
+  ];
 }
 
 async function killJobs(

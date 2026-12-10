@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useProject } from '../../contexts/ProjectContext';
 import { useSettings } from '../../contexts/SettingsContext';
+import { useBotsOverview } from '../../state/bots-store';
 import { useWebSocket } from '../../contexts/WebSocketContext';
 import { apiRequest, fetchProjectSession } from '../../utils/api';
 import { useDesktopPlatform } from '../../utils/desktop';
@@ -26,6 +27,7 @@ import { useToast } from '../ui/Toast';
 import ProjectList from './ProjectList';
 import InboxSidebar from '../inbox/InboxSidebar';
 import ArchiveSidebar from '../archive/ArchiveSidebar';
+import BotsLiveBridge from '../bots/BotsLiveBridge';
 import SettingsModal from '../settings/SettingsModal';
 import SetupWizard from '../setup-wizard/SetupWizard';
 import CreateProjectModal from '../project-wizard/CreateProjectModal';
@@ -42,7 +44,14 @@ const SIDEBAR_DEFAULT = 248;
 // column between 10px side paddings — 56px total, 36px controls, 12px rhythm.
 const SIDEBAR_COLLAPSED = 56;
 
-type Tab = { id: string; path: string; labelKey: string; icon: typeof Bot };
+type Tab = {
+  id: string;
+  path: string;
+  labelKey: string;
+  icon: typeof Bot;
+  /** Rendered as a pill beside the label (and as a dot on the rail). */
+  badgeKey?: string;
+};
 
 // The chat shortcut lives outside the tools drawer: expanded, the pinned
 // "对话" (chat spaces) section at the bottom of the sidebar replaces it;
@@ -66,6 +75,23 @@ const TOOL_TABS: Tab[] = [
 
 const RAIL_TABS: Tab[] = [CHAT_TAB, ...TOOL_TABS];
 
+/**
+ * The bot board (MyDocs/BOT_FEATURE_PLAN.md §16.2).
+ *
+ * Kept out of {@link TOOL_TABS} instead of being filtered from it, because the
+ * entry's gate is `bots:` *existing*, not the layer being on (§17.1): an absent
+ * section must render exactly the shell that predates this feature, while a
+ * section that is configured but switched off keeps the entry point that leads to
+ * the "how to enable" empty state.
+ */
+const BOTS_TAB: Tab = {
+  id: 'bots',
+  path: '/bots',
+  labelKey: 'tabs.bots',
+  icon: Bot,
+  badgeKey: 'tabs.experimental',
+};
+
 export default function AppShell() {
   const { t } = useTranslation('common');
   const navigate = useNavigate();
@@ -74,10 +100,16 @@ export default function AppShell() {
   const { selectedProjectId, setSelectedProjectId, setSelectedSessionId, bumpSessionsRefreshKey } =
     useProject();
   const { settingsOpen, settingsTab, settingsSubTab, setSettingsOpen } = useSettings();
+  // `GET /api/bots` answers `{ enabled: false, configured: false }` while `bots:`
+  // is absent, and `configured: true` while the section exists but is switched off
+  // (§17.1) — one shared read, also used by the bot pages.
+  const { configured: botsConfigured } = useBotsOverview();
   const { showToast } = useToast();
   const { subscribe } = useWebSocket();
   // Chat navigation flyout (collapsed rail): conversation spaces + sessions
   // for switching chats without hiding the currently open conversation.
+  const toolTabs: Tab[] = botsConfigured ? [...TOOL_TABS, BOTS_TAB] : TOOL_TABS;
+  const railTabs: Tab[] = botsConfigured ? [...RAIL_TABS, BOTS_TAB] : RAIL_TABS;
   const [chatNavOpen, setChatNavOpen] = useState(false);
   const chatNavRef = useRef<HTMLDivElement>(null);
   const chatRailBtnRef = useRef<HTMLButtonElement>(null);
@@ -376,11 +408,13 @@ export default function AppShell() {
             ? t('nav.notes')
             : location.pathname.startsWith('/cron')
               ? t('nav.cron')
-              : location.pathname.startsWith('/inbox')
-                ? t('inbox.title')
-                : isChatArea
-                  ? t('tabs.chat')
-                  : 'OhMyAgent';
+              : location.pathname.startsWith('/bots')
+                ? t('nav.bots')
+                : location.pathname.startsWith('/inbox')
+                  ? t('inbox.title')
+                  : isChatArea
+                    ? t('tabs.chat')
+                    : 'OhMyAgent';
   // In the chat area the caption shows the current session's full title
   // (the opaque project id is useless there); other pages keep id / page.
   const captionText = isChatArea
@@ -505,7 +539,7 @@ export default function AppShell() {
           {toolsOpen && (
             <nav className="px-2 pb-1" aria-label={t('nav.panels')} role="tablist">
               <div className="space-y-0">
-                {TOOL_TABS.map((tab) => {
+                {toolTabs.map((tab) => {
                   const Icon = tab.icon;
                   const active = isTabActive(tab);
                   return (
@@ -523,6 +557,13 @@ export default function AppShell() {
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                       <span className="truncate">{t(tab.labelKey)}</span>
+                      {/* "Experimental" is part of the entry, not a footnote: the
+                          bot layer can change shape between releases (§17). */}
+                      {tab.badgeKey && (
+                        <span className="ml-auto shrink-0 rounded bg-amber-50 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
+                          {t(tab.badgeKey)}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -570,7 +611,7 @@ export default function AppShell() {
           aria-label={t('nav.main')}
           role="tablist"
         >
-          {RAIL_TABS.map((tab) => {
+          {railTabs.map((tab) => {
             const Icon = tab.icon;
             const active = isTabActive(tab) || (tab.id === 'chat' && chatNavOpen);
             return (
@@ -583,13 +624,18 @@ export default function AppShell() {
                 title={t(tab.labelKey)}
                 aria-label={t(tab.labelKey)}
                 ref={tab.id === 'chat' ? chatRailBtnRef : undefined}
-                className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                className={`relative flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
                   active
                     ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-800 dark:text-neutral-100'
                     : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100'
                 }`}
               >
                 <Icon className="h-[18px] w-[18px]" strokeWidth={1.75} />
+                {tab.badgeKey && (
+                  // No room for a pill in a 36px rail: a dot (with the label in the
+                  // accessible name) says "experimental" without widening the column.
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-500" />
+                )}
               </button>
             );
           })}
@@ -631,6 +677,8 @@ export default function AppShell() {
 
   return (
     <NotesProvider>
+      {/* The board's live half, mounted once for the whole shell (§16.7). */}
+      <BotsLiveBridge />
       <div className="fixed inset-0 flex bg-white text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100">
         {/* Mobile overlay — closes sidebar after navigation */}
         {mobileSidebar && (

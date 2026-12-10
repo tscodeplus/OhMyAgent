@@ -28,7 +28,10 @@ import type {
 } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
+import { WorkerRepository } from '../../src/memory/repositories/worker-repository';
 import { WorkerPlane } from '../../src/bots/worker-plane';
+import { WorkerHealthProbe } from '../../src/bots/health';
+import { RequesterIdentityStore } from '../../src/bots/requester-identity';
 import {
   getCapabilityForTool,
   approvalRiskForTool,
@@ -115,6 +118,8 @@ const CODEX_LINES = [
 interface Harness {
   plane: WorkerPlane;
   repo: WorkerJobRepository;
+  health: WorkerHealthProbe;
+  requester: RequesterIdentityStore;
   transport: FakeTransport;
   tools: {
     run: ToolDefinition;
@@ -136,15 +141,24 @@ function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Har
     transport,
     spillDir,
   });
+  const health = new WorkerHealthProbe({
+    config: CONFIG,
+    logger: silentLogger,
+    workerRepository: new WorkerRepository(db),
+    transport,
+  });
   cleanups.push(async () => {
     await plane.shutdown();
     db.close();
     rmSync(spillDir, { recursive: true, force: true });
   });
-  const deps = { plane, botId: BOT.id };
+  const requester = new RequesterIdentityStore();
+  const deps = { plane, health, requester, botId: BOT.id };
   return {
     plane,
     repo,
+    health,
+    requester,
     transport,
     tools: {
       run: createWorkerRunToolDefinition(deps),
@@ -228,6 +242,39 @@ describe('worker_run', () => {
     expect(repo.findById(jobId)?.requested_by).toBe('feishu:oc_test');
   });
 
+  it('records the platform sender as requested_by, and falls back to the session', async () => {
+    const harness = setup({ lines: CODEX_LINES });
+
+    // What the agent factory writes when the bot turn is assembled (§9.4).
+    harness.requester.remember('feishu:oc_test', 'ou_operator');
+    const identified = await harness.tools.run.execute(runArgs(), ctx());
+    const identifiedId = String((identified.metadata as { jobId: string }).jobId);
+    expect(harness.repo.findById(identifiedId)?.requested_by).toBe('ou_operator');
+
+    // A session the factory never saw (older build, unresolvable chat): the
+    // session key is still something an operator can grep for.
+    const anonymous = await harness.tools.run.execute(runArgs(), {
+      ...ctx(),
+      sessionId: 'feishu:oc_unknown',
+    });
+    const anonymousId = String((anonymous.metadata as { jobId: string }).jobId);
+    expect(harness.repo.findById(anonymousId)?.requested_by).toBe('feishu:oc_unknown');
+  });
+
+  it('records the triggering message id as trigger_msg (§8 passive window)', async () => {
+    const harness = setup({ lines: CODEX_LINES });
+    const result = await harness.tools.run.execute(runArgs(), {
+      ...ctx(),
+      messageId: 'om_trigger',
+    });
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    expect(harness.repo.findById(jobId)?.trigger_msg).toBe('om_trigger');
+
+    const withoutMessage = await harness.tools.run.execute(runArgs(), ctx());
+    const otherId = String((withoutMessage.metadata as { jobId: string }).jobId);
+    expect(harness.repo.findById(otherId)?.trigger_msg).toBeNull();
+  });
+
   it('refuses wait: true without a short timeout', async () => {
     const { tools, transport } = setup({ lines: CODEX_LINES });
 
@@ -302,7 +349,12 @@ describe('worker_status / worker_output / worker_cancel', () => {
     expect(missing.isError).toBe(true);
     expect((missing.content[0] as { text: string }).text).toContain('No worker job');
 
-    const otherBot = createWorkerStatusToolDefinition({ plane: harness.plane, botId: 'other' });
+    const otherBot = createWorkerStatusToolDefinition({
+      plane: harness.plane,
+      health: harness.health,
+      requester: harness.requester,
+      botId: 'other',
+    });
     const jobId = await dispatchOne(harness);
     const scoped = await otherBot.execute({ job_id: jobId }, ctx());
     expect(scoped.isError).toBe(true);

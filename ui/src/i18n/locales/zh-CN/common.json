@@ -9,7 +9,8 @@
     "files": "文件",
     "panels": "功能面板",
     "main": "主导航",
-    "notes": "笔记"
+    "notes": "笔记",
+    "bots": "Bot 看板"
   },
   "tabs": {
     "chat": "对话",
@@ -19,7 +20,9 @@
     "skills": "技能",
     "marketplace": "技能市场",
     "files": "文件",
-    "notes": "笔记"
+    "notes": "笔记",
+    "bots": "Bot",
+    "experimental": "实验"
   },
   "sidebar": {
     "projects": "对话",
@@ -246,7 +249,8 @@
       "groupSystem": "系统",
       "unsavedBadge": "有未保存的更改",
       "searchPlaceholder": "搜索设置...",
-      "notes": "笔记"
+      "notes": "笔记",
+      "bots": "Bot 实验层"
     },
     "subscriptions": {
       "description": "登录 AI 订阅以使用 Claude Pro/Max、ChatGPT Plus/Pro 或 GitHub Copilot 的模型。",
@@ -1249,6 +1253,30 @@
         }
       },
       "noResults": "（未返回测试答案）"
+    },
+    "bots": {
+      "bindings": "入口绑定",
+      "bot": "Bot",
+      "channel": "渠道",
+      "chat": "会话 ID",
+      "source": "来源",
+      "fromConfig": "config.yaml",
+      "claimed": "手动认领",
+      "fromConfigHint": "这条绑定来自 config.yaml，下次启动会重新写入",
+      "unlink": "解绑",
+      "unlinked": "已解绑 {{chat}}",
+      "claim": "认领一个会话",
+      "claimHint": "把渠道 + 会话 ID 绑给某个 Bot；config.yaml 里列出的入口重启后会重新写入，手动绑定则一直保留。",
+      "claimChatId": "会话 ID（如 oc_xxx；webui 用 *）",
+      "claimAction": "绑定",
+      "bound": "已绑定 {{chat}}",
+      "workers": "Worker 与连通性",
+      "noWorkers": "config.yaml 里没有 workers:",
+      "noBindings": "还没有任何入口绑定",
+      "testOk": "{{worker}} 可达",
+      "testFailed": "{{worker}} 探测失败",
+      "disabled": "Bot 层未启用（bots.enabled 为 false）",
+      "fileHint": "Bot 身份、worker 与策略都由 config.yaml 定义，这里只做诊断。"
     }
   },
   "auth": {
@@ -1964,5 +1992,101 @@
     "repeat_failure": "同一工具反复失败，已提醒模型换方法",
     "repeat_success": "同一调用反复成功，已提醒模型换方法",
     "unknown": "已向模型注入引导提示"
+  },
+  "bots": {
+    "title": "Bot",
+    "running": "在跑",
+    "done": "最近完成",
+    "needsYou": "需要你",
+    "empty": {
+      "title": "Bot 层未启用",
+      "hint": "Bot 层是实验功能，缺省不存在。在 config.yaml 里加一段 bots: 即可开启（需要同时配好 workers: 与 agents:）。"
+    },
+    "board": {
+      "bindings": "{{count}} 个入口（{{channels}}）",
+      "noWorker": "未绑定 worker",
+      "approvals": "{{count}} 审批",
+      "allBots": "全部 Bot",
+      "idle": "没有在跑的活",
+      "noDone": "还没有完成的任务",
+      "lastDone": "最近：{{id}} · {{status}}",
+      "failed": "读取 Bot 数据失败",
+      "retry": "重试",
+      "more": "加载更早的"
+    },
+    "overview": {
+      "runningCount": "{{count}} 在跑",
+      "needsYouCount": "{{count}} 需要你",
+      "queuedCount": "{{count}} 排队",
+      "idle": "空闲",
+      "channels": "{{count}} 入口：{{channels}}"
+    },
+    "jobStatus": {
+      "queued": "排队中",
+      "running": "执行中",
+      "success": "完成",
+      "error": "失败",
+      "timeout": "超时",
+      "cancelled": "已取消",
+      "orphaned": "失联",
+      "rejected": "被拦截"
+    },
+    "job": {
+      "stop": "停止",
+      "stopHint": "长按停止 · 不会二次确认",
+      "stopped": "已停止 {{id}}",
+      "stopSettled": "{{id}} 已经结束，无需停止",
+      "detail": "详情",
+      "notFound": "找不到这个 job",
+      "backToBoard": "返回 Bot 看板",
+      "timeline": "时间线",
+      "started": "启动",
+      "finished": "结束 · {{status}} · {{elapsed}}",
+      "stillRunning": "仍在执行 · {{elapsed}}",
+      "progressHint": "进度行随推送更新",
+      "lastLines": "最后几行",
+      "session": "会话",
+      "exitCode": "退出码 {{code}}",
+      "rejected": "被规则拦截：{{reason}}",
+      "noOutput": "还没有输出",
+      "loadingOutput": "读取输出…",
+      "outputError": "输出读取失败",
+      "scrollForMore": "继续滚动加载更多",
+      "copyCommand": "复制命令",
+      "copyFailed": "复制失败",
+      "export": "导出日志",
+      "exported": "日志已导出",
+      "exportTruncated": "日志过大，已导出前 4 MB",
+      "continue": "继续这个会话",
+      "continueStarted": "已在新会话里继续",
+      "continueRefused": "继续被拒绝",
+      "continueNoSession": "这个 job 没有可续的会话",
+      "rerun": "重跑",
+      "rerunStarted": "已重跑",
+      "rerunRefused": "重跑被拒绝",
+      "actionFailed": "操作失败"
+    },
+    "chat": {
+      "title": "对话",
+      "open": "打开",
+      "openInbox": "去收件箱",
+      "readOnly": "只读",
+      "empty": "这个会话还没有消息",
+      "failed": "读取会话失败",
+      "webuiOnly": "这个 Bot 只在 WebUI 对话里应答，没有独立的聊天记录可显示",
+      "webuiOnlyShort": "仅 WebUI"
+    },
+    "bind": {
+      "fromInbox": "设为 {{name}} 的入口"
+    },
+    "worker": {
+      "test": "测试 SSH",
+      "testing": "测试中…",
+      "reachable": "可达",
+      "unreachable": "不可达",
+      "unknown": "未探测",
+      "lastSeen": "最后可达 {{ago}}",
+      "neverSeen": "从未探测成功"
+    }
   }
 }

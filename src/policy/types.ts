@@ -36,6 +36,18 @@ export interface AgentPolicyScope {
    * which enables the MCP branch with no server restrictions.
    */
   mcpVisibility?: McpVisibilityConfig;
+  /**
+   * True when this scope belongs to a chat the bot router bound to a bot
+   * (MyDocs/BOT_FEATURE_PLAN.md §17.2).
+   *
+   * It is the key `BOT_LAYER_TOOLS` is scoped by: a bot's `worker_*` tools are
+   * appended to that turn's tool list, and this flag is what lets them through a
+   * narrow profile (`restricted`) without being a global exemption that any
+   * other turn could inherit. Absent on every non-bot turn, including the
+   * single-agent path, so `worker_*` stays invisible unless a bot chat declared
+   * it.
+   */
+  botLayer?: boolean;
 }
 
 export interface ChildAgentPolicyRequest {

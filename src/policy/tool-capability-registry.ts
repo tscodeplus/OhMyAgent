@@ -559,6 +559,19 @@ export function getCapabilityForTool(toolName: string, args?: unknown): ToolCapa
       pathAccess: 'none',
       approvalDefault: 'none',
     },
+    // Read-only for the gate even though it opens an ssh channel: it starts
+    // nothing on the worker and writes only `workers.status` / `last_seen_at`.
+    worker_health: {
+      category: 'task',
+      readOnly: true,
+      readsFiles: false,
+      writesFiles: false,
+      usesShell: false,
+      usesNetwork: true,
+      usesComputerUse: false,
+      pathAccess: 'none',
+      approvalDefault: 'none',
+    },
     // Channel media tools
     feishu_send_media: {
       category: 'session',

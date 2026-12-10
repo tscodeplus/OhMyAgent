@@ -23,8 +23,10 @@ import type { AppConfig, WorkerConfig } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { BotRepository } from '../../src/memory/repositories/bot-repository';
 import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
+import { WorkerRepository } from '../../src/memory/repositories/worker-repository';
 import { BotRouter } from '../../src/channel/bot-router';
 import { WorkerPlane } from '../../src/bots/worker-plane';
+import { WorkerHealthProbe } from '../../src/bots/health';
 import { handleCommand, type CommandDeps } from '../../src/commands/command-handler';
 import { i18n } from '../../src/i18n/index';
 import { changeI18nLocale } from '../../src/i18n/i18n-service';
@@ -58,8 +60,39 @@ const worker: WorkerConfig = {
   workspace_roots: ['E:/Code'],
 };
 
+/**
+ * The config `/bot` reads outside the database: `workers:` (health probes) and
+ * the bot's worker allowlist (the probe is scoped exactly like `worker_run`).
+ */
 function makeConfig(): AppConfig {
-  return { database: { path: path.join(tmpdir(), 'oma-bot-command', 'app.db') } } as AppConfig;
+  return {
+    database: { path: path.join(tmpdir(), 'oma-bot-command', 'app.db') },
+    workers: [worker],
+    bots: {
+      enabled: true,
+      items: [
+        {
+          id: 'dev',
+          name: '小D',
+          agent: 'coder',
+          persona_append: '',
+          channels: [],
+          memory_scope: 'bot:dev',
+          workers: ['win-main'],
+          policy: {
+            require_approval: [],
+            undo_window_ms: 30_000,
+            confirm_irreversible: [],
+            max_concurrency: 2,
+            max_jobs_per_hour: 10,
+            max_wall_clock_ms: 60_000,
+            max_output_bytes: 65_536,
+            allow_chat_commands: [],
+          },
+        },
+      ],
+    },
+  } as unknown as AppConfig;
 }
 
 /** Everything `/bot` reads, over one real database. */
@@ -68,20 +101,29 @@ interface Harness {
   bots: BotRepository;
   jobs: WorkerJobRepository;
   plane: WorkerPlane;
+  health: WorkerHealthProbe;
   router: BotRouter;
+  transport: FakeTransport;
 }
 
-function setup(): Harness {
+function setup(script: ConstructorParameters<typeof FakeTransport>[0] = { exitCode: 0 }): Harness {
   const db = openDatabase(':memory:');
   const spillDir = mkdtempSync(path.join(tmpdir(), 'oma-bot-command-spill-'));
   const bots = new BotRepository(db);
   const jobs = new WorkerJobRepository(db);
+  const transport = new FakeTransport(script);
   const plane = new WorkerPlane({
     config: makeConfig(),
     logger: silentLogger,
     workerJobRepository: jobs,
-    transport: new FakeTransport({ exitCode: 0 }),
+    transport,
     spillDir,
+  });
+  const health = new WorkerHealthProbe({
+    config: makeConfig(),
+    logger: silentLogger,
+    workerRepository: new WorkerRepository(db),
+    transport,
   });
   cleanups.push(async () => {
     await plane.shutdown();
@@ -93,7 +135,9 @@ function setup(): Harness {
     bots,
     jobs,
     plane,
+    health,
     router: new BotRouter({ botRepository: bots, logger: silentLogger }),
+    transport,
   };
 }
 
@@ -102,7 +146,7 @@ function deps(h: Harness): CommandDeps {
     // `/bot` reads none of the agentService surface; the object exists so the
     // shared handler shape is satisfied, not because these verbs use it.
     agentService: {} as CommandDeps['agentService'],
-    bots: { router: h.router, plane: h.plane, jobs: h.jobs },
+    bots: { router: h.router, plane: h.plane, health: h.health, jobs: h.jobs },
   };
 }
 
@@ -346,6 +390,164 @@ describe('/bot kill', () => {
     seedBot(h, 'dev');
     h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
     expect(await runBot(h, 'kill')).toBe(i18n.t('bots:kill.usage'));
+  });
+});
+
+describe('/bot continue', () => {
+  /** A settled job with a session the harness could resume. */
+  function seedResumable(h: Harness, overrides: Parameters<typeof seedJob>[1] = {}): string {
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+    return seedJob(h, {
+      exitCode: 0,
+      sessionRef: '019a-codex',
+      endedAt: Date.now() - 60_000,
+      ...overrides,
+    });
+  }
+
+  it('dispatches a new job that resumes the recorded session', async () => {
+    const h = setup({ lines: ['{"id":"1","msg":{"type":"agent_message","message":"ok"}}'] });
+    seedResumable(h);
+
+    const reply = await runBot(h, 'continue job_1 fix the failing test');
+
+    // The resume flag is what proves it continued the conversation rather than
+    // starting a fresh one.
+    expect(h.transport.requests).toHaveLength(1);
+    expect(h.transport.lastRequest?.command).toContain('--resume 019a-codex');
+    expect(reply).toContain('job_1');
+    expect(reply).toContain('019a-codex');
+  });
+
+  it('carries the resume across the job’s own worker and cwd', async () => {
+    const h = setup({ lines: ['{"id":"1","msg":{"type":"agent_message","message":"ok"}}'] });
+    seedResumable(h, { workerId: 'win-main', cwd: 'E:/Code/shop' });
+
+    await runBot(h, 'continue job_1');
+
+    const [row] = h.jobs.listByChat('feishu', 'oc_123', 5);
+    expect(row.id).not.toBe('job_1');
+    expect(row.prompt).toContain('Continue the previous task');
+    // The workspace guard normalises separators for the worker's OS.
+    expect(row.cwd).toBe(path.win32.normalize('E:/Code/shop'));
+    expect(row.worker_id).toBe('win-main');
+  });
+
+  it('refuses a job that never reported a session', async () => {
+    const h = setup();
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+    seedJob(h, { exitCode: 0, outputTail: 'no session here', endedAt: Date.now() });
+
+    expect(await runBot(h, 'continue job_1')).toBe(
+      i18n.t('bots:continue.noSession', { id: 'job_1' }),
+    );
+    expect(h.transport.requests).toHaveLength(0);
+  });
+
+  it('refuses a harness that cannot resume in this build', async () => {
+    const h = setup();
+    seedJob(h, {}); // seeds rows without a bot binding, so bind below
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+    // A harness this build has no adapter for — recorded by another build.
+    h.jobs.insert({
+      id: 'job_ghost',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codebuddy',
+      prompt: 'run',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      status: 'success',
+    });
+    h.jobs.update('job_ghost', { sessionRef: 'ses_1', endedAt: Date.now() });
+
+    expect(await runBot(h, 'continue job_ghost')).toBe(
+      i18n.t('bots:continue.unsupported', { harness: 'codebuddy' }),
+    );
+    expect(h.transport.requests).toHaveLength(0);
+  });
+
+  it('does not continue another bot’s job', async () => {
+    const h = setup();
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+    seedJob(h, { id: 'job_other', botId: 'data', sessionRef: 'ses_1', endedAt: Date.now() });
+
+    expect(await runBot(h, 'continue job_other')).toBe(
+      i18n.t('bots:continue.notFound', { id: 'job_other' }),
+    );
+    expect(h.transport.requests).toHaveLength(0);
+  });
+
+  it('explains that the chat has no bot, and asks for an id', async () => {
+    const h = setup();
+    seedBot(h, 'dev');
+    expect(await runBot(h, 'continue job_1')).toBe(i18n.t('bots:continue.notBound'));
+    expect(await runBot(h, 'continue')).toBe(i18n.t('bots:continue.usage'));
+  });
+});
+
+describe('/bot health', () => {
+  const HEALTHY = {
+    lines: ['v22.4.0', 'OMA-HEALTH-ok-node', 'codex-cli 0.160.0', 'OMA-HEALTH-ok-codex'],
+    exitCode: 0,
+  };
+
+  it('renders one line per worker with node and each harness', async () => {
+    const h = setup(HEALTHY);
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+
+    const reply = await runBot(h, 'health');
+    const lines = reply.split('\n');
+    expect(lines[0]).toBe(i18n.t('bots:health.header'));
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain('win-main');
+    expect(lines[1]).toContain(i18n.t('bots:health.status.ok'));
+    expect(lines[1]).toContain(i18n.t('bots:health.node', { version: 'v22.4.0' }));
+    expect(lines[1]).toContain(
+      i18n.t('bots:health.harnessOk', { harness: 'codex', version: 'codex-cli 0.160.0' }),
+    );
+  });
+
+  it('says a harness is missing and how long the worker has been gone', async () => {
+    const h = setup({ lines: ['no such command'], exitCode: 1, stderr: ['ssh: connect refused'] });
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+
+    const reply = await runBot(h, 'health');
+    expect(reply).toContain(i18n.t('bots:health.status.unreachable'));
+    expect(reply).toContain(i18n.t('bots:health.nodeMissing'));
+    expect(reply).toContain(i18n.t('bots:health.harnessMissing', { harness: 'codex' }));
+    // Never probed successfully, so there is no sighting to report.
+    expect(reply).toContain(i18n.t('bots:health.neverSeen'));
+    expect(reply).toContain(i18n.t('bots:health.reason', { error: 'ssh: connect refused' }));
+  });
+
+  it('probes only the worker named on the command line', async () => {
+    const h = setup(HEALTHY);
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+
+    const reply = await runBot(h, 'health win-main');
+    expect(reply).toContain('win-main');
+    expect(h.transport.requests).toHaveLength(1);
+  });
+
+  it('refuses an id this bot may not use, without opening a connection', async () => {
+    const h = setup(HEALTHY);
+    seedBot(h, 'dev');
+    h.bots.bind({ channel: 'feishu', chatId: 'oc_123', botId: 'dev' });
+
+    expect(await runBot(h, 'health ghost')).toBe(
+      i18n.t('bots:health.unknownWorker', { id: 'ghost' }),
+    );
+    expect(h.transport.requests).toHaveLength(0);
   });
 });
 

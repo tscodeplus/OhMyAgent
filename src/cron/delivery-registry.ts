@@ -7,6 +7,29 @@
 
 import type { FooterConfig } from '../app/types.js';
 
+/**
+ * One bot job update pushed to the chat that dispatched the job
+ * (MyDocs/BOT_FEATURE_PLAN.md §8).
+ *
+ * Deliberately not `deliver`'s shape: a job update carries no cron chrome (no
+ * model label, no timestamp footer) and it has to express the one address form a
+ * channel may need — the passive reply id. `mode: 'passive'` means "answer inside
+ * the window that message opened" and is only ever sent to a channel whose API has
+ * that concept (QQ); every other channel receives `active` and sends it as an
+ * ordinary message.
+ */
+export interface JobUpdateDeliveryParams {
+  /** Channel-side chat id, exactly as `worker_jobs.chat_id` stores it. */
+  chatId: string;
+  text: string;
+  jobId: string;
+  /** `progress` is one throttled line; `final` is the result summary. */
+  phase: 'progress' | 'final';
+  mode: 'passive' | 'active';
+  /** The passive reply id (`worker_jobs.trigger_msg`); absent on an active send. */
+  triggerMsgId?: string;
+}
+
 export interface CronDeliveryClient {
   deliver(params: {
     chatId: string;
@@ -24,6 +47,12 @@ export interface CronDeliveryClient {
    * client omits it, callers fall back to `deliver`.
    */
   deliverNotice?(params: { chatId: string; text: string }): Promise<void>;
+  /**
+   * Optional job-update path. A channel that needs the passive reply id (QQ)
+   * implements it; the others already answer plain text through `deliverNotice`
+   * and the bot runtime falls back to that.
+   */
+  deliverJobUpdate?(params: JobUpdateDeliveryParams): Promise<void>;
 }
 
 export class CronDeliveryRegistry {

@@ -1,0 +1,330 @@
+# Bot workers (experimental)
+
+OhMyAgent can hand a long job to another machine over SSH. A chat message becomes a `worker_run`
+dispatch; the worker runs a **harness** — one of the agent CLIs already installed there (`codex`,
+`claude`, `pi`, `dsh`) — in a directory you allow; the job's status and last lines come back to the
+chat. Nothing about the worker is remote-control: it is a shell command with a working directory
+and a prompt on stdin.
+
+This guide is for operators: how to set the Windows side up, what to put in `config.yaml`, how to
+check that the two halves can see each other, and what to do when a job hangs. The design rationale
+lives in `MyDocs/BOT_FEATURE_PLAN.md` (not in git).
+
+**The whole layer is inert until you add a `bots:` section.** No repository, no table read, no
+connection, no tool: a deployment that never configures it takes the single-agent path byte for
+byte. That is a hard requirement, not a default.
+
+## What runs where
+
+| Piece                     | Machine                                         | What it does                                                                     |
+| ------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| OhMyAgent gateway         | the phone (Termux) or wherever the gateway runs | decides to dispatch, keeps `worker_jobs`, returns the result                     |
+| `ssh` client              | the same machine                                | one `ssh` per dispatch, plus one per health probe                                |
+| sshd                      | the worker (Windows here)                       | accepts the connection on port **8022**                                          |
+| `runner.js` on the worker | the worker                                      | spawns the harness, pipes the prompt in, passes output and the exit code through |
+| the harness CLI           | the worker                                      | does the actual work                                                             |
+
+The runner is deliberately dumb: it never parses harness output, so upgrading `codex` or `dsh`
+never means touching it. It lives outside this repository — copy it to a stable path and point
+`workers[].runner` at that path.
+
+## Step 1 — Windows: sshd on 8022
+
+OpenSSH Server is already installed on the reference box and the port is already changed, so this
+step is usually a check rather than a change:
+
+```powershell
+# Elevated PowerShell
+Get-Service sshd                      # Status must be Running, StartType Automatic
+Select-String -Path C:\ProgramData\ssh\sshd_config -Pattern '^Port|^AuthorizedKeysFile'
+```
+
+Expected (on the reference box, port line first, authorized keys line 38):
+
+```
+1:Port 8022
+38:AuthorizedKeysFile	.ssh/authorized_keys
+87:Match Group administrators
+88:       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+```
+
+If the port is not 8022, either set it (`Port 8022`, then `Restart-Service sshd`) or write the real
+port into `workers[].port`. There is **no 22 default** in the config schema: a worker on 22 is an
+explicit `port: 22`, and a missing `port` means 8022.
+
+### Where the public key goes
+
+`AuthorizedKeysFile .ssh/authorized_keys` resolves to `C:\Users\<user>\.ssh\authorized_keys` — **unless
+the login account is a member of the local `administrators` group**, which is the usual case for the
+account someone is logged in as. Windows sshd then matches the `Match Group administrators` block and
+reads a single machine-wide file instead:
+
+```
+C:\ProgramData\ssh\administrators_authorized_keys
+```
+
+Pick the file that matches the account, and give it the ACL sshd expects (this is the failure that
+looks like a wrong key):
+
+```powershell
+icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r `
+  /grant "Administrators:F" /grant "SYSTEM:F"
+```
+
+One line per key, no comments after the key blob.
+
+### The far-side shell
+
+sshd's `DefaultShell` decides what interprets the command line the gateway sends. The health probe
+uses `a && echo … || echo …` chains, which work in:
+
+- **PowerShell 7+** (`pwsh.exe`) — the reference box, `7.6.11`.
+- **cmd.exe** — the OpenSSH default when `DefaultShell` is unset.
+
+**PowerShell 5.1 does not support `&&`/`||`.** If that is your `DefaultShell`, `/bot health` answers
+`unreachable` with the parser error in the reason line. Either upgrade to PowerShell 7 and point
+`DefaultShell` at it, or leave `DefaultShell` at cmd.exe:
+
+```powershell
+# C:\ProgramData\ssh\sshd_config
+DefaultShell C:\Program Files\PowerShell\7\pwsh.exe
+# then
+Restart-Service sshd
+```
+
+Also make sure `node` is on the **PATH the sshd session sees** — that is a machine-wide install, not
+a per-user `nvm` shim. The probe's `node -v` check exists precisely to catch this.
+
+## Step 2 — the phone: a key and a runner path
+
+```bash
+pkg install openssh
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_worker -N ''      # no passphrase: BatchMode cannot type one
+cat ~/.ssh/id_ed25519_worker.pub                             # append this line on the worker
+```
+
+Copy `runner.js` to the worker once, e.g. `E:/Tools/oma-runner/runner.js`, and keep it there — the
+path goes into `workers[].runner`. Its contract, if you ever need to replace it:
+
+| Property    | Behaviour                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------- |
+| Prompt      | read from stdin (`--prompt-file -`) or a file. Never part of the command line.               |
+| Output      | the harness's stdout/stderr, unmodified. The phone parses, not the runner.                   |
+| Exit code   | the harness's own. Runner errors use 90+ (90 unknown harness, 91 bad cwd, 92 spawn failure). |
+| Diagnostics | `OMA-PID <pid>` and one `OMA-RUNNER {json}` line on **stderr**.                              |
+| Cancel      | `node runner.js --kill <pid>` → `taskkill /pid <pid> /T /F`.                                 |
+| Input       | stdin is closed after the prompt, so an agent cannot wait for a human.                       |
+
+## Step 3 — `config.yaml`
+
+Both keys are optional and both are parsed strictly: a typo fails startup instead of silently
+leaving the layer half-configured.
+
+```yaml
+workers:
+  - id: win-main
+    host: '192.168.1.203'
+    port: 8022 # default 8022; spell `22` out if you moved it back
+    user: 'ThinkPad' # the Windows account, not the phone's
+    key_path: '~/.ssh/id_ed25519_worker' # on the gateway machine
+    host_key_checking: accept-new # accept-new (TOFU) | strict
+    os: windows
+    runner: 'E:/Tools/oma-runner/runner.js' # absolute path on the worker
+    shell: node # what runs the runner; default node
+    harnesses: [codex, claude, pi, dsh] # only what is actually installed there
+    workspace_roots: ['E:/Code'] # cwd allowlist; a dispatch outside it is refused
+
+bots:
+  enabled: true
+  items:
+    - id: dev
+      name: 小D
+      agent: coder # must exist in agents:
+      persona_append: 'Long work goes to worker_run, not the local shell.'
+      channels:
+        - { channel: feishu, chat: 'oc_xxxxxxxxxxxxxxxx' }
+      memory_scope: 'bot:dev'
+      workers: [win-main] # this bot may only dispatch here
+      policy:
+        max_concurrency: 2
+        max_jobs_per_hour: 10
+        max_wall_clock_ms: 1800000
+        max_output_bytes: 8388608
+        require_approval: [] # the bot path is 0-click by design
+```
+
+Notes that save an afternoon:
+
+- `channels[].chat` is the exact chat id. `chat: "*"` is accepted **only** for `webui` — the
+  operator's own browser; a Feishu/QQ wildcard would route every chat in the workspace to one bot.
+- `workers[].workspace_roots` is enforced after resolving `..`: a `cwd` outside it is a recorded
+  refusal (`rejected`), never a silent run.
+- `bots[].agent` is cross-checked at boot. A bot pointing at a missing agent fails startup naming
+  both ids.
+- **Editing `bots:` or `workers:` needs a gateway restart.** Config hot-reload for this section is
+  not wired yet (`worker_jobs` survive; in-flight jobs are marked `orphaned`).
+
+## Step 4 — pre-flight, from the gateway machine
+
+Before blaming the bot, run exactly what it runs. This is the whole probe, one round trip:
+
+```bash
+ssh -p 8022 -i ~/.ssh/id_ed25519_worker ThinkPad@192.168.1.203 "node -v && echo OMA-HEALTH-ok-node || echo OMA-HEALTH-missing-node && codex --version && echo OMA-HEALTH-ok-codex || echo OMA-HEALTH-missing-codex"
+```
+
+Expected (`codex` present): a version line, then the version again ahead of its marker —
+
+```
+v24.21.0
+OMA-HEALTH-ok-node
+codex-cli 0.160.0
+OMA-HEALTH-ok-codex
+```
+
+A missing harness prints its own "not recognized" error to **stderr** and only
+`OMA-HEALTH-missing-codex` to stdout. That is by design: `echo` markers are the one thing all three
+far-side shells agree on.
+
+Add `-o BatchMode=yes` to see failure the way the gateway will: `BatchMode` turns "no key" into an
+immediate error instead of a password prompt nobody can answer.
+
+Then a real dispatch, without OhMyAgent in the middle:
+
+```bash
+echo 'print the git status of this repo' | ssh -p 8022 -i ~/.ssh/id_ed25519_worker \
+  ThinkPad@192.168.1.203 \
+  'node E:/Tools/oma-runner/runner.js --harness codex --cwd E:/Code/shop --json --prompt-file -'
+```
+
+JSONL lines and exit code 0 mean the two halves are wired. Anything else is a Windows-side problem.
+
+## Step 5 — `/bot health`
+
+```
+/bot health                 # every worker this bot may dispatch to
+/bot health win-main        # one worker
+```
+
+It runs the probe above once per worker and answers one line each:
+
+```
+Worker health:
+· win-main — ok · node v24.21.0 · codex ✓ codex-cli 0.160.0 · dsh ✗
+```
+
+and, when a host is down:
+
+```
+· win-main — unreachable · node ✗ · codex ✗ · dsh ✗ · last seen 3m 12s ago · reason: ssh: connect to host 192.168.1.203 port 8022: Connection refused
+```
+
+- `ok` — `node` answered. This is "the worker can be driven", so a **missing harness does not
+  downgrade it**: the harness is reported on its own and will fail only that harness's jobs.
+- `unreachable` — no marker came back inside 15 s: sshd off, wrong port, rejected key, no `node` on
+  the session's PATH, or a `DefaultShell` the probe cannot speak. The reason line carries ssh's own
+  message, and `last seen …` says how long it has been that way.
+- The verdict is written to `workers.status` / `workers.last_seen_at`, so it survives a restart and
+  `unreachable` keeps the **last successful** sighting.
+
+The same check is available to the model as the `worker_health` tool (read-only, no approval
+prompt), which is what lets the agent answer "is the worker up?" without dispatching a job.
+
+## When a job hangs
+
+`worker_jobs` is the only truth. Everything the chat card shows is a projection of it.
+
+```bash
+export DB=~/.ohmyagent/data/app.db        # config.database.path
+# pkg install sqlite   — if sqlite3 is not installed yet
+
+sqlite3 "$DB" "SELECT id, status, worker_id, harness, cwd,
+                      datetime(started_at/1000,'unixepoch','localtime') AS started
+               FROM worker_jobs
+               WHERE status IN ('queued','running');"
+```
+
+Read the answer like this:
+
+| Row                                 | Meaning                                            | Next move                                                                               |
+| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `running`                           | the ssh channel is open and the harness is working | wait, or `/bot job <id>` for the last lines                                             |
+| `running` but the gateway restarted | should have become `orphaned` at boot              | if it did not, the process is gone — `/bot kill <id>` clears the row                    |
+| `queued`                            | another job holds the same `(worker, cwd)`         | that is the serialisation guard, not a bug; the queue is bounded by `max_wall_clock_ms` |
+| `orphaned`                          | the gateway stopped while the job was live         | the harness may still be running on Windows — see below                                 |
+| `timeout` / `cancelled`             | the wall clock or a user ended it                  | nothing to do                                                                           |
+| `rejected`                          | a guard refused it before any connection           | the reason is in the first line of `output_head`                                        |
+
+Useful follow-ups:
+
+```bash
+# this chat's last five jobs
+sqlite3 "$DB" "SELECT id, status, harness, started_at FROM worker_jobs
+               WHERE channel='feishu' AND chat_id='oc_xxx' ORDER BY started_at DESC LIMIT 5;"
+
+# the agent's own session id, for --resume
+sqlite3 "$DB" "SELECT id, session_ref FROM worker_jobs WHERE id='job_xxxx';"
+
+# worker verdicts
+sqlite3 "$DB" "SELECT id, status, last_seen_at FROM workers;"
+```
+
+Output that outgrew the 8 KB head + 8 KB tail window is in
+`~/.ohmyagent/data/worker-output/<jobId>.log`; `worker_output` pages it and the row's `output_full`
+column holds the path.
+
+## Stopping a job
+
+From the chat:
+
+```
+/bot job job_xxxxxxxx        # status + last lines
+/bot kill job_xxxxxxxx       # SIGTERM to the ssh channel, SIGKILL after 5 s
+/bot kill --all              # every live job this chat started
+```
+
+A kill closes the channel, which is not the same as killing the harness. If the process is still
+there on Windows (the `orphaned` case), stop it there:
+
+```powershell
+node E:/Tools/oma-runner/runner.js --kill <pid>     # taskkill /pid <pid> /T /F
+taskkill /PID <pid> /T /F                           # the same thing, by hand
+Get-Process codex, claude, node                     # find the pid when it was lost
+```
+
+`/T` matters: a harness that started tests or shells has children, and killing only the parent
+leaves them holding the directory.
+
+## Failure modes at a glance
+
+| Symptom                                                         | Likely cause                                                | Fix                                                                        |
+| --------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `/bot health` says `unreachable`, reason `Connection refused`   | sshd stopped, or `port` wrong                               | `Get-Service sshd`, check `Port` in `sshd_config`                          |
+| `unreachable`, reason `Permission denied (publickey)`           | wrong `authorized_keys` file, or no `BatchMode`-usable key  | admin account → `C:\ProgramData\ssh\administrators_authorized_keys` + ACL  |
+| `unreachable`, reason mentions `&&` / parser error              | `DefaultShell` is PowerShell 5.1                            | use PowerShell 7 or cmd.exe                                                |
+| `ok` on the worker, `node ✗` in `/bot health`                   | `node` missing from the session's PATH                      | machine-wide Node install                                                  |
+| harness row `✗`                                                 | CLI not installed, or not on PATH                           | install it, or drop it from `workers[].harnesses`                          |
+| job `rejected` with `cwd_outside_workspace_roots`               | `cwd` outside `workspace_roots`                             | widen the allowlist, not the job                                           |
+| job `rejected` with `concurrency_limit` / `hourly_limit`        | `bot.policy` circuit breaker                                | wait, or raise the limit deliberately                                      |
+| chat answers as the plain agent                                 | this chat is not bound to the bot                           | `/bot switch <id>`; configuration files are the source of truth on restart |
+| `unreachable`, reason `Failed to connect to new control master` | the **gateway** runs on Windows; its `ssh` cannot multiplex | run the gateway on the phone/Linux — see below                             |
+
+Log lines worth grepping: `[bots] worker health probe`, `[bots] worker job starting`,
+`[bots] worker job finished`, `[bots] worker dispatch rejected`.
+
+### If the gateway itself runs on Windows
+
+The transport asks `ssh` for connection multiplexing (`ControlMaster=auto` plus a private socket
+directory), which is what makes the second dispatch to the same worker cost ~30 ms instead of a
+handshake. Win32-OpenSSH does not implement the channel that carries it: with this repository's
+transport arguments, every command fails with
+
+```
+mm_send_fd: sendmsg(2): Broken pipe
+mux_client_request_session: send_fds failed
+Failed to connect to new control master
+```
+
+while the same command with `-o ControlMaster=no` works. That is an environment limit, not a
+configuration mistake — the reference topology runs the gateway on the phone, where OpenSSH
+multiplexes normally. Until `workers:` grows a switch for it, a Windows-hosted gateway reports every
+worker `unreachable` with that reason line (and `/bot health` says exactly why).

@@ -33,6 +33,7 @@ import { registerMemoryRoutes } from './webui/memory-routes.js';
 import { registerSearchRoutes } from './webui/search-routes.js';
 import { registerNotesRoutes } from './webui/notes-routes.js';
 import { registerCronRoutes } from './webui/cron-routes.js';
+import { registerBotsRoutes } from './webui/bots-routes.js';
 import { registerApprovalRoutes } from './webui/approval-routes.js';
 import { registerSubscriptionRoutes } from './subscription/subscription-routes.js';
 import { registerMarketplaceRoutes } from './webui/marketplace-routes.js';
@@ -289,6 +290,16 @@ export async function registerWebUIRoutes(
   }
 
   registerCronRoutes(app, cfg.services.cronService);
+
+  // Bot layer API (MyDocs/BOT_FEATURE_PLAN.md §16). Registered unconditionally and
+  // inert from the inside: with `bots:` absent every endpoint answers
+  // `{ enabled: false, … }` before it reads a table (§17.1), which is what lets the
+  // WebUI render "how to enable" instead of a 404 while the layer does not exist.
+  registerBotsRoutes(app, {
+    db: cfg.db,
+    getConfig: cfg.getConfig,
+    getRuntime: () => cfg.services.bots,
+  });
 
   // Approval routes — reuse the same ApprovalRequestRepository from memory services
   const { ApprovalRequestRepository } =

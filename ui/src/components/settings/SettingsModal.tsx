@@ -36,6 +36,8 @@ import DesktopSettings from './tabs/DesktopSettings';
 import GatewaySettings from './tabs/GatewaySettings';
 import NotesSettings from './tabs/NotesSettings';
 import HarnessSettings from './tabs/HarnessSettings';
+import BotsSettings from './tabs/BotsSettings';
+import { useBotsOverview } from '../../state/bots-store';
 import { isElectron } from '../../utils/env';
 import { getToken } from '../../utils/api';
 import Button from '../ui/Button';
@@ -108,6 +110,8 @@ export const SETTINGS_GROUPS: readonly SettingsTabDef[] = [
   { id: 'models', labelKey: 'settings.groups.models', group: 'agent', icon: Cpu },
   { id: 'agents', labelKey: 'settings.groups.agents', group: 'agent', icon: Bot },
   { id: 'harness', labelKey: 'settings.groups.harness', group: 'agent', icon: Workflow },
+  // Experimental, so it is filtered out while the layer is off (see `visibleGroups`).
+  { id: 'bots', labelKey: 'settings.groups.bots', group: 'agent', icon: Bot },
   // ── 🔌 集成 ──
   { id: 'channels', labelKey: 'settings.groups.channels', group: 'integration', icon: Share2 },
   { id: 'websearch', labelKey: 'settings.groups.websearch', group: 'integration', icon: Globe },
@@ -168,7 +172,14 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
     });
   }, [activeGroup]);
 
-  const visibleGroups = SETTINGS_GROUPS.filter((g) => g.id !== 'gateway' || isElectron());
+  // The bot tab exists whenever `bots:` does (§17.1): a section that is configured
+  // but switched off keeps its diagnostics page, which renders the "how to
+  // enable" state; an absent section has no page at all. The read is the same
+  // shared `GET /api/bots` the sidebar uses, so this costs no extra request.
+  const { configured: botsConfigured } = useBotsOverview();
+  const visibleGroups = SETTINGS_GROUPS.filter(
+    (g) => (g.id !== 'gateway' || isElectron()) && (g.id !== 'bots' || botsConfigured === true),
+  );
 
   // If currently on a gateway tab and not in Electron, fall back to general
   if (!isElectron() && activeGroup === 'gateway') {
@@ -495,6 +506,12 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
             {mountedTabs.has('harness') && (
               <div style={{ display: activeGroup === 'harness' ? undefined : 'none' }}>
                 <HarnessSettings {...tabProps} />
+              </div>
+            )}
+            {mountedTabs.has('bots') && (
+              <div style={{ display: activeGroup === 'bots' ? undefined : 'none' }}>
+                {/* Immediate actions only (probe, unlink) — no dirty state to save. */}
+                <BotsSettings />
               </div>
             )}
             {mountedTabs.has('tools') && (

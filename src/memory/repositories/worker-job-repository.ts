@@ -196,6 +196,37 @@ export class WorkerJobRepository {
     return rows.map(toWorkerJobRow);
   }
 
+  /**
+   * One bot's jobs, newest first — the WebUI board's "recent" zone (§16.3) and
+   * the per-bot job list.
+   *
+   * `before` is an exclusive `started_at` cursor, which is all a reverse-
+   * chronological list needs: rows are never re-sorted, so a timestamp alone
+   * cannot lose one at a page boundary (unlike the inbox's `(updated_at, id)`
+   * cursor, where a rename moves a row).
+   */
+  listByBot(botId: string, limit = 20, before?: number): WorkerJobRow[] {
+    const rows =
+      before === undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM worker_jobs
+               WHERE bot_id = ?
+               ORDER BY started_at DESC
+               LIMIT ?`,
+            )
+            .all(botId, limit) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(
+              `SELECT * FROM worker_jobs
+               WHERE bot_id = ? AND started_at < ?
+               ORDER BY started_at DESC
+               LIMIT ?`,
+            )
+            .all(botId, before, limit) as Array<Record<string, unknown>>);
+    return rows.map(toWorkerJobRow);
+  }
+
   /** Every job still `queued` or `running`, oldest first — the concurrency gate's view. */
   listLive(): WorkerJobRow[] {
     const rows = this.db

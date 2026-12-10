@@ -211,7 +211,7 @@ export async function handleCommand(
     case '/bot':
       return await handleBotCommand(
         args,
-        { sessionKey, chatId, channel: operator?.channel },
+        { sessionKey, chatId, channel: operator?.channel, messageId },
         deps.bots,
       );
     default:

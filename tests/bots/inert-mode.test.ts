@@ -242,6 +242,10 @@ function assertPlainTurn(
   // Absent, not `undefined`: nothing downstream can start reading a scope that
   // was never configured.
   expect('memoryScope' in turn.transform).toBe(false);
+  // The whole worker tool family — health included — exists only in a bot chat:
+  // `worker_health` is the one that opens an ssh channel from a plain turn's
+  // tool list if this ever regresses.
+  expect(turn.tools).not.toContain('worker_health');
 }
 
 describe('§17.1 path 1 — the bots: section is absent', () => {
@@ -362,6 +366,9 @@ describe('§17.1 path 3 — bots.enabled is true, the router misses', () => {
     expect(turn.prompt.startsWith('CODER PROMPT')).toBe(true);
     expect(turn.prompt.endsWith('dispatch heavy work with worker_run')).toBe(true);
     expect(turn.transform.memoryScope).toEqual({ scope: 'bot', scopeKey: 'dev' });
+    // The worker tools arrive with the bot, and only there.
+    expect(turn.tools).toContain('worker_health');
+    expect(turn.tools).toContain('worker_run');
   });
 
   it('does not reach the worker plane for a chat the router does not know', () => {

@@ -23,6 +23,7 @@ export const dshAdapter: HarnessAdapter = {
     ...(resume ? ['--session-id', resume] : []),
   ],
   parseLine: parseDshLine,
+  supportsResume: true,
   extractSessionId: lastSessionRef,
   summarize: summarizeTail,
 };

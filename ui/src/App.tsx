@@ -13,6 +13,9 @@ import MemoryView from './components/memory/MemoryView';
 import NotesView from './components/notes/NotesView';
 import CronView from './components/cron/CronView';
 import InboxView from './components/inbox/InboxView';
+import BotsOverview from './components/bots/BotsOverview';
+import BotHome from './components/bots/BotHome';
+import JobDetail from './components/bots/JobDetail';
 import { apiRequest, fetchProjectSessions } from './utils/api';
 import { peekSessionPage } from './utils/session-cache';
 import { syncLanguageToServer } from './utils/syncLanguage';
@@ -154,6 +157,14 @@ export default function App() {
         <Route path="/graph/*" element={<Navigate to="/notes" replace />} />
         <Route path="/cron" element={<CronView />} />
         <Route path="/inbox/:sessionId" element={<InboxView />} />
+        {/* Bot layer (MyDocs/BOT_FEATURE_PLAN.md §16.2). The routes exist
+            unconditionally and the pages render their own "how to enable" empty
+            state while `bots:` is off (§17.1), so a deep link neither 404s nor
+            promises a board that cannot exist; the sidebar entry is what gates
+            discovery. */}
+        <Route path="/bots" element={<BotsOverview />} />
+        <Route path="/bots/:botId" element={<BotHome />} />
+        <Route path="/bots/:botId/jobs/:jobId" element={<JobDetail />} />
       </Route>
     </Routes>
   );

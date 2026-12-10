@@ -349,11 +349,15 @@ vi.mock('../../extensions/channel-feishu/feishu-ws-client.js', () => ({
   })),
 }));
 
+// `wsManager` is part of the real return value and is what the cron/bot delivery
+// registrations and the reload notification push through, so the fake provides it
+// too — without it `wsManager.broadcast` throws inside the reload path's `try` and
+// a restart notification would silently look like "no reasons".
 vi.mock('../../src/app/webui-routes.js', () => ({
-  registerWebUIRoutes: vi.fn(async () => ({
-    connectedCount: 0,
-    broadcast: vi.fn(),
-  })),
+  registerWebUIRoutes: vi.fn(async () => {
+    const wsManager = { connectedCount: 0, broadcast: vi.fn() };
+    return { wsManager, bridgeRegistry: {}, connectedCount: 0, broadcast: wsManager.broadcast };
+  }),
 }));
 
 vi.mock('../../extensions/channel-feishu/message-handler.js', () => ({
@@ -403,6 +407,7 @@ import { FeishuWSClient } from '../../extensions/channel-feishu/feishu-ws-client
 import { FeishuRouter } from '../../extensions/channel-feishu/feishu-router.js';
 import { ReplyDispatcher } from '../../extensions/channel-feishu/render/reply-dispatcher.js';
 import { SkillRegistry } from '../../src/skills/skill-registry.js';
+import { registerWebUIRoutes } from '../../src/app/webui-routes.js';
 
 // ─── Tests ───
 
@@ -574,6 +579,32 @@ describe('bootstrap', () => {
         'config',
       ]),
     );
+  });
+
+  it('mounts no bot runtime, no worker tool and no bot rebuild while `bots:` is absent', async () => {
+    const { services } = await bootstrap();
+
+    // §17.1 absent row, observed where a leak would show up first: the container.
+    // `bot-runtime` is deliberately *not* mocked in this file, so this is the real
+    // admission check running against a config that has no `bots:` section at all.
+    expect(services.bots).toBeUndefined();
+    expect(services.toolRegistry.names().filter((name) => name.startsWith('worker_'))).toEqual([]);
+
+    // The reload path. `onConfigSaved` is the closure bootstrap hands to the config
+    // routes; turning the flag on is the one bot change a save cannot apply, so it
+    // must surface as a restart reason and never as a build attempt.
+    const routeConfig = vi.mocked(registerWebUIRoutes).mock.calls.at(-1)?.[1] as unknown as {
+      onConfigSaved: (next: unknown) => void;
+    };
+    expect(routeConfig.onConfigSaved).toBeTypeOf('function');
+
+    routeConfig.onConfigSaved({ ...mockConfig, bots: { enabled: true, items: [] } });
+
+    const { wsManager } = await vi.mocked(registerWebUIRoutes).mock.results.at(-1)!.value!;
+    expect(wsManager.broadcast).toHaveBeenCalledWith(
+      expect.objectContaining({ restartRequired: true, restartReasons: ['bots'] }),
+    );
+    expect(services.bots).toBeUndefined();
   });
 
   it('start() calls server.listen and wsClient.start', async () => {

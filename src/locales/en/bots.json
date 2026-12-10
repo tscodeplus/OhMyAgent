@@ -1,6 +1,6 @@
 {
   "off": "The bot layer is off (no `bots:` section, or `bots.enabled: false` in config.yaml).",
-  "usage": "Usage:\n/bot list — bots and which one owns this chat\n/bot switch <id> — rebind this chat\n/bot job <id> — one job's status and last lines\n/bot kill <id|--all> — stop one job, or every job this chat is running",
+  "usage": "Usage:\n/bot list — bots and which one owns this chat\n/bot switch <id> — rebind this chat\n/bot job <id> — one job's status and last lines\n/bot continue <id> [prompt] — run another turn of that job's harness session\n/bot kill <id|--all> — stop one job, or every job this chat is running\n/bot health [workerId] — probe each worker over SSH (node + harness CLIs)",
   "list": {
     "header": "Bots:",
     "item": "· {{name}} ({{id}}) — agent {{agent}}{{mark}}",
@@ -34,5 +34,38 @@
     "done": "Stopped job {{id}}{{pid}}.",
     "allEmpty": "No job from this chat is running.",
     "allDone": "Stopped {{count}} job(s)."
+  },
+  "health": {
+    "header": "Worker health:",
+    "empty": "Nothing to probe — no `workers:` entries, or this bot lists no workers.",
+    "unknownWorker": "No worker {{id}} here (unknown id, or not one this bot may use).",
+    "item": "· {{worker}} — {{status}} · {{details}}",
+    "status": {
+      "ok": "ok",
+      "unreachable": "unreachable",
+      "unknown": "unknown"
+    },
+    "node": "node {{version}}",
+    "nodeMissing": "node ✗",
+    "harnessOk": "{{harness}} ✓ {{version}}",
+    "harnessMissing": "{{harness}} ✗",
+    "timedOut": "no answer in {{ms}}ms",
+    "seen": "last seen {{ago}} ago",
+    "neverSeen": "never seen",
+    "reason": "reason: {{error}}"
+  },
+  "continue": {
+    "usage": "Usage: /bot continue <jobId> [prompt] — job ids come from worker_run",
+    "notBound": "This chat is not bound to a bot, so it has no job to continue. Bind one with /bot switch <id>.",
+    "notFound": "No job {{id}} here (unknown id, or it belongs to another bot).",
+    "noSession": "job {{id}} has no harness session to continue (the run never reported one) — dispatch a new job instead.",
+    "unsupported": "harness {{harness}} cannot continue a session in this build, so this job cannot be resumed.",
+    "refused": "The resume was refused ({{reason}}) — nothing ran. /bot job shows the job's record.",
+    "started": "Continuing job {{id}} (session {{ref}}) — new job {{job}}. It reports here when it finishes."
+  },
+  "update": {
+    "progress": "⏳ {{id}} · {{elapsed}}\n{{line}}",
+    "finished": "{{icon}} {{id}} — {{status}} · {{elapsed}} · exit {{exit}}\n{{lines}}",
+    "noOutput": "(no output)"
   }
 }

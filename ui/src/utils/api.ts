@@ -2,6 +2,17 @@ import type { InboxMessagesQuery, InboxPage, InboxQuery, InboxSessionDetail } fr
 import type { ArchivePage, ArchiveQuery, DeleteSessionsResult } from '../types/archive';
 import type { SearchContextResponse } from '../types/search';
 import type { Session, SessionListPage } from '../types/session';
+import type {
+  BotBinding,
+  BotBoardPayload,
+  BotChatRef,
+  BotJobPayload,
+  BotJobsPayload,
+  BotOutputPage,
+  BotWorker,
+  BotWorkerProbe,
+  BotsOverviewPayload,
+} from '../types/bots';
 
 const TOKEN_KEY = 'ohmyagent_token';
 
@@ -262,4 +273,129 @@ export function deleteSessions(ids: string[]): Promise<DeleteSessionsResult> {
     method: 'POST',
     body: JSON.stringify({ ids }),
   });
+}
+
+// ── Bot layer (MyDocs/BOT_FEATURE_PLAN.md §16) ──
+//
+// Every call returns `enabled: false` while the layer is off (§17.1): the
+// endpoints exist unconditionally and the pages render their "how to enable"
+// state from that flag rather than from a 404.
+
+/** Every bot with its live counts — the overview grid. */
+export function fetchBots(): Promise<BotsOverviewPayload> {
+  return apiRequestShared<BotsOverviewPayload>('/api/bots');
+}
+
+/** One bot's board: running jobs, the "needs you" zone and recent completions. */
+export function fetchBotBoard(botId: string): Promise<BotBoardPayload> {
+  return apiRequest<BotBoardPayload>(`/api/bots/${encodeURIComponent(botId)}`);
+}
+
+/** One bot's jobs, newest first. `before` is the previous page's last `startedAt`. */
+export function fetchBotJobs(
+  botId: string,
+  params: { limit?: number; before?: number } = {},
+): Promise<BotJobsPayload> {
+  return apiRequest(
+    `/api/bots/${encodeURIComponent(botId)}/jobs${queryString({
+      limit: params.limit,
+      before: params.before,
+    })}`,
+  );
+}
+
+/** One job with the fields only the detail page needs (prompt, command line). */
+export function fetchBotJob(jobId: string): Promise<BotJobPayload> {
+  return apiRequest(`/api/bots/jobs/${encodeURIComponent(jobId)}`);
+}
+
+/** One page of a job's output, read through the same pager `worker_output` uses. */
+export function fetchBotJobOutput(
+  jobId: string,
+  params: { offset?: number; limit?: number } = {},
+): Promise<BotOutputPage & { enabled: boolean }> {
+  return apiRequest(
+    `/api/bots/jobs/${encodeURIComponent(jobId)}/output${queryString({
+      offset: params.offset,
+      limit: params.limit,
+    })}`,
+  );
+}
+
+/** Stop a job (SIGTERM, then SIGKILL). A settled job answers `cancelled: false`. */
+export function cancelBotJob(
+  jobId: string,
+): Promise<{ ok: boolean; cancelled: boolean; status?: string }> {
+  return apiRequest(`/api/bots/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+}
+
+/** Dispatch the same prompt again as a new job. */
+export function rerunBotJob(jobId: string): Promise<{ ok: boolean; jobId?: string }> {
+  return apiRequest(`/api/bots/jobs/${encodeURIComponent(jobId)}/rerun`, { method: 'POST' });
+}
+
+/** One more turn of a job's harness session. */
+export function continueBotJob(
+  jobId: string,
+  prompt?: string,
+): Promise<{ ok: boolean; jobId?: string }> {
+  return apiRequest(`/api/bots/jobs/${encodeURIComponent(jobId)}/continue`, {
+    method: 'POST',
+    body: JSON.stringify(prompt === undefined ? {} : { prompt }),
+  });
+}
+
+/** The bot's newest IM transcript, or `null` when it only answers in 对话. */
+export function fetchBotChat(
+  botId: string,
+): Promise<{ enabled: boolean; chat: BotChatRef | null }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/chat`);
+}
+
+/** Worker rows (status + last sighting) for the settings table. */
+export function fetchBotWorkers(): Promise<{ enabled: boolean; workers: BotWorker[] }> {
+  return apiRequestShared('/api/bots/workers');
+}
+
+/** "Test SSH": one probe of one worker, with per-harness presence. */
+export function testBotWorker(
+  workerId: string,
+  botId?: string,
+): Promise<{ enabled: boolean; ok: boolean; probe?: BotWorkerProbe }> {
+  return apiRequest(`/api/bots/workers/${encodeURIComponent(workerId)}/health`, {
+    method: 'POST',
+    body: JSON.stringify(botId === undefined ? {} : { botId }),
+    // A probe is one ssh round trip with a 15 s budget on the server, so the
+    // default 10 s client timeout would abort a legitimately slow host.
+    timeoutMs: 30_000,
+  });
+}
+
+/** Every binding in the deployment, for the settings table. */
+export function fetchBotBindings(): Promise<{ enabled: boolean; bindings: BotBinding[] }> {
+  return apiRequestShared('/api/bots/bindings');
+}
+
+/** Claim a chat for a bot (the inbox's "make this 小D's entry", §16.6 ①). */
+export function bindBotChat(
+  botId: string,
+  channel: string,
+  chatId: string,
+): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/bots/${encodeURIComponent(botId)}/bindings`, {
+    method: 'POST',
+    body: JSON.stringify({ channel, chatId }),
+  });
+}
+
+/** Drop one binding. A `fromConfig` binding comes back at the next boot. */
+export function unbindBotChat(
+  botId: string,
+  channel: string,
+  chatId: string,
+): Promise<{ ok: boolean }> {
+  return apiRequest(
+    `/api/bots/${encodeURIComponent(botId)}/bindings/${encodeURIComponent(channel)}/${encodeURIComponent(chatId)}`,
+    { method: 'DELETE' },
+  );
 }

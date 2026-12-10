@@ -31,7 +31,7 @@ import { resolveQQConfig } from './qq-config.js';
 import { QQAuth } from './qq-auth.js';
 import { QQGateway } from './qq-gateway.js';
 import { setupMessageHandlers } from './message-handler.js';
-import { sendReply, sendChunkedText } from './send-message.js';
+import { sendReply, sendChunkedText, type QQTarget } from './send-message.js';
 import type { QQConfig } from './qq-types.js';
 import { registerQqQrRoutes } from './qq-qr.js';
 import { createQQUserQuestionSender } from './user-question-sender.js';
@@ -85,35 +85,48 @@ export default function (api: ExtensionAPI): void {
   });
   const gateway = new QQGateway(auth, logger);
 
+  /**
+   * chatId → QQ destination. The channel prefixes the id with the endpoint it
+   * belongs to (`u:<openid>` / `g:<group_openid>`), which is the one thing a
+   * delivery needs to know to address it.
+   */
+  const qqTarget = (chatId: string): QQTarget =>
+    chatId.startsWith('g:')
+      ? { groupOpenid: chatId.slice(2) }
+      : { openid: chatId.startsWith('u:') ? chatId.slice(2) : chatId };
+
   // Register QQ cron delivery client
   const cronRegistry = api.getService<CronDeliveryRegistry>('cronDeliveryRegistry');
   if (cronRegistry) {
     cronRegistry.register('qq', {
       async deliver({ chatId, text, modelLabel, agentName, footer: footerConfig }) {
-        // chatId format: "u:<openid>" for user, "g:<openid>" for group
-        const target: { openid?: string; groupOpenid?: string } = {};
-        if (chatId.startsWith('g:')) {
-          target.groupOpenid = chatId.slice(2);
-        } else {
-          target.openid = chatId.startsWith('u:') ? chatId.slice(2) : chatId;
-        }
         const parts: string[] = [];
         if (footerConfig.showAgentName && agentName) parts.push(agentName);
         if (footerConfig.showModel && modelLabel) parts.push(modelLabel);
         parts.push(new Date().toLocaleString('zh-CN'));
         const footer = `\n\n${parts.join(' · ')}`;
-        await sendChunkedText(gateway, text + footer, target, qqConfig.textLimit, {
+        await sendChunkedText(gateway, text + footer, qqTarget(chatId), qqConfig.textLimit, {
           warn: (msg, err) => logger.warn({ err, chatId }, msg),
         });
       },
       // Plain-text one-liner without the result/footer chrome (system notice).
       async deliverNotice({ chatId, text }) {
-        const target: { openid?: string; groupOpenid?: string } = {};
-        if (chatId.startsWith('g:')) {
-          target.groupOpenid = chatId.slice(2);
-        } else {
-          target.openid = chatId.startsWith('u:') ? chatId.slice(2) : chatId;
-        }
+        await sendChunkedText(gateway, text, qqTarget(chatId), qqConfig.textLimit, {
+          warn: (msg, err) => logger.warn({ err, chatId }, msg),
+        });
+      },
+      /**
+       * Job progress/completion (MyDocs/BOT_FEATURE_PLAN.md §8).
+       *
+       * `passive` carries the id of the message that opened the 5-minute window,
+       * so a job that finishes quickly reports without spending the bot's daily
+       * quota. Once the window has closed the bot layer sends only the completion
+       * summary (as a proactive message) — the mode arrives already decided, so
+       * this client never counts anything.
+       */
+      async deliverJobUpdate({ chatId, text, mode, triggerMsgId }) {
+        const target = qqTarget(chatId);
+        if (mode === 'passive' && triggerMsgId) target.replyToMessageId = triggerMsgId;
         await sendChunkedText(gateway, text, target, qqConfig.textLimit, {
           warn: (msg, err) => logger.warn({ err, chatId }, msg),
         });

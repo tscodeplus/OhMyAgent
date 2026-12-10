@@ -106,10 +106,15 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
         cwd: args.cwd,
         channel: ctx.channel ?? 'unknown',
         chatId: ctx.chatId ?? 'unknown',
-        // §9.4 wants the platform user id; the tool context carries the session
-        // key instead, so that is what the audit column names until the router
-        // threads the sender id through (L3).
-        requestedBy: ctx.sessionId ?? 'owner',
+        // §9.4 wants the platform user id. The agent factory records it per
+        // session when the bot turn is assembled; a session it never saw (a job
+        // dispatched from an older build, or a chat we could not resolve) falls
+        // back to the session key, which is still something an operator can grep
+        // for — and never to an empty audit column.
+        requestedBy: deps.requester.resolve(ctx.sessionId) ?? ctx.sessionId ?? 'owner',
+        // §8: the message that opened QQ's passive window. It is the same id the
+        // channel already hands the agent service as `messageId`.
+        triggerMsg: ctx.messageId ?? null,
         ...(args.worker ? { workerId: args.worker } : {}),
         ...(args.session_ref ? { sessionRef: args.session_ref } : {}),
         ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),

@@ -9,20 +9,23 @@
  * at boot:
  *
  *   1. **config → registry sync** (§5.1): `bots.items[]` and `workers[]` are
- *      upserted so the hot path can read a table instead of parsing YAML. Rows
- *      the config no longer lists are deliberately *not* deleted — the plan keeps
- *      a chat claimed from the WebUI's inbox (§16.6) across restarts.
+ *      upserted so the hot path can read a table instead of parsing YAML, and a
+ *      bot the config no longer lists is deleted (with its bindings, through the
+ *      schema's cascade) so "removed from config.yaml" lasts past the next boot.
+ *      A chat *claimed* from the WebUI's inbox (§16.6) is a binding without a
+ *      config entry, so it survives every restart for as long as its bot does.
  *   2. **cross-reference validation**: a bot whose `agent:` id is not in
- *      `agents:` fails here, at boot, naming both ids. Discovering it at the
- *      first message would put a typo in front of a user instead of an operator.
+ *      `agents:`, or whose `workers:` id is not in `workers:`, fails here, at
+ *      boot, naming both ids. Discovering it at the first message would put a
+ *      typo in front of a user instead of an operator.
  *   3. **the boot sweep** (§7.5): every `running`/`queued` row is a job whose
  *      process is gone — this process just started, so nothing owns them.
  *
- * The worker tools are built *here* and handed out per bot id, because they must
- * be bound to that bot's plane and identity. `src/tools/registry.ts` never learns
- * about `src/bots` (§17.2): the tools travel to the agent as the turn's extra
- * tools instead of being globally registered, which would have exposed
- * `worker_run` to every chat in the deployment.
+ * The worker tools are built *here* and handed out per (bot, turn), because they
+ * must be bound to that bot's plane and to the chat that is dispatching.
+ * `src/tools/registry.ts` never learns about `src/bots` (§17.2): the tools travel
+ * to the agent as the turn's extra tools instead of being globally registered,
+ * which would have exposed `worker_run` to every chat in the deployment.
  */
 
 import type Database from 'better-sqlite3';
@@ -31,13 +34,28 @@ import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { AppConfig, AppServices } from '../types.js';
 import { createBotServices, type BotServices } from './bot-services.js';
 import { BotRouter } from '../../channel/bot-router.js';
-import { WorkerPlane } from '../../bots/worker-plane.js';
+import { WorkerPlane, type WorkerJobUpdateSinkFactory } from '../../bots/worker-plane.js';
+import { WorkerHealthProbe } from '../../bots/health.js';
+import { SshTransport, type WorkerTransport } from '../../bots/ssh-transport.js';
+import { RequesterIdentityStore } from '../../bots/requester-identity.js';
+import {
+  decideJobUpdateMode,
+  deliverJobUpdate,
+  formatJobUpdateText,
+  PASSIVE_PROGRESS_MAX_MESSAGES,
+  type JobUpdateSender,
+} from '../../channel/bot-delivery.js';
+import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
 import type { WorkerJobRepository } from '../../memory/repositories/worker-job-repository.js';
+import type { BotRepository } from '../../memory/repositories/bot-repository.js';
+import type { WorkerRepository } from '../../memory/repositories/worker-repository.js';
 import { AgentToolAdapterImpl } from '../../tools/platform/agent-tool-adapter.js';
+import type { AgentPolicyScope } from '../../policy/types.js';
 import { createWorkerRunToolDefinition } from '../../tools/builtins/worker/run-definition.js';
 import { createWorkerStatusToolDefinition } from '../../tools/builtins/worker/status-definition.js';
 import { createWorkerOutputToolDefinition } from '../../tools/builtins/worker/output-definition.js';
 import { createWorkerCancelToolDefinition } from '../../tools/builtins/worker/cancel-definition.js';
+import { createWorkerHealthToolDefinition } from '../../tools/builtins/worker/health-definition.js';
 import type { ToolDefinition } from '../../tools/platform/tool-definition.js';
 
 export interface BotRuntime {
@@ -45,16 +63,64 @@ export interface BotRuntime {
   router: BotRouter;
   /** The one dispatcher for this process. */
   plane: WorkerPlane;
+  /** The one health probe; `/bot health` and `worker_health` share it. */
+  health: WorkerHealthProbe;
+  /**
+   * session → platform sender (`open_id` / `openid`), written by the agent
+   * factory when a bot turn is assembled and read by `worker_run` for
+   * `worker_jobs.requested_by` (§9.4).
+   */
+  requesterIdentity: RequesterIdentityStore;
   /** Job reads `/bot job` and `/bot kill --all` need. */
   workerJobRepository: WorkerJobRepository;
   /**
-   * The bot's four dispatch tools (§5.3), converted once per bot id through the
-   * same adapter the platform registry uses, so their schemas and policy hooks
-   * are identical to every other v4 definition.
+   * The registry and its bindings, for the WebUI (§16.3, §16.6).
+   *
+   * Exposed rather than re-constructed by the route module: one instance owns
+   * the table's statements, and a second `BotRepository` built from the same
+   * `db` would be a second owner of the same rows for no benefit.
    */
-  workerToolsFor(botId: string): AgentTool<any>[];
+  botRepository: BotRepository;
+  /** Worker rows (status / last sighting) behind the settings table (§16.6 ②). */
+  workerRepository: WorkerRepository;
+  /**
+   * The bot's five tools (§5.3), converted per turn through the same adapter the
+   * platform registry uses, so their schemas and policy hooks are identical to
+   * every other v4 definition — and bound to *(bot, turn)*, because a worker tool
+   * call has to know which chat and which message dispatched it (§8, §9.4).
+   */
+  workerToolsFor(botId: string, turn: BotWorkerTurn): AgentTool<any>[];
+  /**
+   * Apply a hot-reloaded config without restarting (MyDocs §17.4).
+   *
+   * `bots:` / `workers:` / bindings take effect immediately; jobs already running
+   * are left alone — the plane only swaps the config its *next* admission reads,
+   * and a bot removed here keeps running its jobs while simply no longer routing
+   * new chats.
+   */
+  reload(config: AppConfig): void;
   /** Stop this process's jobs and report the rest as `orphaned` (§7.5). */
   shutdown(): Promise<void>;
+}
+
+/**
+ * The turn facts a `worker_*` call carries (§9.4, §8).
+ *
+ * These are the same facts the tool pipeline hands every other tool through
+ * `getContextOverrides` (`tool-pipeline.ts`, Stage 4). Without them a worker tool
+ * runs on `DEFAULT_POLICY_SCOPE` — no `botLayer` key, so the policy gate denies
+ * it under any mode but `bypass` — and writes `channel='unknown'` with a null
+ * `trigger_msg` into the audit row.
+ */
+export interface BotWorkerTurn {
+  sessionId?: string;
+  /** The message that dispatched the job — QQ's passive window (§8). */
+  messageId?: string;
+  channel?: string;
+  chatId?: string;
+  agentId?: string;
+  /** The turn's scope, i.e. the bot-marked scope the pipeline filters with. */
+  policyScope: AgentPolicyScope;
 }
 
 export interface BotRuntimeInput {
@@ -63,6 +129,15 @@ export interface BotRuntimeInput {
   logger: Logger;
   /** Resolves a bot's `agent:` id — the boot-time cross-reference check. */
   resolveAgent: (agentId: string) => { id: string } | undefined;
+  /**
+   * The registry every channel registers its cron client into — the same plumbing
+   * `JobRunner.deliverNow` pushes cron results through (§8). Absent in tests and
+   * in any caller that has no channels, which leaves the layer exactly as inert
+   * as it was before job updates existed.
+   */
+  jobDelivery?: CronDeliveryRegistry;
+  /** Test seam; defaults to {@link SshTransport}. */
+  transport?: WorkerTransport;
   /** Needed only to build the tool adapter (policy hooks + services access). */
   policyCenter: AppServices['policyCenter'];
   getServices: () => AppServices | undefined;
@@ -75,36 +150,75 @@ export interface BotRuntimeInput {
  * here reaches the network, and the only I/O is the registry upsert + the sweep.
  */
 export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined {
-  const { config, db, logger, resolveAgent, policyCenter, getServices } = input;
+  const { config, db, logger, resolveAgent, policyCenter, getServices, jobDelivery } = input;
   const botServices: BotServices | undefined = createBotServices({ config, db, logger });
   if (!botServices) return undefined;
 
-  syncRegistry(config, botServices, resolveAgent, logger);
+  const synced = syncRegistry(config, botServices, resolveAgent);
+  logger.info(
+    { bots: synced.bots, workers: synced.workers, removed: synced.removed.length },
+    '[bots] registry synced from config.yaml',
+  );
+
+  const requesterIdentity = new RequesterIdentityStore();
 
   const router = new BotRouter({ botRepository: botServices.botRepository, logger });
+  // One transport for the plane and the probe: it owns the ControlMaster socket
+  // directory, and both callers reach the same worker with the same key and port
+  // (they share `toSshTarget`), so they share the multiplexed connection too.
+  const transport = input.transport ?? new SshTransport({ logger });
   const plane = new WorkerPlane({
     config,
     logger,
     workerJobRepository: botServices.workerJobRepository,
+    transport,
+    // No registry → no job updates: nothing is constructed, and the plane behaves
+    // exactly as it did before chat delivery existed.
+    ...(jobDelivery ? { jobUpdates: createJobUpdates(jobDelivery, logger) } : {}),
+  });
+  const health = new WorkerHealthProbe({
+    config,
+    logger,
+    workerRepository: botServices.workerRepository,
+    transport,
   });
 
-  const adapter = new AgentToolAdapterImpl({ policyCenter, getServices });
-  const workerToolsByBot = new Map<string, AgentTool<any>[]>();
-  const workerToolsFor = (botId: string): AgentTool<any>[] => {
-    const cached = workerToolsByBot.get(botId);
+  // The definitions are pure and per bot id; the *adapters* cannot be, because
+  // `getContextOverrides` closes over one turn's identity.
+  const workerDefinitionsByBot = new Map<string, ToolDefinition[]>();
+  const definitionsFor = (botId: string): ToolDefinition[] => {
+    const cached = workerDefinitionsByBot.get(botId);
     if (cached) return cached;
-    const deps = { plane, botId };
+    const deps = { plane, health, botId, requester: requesterIdentity };
     const definitions: ToolDefinition[] = [
       createWorkerRunToolDefinition(deps),
       createWorkerStatusToolDefinition(deps),
       createWorkerOutputToolDefinition(deps),
       createWorkerCancelToolDefinition(deps),
+      createWorkerHealthToolDefinition(deps),
     ];
-    const tools = definitions.map(
+    workerDefinitionsByBot.set(botId, definitions);
+    return definitions;
+  };
+  const workerToolsFor = (botId: string, turn: BotWorkerTurn): AgentTool<any>[] => {
+    // A fresh adapter per turn: one shared instance would hold whichever turn
+    // set its overrides last, so a second concurrent bot session would hand this
+    // one's dispatch the other's chat, message id and policy scope.
+    const adapter = new AgentToolAdapterImpl({
+      policyCenter,
+      getServices,
+      getContextOverrides: () => ({
+        sessionId: turn.sessionId,
+        messageId: turn.messageId,
+        channel: turn.channel,
+        chatId: turn.chatId,
+        agentId: turn.agentId,
+        policyScope: turn.policyScope,
+      }),
+    });
+    return definitionsFor(botId).map(
       (definition) => adapter.toAgentTool(definition) as AgentTool<any>,
     );
-    workerToolsByBot.set(botId, tools);
-    return tools;
   };
 
   // §7.5: rows left `running` by a previous process have no owner here.
@@ -119,8 +233,43 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   return {
     router,
     plane,
+    health,
+    requesterIdentity,
     workerJobRepository: botServices.workerJobRepository,
+    botRepository: botServices.botRepository,
+    workerRepository: botServices.workerRepository,
     workerToolsFor,
+    /**
+     * Hot reload (§17.4).
+     *
+     * The registry is re-materialised from the new config (new/changed/removed
+     * bots and workers, new bindings), and the plane and probe swap the config
+     * they admit from. Nothing is torn down: the transports, the router object
+     * and every live job keep running — a config save while a 20-minute job is on
+     * the wire must not turn it into an `orphaned` row. One log line, because a
+     * reload the operator cannot find in the log is a reload they cannot trust.
+     */
+    reload(nextConfig: AppConfig): void {
+      try {
+        const synced = syncRegistry(nextConfig, botServices, resolveAgent);
+        plane.updateConfig(nextConfig);
+        health.updateConfig(nextConfig);
+        logger.info(
+          {
+            bots: synced.bots,
+            workers: synced.workers,
+            removed: synced.removed,
+            live: botServices.workerJobRepository.listLive().length,
+          },
+          '[bots] runtime reloaded',
+        );
+      } catch (err) {
+        // A config that cannot be materialised (e.g. a bot pointing at a deleted
+        // agent) keeps the previous registry: the running layer must not be
+        // replaced by a broken one, and the operator gets the reason in the log.
+        logger.warn({ err }, '[bots] runtime reload failed — keeping the previous config');
+      }
+    },
     /**
      * Graceful stop.
      *
@@ -151,17 +300,48 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
 /**
  * Materialise `bots:` / `workers:` into their tables (§5.1).
  *
- * Upsert only: a binding the config does not list survives, because the WebUI's
- * "claim this chat" flow writes rows the file never mentions, and a restart must
- * not silently unbind them.
+ * Upsert for both, plus one delete: a bot the config no longer lists is removed,
+ * because the table is a *materialised copy* of `bots.items[]` and a removed bot
+ * must stop answering — on a hot reload and after a restart alike, or "removed
+ * from config.yaml" would only last until the next boot. `bot_bindings` follows
+ * through the schema's `ON DELETE CASCADE`, so the chats that bot claimed become
+ * unbound; a binding the config never listed still survives every boot as long as
+ * its bot does (that is the WebUI's "claim this chat" flow, §16.6).
+ *
+ * Every write happens after the whole section has been validated: a reload is
+ * all-or-nothing. Failing halfway would leave the table holding part of the new
+ * config while `reload()` keeps the previous plane config — two views of one
+ * layer that disagree, with the router admitting bots the plane cannot serve.
  */
 function syncRegistry(
   config: AppConfig,
   botServices: BotServices,
   resolveAgent: BotRuntimeInput['resolveAgent'],
-  logger: Logger,
-): void {
-  for (const worker of config.workers ?? []) {
+): { bots: number; workers: number; removed: string[] } {
+  const configured = config.bots?.items ?? [];
+  const workers = config.workers ?? [];
+
+  // The cross-references are a boot-time error, not a first-message surprise: a
+  // bot whose persona source does not exist answers with the wrong agent, and a
+  // bot naming a worker that does not exist cannot dispatch at all (§17.2).
+  const workerIds = new Set(workers.map((worker) => worker.id));
+  for (const bot of configured) {
+    if (!resolveAgent(bot.agent)) {
+      throw new Error(
+        `bots.items[] entry '${bot.id}' references unknown agent '${bot.agent}' — ` +
+          'add it to `agents:` or fix the id in config.yaml',
+      );
+    }
+    for (const workerId of bot.workers) {
+      if (workerIds.has(workerId)) continue;
+      throw new Error(
+        `bots.items[] entry '${bot.id}' references unknown worker '${workerId}' — ` +
+          'add it to `workers:` or fix the id in config.yaml',
+      );
+    }
+  }
+
+  for (const worker of workers) {
     botServices.workerRepository.upsert({
       id: worker.id,
       host: worker.host,
@@ -173,16 +353,7 @@ function syncRegistry(
     });
   }
 
-  for (const bot of config.bots?.items ?? []) {
-    // The cross-reference is a boot-time error, not a first-message surprise:
-    // a bot whose persona source does not exist answers with the wrong agent.
-    if (!resolveAgent(bot.agent)) {
-      throw new Error(
-        `bots.items[] entry '${bot.id}' references unknown agent '${bot.agent}' — ` +
-          'add it to `agents:` or fix the id in config.yaml',
-      );
-    }
-
+  for (const bot of configured) {
     botServices.botRepository.upsert({
       id: bot.id,
       name: bot.name,
@@ -200,11 +371,148 @@ function syncRegistry(
     }
   }
 
-  logger.info(
-    {
-      bots: config.bots?.items.length ?? 0,
-      workers: config.workers?.length ?? 0,
-    },
-    '[bots] registry synced from config.yaml',
-  );
+  // A bot the file no longer lists stops routing here: the row is what the
+  // router resolves a binding to, so removing it is the removal.
+  const listed = new Set(configured.map((bot) => bot.id));
+  const removed: string[] = [];
+  for (const row of botServices.botRepository.list()) {
+    if (listed.has(row.id)) continue;
+    if (botServices.botRepository.remove(row.id)) removed.push(row.id);
+  }
+
+  return { bots: configured.length, workers: config.workers?.length ?? 0, removed };
+}
+
+/**
+ * The plane's chat sink, built on the registry every channel already registers
+ * its cron client into (§8).
+ *
+ * Three things are deliberate:
+ *
+ *  - **one delivery at a time, per job.** Updates are produced by the harness
+ *    stream and consumed by a network call; letting them race would reorder the
+ *    chat (and QQ counts a passive reply per message, so the order is visible).
+ *    The chain is created per job by the factory, so it needs no bookkeeping and
+ *    dies with the job.
+ *  - **the completion is the message, progress is the extra.** A channel with a
+ *    card client (QQ, WebUI) sees throttled progress; every other channel only
+ *    has the plain-text `deliverNotice`, where a line every 3 s is a log stream
+ *    in the chat rather than a status — so there progress is skipped and the job
+ *    speaks once, at the end. QQ's passive window additionally allows five
+ *    messages, so progress stops at four and the fifth is the summary.
+ *  - **a failure is logged, never rethrown into the job.** `deliverJobUpdate`
+ *    already swallows channel errors; the chain is also terminated with a
+ *    `catch`, so one rejection cannot chain every later update for that job off a
+ *    rejected promise and silently drop the completion.
+ *
+ * Exported for its own test: the per-job state (the passive-send count) is the
+ * only thing here that a plane-level test cannot reach, because the plane emits
+ * progress on a wall clock the runtime does not let a test advance.
+ */
+export function createJobUpdates(
+  registry: CronDeliveryRegistry,
+  logger: Logger,
+): WorkerJobUpdateSinkFactory {
+  const send: JobUpdateSender = async (target) => {
+    const client = registry.get(target.channel);
+    if (!client) {
+      throw new Error(`no delivery client registered for channel '${target.channel}'`);
+    }
+    if (client.deliverJobUpdate) {
+      await client.deliverJobUpdate({
+        chatId: target.chatId,
+        text: target.text,
+        jobId: target.jobId,
+        phase: target.phase,
+        mode: target.mode,
+        ...(target.triggerMsgId ? { triggerMsgId: target.triggerMsgId } : {}),
+      });
+      return;
+    }
+    // Feishu / Telegram / WeChat address a chat by id and only have the plain-text
+    // push a job update is (`deliverNotice`, the system-notice one-liner) — the
+    // same body the cron path writes without the model footer. Only the
+    // completion takes this path; progress never reaches it (see the factory).
+    if (client.deliverNotice) {
+      await client.deliverNotice({ chatId: target.chatId, text: target.text });
+      return;
+    }
+    throw new Error(`channel '${target.channel}' has no job-update path`);
+  };
+
+  return (job) => {
+    // Decided once per job, not once per update: a chat whose channel has no
+    // delivery client (unknown channel id, or a channel that is off) gets no sink
+    // at all, so the plane logs one debug line instead of one warning per push.
+    const client = registry.get(job.channel);
+    if (!client) {
+      logger.debug(
+        { jobId: job.jobId, channel: job.channel },
+        '[bots] no delivery client for this channel — job updates disabled',
+      );
+      return undefined;
+    }
+    // A card client renders a job update as a card; `deliverNotice` renders it as
+    // chat text. Only the card is a status line (§16.4).
+    const hasCard = client.deliverJobUpdate !== undefined;
+
+    let pending: Promise<void> = Promise.resolve();
+    /** Passive sends this job has spent on QQ's five-message window (§8). */
+    let passiveSent = 0;
+
+    return (update) => {
+      const phase = update.phase === 'finished' ? 'final' : 'progress';
+      // Nothing to say yet on a channel without a card: it hears from the job once.
+      if (phase === 'progress' && !hasCard) return;
+      const text = formatJobUpdateText({
+        jobId: job.jobId,
+        phase,
+        line: update.line,
+        elapsedMs: update.elapsedMs,
+        ...(update.status ? { status: update.status } : {}),
+        ...(update.exitCode !== undefined ? { exitCode: update.exitCode } : {}),
+      });
+      pending = pending
+        .then(async () => {
+          const mode = decideJobUpdateMode({
+            channel: job.channel,
+            phase,
+            triggerMsgId: job.triggerMsg,
+            startedAt: job.startedAt,
+          });
+          // Spend four of the window's five messages on progress and keep the last
+          // one for the summary: a job that used them all would have its completion
+          // rejected while its progress got through, which is the opposite of
+          // "summarise once" (§8).
+          if (
+            mode === 'passive' &&
+            phase === 'progress' &&
+            passiveSent >= PASSIVE_PROGRESS_MAX_MESSAGES
+          ) {
+            logger.debug(
+              { jobId: job.jobId, passiveSent },
+              '[bots] passive window has room for the completion only — progress skipped',
+            );
+            return;
+          }
+          const delivered = await deliverJobUpdate(
+            { logger, send },
+            {
+              channel: job.channel,
+              chatId: job.chatId,
+              jobId: job.jobId,
+              phase,
+              text,
+              triggerMsgId: job.triggerMsg,
+              startedAt: job.startedAt,
+            },
+          );
+          if (delivered && mode === 'passive') passiveSent += 1;
+        })
+        .catch((err: unknown) => {
+          logger.debug({ err, jobId: job.jobId }, '[bots] job update failed — chain continues');
+        });
+      return pending;
+    };
+  };
 }

@@ -41,6 +41,22 @@ export interface SshTarget {
   os: WorkerConfig['os'];
 }
 
+/**
+ * `workers[]` → {@link SshTarget}. One mapping for every caller (the plane's
+ * dispatch and the health probe), so the two can never disagree about which key
+ * or port a worker is reached with.
+ */
+export function toSshTarget(worker: WorkerConfig): SshTarget {
+  return {
+    host: worker.host,
+    port: worker.port,
+    user: worker.user,
+    keyPath: worker.key_path,
+    hostKeyChecking: worker.host_key_checking,
+    os: worker.os,
+  };
+}
+
 export interface WorkerTransportRequest {
   target: SshTarget;
   /** Full remote command line — never contains the prompt (§7.1). */

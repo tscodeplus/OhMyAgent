@@ -1,0 +1,84 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  clearBotJobEvents,
+  getBotJobEvent,
+  progressLineFromEvent,
+  recordBotJobEvent,
+  subscribeBotJobEvents,
+} from './bot-progress';
+
+afterEach(() => {
+  clearBotJobEvents();
+});
+
+describe('bot job progress store', () => {
+  it('keeps the last event per job instead of a feed', () => {
+    recordBotJobEvent({ jobId: 'job_1', phase: 'progress', text: 'h\nfirst', timestamp: 1 });
+    recordBotJobEvent({ jobId: 'job_1', phase: 'progress', text: 'h\nsecond', timestamp: 2 });
+    recordBotJobEvent({ jobId: 'job_2', phase: 'progress', text: 'h\nother', timestamp: 3 });
+
+    expect(getBotJobEvent('job_1')?.text).toBe('h\nsecond');
+    expect(getBotJobEvent('job_2')?.text).toBe('h\nother');
+  });
+
+  it('caps how many jobs a tab remembers, dropping the least recently updated', () => {
+    for (let i = 0; i < 60; i += 1) {
+      recordBotJobEvent({ jobId: `job_${i}`, phase: 'progress', text: `h\n${i}`, timestamp: i });
+    }
+    // 50 retained, oldest 10 gone.
+    expect(getBotJobEvent('job_0')).toBeUndefined();
+    expect(getBotJobEvent('job_9')).toBeUndefined();
+    expect(getBotJobEvent('job_10')).toBeDefined();
+    expect(getBotJobEvent('job_59')).toBeDefined();
+  });
+
+  it('an update re-inserts, so eviction follows last activity', () => {
+    recordBotJobEvent({ jobId: 'job_new', phase: 'progress', text: 'h\nx', timestamp: 1 });
+    for (let i = 0; i < 49; i += 1) {
+      recordBotJobEvent({ jobId: `job_${i}`, phase: 'progress', text: `h\n${i}`, timestamp: i });
+    }
+    // Full; touching the oldest keeps it at the cost of the next-oldest.
+    recordBotJobEvent({ jobId: 'job_new', phase: 'progress', text: 'h\ny', timestamp: 99 });
+    recordBotJobEvent({ jobId: 'job_99', phase: 'progress', text: 'h\nz', timestamp: 100 });
+
+    expect(getBotJobEvent('job_new')?.text).toBe('h\ny');
+    expect(getBotJobEvent('job_0')).toBeUndefined();
+  });
+
+  it('notifies subscribers and stops after unsubscribe', () => {
+    let calls = 0;
+    const unsubscribe = subscribeBotJobEvents(() => {
+      calls += 1;
+    });
+    recordBotJobEvent({ jobId: 'job_1', phase: 'progress', text: 'h\nx', timestamp: 1 });
+    expect(calls).toBe(1);
+    unsubscribe();
+    recordBotJobEvent({ jobId: 'job_1', phase: 'progress', text: 'h\ny', timestamp: 2 });
+    expect(calls).toBe(1);
+  });
+});
+
+describe('progressLineFromEvent', () => {
+  it('drops the server-rendered header line of a progress frame', () => {
+    // `⏳ job_1 · 12m\n正在跑测试 (4/7)` — the locale is the server's, so the header
+    // is skipped by position rather than matched by wording.
+    expect(progressLineFromEvent('⏳ job_1 · 12m\n正在跑测试 (4/7)')).toBe('正在跑测试 (4/7)');
+  });
+
+  it('takes the last output line of a final frame', () => {
+    expect(progressLineFromEvent('✓ job_1 — success\n\nPASS 7 tests\nexit 0')).toBe('exit 0');
+  });
+
+  it('handles a single line and empty input', () => {
+    expect(progressLineFromEvent('only a line')).toBe('only a line');
+    expect(progressLineFromEvent('')).toBeNull();
+    expect(progressLineFromEvent(null)).toBeNull();
+  });
+
+  it('clips a very long line', () => {
+    const long = 'x'.repeat(500);
+    const line = progressLineFromEvent(`header\n${long}`);
+    expect(line?.length).toBe(301);
+    expect(line?.endsWith('…')).toBe(true);
+  });
+});

@@ -1,24 +1,40 @@
 /**
- * Job-update delivery — the channel differences that are *not* a quota policy
- * (MyDocs/BOT_FEATURE_PLAN.md §8).
+ * Job-update delivery — what one job update looks like on its channel, and
+ * whether that channel may be spoken to at all (MyDocs/BOT_FEATURE_PLAN.md §8).
  *
  * A worker job reports progress and completion into the chat that dispatched it,
- * but the channels do not agree on how such a message is addressed. QQ's bot API
- * distinguishes a **passive reply** — it carries the `msg_id` of the message that
- * opened the window and costs no quota — from a **proactive message**, which
- * spends daily quota. So the trigger message id must travel with the update, and
- * only on the channels that have that concept: handing a `triggerMsgId` to
- * Feishu or the WebUI would be a second, invented meaning for an id they cannot
- * use.
+ * but the channels do not agree on how such a message is addressed:
  *
- * What is deliberately **not** here (§8's downgrade matrix): whether the window
- * is still open, the QQ 5-minute/5-message accounting, and the "summary in the
- * group when the window closed" fallback. Those decide *whether* to send; this
- * decides *what the delivery looks like*, and threading the id now is what makes
- * the later policy a lookup instead of a refactor.
+ *  - **QQ's bot API** distinguishes a **passive reply** — it carries the `msg_id`
+ *    of the message that opened the window (5 minutes, 5 messages) and costs no
+ *    quota — from a **proactive message**, which spends daily quota. So the
+ *    trigger message id travels with the update, and only on channels that have
+ *    that concept: handing a `triggerMsgId` to Feishu or the WebUI would be a
+ *    second, invented meaning for an id they cannot use.
+ *  - **every other channel** is addressed by chat id alone and pushes freely, so
+ *    an update is always `active` there.
+ *
+ * The downgrade §8 asks for is exactly one rule: while QQ's window is open the
+ * job answers inside it (passive); once it has closed, progress stays silent —
+ * speaking there would spend quota on a line nobody asked for — and the job's one
+ * completion summary goes out as a single active message. That is the whole
+ * policy: **summarise once, then stay silent.** No retry, no second summary.
+ *
+ * The window's message count is the one piece of accounting this file cannot do
+ * (`decideJobUpdateMode` is a pure function of one update): the bot runtime's
+ * per-job sink counts the passive sends and stops progress at
+ * {@link PASSIVE_PROGRESS_MAX_MESSAGES}, so the fifth message — the completion —
+ * still fits.
+ *
+ * Throttling is *not* here: the plane already emits at most one `running` update
+ * per job per 3 s (§16.4), and re-timing an already-throttled stream would only
+ * add a second clock that can disagree with the first.
  */
 
 import type { Logger } from 'pino';
+import type { WorkerJobStatus } from '../memory/repositories/worker-job-repository.js';
+import { i18n } from '../i18n/index.js';
+import { formatElapsed } from './reply-dispatcher-base.js';
 
 /**
  * Channels whose bot API answers inside a window opened by the triggering
@@ -26,55 +42,169 @@ import type { Logger } from 'pino';
  */
 export const PASSIVE_REPLY_CHANNELS: readonly string[] = ['qq'];
 
+/**
+ * QQ's passive-reply window (§8): 5 minutes from the message that opened it.
+ *
+ * Measured from the dispatch, which is at or after that message — the window is
+ * therefore never assumed to be open longer than it really is.
+ */
+export const PASSIVE_WINDOW_MS = 5 * 60_000;
+
+/**
+ * How many messages QQ's passive window allows (§8: “5 分钟/5 条”).
+ */
+export const PASSIVE_WINDOW_MAX_MESSAGES = 5;
+
+/**
+ * How many of them a job may spend on progress.
+ *
+ * One is reserved for the completion summary — the message that carries the
+ * result — because a job that filled the window with progress lines would have
+ * exactly that message rejected.
+ */
+export const PASSIVE_PROGRESS_MAX_MESSAGES = PASSIVE_WINDOW_MAX_MESSAGES - 1;
+
+/** Is this the job's last update, or one of the throttled progress lines? */
+export type JobUpdatePhase = 'progress' | 'final';
+
+/**
+ * How — or whether — to send one update.
+ *
+ * `skip` exists for one case and is not an error: a passive-window channel whose
+ * window has closed, on a progress line. The completion summary is never skipped
+ * (it is the one message §8 still promises).
+ */
+export type JobUpdateMode = 'passive' | 'active' | 'skip';
+
 /** One chat update produced by a job — progress line or completion text. */
-export interface JobUpdateTarget {
+export interface JobUpdateInput {
   channel: string;
   chatId: string;
+  jobId: string;
+  phase: JobUpdatePhase;
   text: string;
   /**
    * The message that started the job (`worker_jobs.trigger_msg`). Present only
    * for a {@link PASSIVE_REPLY_CHANNELS} channel, and only when the dispatch
    * recorded one.
    */
+  triggerMsgId?: string | null;
+  /** Epoch ms the dispatch was accepted — the passive window's reference. */
+  startedAt: number;
+  /** Test seam; defaults to `Date.now()`. */
+  now?: number;
+}
+
+/** What a channel client receives: the id survives only where it means something. */
+export interface JobUpdateTarget {
+  channel: string;
+  chatId: string;
+  jobId: string;
+  phase: JobUpdatePhase;
+  /** `passive` = answer inside the window; `active` = a message of its own. */
+  mode: 'passive' | 'active';
+  text: string;
   triggerMsgId?: string;
 }
 
-/** Channel-side sender: one text into one chat, `triggerMsgId` honoured if given. */
+/** Channel-side sender: one text into one chat, honouring `mode` / `triggerMsgId`. */
 export type JobUpdateSender = (target: JobUpdateTarget) => Promise<void>;
 
-export interface JobUpdateInput {
+/**
+ * Whether this channel may be spoken to, and how.
+ *
+ * A non-window channel is always `active`. A window channel is `passive` while
+ * the window is open (and only then may the id travel), and otherwise `skip` for
+ * progress / `active` for the completion summary.
+ */
+export function decideJobUpdateMode(input: {
   channel: string;
-  chatId: string;
-  text: string;
-  /** `worker_jobs.trigger_msg`; `null`/absent when the dispatch had no message id. */
+  phase: JobUpdatePhase;
   triggerMsgId?: string | null;
+  startedAt: number;
+  now?: number;
+}): JobUpdateMode {
+  if (!PASSIVE_REPLY_CHANNELS.includes(input.channel)) return 'active';
+  const now = input.now ?? Date.now();
+  const windowOpen = Boolean(input.triggerMsgId) && now - input.startedAt <= PASSIVE_WINDOW_MS;
+  if (windowOpen) return 'passive';
+  return input.phase === 'final' ? 'active' : 'skip';
 }
 
 /**
- * The payload for one channel: `triggerMsgId` survives only where it means
- * something. Exported because it is the whole channel difference, and a caller
- * (or the WebUI's job panel later) can render exactly what would be sent.
+ * The payload for one channel, or `undefined` when this update is to be skipped.
+ *
+ * Exported because it is the whole channel difference, and a caller (or the
+ * WebUI's job panel later) can render exactly what would be sent.
  */
-export function buildJobUpdateTarget(input: JobUpdateInput): JobUpdateTarget {
+export function buildJobUpdateTarget(input: JobUpdateInput): JobUpdateTarget | undefined {
+  const mode = decideJobUpdateMode(input);
+  if (mode === 'skip') return undefined;
+
   const target: JobUpdateTarget = {
     channel: input.channel,
     chatId: input.chatId,
+    jobId: input.jobId,
+    phase: input.phase,
+    mode,
     text: input.text,
   };
-  if (input.triggerMsgId && PASSIVE_REPLY_CHANNELS.includes(input.channel)) {
-    target.triggerMsgId = input.triggerMsgId;
-  }
+  if (mode === 'passive' && input.triggerMsgId) target.triggerMsgId = input.triggerMsgId;
   return target;
+}
+
+/** Per-status icon for the completion card. Prose stays in the locale files. */
+const STATUS_ICON: Record<WorkerJobStatus, string> = {
+  success: '✅',
+  error: '❌',
+  timeout: '⌛',
+  cancelled: '⛔',
+  orphaned: '❔',
+  rejected: '🚫',
+  queued: '⏳',
+  running: '⏳',
+};
+
+export interface JobUpdateTextInput {
+  jobId: string;
+  phase: JobUpdatePhase;
+  /** The plane's line: a progress sentence, or the summarised tail on completion. */
+  line: string;
+  elapsedMs: number;
+  /** Set on completion. */
+  status?: WorkerJobStatus;
+  /** Set on completion; `null` when the harness never exited. */
+  exitCode?: number | null;
+}
+
+/**
+ * The text of one update (§16.4's "status / elapsed / exit code / last lines").
+ *
+ * Server-side copy, so it goes through the locale files: the same card is read in
+ * Chinese and in English, and `tests/i18n/locale-parity` holds the two in step.
+ */
+export function formatJobUpdateText(input: JobUpdateTextInput): string {
+  const elapsed = formatElapsed(input.elapsedMs);
+  if (input.phase === 'progress') {
+    return i18n.t('bots:update.progress', { id: input.jobId, elapsed, line: input.line });
+  }
+  return i18n.t('bots:update.finished', {
+    icon: STATUS_ICON[input.status ?? 'error'],
+    id: input.jobId,
+    status: input.status ?? 'error',
+    elapsed,
+    exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
+    lines: input.line.trim() || i18n.t('bots:update.noOutput'),
+  });
 }
 
 export interface DeliverJobUpdateDeps {
   logger: Logger;
   /**
-   * Channel-side sender. Absent while no channel has registered one — the helper
-   * then reports `false` instead of pretending the chat was updated.
-   *
-   * TODO(MVP-1): wired by the job-progress lane. Until then this helper is
-   * exercised by tests only; progress and completion push (§16.4) is what calls it.
+   * Channel-side sender, built by the bot runtime from the delivery registry every
+   * channel already registers into (the same one `JobRunner.deliverNow` reads).
+   * Absent while no channel has registered one — and while `bots:` is off, since
+   * nothing constructs this path then.
    */
   send?: JobUpdateSender;
 }
@@ -84,13 +214,21 @@ export interface DeliverJobUpdateDeps {
  *
  * Never throws: a job that finished on the worker must not fail the turn, the
  * tool result, or the row that records it just because a chat message could not
- * be sent (§17.2's error boundary).
+ * be sent (§17.2's error boundary). A `false` return means "not delivered" for
+ * any reason — no sender, a skipped update, or a channel that threw.
  */
 export async function deliverJobUpdate(
   deps: DeliverJobUpdateDeps,
   input: JobUpdateInput,
 ): Promise<boolean> {
   const target = buildJobUpdateTarget(input);
+  if (!target) {
+    deps.logger.debug(
+      { jobId: input.jobId, channel: input.channel },
+      '[bots] passive window closed — progress update skipped',
+    );
+    return false;
+  }
   if (!deps.send) {
     deps.logger.debug(
       { channel: target.channel, chatId: target.chatId },

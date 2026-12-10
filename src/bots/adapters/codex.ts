@@ -64,6 +64,7 @@ export const codexAdapter: HarnessAdapter = {
         ['exec', 'resume', resume, '--json', '-']
       : ['exec', '--json', '-C', cwd, '-'],
   parseLine: parseCodexLine,
+  supportsResume: true,
   extractSessionId: lastSessionRef,
   summarize: summarizeTail,
 };

@@ -1054,6 +1054,15 @@ export function createAgentFactory(
       const turnContext = options?.turnContext;
       const runtimeAgentId = options?.policyAgentId ?? agentConfig?.id ?? options?.agentId;
 
+      // §9.4: `worker_jobs.requested_by` names the person, not the session. The
+      // platform sender is known here (the channel hands it to the agent service)
+      // and nowhere near the tool call, so this is the one hop it takes. Written
+      // only for a bot turn: the single-agent path leaves no entry, and its
+      // `worker_*` tools never exist in the first place.
+      if (bot) {
+        getServices?.()?.bots?.requesterIdentity?.remember(sessionId, options?.senderId);
+      }
+
       // Pass skill activation data to agent-service via turnContext.
       // Only set when a skill IS activated — otherwise clear so the next
       // turn falls back to the current input (turnContext is shared across turns).
@@ -1109,9 +1118,16 @@ export function createAgentFactory(
       };
       // The key is only attached when an `mcp:` section exists, so a scope built
       // without MCP config stays shaped exactly as before.
-      const runtimePolicyScope: AgentPolicyScope = mcpVisibility
+      const mcpScoped: AgentPolicyScope = mcpVisibility
         ? { ...basePolicyScope, mcpVisibility }
         : basePolicyScope;
+      // §17.2: the `worker_*` names are exempt from the profile allow-list only
+      // inside a bot chat, and this flag is that exemption's key. A bot on a
+      // `restricted` agent profile must still be able to dispatch; every other
+      // turn — including a `full`-profile one — keeps them invisible.
+      const runtimePolicyScope: AgentPolicyScope = bot
+        ? { ...mcpScoped, botLayer: true }
+        : mcpScoped;
 
       // ── Tool pipeline (extracted to tool-pipeline.ts) ──
       // bridgeRegistry is resolved here because the desktop bridge reminder
@@ -1137,8 +1153,20 @@ export function createAgentFactory(
 
       // §4: the bot's four dispatch tools. Built per bot id by the bot runtime —
       // the tool registry itself never learns about `src/bots` (§17.2), and a
-      // non-bot chat asks for nothing at all.
-      const botWorkerTools = bot ? (getServices?.()?.bots?.workerToolsFor(bot.id) ?? []) : [];
+      // non-bot chat asks for nothing at all. The turn's identity travels with
+      // them: `worker_run` writes the chat and the triggering message into the
+      // audit row (§8, §9.4), and the scope is the one the pipeline just built —
+      // a scope without `botLayer` would have the policy gate deny every call.
+      const botWorkerTools = bot
+        ? (getServices?.()?.bots?.workerToolsFor(bot.id, {
+            sessionId,
+            messageId,
+            channel: options?.channel,
+            chatId,
+            agentId: runtimeAgentId,
+            policyScope: runtimePolicyScope,
+          }) ?? [])
+        : [];
 
       const toolPipelineResult = assembleAgentTools({
         explicitTools: options?.tools,

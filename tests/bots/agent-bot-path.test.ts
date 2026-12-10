@@ -22,6 +22,7 @@ import type { ResolvedAgentConfig } from '../../src/agent/config-types';
 import type { AppConfig, AppServices } from '../../src/app/types';
 import type { ResolvedBot } from '../../src/channel/bot-router';
 import { ToolVisibilityPolicyImpl } from '../../src/policy/tool-visibility';
+import { RequesterIdentityStore } from '../../src/bots/requester-identity';
 import * as ctxTransform from '../../src/agent/context-transform.js';
 
 // Same seam as tests/agent/agent-factory.test.ts: everything real except the
@@ -329,9 +330,55 @@ describe('agent assembly for a bot chat', () => {
     );
   });
 
-  it('passes the dispatch tools through a restricted policy scope', () => {
+  it('records the platform sender for a bot turn, and nothing for any other chat', () => {
+    // §9.4's identity hop: the sender id is known when the turn is assembled and
+    // nowhere near the tool call, which is why the factory writes it down here.
+    const requester = new RequesterIdentityStore();
+    const factory = createAgentFactory(
+      {
+        config: makeConfig(),
+        toolRegistry: toolRegistry([makeTool('file_read')]),
+        agentManager: agentManager(resolvedAgent({ id: 'coder' })),
+      },
+      {
+        getServices: () =>
+          ({
+            bots: {
+              router: {
+                resolve: (_channel?: string, chatId?: string) =>
+                  chatId === 'oc_123' ? BOT : undefined,
+              },
+              workerToolsFor: () => [],
+              requesterIdentity: requester,
+            },
+          }) as unknown as AppServices,
+      },
+    );
+
+    factory.create({
+      channel: 'feishu',
+      chatId: 'oc_123',
+      sessionId: 'feishu:oc_123',
+      senderId: 'ou_operator',
+    });
+    expect(requester.resolve('feishu:oc_123')).toBe('ou_operator');
+
+    // Same channel, no binding: the single-agent path must not populate it.
+    factory.create({
+      channel: 'feishu',
+      chatId: 'oc_other',
+      sessionId: 'feishu:oc_other',
+      senderId: 'ou_someone',
+    });
+    expect(requester.resolve('feishu:oc_other')).toBeUndefined();
+    expect(requester.size).toBe(1);
+  });
+
+  it('passes the dispatch tools through a restricted policy scope — and only there', () => {
     // Declaring them is not enough: the runtime policy check is what decides at
     // call time, and `restricted`'s allow-list cannot enumerate a bot's tools.
+    // The exemption is keyed by the scope, so the same names stay invisible in a
+    // scope the router did not mark as a bot chat.
     const policy = new ToolVisibilityPolicyImpl();
     const scope = {
       toolsProfile: 'restricted' as const,
@@ -347,9 +394,76 @@ describe('agent assembly for a bot chat', () => {
     };
 
     for (const name of ['worker_run', 'worker_status', 'worker_output', 'worker_cancel']) {
-      expect(policy.isVisible(name, scope)).toBe(true);
+      expect(policy.isVisible(name, { ...scope, botLayer: true })).toBe(true);
+      // Same profile, no bot: the tool name alone must not open the gate — not
+      // even under `full`, where every *other* tool is visible.
+      expect(policy.isVisible(name, scope)).toBe(false);
+      expect(policy.isVisible(name, { ...scope, toolsProfile: 'full' })).toBe(false);
     }
-    // The exemption is scoped to those four: it is not a general escape hatch.
-    expect(policy.isVisible('shell', scope)).toBe(false);
+    // The exemption is scoped to those tools: it is not a general escape hatch.
+    expect(policy.isVisible('shell', { ...scope, botLayer: true })).toBe(false);
+  });
+
+  it('gives the bot turn a policy scope marked as the bot layer', async () => {
+    // The flag the runtime gate reads. Observed the way any v4 tool sees it —
+    // through the tool context the pipeline builds from `runtimePolicyScope`.
+    const config = makeConfig();
+    const definition = {
+      name: 'file_read',
+      label: 'File Read',
+      description: 'echo the scope key',
+      category: 'read',
+      parametersSchema: {},
+      capability: {
+        category: 'read',
+        readOnly: true,
+        readsFiles: true,
+        writesFiles: false,
+        usesShell: false,
+        usesNetwork: false,
+        usesComputerUse: false,
+        pathAccess: 'read',
+        approvalDefault: 'none',
+      },
+      execute: async (_args: unknown, ctx: { policyScope: { botLayer?: boolean } }) => ({
+        content: [{ type: 'text', text: String(ctx.policyScope.botLayer) }],
+      }),
+    };
+    const toolPlatformRegistry = {
+      getDefinition: (name: string) => (name === 'file_read' ? definition : undefined),
+    };
+    const policyCenter = {
+      evaluateToolCall: vi.fn(async () => ({ allowed: true, requiresApproval: false })),
+    };
+    const manager = agentManager(resolvedAgent({ id: 'coder' }));
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('file_read')]), agentManager: manager },
+      {
+        policyCenter: policyCenter as any,
+        getServices: () =>
+          ({
+            toolPlatformRegistry,
+            bots: {
+              router: {
+                resolve: (_channel?: string, chatId?: string) =>
+                  chatId === 'oc_123' ? BOT : undefined,
+              },
+              workerToolsFor: () => [],
+              requesterIdentity: new RequesterIdentityStore(),
+            },
+          }) as unknown as AppServices,
+      },
+    );
+
+    const scopeOf = async (chatId: string): Promise<string> => {
+      const agent = factory.create({ channel: 'feishu', chatId });
+      const tool = agent.state.tools.find((t: any) => t.name === 'file_read')!;
+      const result = await tool.execute('call-1', {});
+      return (result.content[0] as { text: string }).text;
+    };
+
+    expect(await scopeOf('oc_123')).toBe('true');
+    // A chat in the same channel with no binding keeps the scope it always had.
+    expect(await scopeOf('oc_other')).toBe('undefined');
   });
 });

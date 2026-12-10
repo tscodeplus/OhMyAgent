@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { ArchiveRestore, CheckSquare, Pencil, Archive, Trash2 } from 'lucide-react';
+import { ArchiveRestore, Bot, CheckSquare, Pencil, Archive, Trash2 } from 'lucide-react';
 
 /**
  * Right-click / long-press menu for a conversation row.
@@ -26,6 +26,15 @@ export interface SessionContextMenuProps {
   onRestore?: () => void;
   /** Enter selection mode for a batch archive / restore. */
   onSelectMultiple?: () => void;
+  /**
+   * Claim this conversation as a bot's entry point (§16.6 ①).
+   *
+   * One entry per configured bot: the row already knows its channel and chat id,
+   * so this is the short path the settings form's "type a chat id" stands in for.
+   * A list because a deployment can run more than one bot, and folding that into
+   * one entry would mean inventing a "current bot" the app does not have.
+   */
+  bindTargets?: Array<{ id: string; label: string; onSelect: () => void }>;
 }
 
 const MENU_WIDTH = 176;
@@ -40,11 +49,12 @@ export default function SessionContextMenu({
   onArchive,
   onRestore,
   onSelectMultiple,
+  bindTargets,
 }: SessionContextMenuProps) {
   const { t } = useTranslation('common');
-  const itemCount = [onRename, onRestore ?? onArchive, onDelete, onSelectMultiple].filter(
-    Boolean,
-  ).length;
+  const itemCount =
+    [onRename, onRestore ?? onArchive, onDelete, onSelectMultiple].filter(Boolean).length +
+    (bindTargets?.length ?? 0);
   const height = itemCount * ITEM_HEIGHT + MENU_PADDING;
   const left = Math.max(4, Math.min(x, window.innerWidth - MENU_WIDTH - 4));
   const top = Math.max(4, Math.min(y, window.innerHeight - height - 4));
@@ -73,6 +83,18 @@ export default function SessionContextMenu({
           <span>{t('archive.restore')}</span>
         </button>
       )}
+      {bindTargets?.map((target) => (
+        <button
+          key={target.id}
+          type="button"
+          role="menuitem"
+          onClick={target.onSelect}
+          className={itemClass}
+        >
+          <Bot className={iconClass} strokeWidth={1.75} />
+          <span className="truncate">{target.label}</span>
+        </button>
+      ))}
       {onArchive && (
         <button type="button" role="menuitem" onClick={onArchive} className={itemClass}>
           <Archive className={iconClass} strokeWidth={1.75} />

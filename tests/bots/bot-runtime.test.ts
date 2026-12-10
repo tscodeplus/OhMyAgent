@@ -20,7 +20,16 @@ import type { AppConfig, BotConfig, WorkerConfig } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { BotRepository } from '../../src/memory/repositories/bot-repository';
 import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
-import { createBotRuntime } from '../../src/app/composers/bot-runtime';
+import {
+  createBotRuntime,
+  createJobUpdates,
+  type BotWorkerTurn,
+} from '../../src/app/composers/bot-runtime';
+import { PolicyCenterImpl } from '../../src/policy/policy-center';
+import { ToolVisibilityPolicyImpl } from '../../src/policy/tool-visibility';
+import type { AgentPolicyScope } from '../../src/policy/types';
+import { CronDeliveryRegistry } from '../../src/cron/delivery-registry';
+import { FakeTransport } from './fake-transport';
 
 const silentLogger = pino({ level: 'silent' });
 
@@ -86,18 +95,114 @@ function openMemoryDb(): Database.Database {
   return db;
 }
 
-function build(options: { config?: AppConfig; db?: Database.Database } = {}) {
+function build(
+  options: {
+    config?: AppConfig;
+    db?: Database.Database;
+    transport?: FakeTransport;
+    jobDelivery?: CronDeliveryRegistry;
+    policyCenter?: PolicyCenterImpl;
+  } = {},
+) {
   const db = options.db ?? openMemoryDb();
+  const transport = options.transport;
+  const jobDelivery = options.jobDelivery;
   const runtime = createBotRuntime({
     config: options.config ?? config(),
     db,
     logger: silentLogger,
     resolveAgent: (agentId) => (agentId === 'coder' ? { id: 'coder' } : undefined),
-    policyCenter: undefined,
+    policyCenter: options.policyCenter,
     getServices: () => undefined,
+    ...(transport ? { transport } : {}),
+    ...(jobDelivery ? { jobDelivery } : {}),
   });
   if (runtime) cleanups.push(async () => runtime.shutdown());
-  return { db, runtime };
+  return { db, runtime, transport };
+}
+
+/**
+ * The real policy gate, on the default `policy.mode: balanced`.
+ *
+ * The stub implementations around it are the ones the worker tools never reach:
+ * `worker_run` reads no file and composes no command line, so visibility is the
+ * only decision the call has to pass.
+ */
+function balancedPolicyCenter(): PolicyCenterImpl {
+  return new PolicyCenterImpl({
+    mode: 'balanced',
+    toolVisibility: new ToolVisibilityPolicyImpl(),
+    pathAccess: {
+      check: () => ({ allowed: true }),
+      getEffectiveRoots: () => ({ readRoots: [], writeRoots: [] }),
+    },
+    shellExecution: {
+      evaluate: async () => ({ allowed: true, requiresApproval: false, risk: 'low' as const }),
+    },
+    approvalResolution: {
+      checkReuse: async () => ({ canReuse: false }),
+      recordDecision: async () => undefined,
+    },
+    agentInheritance: { deriveChildScope: (parent) => parent },
+  });
+}
+
+function botPolicyScope(): AgentPolicyScope {
+  return {
+    toolsProfile: 'full',
+    readRoots: [],
+    writeRoots: [],
+    deniedPatterns: [],
+    shellExecMode: 'balanced',
+    sessionApprovals: [],
+    appApprovals: [],
+    readOnly: false,
+    computerUseEnabled: false,
+    policyMode: 'balanced',
+  };
+}
+
+/** The turn facts the agent factory hands `workerToolsFor` (§9.4, §8). */
+function botTurn(overrides: Partial<BotWorkerTurn> = {}): BotWorkerTurn {
+  return {
+    sessionId: 'feishu:oc_123',
+    messageId: 'om_trigger',
+    channel: 'feishu',
+    chatId: 'oc_123',
+    agentId: 'coder',
+    policyScope: botPolicyScope(),
+    ...overrides,
+  };
+}
+
+/** A minimal channel client: records what the bot runtime hands it. */
+function deliveryClient(): {
+  registry: CronDeliveryRegistry;
+  updates: Array<Record<string, unknown>>;
+} {
+  const updates: Array<Record<string, unknown>> = [];
+  const registry = new CronDeliveryRegistry();
+  registry.register('qq', {
+    async deliver() {},
+    async deliverJobUpdate(params) {
+      updates.push(params as unknown as Record<string, unknown>);
+    },
+  });
+  registry.register('feishu', {
+    async deliver() {},
+    async deliverNotice(params) {
+      updates.push(params as unknown as Record<string, unknown>);
+    },
+  });
+  return { registry, updates };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error('condition not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 describe('createBotRuntime while the layer is off', () => {
@@ -184,6 +289,20 @@ describe('createBotRuntime registry sync', () => {
       }),
     ).toThrow(/dev.*ghost-agent/s);
   });
+
+  it('fails at boot when a bot names a worker that is not in `workers:`', () => {
+    const db = openMemoryDb();
+    expect(() =>
+      createBotRuntime({
+        config: config({ items: [bot({ id: 'dev', workers: ['ghost-worker'] })] }),
+        db,
+        logger: silentLogger,
+        resolveAgent: () => ({ id: 'coder' }),
+        policyCenter: undefined,
+        getServices: () => undefined,
+      }),
+    ).toThrow(/dev.*ghost-worker/s);
+  });
 });
 
 describe('createBotRuntime boot sweep and shutdown', () => {
@@ -229,17 +348,366 @@ describe('createBotRuntime boot sweep and shutdown', () => {
 });
 
 describe('createBotRuntime worker tools', () => {
-  it('builds the four dispatch tools per bot and reuses them', () => {
+  it('builds the five worker tools per bot, one adapter per turn', () => {
     const { runtime } = build();
 
-    const tools = runtime!.workerToolsFor('dev');
+    const tools = runtime!.workerToolsFor('dev', botTurn());
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'worker_cancel',
+      'worker_health',
       'worker_output',
       'worker_run',
       'worker_status',
     ]);
-    // One set per bot id: rebuilding them per turn would re-adapter the schemas.
-    expect(runtime!.workerToolsFor('dev')).toBe(tools);
+    // The definitions are per bot id; the tools are not, because each one closes
+    // over the turn that will call it (see BotWorkerTurn).
+    expect(runtime!.workerToolsFor('dev', botTurn())).not.toBe(tools);
+  });
+
+  it('executes worker_run through the real adapter with the turn’s identity', async () => {
+    // The regression this pins: the adapter used to be built with no context
+    // overrides, so every call carried `DEFAULT_POLICY_SCOPE` — no `botLayer` key,
+    // so the policy gate denied `worker_*` under any mode but `bypass` — and the
+    // audit row said `channel='unknown'` with a null trigger message.
+    const db = openMemoryDb();
+    const policyCenter = balancedPolicyCenter();
+    const { runtime } = build({
+      db,
+      policyCenter,
+      transport: new FakeTransport({ lines: ['ok'], exitCode: 0 }),
+    });
+    const turn = botTurn({ policyScope: { ...botPolicyScope(), botLayer: true } });
+    // What the agent factory writes for a bot turn (§9.4).
+    runtime!.requesterIdentity.remember('feishu:oc_123', 'ou_operator');
+
+    const run = runtime!.workerToolsFor('dev', turn).find((tool) => tool.name === 'worker_run')!;
+    const result = await run.execute('call-1', {
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+      wait: true,
+      timeout_ms: 60_000,
+    });
+
+    // Allowed under balanced (the default `policy.mode`)…
+    expect(result.isError).toBe(false);
+    // …and the row records who asked, from where, and which message opened the
+    // window — the three things the chat push and `/bot kill --all` key on.
+    const row = new WorkerJobRepository(db).findById(result.details.jobId);
+    expect(row).toMatchObject({
+      requested_by: 'ou_operator',
+      channel: 'feishu',
+      chat_id: 'oc_123',
+      trigger_msg: 'om_trigger',
+    });
+  });
+
+  it('denies the same tool through the same policy centre without the bot scope', async () => {
+    const db = openMemoryDb();
+    const policyCenter = balancedPolicyCenter();
+    const { runtime } = build({ db, policyCenter });
+    // A scope the router never marked as a bot chat — what any other turn carries.
+    const guest = botTurn({ policyScope: botPolicyScope() });
+
+    const run = runtime!.workerToolsFor('dev', guest).find((tool) => tool.name === 'worker_run')!;
+    const result = await run.execute('call-1', {
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+    });
+
+    // The policy hook refuses before the definition runs (the adapter reports a
+    // blocked call as text, not as `isError`), and nothing was dispatched.
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('worker_run');
+    expect(text).toContain('not available');
+    expect(db.prepare('SELECT * FROM worker_jobs').all()).toEqual([]);
+  });
+});
+
+describe('createBotRuntime job delivery', () => {
+  const CODEX_LINES = ['{"id":"1","msg":{"type":"agent_message","message":"done"}}'];
+
+  it('pushes progress and the completion card through the channel’s client', async () => {
+    const { registry, updates } = deliveryClient();
+    const { runtime } = build({
+      transport: new FakeTransport({ lines: CODEX_LINES }),
+      jobDelivery: registry,
+    });
+
+    const result = await runtime!.plane.run({
+      botId: 'dev',
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+      channel: 'qq',
+      chatId: 'g:123',
+      requestedBy: 'ou_owner',
+      triggerMsg: 'om_trigger',
+      wait: true,
+    });
+    expect(result.status).toBe('success');
+
+    // One progress line plus the completion, both addressed as passive replies:
+    // the trigger message that opened QQ's window travels with each of them (§8).
+    // The completion push is queued behind the job (a chat message may never
+    // backpressure one), so it lands just after the row settles.
+    await waitFor(() => updates.some((update) => update.phase === 'final'));
+    expect(updates.map((update) => update.phase)).toEqual(['progress', 'final']);
+    const completion = updates[updates.length - 1];
+    expect(completion).toMatchObject({
+      chatId: 'g:123',
+      jobId: result.jobId,
+      mode: 'passive',
+      triggerMsgId: 'om_trigger',
+    });
+    expect(String(completion.text)).toContain('success');
+  });
+
+  it('speaks once, at the end, on a channel that only has the plain-text notice', async () => {
+    const { registry, updates } = deliveryClient();
+    const { runtime } = build({
+      transport: new FakeTransport({ lines: CODEX_LINES }),
+      jobDelivery: registry,
+    });
+
+    await runtime!.plane.run({
+      botId: 'dev',
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      wait: true,
+    });
+
+    // `deliverNotice` is chat text, not a card: a line every 3 s would be the log
+    // stream §16.4 rules out, so only the completion is sent (§8).
+    await waitFor(() => updates.length >= 1);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ chatId: 'oc_123' });
+    expect(String(updates[0].text)).toContain('success');
+  });
+
+  it('reports nothing when no delivery registry was supplied', async () => {
+    const { runtime } = build({ transport: new FakeTransport({ lines: CODEX_LINES }) });
+    const result = await runtime!.plane.run({
+      botId: 'dev',
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      wait: true,
+    });
+
+    // The job still ran and settled; only the chat push is absent.
+    expect(result.status).toBe('success');
+  });
+});
+
+describe('the per-job chat sink', () => {
+  /** A QQ client (card) and the per-job sink built over it. */
+  function qqSink() {
+    const updates: Array<Record<string, unknown>> = [];
+    const registry = new CronDeliveryRegistry();
+    registry.register('qq', {
+      async deliver() {},
+      async deliverJobUpdate(params) {
+        updates.push(params as unknown as Record<string, unknown>);
+      },
+    });
+    const sink = createJobUpdates(
+      registry,
+      silentLogger,
+    )({
+      jobId: 'job_7f3a',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      channel: 'qq',
+      chatId: 'g:123',
+      triggerMsg: 'om_trigger',
+      startedAt: Date.now(),
+    })!;
+    return { sink, updates };
+  }
+
+  it('spends four passive messages on progress and the fifth on the completion', async () => {
+    // QQ allows five messages inside the passive window (§8). Spending them all on
+    // progress is how the completion — the one message that matters — becomes the
+    // message QQ rejects.
+    const { sink, updates } = qqSink();
+
+    for (let i = 0; i < 5; i += 1) {
+      await sink({
+        jobId: 'job_7f3a',
+        phase: 'running',
+        line: `progress ${i + 1}`,
+        elapsedMs: i * 1_000,
+      });
+    }
+    await sink({
+      jobId: 'job_7f3a',
+      phase: 'finished',
+      status: 'success',
+      exitCode: 0,
+      line: 'all green',
+      elapsedMs: 6_000,
+    });
+
+    // Four progress lines, one summary: the fifth progress update was skipped
+    // rather than spending the slot the completion needs.
+    expect(updates.map((update) => update.phase)).toEqual([
+      'progress',
+      'progress',
+      'progress',
+      'progress',
+      'final',
+    ]);
+    // All five went out inside the window, so none of them spent quota.
+    for (const update of updates) expect(update.mode).toBe('passive');
+  });
+
+  it('keeps delivering later updates after one delivery throws', async () => {
+    // A rejected promise in the chain would otherwise wedge every later update for
+    // that job — including the completion.
+    const updates: string[] = [];
+    const registry = new CronDeliveryRegistry();
+    let calls = 0;
+    registry.register('qq', {
+      async deliver() {},
+      async deliverJobUpdate(params) {
+        calls += 1;
+        if (calls === 2) throw new Error('socket hang up');
+        updates.push(params.phase);
+      },
+    });
+    const sink = createJobUpdates(
+      registry,
+      silentLogger,
+    )({
+      jobId: 'job_7f3a',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      channel: 'qq',
+      chatId: 'g:123',
+      triggerMsg: 'om_trigger',
+      startedAt: Date.now(),
+    })!;
+
+    await sink({ jobId: 'job_7f3a', phase: 'running', line: 'one', elapsedMs: 1_000 });
+    await sink({ jobId: 'job_7f3a', phase: 'running', line: 'two', elapsedMs: 2_000 });
+    await sink({
+      jobId: 'job_7f3a',
+      phase: 'finished',
+      status: 'success',
+      exitCode: 0,
+      line: 'done',
+      elapsedMs: 3_000,
+    });
+
+    expect(updates).toEqual(['progress', 'final']);
+  });
+});
+
+describe('createBotRuntime hot reload', () => {
+  it('swaps bots, bindings and worker allowlists without a restart', () => {
+    const { db, runtime } = build();
+    expect(runtime!.router.resolve('telegram', '777')).toBeUndefined();
+
+    runtime!.reload(
+      config({
+        items: [bot({ id: 'ops', name: 'Ops', channels: [{ channel: 'telegram', chat: '777' }] })],
+      }),
+    );
+
+    // The new bot routes immediately…
+    expect(runtime!.router.resolve('telegram', '777')?.id).toBe('ops');
+    // …and the removed one stops routing: its row — and, through the schema's
+    // `ON DELETE CASCADE`, the chats bound to it — are gone, so a message in the
+    // old chat is a router miss instead of a dispatch under a stale policy.
+    expect(runtime!.router.resolve('feishu', 'oc_123')).toBeUndefined();
+    expect(new BotRepository(db).findById('dev')).toBeUndefined();
+    expect(new BotRepository(db).findBinding('feishu', 'oc_123')).toBeUndefined();
+  });
+
+  it('leaves an in-flight job untouched, and keeps its handle', async () => {
+    const transport = new FakeTransport({ hang: true });
+    const { db, runtime } = build({ transport });
+
+    const running = await runtime!.plane.run({
+      botId: 'dev',
+      harness: 'codex',
+      prompt: 'run the tests',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+    });
+    expect(running.status).toBe('running');
+
+    // A config save while the job is on the wire: new bot, new limits.
+    runtime!.reload(
+      config({
+        items: [
+          bot({
+            id: 'dev',
+            policy: {
+              ...bot().policy,
+              max_concurrency: 1,
+              max_wall_clock_ms: 5_000,
+            },
+          }),
+        ],
+      }),
+    );
+
+    // The job keeps its plan: still live, still `running` in the ledger (not
+    // swept to `orphaned`), and still reachable through the same plane handle.
+    expect(runtime!.plane.getStatus('dev', running.jobId)?.live).toBe(true);
+    expect(new WorkerJobRepository(db).findById(running.jobId)?.status).toBe('running');
+    const settled = await runtime!.plane.cancel('dev', running.jobId);
+    expect(settled.cancelled).toBe(true);
+    expect(new WorkerJobRepository(db).findById(running.jobId)?.status).toBe('cancelled');
+  });
+
+  it('keeps the previous registry when the new config cannot be materialised', () => {
+    const { runtime } = build();
+
+    runtime!.reload(config({ items: [bot({ id: 'dev', agent: 'ghost-agent' })] }));
+
+    // A bot pointing at a deleted agent is a boot-time error; on reload it must
+    // not take the working routing table down with it.
+    expect(runtime!.router.resolve('feishu', 'oc_123')?.id).toBe('dev');
+  });
+
+  it('writes nothing at all when the new config is invalid', () => {
+    // §17.4's promise is all-or-nothing: a half-materialised registry would leave
+    // the table advertising bots (and workers) the plane's previous config cannot
+    // admit. The broken entry is last, so a write-as-you-validate loop would have
+    // already applied `ops` and the new worker port by the time it threw.
+    const { db, runtime } = build();
+    const broken = config({
+      items: [
+        bot({ id: 'ops', name: 'Ops', channels: [{ channel: 'telegram', chat: '777' }] }),
+        bot({ id: 'dev', agent: 'ghost-agent' }),
+      ],
+    });
+    broken.workers = [{ ...worker, port: 9999 }];
+
+    runtime!.reload(broken);
+
+    // Routing is the previous one…
+    expect(runtime!.router.resolve('feishu', 'oc_123')?.id).toBe('dev');
+    expect(runtime!.router.resolve('telegram', '777')).toBeUndefined();
+    // …and neither the bot before the failing entry nor the worker was written.
+    expect(new BotRepository(db).findById('ops')).toBeUndefined();
+    const workers = db.prepare('SELECT * FROM workers').all() as Array<Record<string, unknown>>;
+    expect(workers).toHaveLength(1);
+    expect(workers[0]).toMatchObject({ id: 'win-main', port: 8022 });
   });
 });

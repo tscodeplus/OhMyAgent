@@ -1,6 +1,6 @@
 {
   "off": "Bot 层未启用（config.yaml 里没有 `bots:` 段，或 `bots.enabled: false`）。",
-  "usage": "用法：\n/bot list —— 列出 bot，并标出这个会话属于哪个\n/bot switch <id> —— 把当前会话切到某个 bot\n/bot job <id> —— 查看某个 job 的状态和最后几行输出\n/bot kill <id|--all> —— 停止一个 job，或停止这个会话里所有在跑的 job",
+  "usage": "用法：\n/bot list —— 列出 bot，并标出这个会话属于哪个\n/bot switch <id> —— 把当前会话切到某个 bot\n/bot job <id> —— 查看某个 job 的状态和最后几行输出\n/bot continue <id> [prompt] —— 续接那个 job 的 harness 会话再跑一轮\n/bot kill <id|--all> —— 停止一个 job，或停止这个会话里所有在跑的 job\n/bot health [workerId] —— 对每台 worker 做一次 SSH 探测（node + 各 harness CLI）",
   "list": {
     "header": "Bot 列表：",
     "item": "· {{name}}（{{id}}）—— agent {{agent}}{{mark}}",
@@ -34,5 +34,38 @@
     "done": "已停止 job {{id}}{{pid}}。",
     "allEmpty": "当前会话没有在跑的 job。",
     "allDone": "已停止 {{count}} 个 job。"
+  },
+  "health": {
+    "header": "Worker 健康检查：",
+    "empty": "没有可探测的 worker —— `workers:` 为空，或这个 bot 没有配置 worker。",
+    "unknownWorker": "这里没有 worker {{id}}（id 不存在，或这个 bot 无权使用）。",
+    "item": "· {{worker}} —— {{status}} · {{details}}",
+    "status": {
+      "ok": "正常",
+      "unreachable": "连不上",
+      "unknown": "未知"
+    },
+    "node": "node {{version}}",
+    "nodeMissing": "node ✗",
+    "harnessOk": "{{harness}} ✓ {{version}}",
+    "harnessMissing": "{{harness}} ✗",
+    "timedOut": "{{ms}}ms 内无响应",
+    "seen": "最后一次在线 {{ago}} 前",
+    "neverSeen": "从未探测成功",
+    "reason": "原因：{{error}}"
+  },
+  "continue": {
+    "usage": "用法：/bot continue <jobId> [prompt] —— job id 来自 worker_run",
+    "notBound": "当前会话没有绑定 bot，没有可续接的 job。先用 /bot switch <id> 绑定一个。",
+    "notFound": "这里没有 job {{id}}（id 不存在，或它属于别的 bot）。",
+    "noSession": "job {{id}} 没有可续接的 harness 会话（那次运行没有回报 session）——请直接派一个新 job。",
+    "unsupported": "这个构建里 harness {{harness}} 不支持续接会话，因此无法 resume 这个 job。",
+    "refused": "续接被拦截（{{reason}}）——没有执行。用 /bot job 查看该 job 的记录。",
+    "started": "正在续接 job {{id}}（session {{ref}}）——新 job {{job}}，结束后会回到这个会话汇报。"
+  },
+  "update": {
+    "progress": "⏳ {{id}} · 已跑 {{elapsed}}\n{{line}}",
+    "finished": "{{icon}} {{id}} —— {{status}} · {{elapsed}} · 退出码 {{exit}}\n{{lines}}",
+    "noOutput": "（无输出）"
   }
 }

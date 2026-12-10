@@ -845,6 +845,10 @@ async function runBootstrap(): Promise<BootstrapResult> {
     resolveAgent: (agentId) => agentManager.get(agentId),
     policyCenter,
     getServices: () => servicesRef.current,
+    // Job progress/completion is pushed through the same per-channel clients cron
+    // results use (§8) — resolved at send time, so a channel that registers after
+    // this line (extensions load later) is still reached.
+    jobDelivery: cronDeliveryRegistry,
   });
   if (botRuntime) {
     services.bots = botRuntime;
@@ -853,6 +857,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     commandDeps.bots = {
       router: botRuntime.router,
       plane: botRuntime.plane,
+      health: botRuntime.health,
       jobs: botRuntime.workerJobRepository,
     };
   }
@@ -908,6 +913,19 @@ async function runBootstrap(): Promise<BootstrapResult> {
       );
       wsManager.broadcast({ type: 'system_notice', chatId, text });
     },
+    // Bot job updates are a structured event, not a chat line: the WebUI's job
+    // panel (§16.4) keys on `jobId` and never renders these as messages in the
+    // transcript. The browser pushes for progress and completion both.
+    async deliverJobUpdate({ chatId, jobId, text, phase }) {
+      wsManager.broadcast({
+        type: 'bots.job.updated',
+        chatId,
+        jobId,
+        phase,
+        text,
+        timestamp: Date.now(),
+      });
+    },
   });
 
   // ─── WebUI serving (single port — same as API server) ───
@@ -955,9 +973,25 @@ async function runBootstrap(): Promise<BootstrapResult> {
       restartReasons.push('database');
     }
 
+    // The bot layer is *built* once, by bootstrap, so turning it on (or off) is
+    // the one bot change a reload cannot apply: everything else — `bots.items`,
+    // `workers`, bindings — is swapped below without restarting.
+    const botsEnabled = (c: AppConfig): boolean => c.bots?.enabled === true;
+    if (botsEnabled(oldConfig) !== botsEnabled(newConfig)) {
+      restartReasons.push('bots');
+    }
+
     // Replace the closure-level config reference so all downstream callbacks
     // (ReplyDispatcher, cron delivery, etc.) pick up the new values.
     config = newConfig;
+
+    // ── Bot layer: swap config, keep running jobs (§17.4) ──
+    // The runtime re-materialises `bots:` / `workers:` and the plane swaps the
+    // config its next admission reads. In-flight jobs keep their plan and their
+    // transport, and a bot removed from the file simply no longer routes.
+    if (services.bots && botsEnabled(newConfig)) {
+      services.bots.reload(newConfig);
+    }
 
     // ── Judge kernel: rebuild the engine when the judge section changed ──
     // (ledger + breaker state are shared across rebuilds). Failures only log.

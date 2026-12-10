@@ -1,22 +1,36 @@
 /**
- * `deliverJobUpdate` — the part of channel delivery that is *not* a quota policy
- * (MyDocs/BOT_FEATURE_PLAN.md §8).
+ * `deliverJobUpdate` — what a job update looks like on its channel, and when a
+ * channel may be spoken to at all (MyDocs/BOT_FEATURE_PLAN.md §8).
  *
- * The rule under test is small and load-bearing: the trigger message id travels
- * only to a channel that has a passive-reply window (QQ), because on every other
- * channel a `msg_id` is a second meaning invented for an id they cannot use. The
- * window accounting itself is a later lane; what must be right now is the shape
- * the future caller will hand to a channel client.
+ * Two rules carry the whole feature:
+ *
+ *  - **the trigger message id travels only where it means something.** QQ's bot
+ *    API distinguishes a passive reply (addressed to the message that opened the
+ *    5-minute window, no quota) from a proactive message (daily quota); Feishu,
+ *    Telegram, WeChat and the WebUI have no such window, so handing them a
+ *    `msg_id` would invent a second meaning for an id they cannot use.
+ *  - **the downgrade is "summarise once, then stay silent".** While QQ's window
+ *    is open, updates answer inside it; once it has closed, progress is dropped
+ *    (spending quota on a progress line is exactly what §8 forbids) and the single
+ *    completion summary goes out as one active message.
+ *
+ * Throttling is not tested here because it is not here: the plane emits at most
+ * one `running` update per job per 3 s.
  */
 
 import { describe, it, expect, vi } from 'vitest';
 import type { Logger } from 'pino';
 import {
   PASSIVE_REPLY_CHANNELS,
+  PASSIVE_WINDOW_MS,
   buildJobUpdateTarget,
+  decideJobUpdateMode,
   deliverJobUpdate,
+  formatJobUpdateText,
   type JobUpdateTarget,
 } from '../../src/channel/bot-delivery';
+
+const STARTED_AT = 1_700_000_000_000;
 
 function makeLogger() {
   return { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() } as unknown as Logger & {
@@ -25,31 +39,82 @@ function makeLogger() {
   };
 }
 
+function update(overrides: Partial<Parameters<typeof deliverJobUpdate>[1]> = {}) {
+  return {
+    channel: 'qq',
+    chatId: 'g:123',
+    jobId: 'job_1',
+    phase: 'final' as const,
+    text: 'job_1 finished',
+    triggerMsgId: 'om_1',
+    startedAt: STARTED_AT,
+    ...overrides,
+  };
+}
+
 describe('buildJobUpdateTarget', () => {
   it('keeps the trigger id for a channel with a passive reply window', () => {
     expect(PASSIVE_REPLY_CHANNELS).toContain('qq');
     expect(
-      buildJobUpdateTarget({ channel: 'qq', chatId: 'g:123', text: 'done', triggerMsgId: 'om_1' }),
-    ).toEqual({ channel: 'qq', chatId: 'g:123', text: 'done', triggerMsgId: 'om_1' });
+      buildJobUpdateTarget({
+        ...update({ phase: 'progress' }),
+        now: STARTED_AT + 1_000,
+      }),
+    ).toEqual({
+      channel: 'qq',
+      chatId: 'g:123',
+      jobId: 'job_1',
+      phase: 'progress',
+      mode: 'passive',
+      text: 'job_1 finished',
+      triggerMsgId: 'om_1',
+    });
   });
 
-  it('omits the trigger id everywhere else', () => {
+  it('omits the trigger id everywhere else, and always pushes there', () => {
     for (const channel of ['feishu', 'telegram', 'wechat', 'webui']) {
       const target = buildJobUpdateTarget({
-        channel,
-        chatId: 'oc_123',
-        text: 'done',
-        triggerMsgId: 'om_1',
+        ...update({ channel, phase: 'progress' }),
+        now: STARTED_AT + 1_000,
       });
-      expect(target).toEqual({ channel, chatId: 'oc_123', text: 'done' });
-      expect('triggerMsgId' in target).toBe(false);
+      expect(target).toMatchObject({ channel, mode: 'active' });
+      expect(target && 'triggerMsgId' in target).toBe(false);
     }
   });
 
   it('omits the trigger id when the dispatch recorded none', () => {
-    expect(
-      buildJobUpdateTarget({ channel: 'qq', chatId: 'g:123', text: 'done', triggerMsgId: null }),
-    ).toEqual({ channel: 'qq', chatId: 'g:123', text: 'done' });
+    const target = buildJobUpdateTarget({
+      ...update({ phase: 'final', triggerMsgId: null }),
+      now: STARTED_AT + 1_000,
+    });
+    expect(target).toMatchObject({ channel: 'qq', mode: 'active' });
+    expect(target && 'triggerMsgId' in target).toBe(false);
+  });
+});
+
+describe('decideJobUpdateMode', () => {
+  const within = STARTED_AT + PASSIVE_WINDOW_MS - 1;
+  const outside = STARTED_AT + PASSIVE_WINDOW_MS + 1;
+
+  it('answers inside the window when the dispatch recorded a trigger message', () => {
+    expect(decideJobUpdateMode({ ...update(), now: within })).toBe('passive');
+    expect(decideJobUpdateMode({ ...update({ phase: 'progress' }), now: within })).toBe('passive');
+  });
+
+  it('drops progress once the window has closed — quota is not spent on a progress line', () => {
+    expect(decideJobUpdateMode({ ...update({ phase: 'progress' }), now: outside })).toBe('skip');
+  });
+
+  it('sends the completion summary as one active message after the window closes', () => {
+    expect(decideJobUpdateMode({ ...update(), now: outside })).toBe('active');
+  });
+
+  it('never skips on a channel without a window', () => {
+    for (const channel of ['feishu', 'telegram', 'wechat', 'webui']) {
+      expect(decideJobUpdateMode({ ...update({ channel, phase: 'progress' }), now: outside })).toBe(
+        'active',
+      );
+    }
   });
 });
 
@@ -58,21 +123,42 @@ describe('deliverJobUpdate', () => {
     const sent: JobUpdateTarget[] = [];
     const ok = await deliverJobUpdate(
       { logger: makeLogger(), send: async (target) => void sent.push(target) },
-      { channel: 'qq', chatId: 'g:123', text: 'job_1 finished', triggerMsgId: 'om_1' },
+      update({ now: STARTED_AT + 1_000 }),
     );
 
     expect(ok).toBe(true);
     expect(sent).toEqual([
-      { channel: 'qq', chatId: 'g:123', text: 'job_1 finished', triggerMsgId: 'om_1' },
+      {
+        channel: 'qq',
+        chatId: 'g:123',
+        jobId: 'job_1',
+        phase: 'final',
+        mode: 'passive',
+        text: 'job_1 finished',
+        triggerMsgId: 'om_1',
+      },
     ]);
   });
 
-  it('reports false when no channel sender is wired yet (MVP-1 owns that)', async () => {
+  it('does not call the channel for a skipped update', async () => {
+    const send = vi.fn(async () => {});
     const logger = makeLogger();
     const ok = await deliverJobUpdate(
-      { logger },
-      { channel: 'feishu', chatId: 'oc_123', text: 'job_1 finished' },
+      { logger, send },
+      update({ phase: 'progress', now: STARTED_AT + PASSIVE_WINDOW_MS + 1 }),
     );
+
+    expect(ok).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect(logger.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ jobId: 'job_1', channel: 'qq' }),
+      expect.stringContaining('window closed'),
+    );
+  });
+
+  it('reports false when no channel sender is registered', async () => {
+    const logger = makeLogger();
+    const ok = await deliverJobUpdate({ logger }, update({ channel: 'feishu' }));
 
     expect(ok).toBe(false);
     expect(logger.debug).toHaveBeenCalled();
@@ -88,7 +174,7 @@ describe('deliverJobUpdate', () => {
           throw new Error('QQ 40054 quota exceeded');
         },
       },
-      { channel: 'qq', chatId: 'g:123', text: 'job_1 finished', triggerMsgId: 'om_1' },
+      update({ now: STARTED_AT + 1_000 }),
     );
 
     expect(ok).toBe(false);
@@ -96,5 +182,52 @@ describe('deliverJobUpdate', () => {
       expect.objectContaining({ channel: 'qq', chatId: 'g:123' }),
       expect.stringContaining('job-update delivery failed'),
     );
+  });
+});
+
+describe('formatJobUpdateText', () => {
+  it('renders the completion card with status, elapsed, exit code and last lines', () => {
+    const text = formatJobUpdateText({
+      jobId: 'job_1',
+      phase: 'final',
+      line: 'PASS src/checkout.test.ts',
+      elapsedMs: 192_000,
+      status: 'success',
+      exitCode: 0,
+    });
+
+    expect(text).toContain('job_1');
+    expect(text).toContain('success');
+    expect(text).toContain('3m 12s');
+    expect(text).toContain('exit 0');
+    expect(text).toContain('PASS src/checkout.test.ts');
+  });
+
+  it('marks a job whose harness never exited instead of printing a fake code', () => {
+    const text = formatJobUpdateText({
+      jobId: 'job_2',
+      phase: 'final',
+      line: '',
+      elapsedMs: 4_000,
+      status: 'timeout',
+      exitCode: null,
+    });
+
+    expect(text).toContain('timeout');
+    expect(text).toContain('exit —');
+    expect(text).toContain('(no output)');
+  });
+
+  it('keeps a progress line short — one line and the elapsed time', () => {
+    const text = formatJobUpdateText({
+      jobId: 'job_3',
+      phase: 'progress',
+      line: 'codex: running the tests',
+      elapsedMs: 6_000,
+    });
+
+    expect(text).toContain('job_3');
+    expect(text).toContain('6.0s');
+    expect(text).toContain('codex: running the tests');
   });
 });

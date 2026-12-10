@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Shared plumbing for the four worker_* tools (MyDocs/BOT_FEATURE_PLAN.md §5.3)
+// Shared plumbing for the worker_* tools (MyDocs/BOT_FEATURE_PLAN.md §5.3)
 //
 // The tools are **factories**, not module singletons: a bot's worker tools are
 // created with that bot's plane and bot id at bot-init and registered through
@@ -8,13 +8,29 @@
 // ---------------------------------------------------------------------------
 
 import type { WorkerPlane } from '../../../bots/worker-plane.js';
+import type { WorkerHealthProbe } from '../../../bots/health.js';
+import type { RequesterIdentityStore } from '../../../bots/requester-identity.js';
 
 export interface WorkerToolDeps {
   /** The one plane instance created when `bots.enabled`. */
   plane: WorkerPlane;
+  /** The one health probe instance; scoped to this bot by `botId` on every call. */
+  health: WorkerHealthProbe;
+  /**
+   * session → platform sender, so `requested_by` is the person who asked (§9.4)
+   * instead of the session key. Read-only for the tools: only the agent factory
+   * writes to it, and only for a bot turn.
+   */
+  requester: RequesterIdentityStore;
   /** The bot whose session holds this tool — scopes every job lookup. */
   botId: string;
 }
+
+/**
+ * `worker_health` reads no job row, so it is handed only the probe and the bot
+ * id — a tool that cannot name a plane cannot touch a job by accident.
+ */
+export type WorkerHealthToolDeps = Pick<WorkerToolDeps, 'health' | 'botId'>;
 
 /** `wait: true` is only allowed at or below this ceiling (§5.3). */
 export const WORKER_SYNC_TIMEOUT_CEILING_MS = 60_000;

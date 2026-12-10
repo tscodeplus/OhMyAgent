@@ -69,6 +69,7 @@ export const claudeAdapter: HarnessAdapter = {
     ...(resume ? ['--resume', resume] : []),
   ],
   parseLine: parseClaudeLine,
+  supportsResume: true,
   extractSessionId: lastSessionRef,
   summarize: summarizeTail,
 };

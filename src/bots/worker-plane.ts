@@ -52,7 +52,7 @@ import {
 import {
   buildRemoteCommand,
   SshTransport,
-  type SshTarget,
+  toSshTarget,
   type WorkerTransport,
 } from './ssh-transport.js';
 import { checkWorkspaceRoots } from './workspace-guard.js';
@@ -70,6 +70,12 @@ export interface WorkerPlaneOptions {
   workerJobRepository: WorkerJobRepository;
   /** Test seam; defaults to {@link SshTransport}. */
   transport?: WorkerTransport;
+  /**
+   * Where a dispatched job's chat updates go (§8, §16.4). Absent — the layer is
+   * off, or no channel registered a sender — means the job reports nowhere and
+   * the plane behaves exactly as it did before this seam existed.
+   */
+  jobUpdates?: WorkerJobUpdateSinkFactory;
   /** Spill directory; defaults to `<dirname(database.path)>/worker-output`. */
   spillDir?: string;
   now?: () => number;
@@ -108,7 +114,46 @@ export interface WorkerProgress {
   /** One trimmed line — the card's "正在跑测试 (4/7)" row (§16.4). */
   line: string;
   elapsedMs: number;
+  /** Set on `finished`: the status written to the row — the result card's verdict. */
+  status?: WorkerJobStatus;
+  /** Set on `finished`: the harness's exit code, `null` when it never exited. */
+  exitCode?: number | null;
 }
+
+/**
+ * Everything a chat update needs to know about the job it reports on (§8).
+ *
+ * `startedAt` is the moment the dispatch was accepted, which is the closest
+ * instant this process can name to the message that opened QQ's passive window:
+ * using the *real* start (later still, once a queued job runs) would claim a
+ * window that has already closed, and a passive send the platform rejects is
+ * worse than the summary an active send costs.
+ */
+export interface WorkerJobUpdateContext {
+  jobId: string;
+  botId: string;
+  workerId: string;
+  harness: string;
+  channel: string;
+  chatId: string;
+  /** `worker_jobs.trigger_msg` — the message that opened the passive window. */
+  triggerMsg: string | null;
+  /** Epoch ms the dispatch was accepted. */
+  startedAt: number;
+}
+
+/**
+ * One job's chat sink. Called once per update; returning a promise is allowed so
+ * an async channel push can be awaited by whoever handles it — the plane only
+ * ever attaches an error handler, because a chat message may not backpressure a
+ * job or fail it (§17.2).
+ */
+export type WorkerJobUpdateSink = (update: WorkerProgress) => void | Promise<void>;
+
+/** Called once per dispatched job; `undefined` means this job reports nowhere. */
+export type WorkerJobUpdateSinkFactory = (
+  context: WorkerJobUpdateContext,
+) => WorkerJobUpdateSink | undefined;
 
 export interface WorkerRunResult {
   jobId: string;
@@ -196,17 +241,6 @@ function lockKeyFor(workerId: string, cwd: string): string {
   return `${workerId}\u0000${cwd}`;
 }
 
-function targetOf(worker: WorkerConfig): SshTarget {
-  return {
-    host: worker.host,
-    port: worker.port,
-    user: worker.user,
-    keyPath: worker.key_path,
-    hostKeyChecking: worker.host_key_checking,
-    os: worker.os,
-  };
-}
-
 function resolveTimeoutMs(requested: number | undefined, cap: number): number {
   if (requested === undefined || !Number.isFinite(requested) || requested <= 0) return cap;
   return Math.min(Math.trunc(requested), cap);
@@ -258,10 +292,11 @@ function describeRejection(rejection: WorkerRejection): string {
 }
 
 export class WorkerPlane {
-  private readonly config: AppConfig;
+  private config: AppConfig;
   private readonly logger: Logger;
   private readonly jobs: WorkerJobRepository;
   private readonly transport: WorkerTransport;
+  private readonly jobUpdates: WorkerJobUpdateSinkFactory | undefined;
   private readonly spillDir: string;
   private readonly now: () => number;
   private readonly progressIntervalMs: number;
@@ -274,6 +309,7 @@ export class WorkerPlane {
     this.logger = options.logger;
     this.jobs = options.workerJobRepository;
     this.transport = options.transport ?? new SshTransport({ logger: options.logger });
+    this.jobUpdates = options.jobUpdates;
     this.spillDir =
       options.spillDir ?? path.join(path.dirname(options.config.database.path), 'worker-output');
     this.now = options.now ?? (() => Date.now());
@@ -328,7 +364,22 @@ export class WorkerPlane {
     };
     this.live.set(jobId, state);
 
-    const execution = this.executeJob({ jobId, plan, input, state, slot, startedAt });
+    // One sink per job, built from the dispatch itself: the chat it came from,
+    // the message that opened the passive window, and the moment the window
+    // opened. A refusal above never reaches here — a rejected dispatch is
+    // reported to the model, not pushed to the chat (§15.4).
+    const sink = this.jobUpdates?.({
+      jobId,
+      botId: input.botId,
+      workerId: plan.workerId,
+      harness: plan.adapter.id,
+      channel: input.channel,
+      chatId: input.chatId,
+      triggerMsg: input.triggerMsg ?? null,
+      startedAt,
+    });
+
+    const execution = this.executeJob({ jobId, plan, input, state, slot, startedAt, sink });
 
     if (input.wait) {
       await execution;
@@ -357,6 +408,18 @@ export class WorkerPlane {
       status: slot ? 'running' : 'queued',
       pid: state.pid,
     };
+  }
+
+  /**
+   * Swap the config the plane reads, for hot reload (MyDocs §17.4).
+   *
+   * Deliberately not a rebuild: live jobs keep the plan (worker, cwd, policy
+   * ceiling) they were admitted with, because a config edit must not silently
+   * retime or redirect work that is already running. Only the next admission
+   * sees the new `bots:` / `workers:` values.
+   */
+  updateConfig(config: AppConfig): void {
+    this.config = config;
   }
 
   /** One job, scoped to the bot that may see it. */
@@ -563,8 +626,9 @@ export class WorkerPlane {
     state: LiveJob;
     slot: (() => void) | undefined;
     startedAt: number;
+    sink: WorkerJobUpdateSink | undefined;
   }): Promise<void> {
-    const { jobId, plan, input, state } = context;
+    const { jobId, plan, input, state, startedAt, sink } = context;
     let slot = context.slot;
     try {
       if (!slot) {
@@ -587,16 +651,34 @@ export class WorkerPlane {
             outputHead: note,
             outputTail: note,
           });
+          // A job that never ran still settles, and the chat that dispatched it
+          // is waiting on it — so it gets the same completion update.
+          this.publish(sink, {
+            jobId,
+            phase: 'finished',
+            line: note.trim(),
+            elapsedMs: Math.max(0, this.now() - startedAt),
+            status,
+            exitCode: null,
+          });
           this.logger.info({ jobId, status }, '[bots] worker job left the queue');
           return;
         }
       }
 
       this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
-      await this.runTransport(jobId, plan, input, state);
+      await this.runTransport(jobId, plan, input, state, sink);
     } catch (err) {
       this.logger.error({ err, jobId }, '[bots] worker job failed');
       this.jobs.update(jobId, { status: 'error', endedAt: this.now() });
+      this.publish(sink, {
+        jobId,
+        phase: 'finished',
+        line: err instanceof Error ? err.message : String(err),
+        elapsedMs: Math.max(0, this.now() - startedAt),
+        status: 'error',
+        exitCode: null,
+      });
     } finally {
       slot?.();
       this.live.delete(jobId);
@@ -609,6 +691,7 @@ export class WorkerPlane {
     plan: JobPlan,
     input: WorkerRunInput,
     state: LiveJob,
+    sink: WorkerJobUpdateSink | undefined,
   ): Promise<void> {
     const policy = plan.bot.policy;
     const timeoutMs = resolveTimeoutMs(input.timeoutMs, policy.max_wall_clock_ms);
@@ -622,19 +705,20 @@ export class WorkerPlane {
     let lastEmitAt = 0;
     let lastLine = '';
 
-    const emit = (phase: WorkerProgress['phase'], line: string): void => {
-      if (!input.onProgress) return;
-      try {
-        input.onProgress({
-          jobId,
-          phase,
-          line,
-          elapsedMs: Math.max(0, this.now() - startedAt),
-        });
-      } catch (err) {
-        // A progress sink (a chat push) must never break the job it reports on.
-        this.logger.debug({ err, jobId }, '[bots] progress sink threw');
-      }
+    const emit = (
+      phase: WorkerProgress['phase'],
+      line: string,
+      settlement?: { status: WorkerJobStatus; exitCode: number | null },
+    ): void => {
+      const update: WorkerProgress = {
+        jobId,
+        phase,
+        line,
+        elapsedMs: Math.max(0, this.now() - startedAt),
+        ...settlement,
+      };
+      this.publish(input.onProgress, update);
+      this.publish(sink, update);
     };
 
     const onStdoutLine = (line: string): void => {
@@ -680,7 +764,7 @@ export class WorkerPlane {
     );
 
     const run = this.transport.run({
-      target: targetOf(plan.worker),
+      target: toSshTarget(plan.worker),
       command,
       prompt: input.prompt,
       onStdoutLine,
@@ -743,6 +827,38 @@ export class WorkerPlane {
       '[bots] worker job finished',
     );
 
-    emit('finished', plan.adapter.summarize(spill.tail || spill.head) || status);
+    // The completion update carries the whole verdict — status, exit code and the
+    // summarised tail — because the chat's result card renders exactly those
+    // rows and cannot read the row itself (§16.4).
+    emit('finished', plan.adapter.summarize(spill.tail || spill.head) || status, {
+      status,
+      exitCode: result.exitCode,
+    });
+  }
+
+  /**
+   * Hand one update to one sink.
+   *
+   * Both failure modes are absorbed here: a sink that throws synchronously and a
+   * sink whose promise rejects. A chat push is a side effect of the job, never a
+   * dependency of it (§17.2) — and awaiting it would let a slow channel
+   * backpressure the harness stream, so a returned promise is only given an
+   * error handler, not awaited.
+   */
+  private publish(
+    sink: WorkerJobUpdateSink | ((update: WorkerProgress) => void) | undefined,
+    update: WorkerProgress,
+  ): void {
+    if (!sink) return;
+    try {
+      const result = sink(update);
+      if (result instanceof Promise) {
+        result.catch((err: unknown) => {
+          this.logger.debug({ err, jobId: update.jobId }, '[bots] job update sink rejected');
+        });
+      }
+    } catch (err) {
+      this.logger.debug({ err, jobId: update.jobId }, '[bots] job update sink threw');
+    }
   }
 }

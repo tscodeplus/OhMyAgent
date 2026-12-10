@@ -23,6 +23,22 @@ import { i18n } from '../../src/i18n/index.js';
 // ---------------------------------------------------------------------------
 
 /**
+ * Where a QQ message goes, and how it is addressed.
+ *
+ * `replyToMessageId` is the whole passive/proactive distinction of QQ's Bot API
+ * (MyDocs/BOT_FEATURE_PLAN.md §8): with it the send answers inside the 5-minute
+ * window the triggering message opened and costs no quota; without it the message
+ * is proactive and spends the bot's daily allowance. `msg_seq` must accompany it,
+ * or QQ treats a repeated send as a duplicate.
+ */
+export interface QQTarget {
+  openid?: string;
+  groupOpenid?: string;
+  /** The message this send answers — the passive reply id. */
+  replyToMessageId?: string;
+}
+
+/**
  * Send a reply to a QQ chat via the REST API.
  *
  * Handles text (split at textLimit, sent as markdown), card-to-text
@@ -31,7 +47,7 @@ import { i18n } from '../../src/i18n/index.js';
 export async function sendReply(
   gateway: QQGateway,
   reply: ReplyContent,
-  target: { openid?: string; groupOpenid?: string },
+  target: QQTarget,
   config: QQConfig,
 ): Promise<void> {
   // Text content — send as markdown
@@ -124,7 +140,7 @@ export function parseInlineMediaTags(text: string): Array<{
 export async function sendChunkedText(
   gateway: QQGateway,
   text: string,
-  target: { openid?: string; groupOpenid?: string },
+  target: QQTarget,
   textLimit: number,
   logger?: { warn: (msg: string, err?: unknown) => void },
 ): Promise<void> {
@@ -181,7 +197,7 @@ export async function sendChunkedText(
 export async function sendMedia(
   gateway: QQGateway,
   media: MediaResource[],
-  target: { openid?: string; groupOpenid?: string },
+  target: QQTarget,
 ): Promise<void> {
   for (const resource of media) {
     try {
@@ -353,7 +369,7 @@ function buildApprovalMarkdown(
 async function sendSingleMessage(
   gateway: QQGateway,
   text: string,
-  target: { openid?: string; groupOpenid?: string },
+  target: QQTarget,
 ): Promise<void> {
   if (target.groupOpenid) {
     const body: Record<string, unknown> = {
@@ -363,6 +379,7 @@ async function sendSingleMessage(
       // (`**“甲”**还是…`) needs the same rescue the WebUI does.
       markdown: { content: fixCjkEmphasis(text) },
       msg_seq: nextMsgSeq(),
+      ...passiveFields(target),
     };
     await gateway.sendRestApi('POST', `/v2/groups/${target.groupOpenid}/messages`, body);
   } else if (target.openid) {
@@ -370,11 +387,22 @@ async function sendSingleMessage(
       content: stripMarkdown(text),
       msg_type: 2,
       markdown: { content: fixCjkEmphasis(text) },
+      ...passiveFields(target),
     };
     await gateway.sendRestApi('POST', `/v2/users/${target.openid}/messages`, body);
   } else {
     throw new Error('QQ send target must specify either openid or groupOpenid');
   }
+}
+
+/**
+ * The passive-reply fields for a send: `msg_id` plus the `msg_seq` QQ requires
+ * alongside it. Empty for a proactive message, which is addressed by chat id
+ * alone.
+ */
+function passiveFields(target: QQTarget): Record<string, unknown> {
+  if (!target.replyToMessageId) return {};
+  return { msg_id: target.replyToMessageId, msg_seq: nextMsgSeq() };
 }
 
 /**
@@ -389,7 +417,7 @@ async function sendSingleMediaMessage(
   gateway: QQGateway,
   mediaType: 'image' | 'voice' | 'video' | 'file',
   url: string,
-  target: { openid?: string; groupOpenid?: string },
+  target: QQTarget,
 ): Promise<void> {
   let text: string;
   switch (mediaType) {

@@ -57,6 +57,16 @@ export interface HarnessAdapter {
    * trail (§15.4) and it is what a direct transport (§14.1) will send.
    */
   buildArgv(opts: { cwd: string; resume?: string }): string[];
+  /**
+   * Can this harness continue an earlier conversation?
+   *
+   * `/bot continue` and `worker_run`'s `session_ref` both hand the id to the CLI
+   * as a resume flag, so a harness without one would silently start a fresh
+   * session instead of continuing. All four adapters in this build can (§7.3's
+   * 续聊 column); the flag is read by the caller that has to answer "cannot"
+   * rather than dispatch and pretend.
+   */
+  readonly supportsResume: boolean;
   parseLine(line: string): WorkerEvent | null;
   /** Last `session` event seen, for `worker_jobs.session_ref`. */
   extractSessionId(events: readonly WorkerEvent[]): string | undefined;

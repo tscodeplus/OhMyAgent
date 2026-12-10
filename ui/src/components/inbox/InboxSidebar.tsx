@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Archive, ChevronDown, Inbox as InboxIcon, Trash2 } from 'lucide-react';
 import { cn, formatRelativeTime } from '../../lib/utils';
-import { apiRequest, deleteSessions, fetchInbox, setArchived } from '../../utils/api';
+import { apiRequest, bindBotChat, deleteSessions, fetchInbox, setArchived } from '../../utils/api';
 import { useOnRefreshKey } from '../../utils/useOnRefreshKey';
 import { readList, rememberList } from '../../utils/list-cache';
 import { describeSkippedDeletes } from '../../utils/deleteFeedback';
@@ -15,6 +15,7 @@ import RowCheckbox from '../ui/RowCheckbox';
 import SessionContextMenu from '../app-shell/SessionContextMenu';
 import SelectionActionBar from '../app-shell/SelectionActionBar';
 import { useToast } from '../ui/Toast';
+import { useBotsOverview } from '../../state/bots-store';
 import type {
   InboxChannel,
   InboxChannelCount,
@@ -188,6 +189,35 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
     ? decodeURIComponent(location.pathname.slice(INBOX_PATH.length))
     : null;
 
+  // §16.6 ①: the inbox row is the short path to "this chat is 小D's entry point".
+  // The same shared `/api/bots` read the shell makes — no extra request — and the
+  // menu entry only exists while the layer has bots to claim it for.
+  const { bots: claimableBots } = useBotsOverview();
+
+  const claimForBot = useCallback(
+    async (botId: string, item: InboxSessionSummary) => {
+      setContextMenu(null);
+      const channel = normalizeInboxChannel(item.channel);
+      const chatId = item.external_chat_id;
+      if (!chatId || channel === 'unknown') {
+        // A row without a transport chat (or one this build does not know) has
+        // nothing to bind; the settings form stays for those.
+        showToast(t('bots.job.actionFailed'), 'error');
+        return;
+      }
+      try {
+        await bindBotChat(botId, channel, chatId);
+        showToast(t('settings.bots.bound', { chat: chatId }), 'success');
+      } catch {
+        showToast(t('bots.job.actionFailed'), 'error');
+      } finally {
+        // The sidebar label depends on the binding, so pick it up immediately.
+        void fetchFirstPage(false);
+      }
+    },
+    [fetchFirstPage, showToast, t],
+  );
+
   // Close the row menu on any click elsewhere (and after scrolling the sidebar,
   // which would otherwise leave the menu pinned over a different row).
   useEffect(() => {
@@ -357,6 +387,11 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
             setRenameDraft(contextMenu.item.title ?? '');
             setContextMenu(null);
           }}
+          bindTargets={claimableBots.map((bot) => ({
+            id: bot.id,
+            label: t('bots.bind.fromInbox', { name: bot.name }),
+            onSelect: () => void claimForBot(bot.id, contextMenu.item),
+          }))}
           onArchive={() => {
             const id = contextMenu.item.id;
             setContextMenu(null);

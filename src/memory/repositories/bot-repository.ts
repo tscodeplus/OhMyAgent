@@ -153,4 +153,47 @@ export class BotRepository {
       .all(botId) as Array<Record<string, unknown>>;
     return rows.map(toBindingRow);
   }
+
+  /**
+   * Every binding in the deployment, grouped by bot then channel — the settings
+   * table's one read (§16.6 ②).
+   *
+   * Not per bot: the point of that table is "which chat talks to whom", and a
+   * chat claimed by the wrong bot is only visible when both sides are on screen.
+   */
+  listAllBindings(): BotBindingRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM bot_bindings ORDER BY bot_id, channel, chat_id')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map(toBindingRow);
+  }
+
+  /**
+   * Drop one binding (the settings table's unlink action, §16.6).
+   *
+   * Returns whether a row was removed. A binding `config.yaml` lists comes back
+   * at the next boot (§5.1 re-applies `bots.items[].channels`), which the route
+   * reports as `fromConfig` so the UI can say so instead of pretending the unlink
+   * sticks.
+   */
+  unbind(channel: string, chatId: string): boolean {
+    return (
+      this.db
+        .prepare('DELETE FROM bot_bindings WHERE channel = ? AND chat_id = ?')
+        .run(channel, chatId).changes > 0
+    );
+  }
+
+  /**
+   * Drop a bot the config no longer lists (§5.1's materialised copy).
+   *
+   * Removing the row is what stops routing: `BotRouter` resolves a binding to a
+   * bot row and reports a dangling one as a miss. Its `bot_bindings` rows go with
+   * it through the schema's `ON DELETE CASCADE` — a chat cannot stay bound to a
+   * bot that no longer exists — so re-adding the id re-applies whatever
+   * `config.yaml` lists for it, not the claims it had before.
+   */
+  remove(id: string): boolean {
+    return this.db.prepare('DELETE FROM bots WHERE id = ?').run(id).changes > 0;
+  }
 }
