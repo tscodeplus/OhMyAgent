@@ -112,6 +112,10 @@ upstream in v1.0.0 and is no longer local):
   `createProvider`. `getModels()` also de-duplicates builtin entries whose id collides with a
   custom model (nvidia's multi-vendor catalog overlaps user-added ids). It also re-exports
   `getBuiltinProviders` (the app imports it from `@earendil-works/pi-ai`, which maps to this file).
+- **Google Interactions Authorization bridge**: `resolveStreamOptions()` turns an `apiKey` into
+  `Authorization: Bearer …` for `api === "google-interactions"` (Google AI Ultra). The legacy
+  compat path bypasses provider-owned auth, and that API only reads the header; an explicit
+  header (any casing) wins.
 
 ### `src/pi-mono/ai/api/bedrock-converse-stream.ts`
 
@@ -163,7 +167,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.9.0: 5 files / 37 markers).
+   — the file list must match the inventory above (v1.9.0: 5 files / 38 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent
@@ -185,7 +189,9 @@ leaves the handful of files with real local edits.
   imports flows through `importOAuthModule("./x.ts")` — include that pattern in the `.ts`→`.js`
   normalization or OAuth login fails at runtime. `pi-mcp` fixes stdio child cleanup and the OAuth
   callback's 400 handling; no new subpath exports. App code now depends on
-  `isMcpInputSchemaDeclarable` (`src/mcp/mcp-manager.ts`), so keep that export when upgrading.
+  `isMcpInputSchemaDeclarable` (`src/mcp/mcp-manager.ts`) and, for Google AI Ultra sign-in,
+  on `loadGoogleAiUltraOAuth` / `GoogleAiUltraClient` (`src/pi-mono/ai/utils/oauth/index.ts`),
+  so keep those exports when upgrading.
 
 - **v1.8.0** — `ai`'s OpenRouter image API was renamed (breaking): the former
   `openrouter-images` (chat completions) is now `openrouter-chat-images`, and

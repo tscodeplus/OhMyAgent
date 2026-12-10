@@ -10,6 +10,8 @@
  *   - anthropic       (Claude Pro/Max — PKCE flow)
  *   - github-copilot  (GitHub Copilot — Device Code flow)
  *   - openai-codex    (ChatGPT Plus/Pro — PKCE + Device Code flows)
+ *   - google-ai-ultra (Google AI Ultra plan — OAuth + DPoP; needs an app
+ *                      OAuth client in GOOGLE_AI_ULTRA_CLIENT_ID/SECRET)
  */
 
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
@@ -268,6 +270,7 @@ export class SubscriptionService {
       { oauthId: 'anthropic', configKey: 'anthropic' },
       { oauthId: 'github-copilot', configKey: 'github-copilot' },
       { oauthId: 'openai-codex', configKey: 'openai-codex' },
+      { oauthId: 'google-ai-ultra', configKey: 'google-ai-ultra' },
     ];
 
     for (const { oauthId, configKey } of mappings) {

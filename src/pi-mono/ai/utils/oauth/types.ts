@@ -60,7 +60,7 @@ export interface OAuthLoginCallbacks {
 
 // ── Provider-level types ──────────────────────────────────────────────────
 
-export type OAuthProviderId = "anthropic" | "github-copilot" | "openai-codex" | "radius" | "xai";
+export type OAuthProviderId = "anthropic" | "github-copilot" | "openai-codex" | "google-ai-ultra" | "radius" | "xai";
 
 export interface OAuthProviderInterface {
   readonly id: OAuthProviderId;

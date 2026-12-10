@@ -19,13 +19,32 @@ import type {
 import {
   loadAnthropicOAuth,
   loadGitHubCopilotOAuth,
+  loadGoogleAiUltraOAuth,
   loadOpenAICodexOAuth,
   loadRadiusOAuth,
   loadXaiOAuth,
 } from "../../auth/oauth/load.js";
+import type { GoogleAiUltraClient } from "../../auth/oauth/google-ai-ultra.js";
 import { getProviderEnvValue } from "../provider-env.js";
 
 const DEFAULT_RADIUS_GATEWAY = "https://radius.earendil-works.com";
+
+/**
+ * Google approves each app's Desktop OAuth client separately for the AI Ultra
+ * plan, so pi-ai ships no client and the host supplies its own. Login reports
+ * this message instead of a generic failure when it is missing.
+ */
+function googleAiUltraClient(): GoogleAiUltraClient {
+  const clientId = process.env.GOOGLE_AI_ULTRA_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_AI_ULTRA_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    throw new Error(
+      "Google AI Ultra sign-in needs an approved Google OAuth desktop client: " +
+        "set GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_CLIENT_SECRET.",
+    );
+  }
+  return { clientId, clientSecret };
+}
 
 // ── Adapt old callbacks → new AuthInteraction ────────────────────────────
 
@@ -79,6 +98,16 @@ function toAuthInteraction(callbacks: OAuthLoginCallbacks): {
 
 // ── Adapt OAuthAuth → OAuthProviderInterface ──────────────────────────────
 
+/**
+ * Drop the stored credential's `type` tag while keeping provider-specific fields
+ * such as Google AI Ultra's DPoP key pair, which every refresh needs.
+ */
+function keepCredentialExtras(credential: OAuthCredentials & { type?: unknown }): OAuthCredentials {
+  const rest = { ...credential } as Record<string, unknown>;
+  delete rest.type;
+  return rest as OAuthCredentials;
+}
+
 function adaptOAuthAuth(
   id: OAuthProviderId,
   name: string,
@@ -97,12 +126,12 @@ function adaptOAuthAuth(
     async login(callbacks: OAuthLoginCallbacks) {
       const interaction = toAuthInteraction(callbacks);
       const credential = await (await auth()).login(interaction);
-      // OAuthCredential extends OAuthCredentials with `type: "oauth"`
-      return { access: credential.access, refresh: credential.refresh, expires: credential.expires };
+      // OAuthCredential extends OAuthCredentials with `type: "oauth"`.
+      return keepCredentialExtras(credential);
     },
     async refreshToken(credentials: OAuthCredentials) {
       const refreshed = await (await auth()).refresh(credentials as any, new AbortController().signal);
-      return { access: refreshed.access, refresh: refreshed.refresh, expires: refreshed.expires };
+      return keepCredentialExtras(refreshed);
     },
     getApiKey(credentials: OAuthCredentials) {
       return credentials.access;
@@ -120,6 +149,7 @@ const BUILTIN_DEFS: Array<{
   { id: "anthropic", name: "Anthropic (Claude Pro/Max)", loader: loadAnthropicOAuth },
   { id: "github-copilot", name: "GitHub Copilot", loader: loadGitHubCopilotOAuth },
   { id: "openai-codex", name: "OpenAI Codex (ChatGPT)", loader: loadOpenAICodexOAuth },
+  { id: "google-ai-ultra", name: "Google AI Ultra plan", loader: () => loadGoogleAiUltraOAuth(googleAiUltraClient()) },
   { id: "xai", name: "xAI (Grok)", loader: loadXaiOAuth },
   {
     id: "radius",

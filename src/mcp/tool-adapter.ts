@@ -181,6 +181,46 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Mirrors pi-mcp's declarability rule (`^[a-zA-Z0-9_.-]{1,64}$`) so the manager
+ * can name the property that made a tool undeliverable instead of only saying
+ * "incompatible". Only used for diagnostics; the upstream predicate remains the
+ * authority for the decision.
+ */
+const DECLARABLE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+
+/**
+ * First property name/path that no LLM tool API accepts, or `undefined` when the
+ * schema is declarable. Walks `properties` at any depth and skips value-bearing
+ * keywords (`const`/`enum`/`default`/`examples`), exactly like the predicate.
+ */
+export function firstNonDeclarableProperty(schema: unknown, path?: string): string | undefined {
+  if (Array.isArray(schema)) {
+    for (const item of schema) {
+      const found = firstNonDeclarableProperty(item, path);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (!isPlainObject(schema)) return undefined;
+
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === 'properties' && isPlainObject(value)) {
+      for (const [name, property] of Object.entries(value)) {
+        const propertyPath = path ? `${path}.${name}` : name;
+        if (!DECLARABLE_PROPERTY_NAME.test(name)) return propertyPath;
+        const found = firstNonDeclarableProperty(property, propertyPath);
+        if (found !== undefined) return found;
+      }
+      continue;
+    }
+    if (key === 'const' || key === 'enum' || key === 'default' || key === 'examples') continue;
+    const found = firstNonDeclarableProperty(value, path);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }

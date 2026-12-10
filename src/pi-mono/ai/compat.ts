@@ -279,6 +279,36 @@ function withEnvApiKey<TOptions extends StreamOptions>(
 	return { ...options, apiKey } as TOptions;
 }
 
+/**
+ * OhMyAgent extension: the legacy compat path bypasses provider-owned auth, so
+ * the Google Interactions API (`google-ai-ultra`) never receives the OAuth
+ * access token. That API requires an `Authorization` header, so accept the
+ * token through `apiKey` like every other adapter does. An explicit header
+ * (any casing) wins.
+ */
+function withInteractionsAuthorization<TOptions extends StreamOptions>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+): TOptions | undefined {
+	if (model.api !== "google-interactions" || !hasExplicitApiKey(options?.apiKey)) return options;
+	const hasAuthorization = Object.keys(options.headers ?? {}).some(
+		(name) => name.toLowerCase() === "authorization",
+	);
+	if (hasAuthorization) return options;
+	return {
+		...options,
+		headers: { ...options.headers, Authorization: `Bearer ${options.apiKey}` },
+	} as TOptions;
+}
+
+/** Env-key resolution plus the legacy auth-header bridge for OAuth-only APIs. */
+function resolveStreamOptions<TOptions extends StreamOptions>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+): TOptions | undefined {
+	return withInteractionsAuthorization(model, withEnvApiKey(model, options));
+}
+
 function hasResolvedCloudflareAuth(options: StreamOptions | undefined): boolean {
 	return hasExplicitApiKey(options?.apiKey) || typeof options?.headers?.["cf-aig-authorization"] === "string";
 }
@@ -308,10 +338,10 @@ export function stream<TApi extends Api>(
 		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
 			return compatModels.stream(model, transcript, options as ModelsApiStreamOptions<TApi> | undefined);
 		}
-		return builtinProvider.stream(model, transcript, withEnvApiKey(model, options) as ApiStreamOptions<TApi>);
+		return builtinProvider.stream(model, transcript, resolveStreamOptions(model, options) as ApiStreamOptions<TApi>);
 	}
 	const provider = resolveApiProvider(model.api);
-	return provider.stream(model, transcript, withEnvApiKey(model, options) as StreamOptions);
+	return provider.stream(model, transcript, resolveStreamOptions(model, options) as StreamOptions);
 }
 
 export async function complete<TApi extends Api>(
@@ -334,10 +364,10 @@ export function streamSimple<TApi extends Api>(
 		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
 			return compatModels.streamSimple(model, transcript, options);
 		}
-		return builtinProvider.streamSimple(model, transcript, withEnvApiKey(model, options));
+		return builtinProvider.streamSimple(model, transcript, resolveStreamOptions(model, options));
 	}
 	const provider = resolveApiProvider(model.api);
-	return provider.streamSimple(model, transcript, withEnvApiKey(model, options));
+	return provider.streamSimple(model, transcript, resolveStreamOptions(model, options));
 }
 
 export async function completeSimple<TApi extends Api>(

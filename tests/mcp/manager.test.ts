@@ -484,6 +484,24 @@ describe('McpManager', () => {
     expect(
       harness.logs.some((entry) => entry.level === 'warn' && entry.obj['tool'] === 'vector_search'),
     ).toBe(true);
+    const schemaWarnings = () =>
+      harness.logs.filter(
+        (entry) => entry.level === 'warn' && entry.obj['tool'] === 'vector_search',
+      );
+    expect(schemaWarnings()).toHaveLength(1);
+    expect(schemaWarnings()[0]?.obj['property']).toBe('$vectorSearch');
+
+    // Every tools/list_changed re-runs registration; the warning is per tool
+    // until its schema becomes declarable, not per sync.
+    const listCalls = () =>
+      server.received.filter((message) => (message as { method?: string }).method === 'tools/list')
+        .length;
+    const before = listCalls();
+    await server.notify('notifications/tools/list_changed');
+    await vi.waitFor(() => expect(listCalls()).toBe(before + 1));
+    await server.notify('notifications/tools/list_changed');
+    await vi.waitFor(() => expect(listCalls()).toBe(before + 2));
+    expect(schemaWarnings()).toHaveLength(1);
 
     await server.close();
     await harness.manager.stop();

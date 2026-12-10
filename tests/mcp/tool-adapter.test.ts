@@ -17,6 +17,7 @@ import { limitMcpOutput } from '../../src/mcp/offload.js';
 import {
   MCP_TOOL_NAME_MAX_LENGTH,
   createMcpToolName,
+  firstNonDeclarableProperty,
   resolveMcpExposure,
   toMcpToolDefinition,
 } from '../../src/mcp/tool-adapter.js';
@@ -383,5 +384,37 @@ describe('limitMcpOutput', () => {
     const head = body.slice(0, body.indexOf('\n\n['));
     expect(head.length % 2).toBe(0);
     expect([...head].every((char) => char === '😀')).toBe(true);
+  });
+});
+
+describe('firstNonDeclarableProperty', () => {
+  it('returns the first rejected property name at any depth', () => {
+    expect(
+      firstNonDeclarableProperty({
+        type: 'object',
+        properties: { search: { properties: { $vectorSearch: {} } } },
+      }),
+    ).toBe('search.$vectorSearch');
+  });
+
+  it('ignores value-bearing keywords such as enum and default', () => {
+    expect(
+      firstNonDeclarableProperty({
+        type: 'object',
+        properties: { op: { enum: ['$gt'], default: { $gt: 1 } } },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('accepts the property-name shape providers allow', () => {
+    expect(
+      firstNonDeclarableProperty({
+        type: 'object',
+        properties: { 'a.b-c_1': { type: 'string' }, ['x'.repeat(64)]: {} },
+      }),
+    ).toBeUndefined();
+    expect(firstNonDeclarableProperty({ properties: { ['x'.repeat(65)]: {} } })).toBe(
+      'x'.repeat(65),
+    );
   });
 });

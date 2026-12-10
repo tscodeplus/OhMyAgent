@@ -60,7 +60,12 @@ import type { ToolDefinition } from '../tools/platform/tool-definition.js';
 import { capabilityFromAnnotations } from './capability.js';
 import { takeTailBytes } from './offload.js';
 import { MCP_RESOURCE_TOOL_NAMES } from './resources.js';
-import { createMcpToolName, resolveMcpExposure, toMcpToolDefinition } from './tool-adapter.js';
+import {
+  createMcpToolName,
+  firstNonDeclarableProperty,
+  resolveMcpExposure,
+  toMcpToolDefinition,
+} from './tool-adapter.js';
 import type {
   McpCallOptions,
   McpConnectionState,
@@ -242,6 +247,8 @@ interface ServerRuntime {
   registered: Set<string>;
   /** Fingerprint of name+exposure — a change means the visible tool set moved. */
   signature: string;
+  /** Tools already warned about for a non-declarable input schema (dedupe per server). */
+  warnedSchemaTools: Set<string>;
   connectPromise: Promise<void> | undefined;
   /**
    * Attempt counter, bumped by `cancelConnectAttempt()`. An in-flight
@@ -1292,12 +1299,23 @@ class McpManagerImpl implements McpManager {
       // not registering it at all. It stays in `rt.state.tools` so the WebUI can
       // explain why it is unavailable.
       if (!isMcpInputSchemaDeclarable(tool.inputSchema)) {
-        this.deps.logger.warn(
-          { server: rt.config.name, tool: tool.name, exposure },
-          'MCP tool input schema has parameter names providers cannot accept — not registering it',
-        );
+        // `registerTools` runs on every connect/reconnect/tools-list change;
+        // warn once per tool until its schema becomes declarable again.
+        if (!rt.warnedSchemaTools.has(tool.name)) {
+          rt.warnedSchemaTools.add(tool.name);
+          this.deps.logger.warn(
+            {
+              server: rt.config.name,
+              tool: tool.name,
+              exposure,
+              property: firstNonDeclarableProperty(tool.inputSchema),
+            },
+            'MCP tool input schema has parameter names providers cannot accept — not registering it',
+          );
+        }
         continue;
       }
+      rt.warnedSchemaTools.delete(tool.name);
 
       const name = rt.toolNames.get(tool.name) ?? this.allocateToolName(rt, tool.name, reserved);
       if (name === undefined) continue;
@@ -1307,6 +1325,12 @@ class McpManagerImpl implements McpManager {
 
     for (const name of [...rt.registered]) {
       if (!desired.has(name)) this.unregisterTool(name);
+    }
+
+    // Drop warnings for tools the server no longer lists, so a re-added tool
+    // with the same bad schema warns once more.
+    for (const name of rt.warnedSchemaTools) {
+      if (!seenRawNames.has(name)) rt.warnedSchemaTools.delete(name);
     }
 
     for (const [name, entry] of desired) {
@@ -1572,6 +1596,7 @@ class McpManagerImpl implements McpManager {
       toolNames: new Map(),
       registered: new Set(),
       signature: '',
+      warnedSchemaTools: new Set(),
       connectPromise: undefined,
       generation: 0,
       transport: undefined,
