@@ -26,7 +26,10 @@ describe('ChatStreamStore', () => {
   it('keeps tool calls an update does not carry', () => {
     const store = new ChatStreamStore();
     store.echo('s1', 'p1', [
-      msg({ id: 'm1', tool_calls: [{ id: 't1', name: 'shell', arguments: {}, status: 'success' }] }),
+      msg({
+        id: 'm1',
+        tool_calls: [{ id: 't1', name: 'shell', arguments: {}, status: 'success' }],
+      }),
     ]);
     // A text delta for the same message: no tool_calls field at all.
     store.echo('s1', 'p1', [msg({ id: 'm1', content: 'after the tool' })]);

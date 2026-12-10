@@ -163,7 +163,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.8.0: 5 files / 37 markers).
+   — the file list must match the inventory above (v1.9.0: 5 files / 37 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent
@@ -178,6 +178,13 @@ rewrites `.ts` import specifiers to `.js`. Normalize both sides first (strip the
 leaves the handful of files with real local edits.
 
 ## Version-specific notes
+
+- **v1.9.0** — `ai` added the `google-ai-ultra` provider, the `google-interactions` API and
+  `rank`/`label` on `BaseModel`; `data/google-ai-ultra.json` arrives with the npm package, so
+  re-sync `providers/data` (including the dot-file `.manifest.json`). `auth/oauth/load.ts` now
+  imports flows through `importOAuthModule("./x.ts")` — include that pattern in the `.ts`→`.js`
+  normalization or OAuth login fails at runtime. `pi-mcp` fixes stdio child cleanup and the OAuth
+  callback's 400 handling; no new subpath exports.
 
 - **v1.8.0** — `ai`'s OpenRouter image API was renamed (breaking): the former
   `openrouter-images` (chat completions) is now `openrouter-chat-images`, and

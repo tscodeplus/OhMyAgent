@@ -17,7 +17,7 @@ export {
 	type McpStdioServerConfig,
 	validateMcpServerConfig,
 } from "./config.js";
-export { normalizeMcpInputSchema } from "./input-schema.js";
+export { isMcpInputSchemaDeclarable, normalizeMcpInputSchema } from "./input-schema.js";
 export { type McpModelContentOptions, toMcpModelContent } from "./model-content.js";
 export { createMcpToolName, mcpNamespace, mcpServerSummary } from "./naming.js";
 export {

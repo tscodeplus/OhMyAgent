@@ -3,6 +3,7 @@ import type { AnthropicOptions } from "./api/anthropic-messages.js";
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.js";
 import type { BedrockOptions } from "./api/bedrock-converse-stream.js";
 import type { GoogleOptions } from "./api/google-generative-ai.js";
+import type { GoogleInteractionsOptions } from "./api/google-interactions.js";
 import type { GoogleVertexOptions } from "./api/google-vertex.js";
 import type { MistralOptions } from "./api/mistral-conversations.js";
 import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.js";
@@ -73,6 +74,7 @@ export type KnownApi =
 	| "bedrock-converse-stream"
 	| "google-generative-ai"
 	| "google-vertex"
+	| "google-interactions"
 	| "pi-messages";
 
 export type Api = KnownApi | (string & {});
@@ -95,6 +97,7 @@ export type KnownProvider =
 	| "ant-ling"
 	| "anthropic"
 	| "google"
+	| "google-ai-ultra"
 	| "google-vertex"
 	| "openai"
 	| "azure"
@@ -309,6 +312,7 @@ export interface ApiOptionsMap {
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
 	"google-vertex": GoogleVertexOptions;
+	"google-interactions": GoogleInteractionsOptions;
 	"mistral-conversations": MistralOptions;
 	"bedrock-converse-stream": BedrockOptions;
 	"pi-messages": PiMessagesOptions;
@@ -914,6 +918,14 @@ export interface BaseModel<TApi extends string> {
 	inputLimits?: ModelInputLimits;
 	cost: ModelCost;
 	headers?: Record<string, string>;
+	/**
+	 * Place among similar matches in model lists and fuzzy model lookups. Lower sorts first; unset is 0.
+	 * One scale across all providers: lookups compare it between models of different providers.
+	 * Providers set it to demote secondary entries, such as llama.cpp's cached copy of a preset's model file.
+	 */
+	rank?: number;
+	/** Short note that model lists show next to the model and search, such as "preset" or "hf cache". */
+	label?: string;
 }
 
 /** Chat model: usable with `stream()` and friends. */

@@ -41,6 +41,9 @@ diff -rq package/dist/providers/data/ src/pi-mono/ai/providers/data/
 cp package/dist/providers/data/. src/pi-mono/ai/providers/data/
 ```
 
+注意：`cp .../data/*.json dest/` **不会**复制 `.manifest.json`（点文件）。覆盖后用
+`diff -rq` 确认目录内文件数与 manifest 一致，否则 manifest 会停留在旧版本。
+
 覆盖后：
 - `grep` 目标 model id 于 `data/<provider>.json`
 - 运行时校验：`getModels('<provider>')`（见 `src/pi-mono/ai/compat.ts`）
