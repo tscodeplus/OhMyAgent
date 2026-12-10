@@ -451,6 +451,17 @@ export const botPolicySchema = z
   .object({
     /** Tool names that must be approved first. Deliberately empty (§15.5). */
     require_approval: z.array(z.string()).default([]),
+    /**
+     * Tool names this bot may never call, checked before every other policy
+     * rule and removed from the turn's tool list.
+     *
+     * This is how an operator makes the worker plane the only path (e.g.
+     * `deny_tools: [shell]`): `shell` plus a readable SSH key is otherwise a
+     * complete bypass of audit, budget and `/bot kill`. Denying a `worker_*`
+     * tool makes the bot unable to dispatch — use it to park a bot without
+     * deleting its bindings.
+     */
+    deny_tools: z.array(z.string()).default([]),
     undo_window_ms: z.coerce.number().int().nonnegative().default(30_000),
     confirm_irreversible: z
       .array(z.string())

@@ -156,6 +156,68 @@ const BOT: ResolvedBot = {
   policyJson: '{}',
 };
 
+/** One `workers:` entry — the facts the capability block has to surface. */
+const WORKER = {
+  id: 'win-main',
+  host: '192.168.1.203',
+  port: 8022,
+  user: 'ThinkPad',
+  key_path: '~/.ssh/id_ed25519_worker',
+  host_key_checking: 'accept-new' as const,
+  os: 'windows' as const,
+  runner: 'E:/Tools/oma-runner/runner.js',
+  shell: 'node',
+  harnesses: ['codex', 'claude'] as const,
+  workspace_roots: ['E:/Code'],
+};
+
+/**
+ * The config a bot turn reads its worker facts from. `workers` is the bot's own
+ * list (empty = a bot that only answers), while `config.workers` is where the
+ * ids resolve to a host, an OS and a harness set.
+ */
+function configWithWorkers(workers: string[] = ['win-main']): AppConfig {
+  const config = makeConfig();
+  const withBots = config as unknown as {
+    workers: unknown[];
+    bots: { enabled: boolean; items: unknown[] };
+  };
+  withBots.workers = [WORKER];
+  withBots.bots = {
+    enabled: true,
+    items: [
+      {
+        id: 'dev',
+        name: '小D',
+        agent: 'coder',
+        persona_append: '',
+        channels: [],
+        memory_scope: 'bot:dev',
+        workers,
+        policy: {
+          require_approval: [],
+          deny_tools: [],
+          undo_window_ms: 30_000,
+          confirm_irreversible: [],
+          max_concurrency: 2,
+          max_jobs_per_hour: 10,
+          max_wall_clock_ms: 1_800_000,
+          max_output_bytes: 8_388_608,
+          allow_chat_commands: [],
+        },
+      },
+    ],
+  };
+  return config;
+}
+
+/** The three rule lines every worker-capable bot turn must carry. */
+const WORKER_RULES = [
+  'Use `worker_run` for harness tasks.',
+  'Use `worker_health` first when a worker’s availability is unknown.',
+  'Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
+];
+
 function servicesWithBots(
   router: { resolve: (channel?: string, chatId?: string) => ResolvedBot | undefined },
   workerTools: any[],
@@ -465,5 +527,55 @@ describe('agent assembly for a bot chat', () => {
     expect(await scopeOf('oc_123')).toBe('true');
     // A chat in the same channel with no binding keeps the scope it always had.
     expect(await scopeOf('oc_other')).toBe('undefined');
+  });
+});
+
+describe('worker capability block', () => {
+  function factoryFor(config: AppConfig, personaAppend = BOT.personaAppend) {
+    const manager = agentManager(resolvedAgent({ id: 'coder', system_prompt: 'CODER PROMPT' }));
+    return createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('shell')]), agentManager: manager },
+      {
+        getServices: servicesWithBots(
+          {
+            resolve: (_channel?: string, chatId?: string) =>
+              chatId === 'oc_123' ? { ...BOT, personaAppend } : undefined,
+          },
+          [],
+          manager,
+        ),
+      },
+    );
+  }
+
+  it('names the bot’s workers and the three plane rules on a bot turn', () => {
+    // Why this exists: the production bot turn said nothing about a worker, so
+    // the model discovered the Windows box with `ssh` from `shell` — the one
+    // path the plane cannot audit, budget or kill.
+    const agent = factoryFor(configWithWorkers()).create({ channel: 'feishu', chatId: 'oc_123' });
+    const prompt = agent.state.systemPrompt;
+
+    expect(prompt).toContain('win-main');
+    expect(prompt).toContain('192.168.1.203');
+    expect(prompt).toContain('harnesses: codex, claude');
+    for (const rule of WORKER_RULES) expect(prompt).toContain(rule);
+  });
+
+  it('adds no block when the bot lists no workers', () => {
+    const agent = factoryFor(configWithWorkers([]), '').create({
+      channel: 'feishu',
+      chatId: 'oc_123',
+    });
+
+    expect(agent.state.systemPrompt).not.toContain('Worker plane');
+    for (const rule of WORKER_RULES) expect(agent.state.systemPrompt).not.toContain(rule);
+  });
+
+  it('adds no block on a non-bot turn even when config names workers', () => {
+    const agent = factoryFor(configWithWorkers()).create({ channel: 'feishu', chatId: 'oc_other' });
+
+    expect(agent.state.systemPrompt).toBe('DEFAULT AGENT PROMPT');
+    expect(agent.state.systemPrompt).not.toContain('win-main');
+    for (const rule of WORKER_RULES) expect(agent.state.systemPrompt).not.toContain(rule);
   });
 });

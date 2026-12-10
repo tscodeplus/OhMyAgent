@@ -48,6 +48,17 @@ export interface AgentPolicyScope {
    * it.
    */
   botLayer?: boolean;
+  /**
+   * Tool names this chat may never call — `bots.items[].policy.deny_tools`.
+   *
+   * Absent on every non-bot turn and on a bot that denies nothing, so the
+   * scope shape stays the pre-feature one for the single-agent path. It is a
+   * deny, not a visibility hint: `PolicyCenterImpl.evaluateToolCall` rejects a
+   * matching name before any other rule (which is what also closes the
+   * `tool_search` invoke bridge), and the assembled tool list drops the names
+   * so the prompt does not advertise them.
+   */
+  deniedTools?: string[];
 }
 
 export interface ChildAgentPolicyRequest {

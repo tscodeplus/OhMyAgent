@@ -98,6 +98,9 @@ describe('bots: section', () => {
     // Zero approvals by default (§15.5) — the empty array is the design, not an
     // omission.
     expect(bot.policy.require_approval).toEqual([]);
+    // No tool is denied until an operator says so: the schema default keeps the
+    // single-agent surface of every bot unchanged.
+    expect(bot.policy.deny_tools).toEqual([]);
     expect(bot.policy.undo_window_ms).toBe(30_000);
     expect(bot.policy.confirm_irreversible).toEqual([
       'git_push_force',
@@ -240,6 +243,23 @@ describe('bots: section', () => {
     // Strict root: a typo must join the aggregate error, not validate clean and
     // leave the operator wondering why nothing happens.
     expect(() => loadFromYaml(yaml)).toThrow(/bots/);
+  });
+
+  it('rejects an unknown key inside the bot policy (deny_tools stays strict)', () => {
+    const yaml = `${MINIMAL}bots:
+  enabled: true
+  items:
+    - id: dev
+      name: A
+      agent: coder
+      memory_scope: "bot:dev"
+      policy:
+        deny_toolz: [shell]
+`;
+    // `deny_tools` is the enforcement switch that makes the plane the only
+    // path; a typo must fail startup rather than validate clean and deny
+    // nothing.
+    expect(() => loadFromYaml(yaml)).toThrow(/policy/);
   });
 
   it('round-trips the section through a WebUI save unchanged', () => {

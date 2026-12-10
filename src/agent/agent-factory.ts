@@ -56,7 +56,11 @@ import { withOpenCodeSessionHeaders } from '../utils/opencode-session.js';
 import { createBeforeToolCall, type BeforeToolCallDeps } from './before-tool-call.js';
 import type { PolicyCenter } from '../policy/policy-center.js';
 import type { AgentPolicyScope } from '../policy/types.js';
-import { PROFILE_TOOLS, STRICT_FORCED_CORE_TOOLS } from '../policy/tool-visibility.js';
+import {
+  PROFILE_TOOLS,
+  STRICT_FORCED_CORE_TOOLS,
+  filterDeniedTools,
+} from '../policy/tool-visibility.js';
 import {
   isMcpToolVisible,
   toMcpVisibilityScope,
@@ -113,6 +117,63 @@ export interface ReinforcementEntry {
 const MAX_REINFORCEMENT_SESSIONS = 200;
 
 export const reinforcementMessages = new Map<string, ReinforcementEntry>();
+
+/**
+ * The bot's `policy.deny_tools`, read off the row the config sync wrote.
+ *
+ * Parsed the way every other reader treats `bots.policy_json` (see
+ * `bots-routes.ts`): a malformed blob is the empty list, because an
+ * experimental layer must never fail a turn. Non-string entries are dropped
+ * rather than stringified into a pattern that would silently match nothing.
+ */
+function parseDeniedTools(policyJson: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(policyJson);
+    if (typeof parsed !== 'object' || parsed === null) return [];
+    const raw = (parsed as { deny_tools?: unknown }).deny_tools;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((name): name is string => typeof name === 'string' && name.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The compact capability block a bot turn gets (MyDocs/BOT_FEATURE_PLAN.md
+ * §17.2).
+ *
+ * Production evidence: nothing in a bot turn's prompt named a worker, so the
+ * model that had a `shell` tool and a readable SSH key reached the Windows box
+ * with `ssh … npm install -g …` — no audit row, no budget, no `/bot kill`. The
+ * facts (which workers, which harnesses, where) come from `config.yaml`, the
+ * only place they are declared; the three rules are constant.
+ *
+ * Returns `undefined` when the bot lists no workers (a plain answering bot) or
+ * when none of the listed ids resolve to a `workers:` entry — an unresolvable
+ * id must not advertise a host the plane cannot reach.
+ */
+function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string | undefined {
+  const botConfig = config.bots?.items?.find((item) => item.id === bot.id);
+  if (!botConfig || botConfig.workers.length === 0) return undefined;
+
+  const workersById = new Map((config.workers ?? []).map((worker) => [worker.id, worker]));
+  const lines = ['## Worker plane', 'Workers this chat can dispatch to:'];
+  for (const id of botConfig.workers) {
+    const worker = workersById.get(id);
+    if (!worker) continue;
+    const harnesses = worker.harnesses.length > 0 ? worker.harnesses.join(', ') : 'none';
+    lines.push(`- ${worker.id} — ${worker.os}, host ${worker.host}, harnesses: ${harnesses}`);
+  }
+  if (lines.length === 2) return undefined;
+
+  lines.push(
+    '',
+    '- Use `worker_run` for harness tasks.',
+    '- Use `worker_health` first when a worker’s availability is unknown.',
+    '- Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
+  );
+  return lines.join('\n');
+}
 
 /**
  * Sort tools by name in codepoint order.
@@ -699,6 +760,13 @@ export function createAgentFactory(
       // deleted from breaking the chat.
       const bot = resolveBot(options?.channel, options?.chatId);
       const botAgent = bot && agentManager ? agentManager.get(bot.agentId) : undefined;
+      // §15.4 per-chat deny list. Read from the row the config sync wrote, not
+      // from `config.yaml`: a hot turn must not re-parse the file, and the
+      // repository copy is what the runtime already trusts for the bot's
+      // identity. Empty on every non-bot turn. Used twice below: the policy
+      // scope (enforcement) and the assembled tool list / catalog (so the
+      // prompt never advertises a name that can only be rejected).
+      const botDeniedTools = bot ? parseDeniedTools(bot.policyJson) : [];
 
       let agentConfig: ResolvedAgentConfig | undefined;
       if (agentManager) {
@@ -892,6 +960,16 @@ export function createAgentFactory(
           // P1: strict mode narrows the catalog to the skill-allowed surface;
           // otherwise the profile baseline applies.
           let catalogCandidates: any[];
+          // A bot's `deny_tools` names tools this chat may not use at all, so
+          // listing one would point the model at a guaranteed rejection (and
+          // pay catalog tokens for it). Filtered at the source: every branch
+          // below narrows the same candidates.
+          const catalogSource =
+            botDeniedTools.length === 0
+              ? tools
+              : tools.filter(
+                  (t: any) => !matchesAnyToolPattern(botDeniedTools, String(t.name ?? '')),
+                );
           const catalogMcpScope = mcpVisibility
             ? toMcpVisibilityScope(effectiveProfile, mcpVisibility)
             : undefined;
@@ -902,7 +980,7 @@ export function createAgentFactory(
             // including the MCP deny, which a skill allow-list cannot override.
             const allowedPatterns = skillAllowedTools ?? [];
             const deniedPatterns = skillDeniedTools ?? [];
-            catalogCandidates = tools.filter(
+            catalogCandidates = catalogSource.filter(
               (t: any) =>
                 STRICT_FORCED_CORE_TOOLS.has(t.name) ||
                 (matchesAnyToolPattern(allowedPatterns, t.name) &&
@@ -919,10 +997,12 @@ export function createAgentFactory(
               // other consumer uses (§12.3).
               catalogCandidates =
                 catalogMcpScope === undefined
-                  ? tools
-                  : tools.filter((t: any) => isMcpToolVisible(t.name, catalogMcpScope) !== false);
+                  ? catalogSource
+                  : catalogSource.filter(
+                      (t: any) => isMcpToolVisible(t.name, catalogMcpScope) !== false,
+                    );
             } else {
-              catalogCandidates = tools.filter(
+              catalogCandidates = catalogSource.filter(
                 (t: any) =>
                   allowedCatalogTools.includes(t.name) ||
                   t.name === 'computer_use' ||
@@ -1041,6 +1121,21 @@ export function createAgentFactory(
         systemPrompt = `${systemPrompt}\n\n${compiled.promptContent}`;
       }
 
+      // §17.2: the worker capability block. A bot chat's model has to know a
+      // worker exists and that `shell` + a key is NOT the way to reach it —
+      // production showed the model discovering the box with `ssh` from the
+      // local shell instead of dispatching through the plane. Placed BEFORE the
+      // persona tail so `persona_append` stays the last thing the model reads;
+      // absent for a non-bot turn and for a bot that lists no workers.
+      if (bot) {
+        const workerCapabilities = buildWorkerCapabilityBlock(configRef.current, bot);
+        if (workerCapabilities) {
+          systemPrompt = systemPrompt
+            ? `${systemPrompt}\n\n${workerCapabilities}`
+            : workerCapabilities;
+        }
+      }
+
       // §5.1: `persona_append` is the tail, so the bot's operating rules are the
       // last thing the model reads while every inherited layer above stays
       // intact. No bot → `systemPrompt` is untouched, byte for byte.
@@ -1125,8 +1220,17 @@ export function createAgentFactory(
       // inside a bot chat, and this flag is that exemption's key. A bot on a
       // `restricted` agent profile must still be able to dispatch; every other
       // turn — including a `full`-profile one — keeps them invisible.
+      //
+      // A bot's `deny_tools` rides on the same per-turn scope object, and only
+      // when it is non-empty: the key's absence (not an empty array) is what
+      // keeps a non-bot turn's scope shaped exactly as before, so one bot's
+      // list can neither leak onto the single-agent path nor onto another bot.
       const runtimePolicyScope: AgentPolicyScope = bot
-        ? { ...mcpScoped, botLayer: true }
+        ? {
+            ...mcpScoped,
+            botLayer: true,
+            ...(botDeniedTools.length > 0 ? { deniedTools: botDeniedTools } : {}),
+          }
         : mcpScoped;
 
       // ── Tool pipeline (extracted to tool-pipeline.ts) ──
@@ -1239,7 +1343,17 @@ export function createAgentFactory(
       // pipeline or the agent loop depends on declaration order (name-keyed
       // lookups and boolean checks only), and the deferred catalog is a Map
       // keyed by name, so this reorder is behavior-neutral.
-      tools = sortToolsByName(toolPipelineResult.tools);
+      //
+      // `deny_tools` is applied HERE, on the array the model sees: the pipeline
+      // appends a bot's `worker_*` tools after its filtering stages, so a
+      // profile-stage check could not remove them. The tool_search catalog still
+      // holds the denied name (it is built inside the pipeline), which is why
+      // the policy gate also rejects it at execution — filtering the list only
+      // stops the prompt from advertising it.
+      tools = filterDeniedTools(
+        sortToolsByName(toolPipelineResult.tools),
+        runtimePolicyScope,
+      ) as any[];
 
       // ── Cache-head fingerprint (observability) ──
       // Provider prefix caches match the head byte for byte, and this factory

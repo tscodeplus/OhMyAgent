@@ -43,6 +43,7 @@ afterEach(async () => {
 function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
   return {
     require_approval: [],
+    deny_tools: [],
     undo_window_ms: 30_000,
     confirm_irreversible: ['git_push_force', 'push_to_main', 'drop_database'],
     max_concurrency: 2,

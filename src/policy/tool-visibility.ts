@@ -160,6 +160,23 @@ export interface ToolVisibilityPolicy {
   ): boolean;
 }
 
+/**
+ * Drop the names a scope denies (`bot.policy.deny_tools`).
+ *
+ * Applied to the FINAL assembled list, not only to the profile-filtered
+ * baseline: the pipeline appends tools after Stage 3 (a bot's `worker_*` set
+ * rides in as extra tools), so a profile-stage check alone would keep a denied
+ * name in the prompt. Pattern semantics are the shared matcher's, so
+ * `deny_tools: ['web_*']` and the skill deny list agree.
+ */
+export function filterDeniedTools<T>(tools: readonly T[], scope: AgentPolicyScope): T[] {
+  const denied = scope.deniedTools;
+  if (!denied || denied.length === 0) return [...tools];
+  return tools.filter(
+    (tool) => !matchesAnyToolPattern(denied, String((tool as { name?: unknown })?.name ?? '')),
+  );
+}
+
 export class ToolVisibilityPolicyImpl implements ToolVisibilityPolicy {
   isVisible(
     toolName: string,

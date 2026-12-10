@@ -87,12 +87,25 @@ export class PolicyCenterImpl implements PolicyCenter {
   async evaluateToolCall(input: ToolPolicyInput): Promise<ToolPolicyDecision> {
     let resolvedPath: string | undefined;
 
-    // 0. Bypass mode: skip ALL checks, allow everything
+    // 0. Per-chat deny list (`bots.items[].policy.deny_tools`). Checked before
+    // every other rule, including the bypass short-circuit: it is the
+    // operator's statement that this chat has no such capability, not a
+    // heuristic about the call, and the whole point of the key is that no
+    // later rule (profile, skill, approval reuse, mode) can re-open it.
+    if (matchesAnyToolPattern(input.policyScope.deniedTools, input.toolName)) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        reason: `Tool "${input.toolName}" is denied for this chat`,
+      };
+    }
+
+    // 1. Bypass mode: skip ALL checks, allow everything
     if (this.mode === 'bypass') {
       return { allowed: true, requiresApproval: false };
     }
 
-    // 1. Tool visibility check (profile + compiled skill allow/deny lists).
+    // 2. Tool visibility check (profile + compiled skill allow/deny lists).
     // The third argument is passed only when a skill policy exists, so callers
     // without skill context keep the exact pre-existing isVisible call shape.
     const skillOverrides = skillToolOverridesOf(input);
@@ -112,7 +125,7 @@ export class PolicyCenterImpl implements PolicyCenter {
       };
     }
 
-    // 2. If tool uses shell, delegate to shell execution policy
+    // 3. If tool uses shell, delegate to shell execution policy
     if (input.capability.usesShell) {
       const shellInput: ShellPolicyInput = {
         command:
@@ -124,7 +137,7 @@ export class PolicyCenterImpl implements PolicyCenter {
       return this.evaluateShellCommand(shellInput);
     }
 
-    // 3. If tool reads/writes files, check path access
+    // 4. If tool reads/writes files, check path access
     if (input.capability.pathAccess !== 'none') {
       const path = extractPathArgument(input.args);
 
@@ -167,7 +180,7 @@ export class PolicyCenterImpl implements PolicyCenter {
       }
     }
 
-    // 4. Check approval reuse
+    // 5. Check approval reuse
     if (input.sessionId) {
       const subjects = approvalSubjects(input.toolName, input.args);
       for (const subject of subjects) {
@@ -191,7 +204,7 @@ export class PolicyCenterImpl implements PolicyCenter {
       }
     }
 
-    // 5. Default based on capability AND policy mode
+    // 6. Default based on capability AND policy mode
     if (this.mode === 'safe') {
       // Safe: all non-readOnly tools require approval (ignore approvalDefault: 'none')
       if (!input.capability.readOnly) {
@@ -222,7 +235,7 @@ export class PolicyCenterImpl implements PolicyCenter {
         };
       }
     }
-    // Permissive: skip mutating/high_risk checks (path access already handled in step 3)
+    // Permissive: skip mutating/high_risk checks (path access already handled in step 4)
 
     return { allowed: true, requiresApproval: false, resolvedPath };
   }

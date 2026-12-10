@@ -689,6 +689,12 @@ export interface BotChannelConfig {
  */
 export interface BotPolicyConfig {
   require_approval: string[];
+  /**
+   * Tool names this bot may never call (checked before every other policy
+   * rule, and removed from the turn's tool list). `deny_tools: [shell]` makes
+   * the worker plane the only path; denying a `worker_*` tool parks dispatch.
+   */
+  deny_tools: string[];
   undo_window_ms: number;
   confirm_irreversible: string[];
   max_concurrency: number;

@@ -61,6 +61,7 @@ afterEach(async () => {
 function policy(): BotPolicyConfig {
   return {
     require_approval: [],
+    deny_tools: [],
     undo_window_ms: 30_000,
     confirm_irreversible: [],
     max_concurrency: 2,

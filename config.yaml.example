@@ -685,6 +685,11 @@ channels:
 #       workers: [win-main]         # each id must exist under workers:
 #       policy:
 #         require_approval: []      # empty on purpose: 0 approvals by default (§15.5)
+#         deny_tools: [shell]       # how you make the worker plane the ONLY path: with
+#                                   # `shell` this chat cannot `ssh` around the audit row,
+#                                   # the budget and `/bot kill` using the worker key.
+#                                   # Denying a worker_* tool (e.g. worker_run) parks the
+#                                   # bot's dispatch without deleting its bindings.
 #         undo_window_ms: 30000     # delay + undo instead of a blocking prompt (§15.4)
 #         confirm_irreversible: [git_push_force, push_to_main, drop_database]
 #         max_concurrency: 2        # the four limits below are circuit breakers,
