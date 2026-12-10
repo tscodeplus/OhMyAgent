@@ -438,6 +438,24 @@ function Invoke-NodeRuntime {
 function Invoke-TauriBuild {
     Write-Step "Building Tauri app (NSIS)"
 
+    # Tauri copies `bundle.resources` into src-tauri/target/release/ without
+    # pruning, so a file that was in an earlier bundle but is absent from the
+    # current staging tree survives into the new installer (`-SkipClean` builds
+    # keep target/, which is where that happens). That is how 5.2.0 shipped
+    # better-sqlite3 v12's build/Release/better_sqlite3.node: it shadows v13's
+    # prebuilds/<platform>-<arch>.node, so the sidecar died during bootstrap and
+    # the shell showed 服务异常 / "Service Error". Drop the stale mirror so only
+    # the current staging tree ships.
+    $staleSidecar = "$DesktopDir\src-tauri\target\release\sidecar"
+    if (Test-Path $staleSidecar) {
+        try {
+            Remove-Item -Path $staleSidecar -Recurse -Force -ErrorAction Stop
+            Write-Info "Pruned stale resource mirror $($staleSidecar.Replace($DesktopDir, '...'))"
+        } catch {
+            throw "Cannot remove $staleSidecar (locked by a running OhMyAgent or an Explorer window?) — a stale resource would ship in the installer."
+        }
+    }
+
     $r = Invoke-Cmd "npx tauri build --bundles nsis" $DesktopDir
 
     if (-not $r.Success) {

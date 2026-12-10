@@ -134,6 +134,14 @@ const PACKAGE_SUBPATH_SKIPS = {
   '@google/genai': ['dist/web', 'dist/index.cjs', 'dist/index.mjs'],
   // main=dist/index.js — browser/ is the bundler build.
   'jimp': ['browser'],
+  // build/ holds node-gyp leftovers. On a build machine that still has an
+  // older better-sqlite3 installed, it also holds that version's compiled
+  // better_sqlite3.node — and v13's binding.js probes build/Debug →
+  // build/Release BEFORE prebuilds/<platform>-<arch>.node, so a stale binary
+  // here shadows the bundled prebuild and the gateway dies in bootstrap with
+  // `addon.initialize is not a function` (shipped in 5.2.0). Ship prebuilds
+  // only; see src/memory/sqlite-addon.ts for the runtime guard.
+  'better-sqlite3': ['build'],
 };
 
 // ---------------------------------------------------------------------------

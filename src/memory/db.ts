@@ -26,6 +26,7 @@ import { migrateV38 } from './migration-v38.js';
 import { migrateV39 } from './migration-v39.js';
 import { migrateV40 } from './migration-v40.js';
 import { attachMemoryObservabilityDb } from './observability.js';
+import { resolveNativeBinding } from './sqlite-addon.js';
 import { createLogger } from '../app/logger.js';
 import fs from 'fs';
 import path from 'path';
@@ -62,7 +63,12 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   }
 
-  const db = new Database(resolvedPath);
+  // Pin the addon when a stale build/Release/better_sqlite3.node from an
+  // older better-sqlite3 major would shadow the bundled prebuild (see
+  // sqlite-addon.ts) — otherwise bootstrap dies with
+  // `addon.initialize is not a function`.
+  const nativeBinding = resolveNativeBinding();
+  const db = new Database(resolvedPath, nativeBinding ? { nativeBinding } : undefined);
 
   // Enable WAL mode for better concurrent read performance
   db.pragma('journal_mode = WAL');
