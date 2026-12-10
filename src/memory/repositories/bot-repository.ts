@@ -1,0 +1,156 @@
+import type Database from 'better-sqlite3';
+import { parseEpochMs } from '../../shared/timestamp.js';
+
+/**
+ * A row of `bots` (migration-v41, MyDocs/BOT_FEATURE_PLAN.md §5.2).
+ *
+ * The registry is a *materialised copy* of `bots.items[]` from `config.yaml`, not
+ * a second source of truth: `config.yaml` decides who exists, and this table is
+ * what the hot path reads (a message must not parse config to find its bot).
+ */
+export interface BotRow {
+  id: string;
+  name: string;
+  /** `agents[]` entry id this bot inherits persona, model and tool profile from. */
+  agent_id: string;
+  persona_append: string;
+  memory_scope: string;
+  /** JSON of the bot's `policy:` block; parsed by the layer that owns the shape. */
+  policy_json: string;
+  /** Epoch ms, read through `parseEpochMs`. */
+  created_at: number;
+}
+
+/** A row of `bot_bindings` — one chat answered by one bot. */
+export interface BotBindingRow {
+  channel: string;
+  chat_id: string;
+  bot_id: string;
+  /** Epoch ms. */
+  created_at: number;
+}
+
+export interface UpsertBotInput {
+  id: string;
+  name: string;
+  agentId: string;
+  personaAppend?: string;
+  memoryScope: string;
+  /** `JSON.stringify` of the bot's policy. Default: `'{}'` (the DDL default). */
+  policyJson?: string;
+}
+
+export interface BindBotInput {
+  channel: string;
+  chatId: string;
+  botId: string;
+}
+
+function toBotRow(raw: Record<string, unknown>): BotRow {
+  return {
+    id: raw.id as string,
+    name: raw.name as string,
+    agent_id: raw.agent_id as string,
+    persona_append: (raw.persona_append as string | null) ?? '',
+    memory_scope: raw.memory_scope as string,
+    policy_json: (raw.policy_json as string | null) ?? '{}',
+    created_at: parseEpochMs(raw.created_at),
+  };
+}
+
+function toBindingRow(raw: Record<string, unknown>): BotBindingRow {
+  return {
+    channel: raw.channel as string,
+    chat_id: raw.chat_id as string,
+    bot_id: raw.bot_id as string,
+    created_at: parseEpochMs(raw.created_at),
+  };
+}
+
+/**
+ * The bot registry and its chat bindings.
+ *
+ * The binding lookup is the whole point of the layer: `(channel, chat_id)` was
+ * previously not stored anywhere, so every message went to the default agent.
+ * `findBinding` is an exact primary-key hit — the router runs it once per
+ * incoming message, and a miss is what keeps the single-agent path unchanged.
+ */
+export class BotRepository {
+  private readonly db: Database.Database;
+
+  constructor(db: Database.Database) {
+    this.db = db;
+  }
+
+  /** Insert or update one bot, keeping the original `created_at`. */
+  upsert(input: UpsertBotInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO bots (id, name, agent_id, persona_append, memory_scope, policy_json, created_at)
+         VALUES (@id, @name, @agent_id, @persona_append, @memory_scope, @policy_json, @created_at)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           agent_id = excluded.agent_id,
+           persona_append = excluded.persona_append,
+           memory_scope = excluded.memory_scope,
+           policy_json = excluded.policy_json`,
+      )
+      .run({
+        id: input.id,
+        name: input.name,
+        agent_id: input.agentId,
+        persona_append: input.personaAppend ?? '',
+        memory_scope: input.memoryScope,
+        policy_json: input.policyJson ?? '{}',
+        created_at: Date.now(),
+      });
+  }
+
+  findById(id: string): BotRow | undefined {
+    const row = this.db.prepare('SELECT * FROM bots WHERE id = ?').get(id) as
+      Record<string, unknown> | undefined;
+    return row ? toBotRow(row) : undefined;
+  }
+
+  list(): BotRow[] {
+    const rows = this.db.prepare('SELECT * FROM bots ORDER BY id').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map(toBotRow);
+  }
+
+  /**
+   * Bind a chat to a bot. Rebinding is an update rather than an error: §5.1 keeps
+   * bindings the config no longer lists, and the WebUI's "claim this chat" flow
+   * (§16.6) has to be able to move one.
+   */
+  bind(input: BindBotInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO bot_bindings (channel, chat_id, bot_id, created_at)
+         VALUES (@channel, @chat_id, @bot_id, @created_at)
+         ON CONFLICT(channel, chat_id) DO UPDATE SET bot_id = excluded.bot_id`,
+      )
+      .run({
+        channel: input.channel,
+        chat_id: input.chatId,
+        bot_id: input.botId,
+        created_at: Date.now(),
+      });
+  }
+
+  /** The router's one lookup: which bot answers this chat, if any. */
+  findBinding(channel: string, chatId: string): BotBindingRow | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM bot_bindings WHERE channel = ? AND chat_id = ?')
+      .get(channel, chatId) as Record<string, unknown> | undefined;
+    return row ? toBindingRow(row) : undefined;
+  }
+
+  listBindings(botId: string): BotBindingRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM bot_bindings WHERE bot_id = ? ORDER BY channel, chat_id')
+      .all(botId) as Array<Record<string, unknown>>;
+    return rows.map(toBindingRow);
+  }
+}

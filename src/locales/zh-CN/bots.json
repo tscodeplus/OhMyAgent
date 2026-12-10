@@ -1,0 +1,38 @@
+{
+  "off": "Bot 层未启用（config.yaml 里没有 `bots:` 段，或 `bots.enabled: false`）。",
+  "usage": "用法：\n/bot list —— 列出 bot，并标出这个会话属于哪个\n/bot switch <id> —— 把当前会话切到某个 bot\n/bot job <id> —— 查看某个 job 的状态和最后几行输出\n/bot kill <id|--all> —— 停止一个 job，或停止这个会话里所有在跑的 job",
+  "list": {
+    "header": "Bot 列表：",
+    "item": "· {{name}}（{{id}}）—— agent {{agent}}{{mark}}",
+    "current": "  ← 当前会话",
+    "empty": "还没有配置任何 bot。在 config.yaml 里加上 `bots:` 段即可。"
+  },
+  "switch": {
+    "usage": "用法：/bot switch <id> —— id 见 /bot list",
+    "noChat": "这条消息没有可绑定的会话。请在聊天窗口里发送该命令。",
+    "unknown": "没有这个 bot：{{id}}",
+    "done": "当前会话已切换为 {{name}}（{{id}}）。"
+  },
+  "job": {
+    "usage": "用法：/bot job <id> —— id 来自 worker_run",
+    "notBound": "当前会话没有绑定 bot，因此没有 job。先用 /bot switch <id> 绑定一个。",
+    "notFound": "这里没有 job {{id}}（id 不存在，或它属于别的 bot）。",
+    "header": "job {{id}} —— {{status}}",
+    "meta": "{{harness}} · {{worker}} · {{cwd}}",
+    "elapsed": "已运行 {{elapsed}}",
+    "exitCode": "退出码 {{code}}",
+    "session": "session: {{ref}}",
+    "rejected": "拦截原因：{{reason}}",
+    "output": "最后输出：\n{{lines}}",
+    "live": "仍在运行 —— 可 /bot kill {{id}} 停止"
+  },
+  "kill": {
+    "usage": "用法：/bot kill <id> 或 /bot kill --all",
+    "notBound": "当前会话没有绑定 bot，没有可停止的 job。",
+    "notFound": "这里没有 job {{id}}（id 不存在，或它属于别的 bot）。",
+    "settled": "job {{id}} 已经结束（{{status}}），无需停止。",
+    "done": "已停止 job {{id}}{{pid}}。",
+    "allEmpty": "当前会话没有在跑的 job。",
+    "allDone": "已停止 {{count}} 个 job。"
+  }
+}

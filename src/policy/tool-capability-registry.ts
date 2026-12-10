@@ -510,6 +510,55 @@ export function getCapabilityForTool(toolName: string, args?: unknown): ToolCapa
       pathAccess: 'write',
       approvalDefault: 'mutating',
     },
+    // Worker tools (bot layer, MyDocs/BOT_FEATURE_PLAN.md §5.3). In the static
+    // table rather than left to `registerToolCapability`: the static table wins
+    // over runtime registration, so an unlisted built-in would fall into the
+    // fail-closed `mutating` default and demand approval on every call — which
+    // §15 rules out for the whole bot path.
+    worker_run: {
+      category: 'task',
+      readOnly: false,
+      readsFiles: false,
+      writesFiles: false,
+      usesShell: false,
+      usesNetwork: true,
+      usesComputerUse: false,
+      pathAccess: 'none',
+      approvalDefault: 'none',
+    },
+    worker_status: {
+      category: 'task',
+      readOnly: true,
+      readsFiles: false,
+      writesFiles: false,
+      usesShell: false,
+      usesNetwork: false,
+      usesComputerUse: false,
+      pathAccess: 'none',
+      approvalDefault: 'none',
+    },
+    worker_output: {
+      category: 'task',
+      readOnly: true,
+      readsFiles: true,
+      writesFiles: false,
+      usesShell: false,
+      usesNetwork: false,
+      usesComputerUse: false,
+      pathAccess: 'read',
+      approvalDefault: 'none',
+    },
+    worker_cancel: {
+      category: 'task',
+      readOnly: false,
+      readsFiles: false,
+      writesFiles: false,
+      usesShell: false,
+      usesNetwork: true,
+      usesComputerUse: false,
+      pathAccess: 'none',
+      approvalDefault: 'none',
+    },
     // Channel media tools
     feishu_send_media: {
       category: 'session',

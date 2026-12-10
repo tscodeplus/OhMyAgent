@@ -127,6 +127,22 @@ export {
   downloadFileCapability,
 } from './files/download-definition.js';
 
+// v4 Worker tools (bot layer, MyDocs/BOT_FEATURE_PLAN.md §5.3). Registered per
+// bot at bots-init with that bot's plane — hence factories, not module exports.
+export { createWorkerRunToolDefinition, workerRunCapability } from './worker/run-definition.js';
+export {
+  createWorkerStatusToolDefinition,
+  workerStatusCapability,
+} from './worker/status-definition.js';
+export {
+  createWorkerOutputToolDefinition,
+  workerOutputCapability,
+} from './worker/output-definition.js';
+export {
+  createWorkerCancelToolDefinition,
+  workerCancelCapability,
+} from './worker/cancel-definition.js';
+
 // v4 Multimodal tools (F2)
 export {
   createImageGenerationToolDefinition,

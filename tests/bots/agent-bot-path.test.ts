@@ -1,0 +1,355 @@
+/**
+ * The bot-aware agent assembly (MyDocs/BOT_FEATURE_PLAN.md §4, §5.1, §17.2).
+ *
+ * The factory is the one place in `src/agent/*` that knows about a bot, and it
+ * knows about it inside a single guarded branch. Two things therefore have to be
+ * proven here, in this order:
+ *
+ *  1. **the no-bot path did not move.** A chat with no binding must produce the
+ *     same system prompt, the same tool list and the same transform options —
+ *     byte for byte, and with no `memoryScope` key at all. That is what makes
+ *     `bots:` absent a non-event for the single-agent path.
+ *  2. **a bot chat is that bot.** Its `agent:` entry supplies persona, model and
+ *     tool profile; `persona_append` is the prompt tail; `memory_scope` narrows
+ *     recall; and the four `worker_*` tools ride on top of the profile, because a
+ *     bot on `restricted` must still be able to dispatch.
+ */
+
+import { describe, it, expect, vi } from 'vitest';
+import { Agent } from '@earendil-works/pi-agent-core';
+import { createAgentFactory } from '../../src/agent/agent-factory';
+import type { ResolvedAgentConfig } from '../../src/agent/config-types';
+import type { AppConfig, AppServices } from '../../src/app/types';
+import type { ResolvedBot } from '../../src/channel/bot-router';
+import { ToolVisibilityPolicyImpl } from '../../src/policy/tool-visibility';
+import * as ctxTransform from '../../src/agent/context-transform.js';
+
+// Same seam as tests/agent/agent-factory.test.ts: everything real except the
+// transform, which is wrapped so the options the factory wires into it can be
+// read without reaching into the Agent's internals.
+vi.mock('../../src/agent/context-transform.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/context-transform.js')>();
+  const captured: any[] = [];
+  return {
+    ...actual,
+    __capturedTransformOptions: captured,
+    createTransformContext: (opts: any) => {
+      captured.push(opts);
+      return actual.createTransformContext(opts);
+    },
+  };
+});
+
+vi.mock('../../src/provider/pi-ai-setup.js', () => ({
+  getDefaultModel: vi.fn(() => ({
+    id: 'test-model',
+    name: 'Test Model',
+    api: 'openai',
+    provider: 'test-provider',
+    baseUrl: '',
+    reasoning: false,
+    input: [],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 8192,
+    maxTokens: 2048,
+  })),
+}));
+
+function lastTransformOptions(): any {
+  return (ctxTransform as any).__capturedTransformOptions.at(-1);
+}
+
+function makeConfig(): AppConfig {
+  return {
+    piAi: { provider: 'deepseek', model: 'deepseek-chat', apiKey: 'k' },
+    database: { path: './data/test.db' },
+    tools: {
+      shellEnabled: true,
+      defaultTimeoutMs: 60_000,
+      maxOutputLength: 12_000,
+      shellApprovalWhitelist: [],
+      shellApprovalMode: 'balanced',
+      fileRead: {
+        allowedRoots: [],
+        deniedPatterns: [],
+        allowPathTraversal: false,
+        allowHomeReference: false,
+      },
+    },
+    smart_agent_team: { enabled: false },
+    orchestrator: { enabled: false },
+    memory: {
+      autoRecall: false,
+      autoRecallFrequency: 'first',
+      autoCapture: false,
+      recallTopK: 3,
+      summarizeInterval: 20,
+      outputLanguage: 'Auto',
+    },
+    fallbackModels: [],
+    rateLimit: { webhookMaxRequests: 100, webhookWindowMs: 60_000 },
+    toolSearch: { enabled: 'off' as const },
+  } as unknown as AppConfig;
+}
+
+function makeTool(name: string) {
+  return {
+    name,
+    label: name,
+    description: `Tool ${name}`,
+    parameters: {},
+    execute: async () => ({ content: [{ type: 'text', text: 'ok' }], details: null }),
+  };
+}
+
+function toolRegistry(tools: any[] = []): any {
+  return {
+    register: vi.fn(),
+    get: vi.fn(),
+    list: vi.fn(() => tools),
+    listAsAgentTools: vi.fn(() => tools),
+    has: vi.fn(),
+    unregister: vi.fn(),
+    names: vi.fn(() => tools.map((tool) => tool.name)),
+  };
+}
+
+function resolvedAgent(overrides: Partial<ResolvedAgentConfig> = {}): ResolvedAgentConfig {
+  return {
+    id: 'default',
+    name: 'Default',
+    description: '',
+    system_prompt: 'DEFAULT AGENT PROMPT',
+    model: { primary: 'deepseek-chat', fallback: [], transport: 'sse', max_retry: 0 },
+    tools: { profile: 'standard', add: [], deny: [] },
+    spawn: { enabled: false, max_parallel: 1, allowed_personas: [] },
+    extensions: { disable: [] },
+    channels: [],
+    _source: {
+      systemPromptFrom: 'agent',
+      modelPrimaryFrom: 'agent',
+      toolsProfileFrom: 'agent',
+      fallbackFrom: 'agent',
+    },
+    ...overrides,
+  };
+}
+
+/** AgentManager stand-in: one default agent plus an optional `coder` bot agent. */
+function agentManager(botAgent?: ResolvedAgentConfig): any {
+  const agents = new Map<string, ResolvedAgentConfig>();
+  if (botAgent) agents.set(botAgent.id, botAgent);
+  return {
+    get: (id: string) => agents.get(id),
+    getDefault: () => resolvedAgent(),
+    resolveTools: () => [makeTool('file_read')],
+  };
+}
+
+const BOT: ResolvedBot = {
+  id: 'dev',
+  name: '小D',
+  agentId: 'coder',
+  personaAppend: 'You coordinate; dispatch heavy work with worker_run.',
+  memoryScope: 'bot:dev',
+  policyJson: '{}',
+};
+
+function servicesWithBots(
+  router: { resolve: (channel?: string, chatId?: string) => ResolvedBot | undefined },
+  workerTools: any[],
+  manager: any,
+): () => AppServices {
+  return () =>
+    ({
+      bots: {
+        router,
+        workerToolsFor: (botId: string) => (botId === BOT.id ? workerTools : []),
+      },
+    }) as unknown as AppServices;
+}
+
+describe('agent assembly without a bot', () => {
+  it('produces the same prompt and transform options as a factory with no bot layer', () => {
+    const config = makeConfig();
+    const manager = agentManager();
+    // Same everything, one difference: the guarded factory can see a bot runtime,
+    // the other cannot. Whatever changes between them is the bot branch's doing.
+    const plain = createAgentFactory({
+      config,
+      toolRegistry: toolRegistry([makeTool('shell')]),
+      agentManager: manager,
+    });
+    const guarded = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('shell')]), agentManager: manager },
+      {
+        // A runtime object exists but no chat is bound: the miss must be inert.
+        getServices: () =>
+          ({
+            bots: { router: { resolve: () => undefined }, workerToolsFor: () => [] },
+          }) as unknown as AppServices,
+      },
+    );
+
+    const plainAgent = plain.create({ channel: 'feishu', chatId: 'oc_plain' });
+    const plainPrompt = plainAgent.state.systemPrompt;
+    const plainTransform = lastTransformOptions();
+
+    const guardedAgent = guarded.create({ channel: 'feishu', chatId: 'oc_plain' });
+    const guardedPrompt = guardedAgent.state.systemPrompt;
+    const guardedTransform = lastTransformOptions();
+
+    expect(guardedPrompt).toBe(plainPrompt);
+    expect(Object.keys(guardedTransform).sort()).toEqual(Object.keys(plainTransform).sort());
+    // The one field the bot branch would add is *absent*, not merely undefined:
+    // nothing downstream can start reading a scope that was never configured.
+    expect('memoryScope' in plainTransform).toBe(false);
+    expect('memoryScope' in guardedTransform).toBe(false);
+    expect(guardedAgent.state.tools.map((tool: any) => tool.name)).toEqual(
+      plainAgent.state.tools.map((tool: any) => tool.name),
+    );
+  });
+
+  it('falls back to the default agent when the resolver throws', () => {
+    const config = makeConfig();
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('shell')]), agentManager: agentManager() },
+      {
+        getServices: () =>
+          ({
+            bots: {
+              router: {
+                resolve: () => {
+                  throw new Error('database is closed');
+                },
+              },
+              workerToolsFor: () => [],
+            },
+          }) as unknown as AppServices,
+      },
+    );
+
+    const agent = factory.create({ channel: 'feishu', chatId: 'oc_123' });
+    expect(agent).toBeInstanceOf(Agent);
+    expect(agent.state.systemPrompt).toBe('DEFAULT AGENT PROMPT');
+  });
+});
+
+describe('agent assembly for a bot chat', () => {
+  it('inherits the bot agent and appends persona_append to the prompt tail', () => {
+    const config = makeConfig();
+    const manager = agentManager(resolvedAgent({ id: 'coder', system_prompt: 'CODER PROMPT' }));
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('shell')]), agentManager: manager },
+      { getServices: servicesWithBots({ resolve: () => BOT }, [], manager) },
+    );
+
+    const agent = factory.create({ channel: 'feishu', chatId: 'oc_123' });
+
+    expect(agent.state.systemPrompt.startsWith('CODER PROMPT')).toBe(true);
+    expect(agent.state.systemPrompt.endsWith(BOT.personaAppend)).toBe(true);
+    // Tail, not substitution: the inherited prompt is intact above it.
+    expect(agent.state.systemPrompt).toContain('CODER PROMPT');
+  });
+
+  it('narrows memory recall to the bot’s scope', () => {
+    const config = makeConfig();
+    const manager = agentManager(resolvedAgent({ id: 'coder' }));
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('shell')]), agentManager: manager },
+      { getServices: servicesWithBots({ resolve: () => BOT }, [], manager) },
+    );
+
+    factory.create({ channel: 'feishu', chatId: 'oc_123' });
+
+    expect(lastTransformOptions().memoryScope).toEqual({ scope: 'bot', scopeKey: 'dev' });
+  });
+
+  it('adds the worker tools on top of a restricted agent profile', () => {
+    const config = makeConfig();
+    const manager = agentManager(
+      resolvedAgent({ id: 'coder', tools: { profile: 'restricted', add: [], deny: [] } }),
+    );
+    const workerRun = makeTool('worker_run');
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('file_read')]), agentManager: manager },
+      { getServices: servicesWithBots({ resolve: () => BOT }, [workerRun], manager) },
+    );
+
+    const agent = factory.create({ channel: 'feishu', chatId: 'oc_123' });
+    const names = agent.state.tools.map((tool: any) => tool.name);
+
+    // The profile still governs everything else...
+    expect(names).toContain('file_read');
+    // ...but the bot's one job survives it (§4): dispatch is added after the
+    // pipeline's filtering stages.
+    expect(names).toContain('worker_run');
+  });
+
+  it('leaves an unbound chat in the same channel on the default agent', () => {
+    const config = makeConfig();
+    const manager = agentManager(resolvedAgent({ id: 'coder', system_prompt: 'CODER PROMPT' }));
+    const router = {
+      resolve: (channel?: string, chatId?: string) =>
+        channel === 'feishu' && chatId === 'oc_123' ? BOT : undefined,
+    };
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('file_read')]), agentManager: manager },
+      { getServices: servicesWithBots(router, [makeTool('worker_run')], manager) },
+    );
+
+    const botAgent = factory.create({ channel: 'feishu', chatId: 'oc_123' });
+    const otherChat = factory.create({ channel: 'feishu', chatId: 'oc_other' });
+
+    expect(botAgent.state.systemPrompt.startsWith('CODER PROMPT')).toBe(true);
+    expect(otherChat.state.systemPrompt).toBe('DEFAULT AGENT PROMPT');
+    expect(otherChat.state.tools.map((tool: any) => tool.name)).not.toContain('worker_run');
+    expect('memoryScope' in lastTransformOptions()).toBe(false);
+  });
+
+  it('keeps the bot agent’s tools profile (the bot is the chat identity, not a shell prompt)', () => {
+    const config = makeConfig();
+    const manager = agentManager(
+      resolvedAgent({ id: 'coder', tools: { profile: 'restricted', add: [], deny: [] } }),
+    );
+    const toolsSpy = vi.spyOn(manager, 'resolveTools');
+    const factory = createAgentFactory(
+      { config, toolRegistry: toolRegistry([makeTool('file_read')]), agentManager: manager },
+      { getServices: servicesWithBots({ resolve: () => BOT }, [], manager) },
+    );
+
+    factory.create({ channel: 'feishu', chatId: 'oc_123', agentId: 'someone-else' });
+
+    // The bot's `agent:` entry wins over a session-level `/agent` selection: a
+    // chat bound to 小D cannot silently answer as a different persona.
+    expect(toolsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'coder' }),
+      undefined,
+      undefined,
+    );
+  });
+
+  it('passes the dispatch tools through a restricted policy scope', () => {
+    // Declaring them is not enough: the runtime policy check is what decides at
+    // call time, and `restricted`'s allow-list cannot enumerate a bot's tools.
+    const policy = new ToolVisibilityPolicyImpl();
+    const scope = {
+      toolsProfile: 'restricted' as const,
+      readRoots: [],
+      writeRoots: [],
+      deniedPatterns: [],
+      shellExecMode: 'safe' as const,
+      sessionApprovals: [],
+      appApprovals: [],
+      readOnly: true,
+      computerUseEnabled: false,
+      policyMode: 'balanced' as const,
+    };
+
+    for (const name of ['worker_run', 'worker_status', 'worker_output', 'worker_cancel']) {
+      expect(policy.isVisible(name, scope)).toBe(true);
+    }
+    // The exemption is scoped to those four: it is not a general escape hatch.
+    expect(policy.isVisible('shell', scope)).toBe(false);
+  });
+});

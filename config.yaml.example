@@ -664,6 +664,53 @@ channels:
 #   # routes:                     # per-point chain override
 #   #   tool.admission: [opencode/jev-1.13]
 
+# --- Bots (experimental — MyDocs/BOT_FEATURE_PLAN.md §5.1) ---
+# An ABSENT section means the layer does not exist: no router, no worker plane, no
+# table reads, and every message keeps going to the single default agent.
+# `enabled: false` behaves the same and only keeps the WebUI onboarding entry (§17.1).
+# bots:
+#   enabled: false
+#   items:                          # rendered in this order by the WebUI sidebar
+#     - id: dev
+#       name: 小D
+#       agent: coder                # an agents: entry — persona, model, tools inherited
+#       persona_append: |           # appended to the agent's prompt, never replacing it
+#         你运行在手机上，只负责协调。
+#         任何需要改代码、跑测试、处理数据的动作都必须用 worker_run 派给 win-main。
+#       channels:                   # exact (channel, chat); webui is the only wildcard
+#         - { channel: feishu, chat: "oc_xxxxxxxx" }
+#         - { channel: qq, chat: "group_yyyyyyyy" }
+#         - { channel: webui, chat: "*" }
+#       memory_scope: "bot:dev"
+#       workers: [win-main]         # each id must exist under workers:
+#       policy:
+#         require_approval: []      # empty on purpose: 0 approvals by default (§15.5)
+#         undo_window_ms: 30000     # delay + undo instead of a blocking prompt (§15.4)
+#         confirm_irreversible: [git_push_force, push_to_main, drop_database]
+#         max_concurrency: 2        # the four limits below are circuit breakers,
+#         max_jobs_per_hour: 10     # not approvals: over the line the job stops
+#         max_wall_clock_ms: 1800000
+#         max_output_bytes: 8388608
+#         allow_chat_commands: [run, status, cancel, kill, output]
+
+# --- Workers (experimental — same plan §5.1) ---
+# Remote execution hosts. Windows only in the MVP; the port is whatever sshd
+# listens on — 8022 on the reference machine, deliberately not 22 (§1.2).
+# workers:
+#   - id: win-main
+#     host: "192.168.1.203"
+#     port: 8022
+#     user: "ThinkPad"
+#     key_path: "~/.ssh/id_ed25519_worker"
+#     host_key_checking: accept-new  # accept-new | strict
+#     os: windows
+#     runner: "E:/Tools/oma-runner/runner.js"
+#     shell: node                    # node, not PowerShell (quoting, §7.1)
+#     harnesses: [codex, claude, pi, dsh]
+#     workspace_roots:               # a job's cwd must sit under one of these
+#       - "E:/Code"
+#       - "D:/data"
+
 # --- Reply Footer (optional) ---
 # footer:
 #   show_agent_name: true

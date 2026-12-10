@@ -1,0 +1,131 @@
+/**
+ * The SSH transport's *argv shape* (§7.1, §7.2).
+ *
+ * No connection is opened here: what must not drift is the command the phone
+ * builds, because the prompt-in-argv class of bug is exactly what §7.1 forbids —
+ * a Chinese quote or a `&&` in a prompt becomes a different command on the far
+ * side. The ssh options are pinned too: `BatchMode` (a missing key fails instead
+ * of hanging on a prompt) and `-T` (no pty for a runner that closes stdin).
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  buildRemoteCommand,
+  buildSshArgs,
+  quoteRemoteArg,
+  type SshTarget,
+} from '../../src/bots/ssh-transport';
+
+const TARGET: SshTarget = {
+  host: '192.168.1.203',
+  port: 8022,
+  user: 'ThinkPad',
+  keyPath: '~/.ssh/id_ed25519_worker',
+  hostKeyChecking: 'accept-new',
+  os: 'windows',
+};
+
+const SSH_OPTIONS = {
+  controlDir: '/home/agent/.ohmyagent/ssh',
+  connectTimeoutMs: 10_000,
+  keepAliveIntervalMs: 15_000,
+  controlPersistMs: 120_000,
+};
+
+describe('buildRemoteCommand', () => {
+  it('builds the runner contract with the prompt left for stdin', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'codex',
+      cwd: 'E:/Code/shop',
+      os: 'windows',
+    });
+    expect(command).toBe(
+      'node E:/Tools/oma-runner/runner.js --harness codex --cwd E:/Code/shop --json --prompt-file -',
+    );
+    expect(command.endsWith('--prompt-file -')).toBe(true);
+  });
+
+  it('appends --resume for a continued conversation', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'claude',
+      cwd: 'E:/Code/shop',
+      os: 'windows',
+      resume: '9f2c-uuid',
+    });
+    expect(command).toContain('--harness claude');
+    expect(command).toContain('--resume 9f2c-uuid');
+  });
+
+  it('quotes a path with a space instead of splitting it', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'codex',
+      cwd: 'E:/Code/my shop',
+      os: 'windows',
+    });
+    expect(command).toContain('--cwd "E:/Code/my shop"');
+  });
+});
+
+describe('quoteRemoteArg', () => {
+  it('leaves ordinary paths alone on both shells', () => {
+    expect(quoteRemoteArg('E:/Code/shop', 'windows')).toBe('E:/Code/shop');
+    expect(quoteRemoteArg('/home/agent/work', 'linux')).toBe('/home/agent/work');
+    expect(quoteRemoteArg('--prompt-file', 'linux')).toBe('--prompt-file');
+  });
+
+  it('doubles quotes for the Windows shells', () => {
+    expect(quoteRemoteArg('a"b c', 'windows')).toBe('"a""b c"');
+  });
+
+  it('single-quotes for POSIX shells and escapes an embedded quote', () => {
+    expect(quoteRemoteArg("a'b c", 'linux')).toBe(`'a'\\''b c'`);
+  });
+
+  it('never returns an empty argument for an empty value', () => {
+    expect(quoteRemoteArg('', 'windows')).toBe('""');
+  });
+});
+
+describe('buildSshArgs', () => {
+  const args = buildSshArgs(TARGET, 'node runner.js', SSH_OPTIONS);
+
+  it('targets the configured user, host and port', () => {
+    expect(args[args.length - 2]).toBe('ThinkPad@192.168.1.203');
+    expect(args[args.indexOf('-p') + 1]).toBe('8022');
+    expect(args[args.indexOf('-i') + 1]).toBe('~/.ssh/id_ed25519_worker');
+  });
+
+  it('reuses a ControlMaster socket so the second job pays no handshake (§7.1)', () => {
+    expect(args).toContain('ControlMaster=auto');
+    // The socket path is joined with the local separator, so assert the shape
+    // (template + the configured directory) rather than one spelling of it.
+    const controlPath = args.find((arg) => arg.startsWith('ControlPath='));
+    expect(controlPath).toContain('cm-%r@%h:%p');
+    expect(controlPath).toContain('ohmyagent');
+    expect(args).toContain('ControlPersist=120s');
+  });
+
+  it('fails on a missing key instead of waiting for a password prompt', () => {
+    expect(args).toContain('BatchMode=yes');
+    expect(args).toContain('-T');
+  });
+
+  it('honours the configured host-key policy and keepalive', () => {
+    expect(args).toContain('StrictHostKeyChecking=accept-new');
+    expect(args).toContain('ServerAliveInterval=15');
+    expect(args).toContain('ServerAliveCountMax=3');
+
+    const strict = buildSshArgs({ ...TARGET, hostKeyChecking: 'strict' }, 'x', SSH_OPTIONS);
+    expect(strict).toContain('StrictHostKeyChecking=yes');
+  });
+
+  it('passes the whole remote command as one argv element', () => {
+    expect(args[args.length - 1]).toBe('node runner.js');
+  });
+});

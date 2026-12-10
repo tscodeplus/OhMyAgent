@@ -130,6 +130,25 @@ export const STRICT_FORCED_CORE_TOOLS: ReadonlySet<string> = new Set([
   'brief',
 ]);
 
+/**
+ * Tools that belong to the bot layer and are added per bot as the turn's extra
+ * tools (MyDocs/BOT_FEATURE_PLAN.md §4, §17.2).
+ *
+ * They cannot be enumerated in `PROFILE_TOOLS`: a bot's dispatch tools are
+ * present only in that bot's chats, and a bot on a narrow agent profile must
+ * still be able to dispatch — otherwise the one thing a bot exists to do is
+ * denied by the profile of the persona it inherited. Declaration is still the
+ * gate: a chat with no bot never has these tools in its tool list, so this
+ * exemption cannot hand them to the single-agent path. A skill `denied-tools`
+ * entry, an MCP deny and a strict skill surface all still win (checked first).
+ */
+export const BOT_LAYER_TOOLS: ReadonlySet<string> = new Set([
+  'worker_run',
+  'worker_status',
+  'worker_output',
+  'worker_cancel',
+]);
+
 export interface ToolVisibilityPolicy {
   /** Returns true if the named tool is visible under the given scope. */
   isVisible(
@@ -192,6 +211,10 @@ export class ToolVisibilityPolicyImpl implements ToolVisibilityPolicy {
     if (toolName === 'computer_use') {
       return scope.computerUseEnabled;
     }
+
+    // Bot-layer dispatch tools (§4): added per bot as extra tools, so the
+    // profile allow-list has no way to enumerate them.
+    if (BOT_LAYER_TOOLS.has(toolName)) return true;
 
     // 'full' profile sees everything
     if (scope.toolsProfile === 'full') {

@@ -415,6 +415,19 @@ export interface AppConfig {
    */
   archive?: ArchiveSectionConfig;
   /**
+   * Bot layer (MyDocs/BOT_FEATURE_PLAN.md §5.1, §17.1). Absent when
+   * `config.yaml` has no `bots:` section, which means the layer does not exist:
+   * no router, no worker plane, no table reads. The zod schema lives in
+   * src/app/config.ts (`botsSectionSchema`).
+   */
+  bots?: BotsSectionConfig;
+  /**
+   * The remote execution hosts `bots:` may dispatch to (§5.1). Absent when
+   * `config.yaml` has no `workers:` section; a bot that names a worker in that
+   * case fails config validation instead of dispatching nowhere.
+   */
+  workers?: WorkerConfig[];
+  /**
    * Notes (MyDocs/NOTES_LAYER_PLAN.md §9). Inferred from `notesSectionSchema`,
    * always present, and `enabled` is false
    * when `config.yaml` has no `notes:` section so an upgrade does not silently
@@ -648,6 +661,92 @@ export interface ArchiveSectionConfig {
     /** Days since last activity (not since creation). */
     days: number;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Bots + workers (MyDocs/BOT_FEATURE_PLAN.md §5.1)
+// ---------------------------------------------------------------------------
+
+/**
+ * One chat a bot answers on. Lands as one `bot_bindings` row, and the pair is
+ * matched exactly at message time (§9.2) — `webui` is the only channel whose
+ * `chat` may be the `*` wildcard.
+ *
+ * The channel set is the same one `bot_bindings.channel` accepts; a channel the
+ * deployment has not configured is a config error rather than a dead binding.
+ */
+export interface BotChannelConfig {
+  channel: 'feishu' | 'telegram' | 'wechat' | 'qq' | 'webui';
+  /** Platform chat id (`oc_…`, `group_…`), or `*` on `webui`. */
+  chat: string;
+}
+
+/**
+ * The bot's dispatch budget (§15.4). None of this is an approval prompt:
+ * `require_approval` defaults to empty, the four `max_*` knobs are circuit
+ * breakers that stop and report, and `confirm_irreversible` only delays a
+ * matching action for `undo_window_ms` instead of blocking on a human.
+ */
+export interface BotPolicyConfig {
+  require_approval: string[];
+  undo_window_ms: number;
+  confirm_irreversible: string[];
+  max_concurrency: number;
+  max_jobs_per_hour: number;
+  max_wall_clock_ms: number;
+  max_output_bytes: number;
+  allow_chat_commands: string[];
+}
+
+/** One `bots.items[]` entry: identity, the agent it inherits, and its bindings. */
+export interface BotConfig {
+  id: string;
+  name: string;
+  /** An `agents:` entry id — persona, model and tool profile are inherited. */
+  agent: string;
+  /** Appended to the agent's system prompt; never replaces it. */
+  persona_append: string;
+  channels: BotChannelConfig[];
+  /** Memory scope this bot reads and writes, e.g. `bot:dev`. */
+  memory_scope: string;
+  /** Worker ids this bot may dispatch to; each must exist in `workers:`. */
+  workers: string[];
+  policy: BotPolicyConfig;
+}
+
+/**
+ * The `bots:` section. `enabled` defaults to false and an absent section stays
+ * undefined, so both "not configured" and "configured but off" leave the
+ * normal single-agent path untouched (§17.1).
+ */
+export interface BotsSectionConfig {
+  /** Master switch: false = the layer is not instantiated. */
+  enabled: boolean;
+  /** Rendered in this order by the WebUI sidebar (§16.2). */
+  items: BotConfig[];
+}
+
+/** The external CLIs a worker can run (§7.4). */
+export type WorkerHarnessId = 'codex' | 'claude' | 'pi' | 'dsh';
+
+/** One `workers[]` entry — a machine reachable over SSH (§5.1). */
+export interface WorkerConfig {
+  id: string;
+  host: string;
+  /** sshd's listening port. No 22 default: the reference host listens on 8022 (§1.2). */
+  port: number;
+  user: string;
+  key_path: string;
+  host_key_checking: 'accept-new' | 'strict';
+  /** Which shell rules and paths apply on the far side (§7.1). */
+  os: 'windows' | 'linux' | 'darwin';
+  /** Path of `runner.js` on the worker; the protocol is owned by the phone. */
+  runner: string;
+  /** Interpreter that runs `runner` — `node` rather than PowerShell (§7.1). */
+  shell: string;
+  harnesses: WorkerHarnessId[];
+  /** cwd allowlist: a job's realpath must sit under one of these roots (§9.5). */
+  workspace_roots: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1260,14 @@ export interface AppServices {
     string,
     (result: import('../harness/types.js').HarnessApprovalResult) => void
   >;
+  /**
+   * Bot layer (MyDocs/BOT_FEATURE_PLAN.md §17.1). Absent unless
+   * `bots.enabled` is true, in which case bootstrap mounts exactly one runtime:
+   * the router every agent assembly consults, the one worker plane, and the
+   * per-bot `worker_*` tools. Consumers must treat a missing runtime as "the
+   * layer does not exist" — the single-agent path is not affected by its absence.
+   */
+  bots?: import('./composers/bot-runtime.js').BotRuntime;
   /** Self-Harness: automatic failure analysis and harness optimization services. */
   harness?: import('../harness/factory.js').HarnessServices;
 }

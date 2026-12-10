@@ -1,0 +1,748 @@
+/**
+ * The worker plane — the phone-side dispatcher (§4, §6, §7).
+ *
+ * One instance per process, created only when `bots.enabled` is true. Its job is
+ * narrow and it is the only place in this layer that does any of it:
+ *
+ *   1. **admission** — turn a `worker_run` request into either a plan or a
+ *      refusal, then a `worker_jobs` row. The row is written *before* SSH so a
+ *      kill between the two leaves something the boot sweep can find (§7.5);
+ *   2. **serialisation** — one job per `(worker, cwd)` at a time, so two agents
+ *      never share a git index (§10);
+ *   3. **execution** — spawn the transport, parse lines through the harness
+ *      adapter into events, throttle progress at ≥3 s (§16.4);
+ *   4. **retention** — head 8 KB + tail 8 KB in the row, the rest spilled to
+ *      `data/worker-output/<jobId>.log` (§10, §16.5).
+ *
+ * Order of the guards is deliberate and is the security-relevant part: the
+ * static checks (bot → worker → harness → cwd) run **before** the budget checks
+ * (concurrency, hourly), because a misconfigured `cwd` must not silently spend
+ * the bot's dispatch quota, and a refusal must never reach the network.
+ *
+ * Nothing here awaits a job: `run()` returns as soon as the process is spawned
+ * (or the job is queued), which is the hard requirement in §5.3 — a synchronous
+ * 20-minute call would blow through the tool timeout and wedge the chat.
+ */
+
+import type { Logger } from 'pino';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import type { AppConfig, BotConfig, WorkerConfig } from '../app/types.js';
+import {
+  type WorkerJobRepository,
+  type WorkerJobStatus,
+} from '../memory/repositories/worker-job-repository.js';
+import { getHarnessAdapter } from './adapter-registry.js';
+import {
+  formatRejectionHead,
+  parseRejectionHead,
+  type HarnessAdapter,
+  type WorkerEvent,
+  type WorkerRejection,
+  type WorkerRejectionReason,
+} from './types.js';
+import { KeyedLock, LockAbortedError } from './lock.js';
+import {
+  DEFAULT_PAGE_BYTES,
+  OutputSpill,
+  pageText,
+  readSpillPage,
+  type OutputPage,
+} from './output-spill.js';
+import {
+  buildRemoteCommand,
+  SshTransport,
+  type SshTarget,
+  type WorkerTransport,
+} from './ssh-transport.js';
+import { checkWorkspaceRoots } from './workspace-guard.js';
+
+/** Progress throttle from §16.4 — never push more than one line per 3 s. */
+export const DEFAULT_PROGRESS_INTERVAL_MS = 3_000;
+/** SIGTERM → SIGKILL grace (§7.5). */
+export const DEFAULT_KILL_GRACE_MS = 5_000;
+/** `max_jobs_per_hour` window. */
+const HOUR_MS = 3_600_000;
+
+export interface WorkerPlaneOptions {
+  config: AppConfig;
+  logger: Logger;
+  workerJobRepository: WorkerJobRepository;
+  /** Test seam; defaults to {@link SshTransport}. */
+  transport?: WorkerTransport;
+  /** Spill directory; defaults to `<dirname(database.path)>/worker-output`. */
+  spillDir?: string;
+  now?: () => number;
+  progressIntervalMs?: number;
+  killGraceMs?: number;
+}
+
+export interface WorkerRunInput {
+  /** The bot dispatching — its `policy` is the budget, its `workers` the allowlist. */
+  botId: string;
+  harness: string;
+  /** Sent on stdin only; never part of a command line (§7.1). */
+  prompt: string;
+  cwd: string;
+  channel: string;
+  chatId: string;
+  /** feishu open_id / qq uid / 'owner' — the audit column (§9.4). */
+  requestedBy: string;
+  /** Defaults to `bot.workers[0]`. */
+  workerId?: string;
+  /** QQ passive-reply window (§8). */
+  triggerMsg?: string | null;
+  /** Continue a harness conversation (`--resume` / `--session-id`). */
+  sessionRef?: string;
+  /** Capped by `policy.max_wall_clock_ms`. */
+  timeoutMs?: number;
+  /** Await completion and return the summary — only for short runs (§5.3). */
+  wait?: boolean;
+  /** Throttled to `progressIntervalMs`; each call is one chat update. */
+  onProgress?: (update: WorkerProgress) => void;
+}
+
+export interface WorkerProgress {
+  jobId: string;
+  phase: 'running' | 'finished';
+  /** One trimmed line — the card's "正在跑测试 (4/7)" row (§16.4). */
+  line: string;
+  elapsedMs: number;
+}
+
+export interface WorkerRunResult {
+  jobId: string;
+  workerId: string;
+  harness: string;
+  status: WorkerJobStatus;
+  /** Set when `status === 'rejected'`: the machine-readable refusal (§15.4). */
+  rejection?: WorkerRejection;
+  /** Present on the synchronous (`wait: true`) path. */
+  exitCode?: number | null;
+  /** `summarize`d tail — the result card's conclusion (§16.4). */
+  summary?: string;
+  sessionRef?: string;
+  /** PID of the local `ssh` when the job is already running. */
+  pid?: number;
+}
+
+export interface WorkerJobView {
+  jobId: string;
+  status: WorkerJobStatus;
+  workerId: string;
+  harness: string;
+  cwd: string;
+  startedAt: number;
+  endedAt: number | null;
+  exitCode: number | null;
+  sessionRef: string | null;
+  /** Last few lines, ready for a card — never the full output. */
+  lastLines: string;
+  rejection?: WorkerRejection;
+  /** True while this process still holds a handle (cancel can reach it). */
+  live: boolean;
+}
+
+export interface WorkerOutputPage extends OutputPage {
+  jobId: string;
+}
+
+export interface WorkerCancelResult {
+  cancelled: boolean;
+  /** Local `ssh` pid we signalled; on Windows a follow-up `taskkill` uses it. */
+  killedPid?: number;
+  status?: WorkerJobStatus;
+}
+
+export interface ReadOutputOptions {
+  offset?: number;
+  limit?: number;
+}
+
+/** A dispatch that passed every guard. */
+interface JobPlan {
+  bot: BotConfig;
+  worker: WorkerConfig;
+  workerId: string;
+  adapter: HarnessAdapter;
+  /** Normalised `cwd` (separators unified, `..` folded). */
+  cwd: string;
+}
+
+type PlanResult = { ok: true; plan: JobPlan } | { ok: false; rejection: WorkerRejection };
+
+interface LiveJob {
+  readonly abort: AbortController;
+  readonly finished: Promise<void>;
+  markFinished: () => void;
+  pid?: number;
+  terminate?: (graceMs: number) => void;
+  terminatedBy?: 'cancel' | 'timeout';
+}
+
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createJobId(): string {
+  return `job_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function lockKeyFor(workerId: string, cwd: string): string {
+  return `${workerId}\u0000${cwd}`;
+}
+
+function targetOf(worker: WorkerConfig): SshTarget {
+  return {
+    host: worker.host,
+    port: worker.port,
+    user: worker.user,
+    keyPath: worker.key_path,
+    hostKeyChecking: worker.host_key_checking,
+    os: worker.os,
+  };
+}
+
+function resolveTimeoutMs(requested: number | undefined, cap: number): number {
+  if (requested === undefined || !Number.isFinite(requested) || requested <= 0) return cap;
+  return Math.min(Math.trunc(requested), cap);
+}
+
+/**
+ * `summarize` of the row's harness, or the raw tail when the row names a harness
+ * this build no longer supports. Going through the adapter keeps a smarter
+ * conclusion a one-file change for a harness that wants one.
+ */
+function summarize(harness: string, text: string): string {
+  const adapter = getHarnessAdapter(harness);
+  return adapter ? adapter.summarize(text) : text.slice(-600);
+}
+
+/** Prose companion to a rejection's JSON code — for the model and the card. */
+function describeRejection(rejection: WorkerRejection): string {
+  const detail = rejection.detail ?? {};
+  switch (rejection.reason) {
+    case 'unknown_bot':
+      return `bot '${String(detail.bot ?? '')}' is not in bots.items`;
+    case 'worker_not_configured':
+      return `bot '${String(detail.bot ?? '')}' lists no workers in bots.items[].workers`;
+    case 'unknown_worker':
+      return `worker '${String(detail.worker ?? '')}' is not in workers:`;
+    case 'worker_not_allowed':
+      return `bot '${String(detail.bot ?? '')}' may not dispatch to worker '${String(
+        detail.worker ?? '',
+      )}' (allowed: ${String(detail.allowed ?? 'none')})`;
+    case 'harness_not_supported':
+      return `harness '${String(detail.harness ?? '')}' is not supported on worker '${String(
+        detail.worker ?? '',
+      )}'`;
+    case 'cwd_outside_workspace_roots':
+      return `cwd '${String(detail.cwd ?? '')}' is outside workspace_roots (${
+        String(detail.roots ?? '') || 'none configured'
+      })`;
+    case 'concurrency_limit':
+      return `worker dispatch refused: ${String(
+        detail.limit ?? '',
+      )} jobs already running for this bot (max_concurrency)`;
+    case 'hourly_limit':
+      return `worker dispatch refused: ${String(
+        detail.limit ?? '',
+      )} jobs in the last hour (max_jobs_per_hour)`;
+    default:
+      return `worker dispatch refused: ${rejection.reason}`;
+  }
+}
+
+export class WorkerPlane {
+  private readonly config: AppConfig;
+  private readonly logger: Logger;
+  private readonly jobs: WorkerJobRepository;
+  private readonly transport: WorkerTransport;
+  private readonly spillDir: string;
+  private readonly now: () => number;
+  private readonly progressIntervalMs: number;
+  private readonly killGraceMs: number;
+  private readonly locks = new KeyedLock();
+  private readonly live = new Map<string, LiveJob>();
+
+  constructor(options: WorkerPlaneOptions) {
+    this.config = options.config;
+    this.logger = options.logger;
+    this.jobs = options.workerJobRepository;
+    this.transport = options.transport ?? new SshTransport({ logger: options.logger });
+    this.spillDir =
+      options.spillDir ?? path.join(path.dirname(options.config.database.path), 'worker-output');
+    this.now = options.now ?? (() => Date.now());
+    this.progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS;
+    this.killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  }
+
+  /**
+   * Dispatch one job. Returns as soon as the row exists and the process is
+   * spawned (or the job is queued behind another one on the same cwd).
+   */
+  async run(input: WorkerRunInput): Promise<WorkerRunResult> {
+    const planResult = this.planJob(input);
+    const jobId = createJobId();
+
+    if (!planResult.ok) {
+      this.recordRejection(jobId, input, planResult.rejection);
+      return {
+        jobId,
+        workerId: input.workerId ?? '',
+        harness: input.harness,
+        status: 'rejected',
+        rejection: planResult.rejection,
+      };
+    }
+
+    const plan = planResult.plan;
+    const lockKey = lockKeyFor(plan.workerId, plan.cwd);
+    const slot = this.locks.tryAcquire(lockKey);
+    const startedAt = this.now();
+
+    this.jobs.insert({
+      id: jobId,
+      botId: input.botId,
+      workerId: plan.workerId,
+      harness: plan.adapter.id,
+      prompt: input.prompt,
+      cwd: plan.cwd,
+      channel: input.channel,
+      chatId: input.chatId,
+      requestedBy: input.requestedBy,
+      status: slot ? 'running' : 'queued',
+      triggerMsg: input.triggerMsg ?? null,
+      startedAt,
+    });
+
+    const deferred = createDeferred();
+    const state: LiveJob = {
+      abort: new AbortController(),
+      finished: deferred.promise,
+      markFinished: deferred.resolve,
+    };
+    this.live.set(jobId, state);
+
+    const execution = this.executeJob({ jobId, plan, input, state, slot, startedAt });
+
+    if (input.wait) {
+      await execution;
+      const row = this.jobs.findById(jobId);
+      return {
+        jobId,
+        workerId: plan.workerId,
+        harness: plan.adapter.id,
+        status: row?.status ?? 'error',
+        exitCode: row?.exit_code ?? null,
+        summary: plan.adapter.summarize(row?.output_tail ?? row?.output_head ?? ''),
+        sessionRef: row?.session_ref ?? undefined,
+      };
+    }
+
+    // Background execution: the rejection is already in the row (executeJob
+    // never throws), so this handler is a last-resort log, not control flow.
+    execution.catch((err: unknown) => {
+      this.logger.error({ err, jobId }, '[bots] worker job crashed outside its own error path');
+    });
+
+    return {
+      jobId,
+      workerId: plan.workerId,
+      harness: plan.adapter.id,
+      status: slot ? 'running' : 'queued',
+      pid: state.pid,
+    };
+  }
+
+  /** One job, scoped to the bot that may see it. */
+  getStatus(botId: string, jobId: string): WorkerJobView | undefined {
+    const row = this.jobs.findById(jobId);
+    if (!row || row.bot_id !== botId) return undefined;
+    const rejection = parseRejectionHead(row.output_head);
+    return {
+      jobId,
+      status: row.status,
+      workerId: row.worker_id,
+      harness: row.harness,
+      cwd: row.cwd,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      exitCode: row.exit_code,
+      sessionRef: row.session_ref,
+      lastLines: summarize(row.harness, row.output_tail ?? row.output_head ?? ''),
+      ...(rejection ? { rejection } : {}),
+      live: this.live.has(jobId),
+    };
+  }
+
+  /**
+   * One page of a job's output (§16.5).
+   *
+   * A job whose output stayed inside the row's head+tail has no spill file, so
+   * the same paging is applied to the composed head+tail text — the caller never
+   * has to know which storage answered.
+   */
+  async readOutput(
+    botId: string,
+    jobId: string,
+    options: ReadOutputOptions = {},
+  ): Promise<WorkerOutputPage | undefined> {
+    const row = this.jobs.findById(jobId);
+    if (!row || row.bot_id !== botId) return undefined;
+    const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+    const limit = Math.max(1, Math.trunc(options.limit ?? DEFAULT_PAGE_BYTES));
+
+    if (row.output_full) {
+      try {
+        const page = await readSpillPage(row.output_full, offset, limit);
+        return { jobId, ...page };
+      } catch (err) {
+        // A deleted spill file must not break the job detail page: fall through
+        // to the head+tail the row still holds.
+        this.logger.warn({ err, jobId }, '[bots] spill file unreadable, serving row output');
+      }
+    }
+    const composed = [row.output_head ?? '', row.output_tail ?? '']
+      .filter((part) => part.length > 0)
+      .join('\n\n');
+    return { jobId, ...pageText(composed, offset, limit) };
+  }
+
+  /**
+   * Stop a job: SIGTERM, then SIGKILL after the grace period (§7.5).
+   *
+   * A `queued` job is cancelled through its abort signal instead — it never
+   * started, so there is no process to signal and no pid to report.
+   */
+  async cancel(botId: string, jobId: string): Promise<WorkerCancelResult> {
+    const row = this.jobs.findById(jobId);
+    if (!row || row.bot_id !== botId) return { cancelled: false };
+
+    // A settled row has nothing to kill: report its state instead of pretending
+    // we cancelled something (and do not overwrite a `success` with `cancelled`).
+    if (row.status !== 'queued' && row.status !== 'running') {
+      return { cancelled: false, status: row.status };
+    }
+
+    const state = this.live.get(jobId);
+    if (!state) {
+      // No local handle: the row was left by an earlier process (the boot sweep
+      // marks those `orphaned`). Honour the user's intent anyway.
+      this.jobs.update(jobId, { status: 'cancelled', endedAt: this.now() });
+      return { cancelled: true, status: 'cancelled' };
+    }
+
+    state.terminatedBy = 'cancel';
+    state.abort.abort();
+    state.terminate?.(this.killGraceMs);
+    await state.finished;
+    const after = this.jobs.findById(jobId);
+    return {
+      cancelled: true,
+      ...(state.pid !== undefined ? { killedPid: state.pid } : {}),
+      status: after?.status,
+    };
+  }
+
+  /** Terminate every job this process started (hot reload / shutdown). */
+  async shutdown(): Promise<void> {
+    const states = [...this.live.values()];
+    for (const state of states) {
+      state.terminatedBy = 'cancel';
+      state.abort.abort();
+      state.terminate?.(this.killGraceMs);
+    }
+    await Promise.all(states.map((state) => state.finished));
+  }
+
+  // ── Admission ──
+
+  /**
+   * Guards, in the order the supervisor fixed: static checks first (they cost
+   * nothing and must fail closed), then the §15.4 circuit breakers.
+   */
+  private planJob(input: WorkerRunInput): PlanResult {
+    const reject = (
+      reason: WorkerRejectionReason,
+      detail: Record<string, string | number> = {},
+    ): PlanResult => ({ ok: false, rejection: { reason, detail } });
+
+    const bot = this.config.bots?.items.find((item) => item.id === input.botId);
+    if (!bot) return reject('unknown_bot', { bot: input.botId });
+    if (bot.workers.length === 0) return reject('worker_not_configured', { bot: bot.id });
+
+    const workerId = input.workerId ?? bot.workers[0];
+    if (!bot.workers.includes(workerId)) {
+      return reject('worker_not_allowed', {
+        bot: bot.id,
+        worker: workerId,
+        allowed: bot.workers.join(','),
+      });
+    }
+
+    const worker = this.config.workers?.find((item) => item.id === workerId);
+    if (!worker) return reject('unknown_worker', { worker: workerId });
+
+    const adapter = getHarnessAdapter(input.harness);
+    if (!adapter) return reject('harness_not_supported', { harness: input.harness });
+    if (!worker.harnesses.includes(adapter.id)) {
+      return reject('harness_not_supported', {
+        harness: adapter.id,
+        worker: worker.id,
+        supported: worker.harnesses.join(','),
+      });
+    }
+
+    const workspace = checkWorkspaceRoots(input.cwd, worker.workspace_roots, worker.os);
+    if (!workspace.allowed) {
+      return reject('cwd_outside_workspace_roots', {
+        cwd: workspace.resolvedCwd,
+        roots: worker.workspace_roots.join(','),
+      });
+    }
+
+    // Circuit breakers last: a refusal above must not consume budget, and a
+    // refusal here must not have touched the network.
+    const live = this.jobs.listLive().filter((row) => row.bot_id === bot.id).length;
+    if (live >= bot.policy.max_concurrency) {
+      return reject('concurrency_limit', { limit: bot.policy.max_concurrency, live });
+    }
+    const lastHour = this.jobs.countStartedSince(bot.id, this.now() - HOUR_MS);
+    if (lastHour >= bot.policy.max_jobs_per_hour) {
+      return reject('hourly_limit', { limit: bot.policy.max_jobs_per_hour, lastHour });
+    }
+
+    return {
+      ok: true,
+      plan: { bot, worker, workerId: worker.id, adapter, cwd: workspace.resolvedCwd },
+    };
+  }
+
+  /**
+   * Write the refusal as a `rejected` row (§15.4): a row, not an exception, so
+   * the audit trail shows what was asked and why it never ran. The first line of
+   * `output_head` is the machine-readable code, the second the prose.
+   */
+  private recordRejection(jobId: string, input: WorkerRunInput, rejection: WorkerRejection): void {
+    const at = this.now();
+    this.jobs.insert({
+      id: jobId,
+      botId: input.botId,
+      workerId: input.workerId ?? '',
+      harness: input.harness,
+      prompt: input.prompt,
+      cwd: input.cwd,
+      channel: input.channel,
+      chatId: input.chatId,
+      requestedBy: input.requestedBy,
+      status: 'rejected',
+      triggerMsg: input.triggerMsg ?? null,
+      startedAt: at,
+    });
+    this.jobs.update(jobId, {
+      endedAt: at,
+      outputHead: `${formatRejectionHead(rejection)}\n${describeRejection(rejection)}`,
+    });
+    this.logger.info(
+      { jobId, reason: rejection.reason, detail: rejection.detail, bot: input.botId },
+      '[bots] worker dispatch rejected',
+    );
+  }
+
+  // ── Execution ──
+
+  private async executeJob(context: {
+    jobId: string;
+    plan: JobPlan;
+    input: WorkerRunInput;
+    state: LiveJob;
+    slot: (() => void) | undefined;
+    startedAt: number;
+  }): Promise<void> {
+    const { jobId, plan, input, state } = context;
+    let slot = context.slot;
+    try {
+      if (!slot) {
+        // Queued: another job holds this (worker, cwd). The wait is bounded by
+        // the job's own wall clock so a stuck holder cannot queue forever.
+        try {
+          slot = await this.locks.acquire(lockKeyFor(plan.workerId, plan.cwd), {
+            timeoutMs: plan.bot.policy.max_wall_clock_ms,
+            signal: state.abort.signal,
+          });
+        } catch (err) {
+          const cancelled = err instanceof LockAbortedError || state.terminatedBy === 'cancel';
+          const status: WorkerJobStatus = cancelled ? 'cancelled' : 'timeout';
+          const note = cancelled
+            ? '[plane] cancelled while queued\n'
+            : `[plane] timed out waiting for another job on ${plan.cwd}\n`;
+          this.jobs.update(jobId, {
+            status,
+            endedAt: this.now(),
+            outputHead: note,
+            outputTail: note,
+          });
+          this.logger.info({ jobId, status }, '[bots] worker job left the queue');
+          return;
+        }
+      }
+
+      this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
+      await this.runTransport(jobId, plan, input, state);
+    } catch (err) {
+      this.logger.error({ err, jobId }, '[bots] worker job failed');
+      this.jobs.update(jobId, { status: 'error', endedAt: this.now() });
+    } finally {
+      slot?.();
+      this.live.delete(jobId);
+      state.markFinished();
+    }
+  }
+
+  private async runTransport(
+    jobId: string,
+    plan: JobPlan,
+    input: WorkerRunInput,
+    state: LiveJob,
+  ): Promise<void> {
+    const policy = plan.bot.policy;
+    const timeoutMs = resolveTimeoutMs(input.timeoutMs, policy.max_wall_clock_ms);
+    const spill = new OutputSpill({
+      jobId,
+      dir: this.spillDir,
+      maxBytes: policy.max_output_bytes,
+    });
+    const events: WorkerEvent[] = [];
+    const startedAt = this.now();
+    let lastEmitAt = 0;
+    let lastLine = '';
+
+    const emit = (phase: WorkerProgress['phase'], line: string): void => {
+      if (!input.onProgress) return;
+      try {
+        input.onProgress({
+          jobId,
+          phase,
+          line,
+          elapsedMs: Math.max(0, this.now() - startedAt),
+        });
+      } catch (err) {
+        // A progress sink (a chat push) must never break the job it reports on.
+        this.logger.debug({ err, jobId }, '[bots] progress sink threw');
+      }
+    };
+
+    const onStdoutLine = (line: string): void => {
+      spill.append(`${line}\n`);
+      const event = plan.adapter.parseLine(line);
+      if (!event) return;
+      events.push(event);
+      if (event.text) lastLine = event.text.trim().replace(/\s+/g, ' ').slice(0, 160);
+      const nowMs = this.now();
+      if (nowMs - lastEmitAt >= this.progressIntervalMs) {
+        lastEmitAt = nowMs;
+        emit('running', lastLine || `${plan.adapter.id}: running`);
+      }
+    };
+    const onStderrLine = (line: string): void => {
+      // stderr is where a failing CLI puts its actual error; keeping it in the
+      // same log (and the same tail) is what makes a failed job diagnosable.
+      spill.append(`[stderr] ${line}\n`);
+    };
+
+    const command = buildRemoteCommand({
+      shell: plan.worker.shell,
+      runner: plan.worker.runner,
+      harness: plan.adapter.id,
+      cwd: plan.cwd,
+      os: plan.worker.os,
+      ...(input.sessionRef ? { resume: input.sessionRef } : {}),
+    });
+    this.logger.debug(
+      {
+        jobId,
+        worker: plan.workerId,
+        harness: plan.adapter.id,
+        cwd: plan.cwd,
+        // The phone-side mirror of the far side's argv (§7.4) — audit only; the
+        // runner owns the translation (§7.2).
+        harnessArgv: plan.adapter.buildArgv({
+          cwd: plan.cwd,
+          ...(input.sessionRef ? { resume: input.sessionRef } : {}),
+        }),
+      },
+      '[bots] worker job starting',
+    );
+
+    const run = this.transport.run({
+      target: targetOf(plan.worker),
+      command,
+      prompt: input.prompt,
+      onStdoutLine,
+      onStderrLine,
+    });
+    state.pid = run.pid;
+    state.terminate = (graceMs: number) => run.terminate(graceMs);
+
+    const timer = setTimeout(() => {
+      if (state.terminatedBy === undefined) state.terminatedBy = 'timeout';
+      spill.append(`[plane] wall clock limit ${timeoutMs}ms reached\n`);
+      run.terminate(this.killGraceMs);
+    }, timeoutMs);
+    timer.unref?.();
+
+    let result;
+    try {
+      result = await run.done;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (result.error) spill.append(`[transport] ${result.error}\n`);
+    if (spill.chars === 0 && result.stderr.length > 0) spill.append(result.stderr);
+
+    const status: WorkerJobStatus =
+      state.terminatedBy === 'timeout'
+        ? 'timeout'
+        : state.terminatedBy === 'cancel'
+          ? 'cancelled'
+          : result.exitCode === 0
+            ? 'success'
+            : 'error';
+
+    await spill.flush();
+    if (spill.error) {
+      this.logger.warn({ jobId, err: spill.error }, '[bots] output spill failed');
+    }
+
+    this.jobs.update(jobId, {
+      status,
+      exitCode: result.exitCode,
+      outputHead: spill.head,
+      outputTail: spill.tail,
+      outputFull: spill.spillPath ?? null,
+      sessionRef: plan.adapter.extractSessionId(events) ?? input.sessionRef ?? null,
+      endedAt: this.now(),
+    });
+
+    this.logger.info(
+      {
+        jobId,
+        worker: plan.workerId,
+        harness: plan.adapter.id,
+        status,
+        exitCode: result.exitCode,
+        chars: spill.chars,
+        spilled: spill.spillPath !== undefined,
+      },
+      '[bots] worker job finished',
+    );
+
+    emit('finished', plan.adapter.summarize(spill.tail || spill.head) || status);
+  }
+}

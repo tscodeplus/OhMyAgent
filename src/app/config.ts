@@ -406,6 +406,123 @@ export const conversationSearchSectionSchema = z
   })
   .default({});
 
+// ---------------------------------------------------------------------------
+// bots: + workers: sections (MyDocs/BOT_FEATURE_PLAN.md §5.1)
+// ---------------------------------------------------------------------------
+//
+// Both keys are snake_case inside AppConfig, the shortcut
+// `memory.provenance_backfill` already takes: the loader hands the YAML node
+// through as written and zod owns the defaults, so a hand-written file, a WebUI
+// save and this schema cannot disagree about spelling. The TypeScript shapes live
+// in types.ts (`BotsSectionConfig`, `WorkerConfig`) — `loadConfig`'s `AppConfig`
+// return type makes an out-of-sync interface a typecheck error, not a runtime
+// surprise.
+
+/** One chat a bot answers on (`bot_bindings` is keyed by exactly this pair). */
+export const botChannelSchema = z
+  .object({
+    channel: z.enum(['feishu', 'telegram', 'wechat', 'qq', 'webui']),
+    chat: z.string().min(1),
+  })
+  .strict()
+  // The `*` wildcard means "every chat on this channel". Only WebUI may claim
+  // that: it is the operator's own browser. A `feishu`/`qq` binding written as
+  // `chat: "*"` would silently route every chat in that workspace to one bot —
+  // the most dangerous typo this layer can absorb, and zod is the only place
+  // that can refuse it before it becomes a live route.
+  .superRefine((value, ctx) => {
+    if (value.chat === '*' && value.channel !== 'webui') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['chat'],
+        message: `chat: "*" is only allowed for the webui channel (${value.channel} needs an explicit chat id)`,
+      });
+    }
+  });
+
+/**
+ * The bot's circuit-breaker budget (§15.4). Every default is the plan's: zero
+ * approvals, a 30 s undo window on the three irreversible actions, and four
+ * limits whose purpose is to stop and report rather than to prompt.
+ *
+ * `z.coerce` on the numbers keeps `${ENV}` interpolation working.
+ */
+export const botPolicySchema = z
+  .object({
+    /** Tool names that must be approved first. Deliberately empty (§15.5). */
+    require_approval: z.array(z.string()).default([]),
+    undo_window_ms: z.coerce.number().int().nonnegative().default(30_000),
+    confirm_irreversible: z
+      .array(z.string())
+      .default(['git_push_force', 'push_to_main', 'drop_database']),
+    max_concurrency: z.coerce.number().int().positive().default(2),
+    max_jobs_per_hour: z.coerce.number().int().positive().default(10),
+    max_wall_clock_ms: z.coerce.number().int().positive().default(1_800_000),
+    max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
+    allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
+  })
+  .strict()
+  .default({});
+
+export const botItemSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    /** An `agents:` entry id — persona, model and tool profile are inherited. */
+    agent: z.string().min(1),
+    persona_append: z.string().default(''),
+    channels: z.array(botChannelSchema).default([]),
+    /** Memory scope this bot reads and writes, e.g. `bot:dev`. */
+    memory_scope: z.string().min(1),
+    /** Worker ids; each one must exist in `workers:` (checked below). */
+    workers: z.array(z.string()).default([]),
+    policy: botPolicySchema,
+  })
+  .strict();
+
+/**
+ * The `bots:` section.
+ *
+ * An OBJECT rather than a bare array, because §17.1 has to tell "no section"
+ * (layer does not exist) from `enabled: false` (exists but off, WebUI keeps the
+ * onboarding entry). `bots: {}` is a valid no-op, exactly like `judge: {}`.
+ */
+export const botsSectionSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    items: z.array(botItemSchema).default([]),
+  })
+  // Strict like every nested bot object: a typo (`enabld: true`) must join the
+  // startup aggregate error instead of validating clean and silently leaving the
+  // layer off.
+  .strict();
+
+/**
+ * One `workers[]` entry. `host_key_checking` mirrors `SSHPool`'s two modes
+ * (`accept-new` is TOFU) — those are the only two the pool implements, so `no` is
+ * not offered. `port` defaults to 8022, the reference sshd's port: §1.2 is explicit
+ * that a worker is NOT on 22, and a silent 22 would fail as an SSH timeout rather
+ * than as a config error. `os` reuses the repo's platform vocabulary (`win32` is
+ * spelled `windows` here, the way `config.yaml` writes it).
+ */
+export const workerSectionSchema = z
+  .object({
+    id: z.string().min(1),
+    host: z.string().min(1),
+    port: z.coerce.number().int().positive().max(65535).default(8022),
+    user: z.string().min(1),
+    key_path: z.string().min(1),
+    host_key_checking: z.enum(['accept-new', 'strict']).default('accept-new'),
+    os: z.enum(['windows', 'linux', 'darwin']).default('windows'),
+    runner: z.string().min(1),
+    shell: z.string().min(1).default('node'),
+    harnesses: z.array(z.enum(['codex', 'claude', 'pi', 'dsh'])).default([]),
+    workspace_roots: z.array(z.string().min(1)).default([]),
+  })
+  .strict();
+
+export const workersSectionSchema = z.array(workerSectionSchema);
+
 export type NotesSectionConfig = z.infer<typeof notesSectionSchema>;
 export type ConversationSearchSectionConfig = z.infer<typeof conversationSearchSectionSchema>;
 
@@ -416,6 +533,11 @@ export const configSchema = z.object({
   // keeps a config.yaml without `archive:` fully inert.
   archive: archiveSectionSchema.optional(),
   judge: judgeSectionSchema.optional(),
+  // Same again for the bot layer: `.optional()` on both keys is what makes an
+  // absent section mean "the layer does not exist" (§17.1) instead of
+  // "enabled with empty items".
+  bots: botsSectionSchema.optional(),
+  workers: workersSectionSchema.optional(),
   logging: z
     .object({
       level: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
@@ -1192,6 +1314,74 @@ export const configSchema = z.object({
   mcp: mcpSectionSchema.optional(),
 });
 
+/**
+ * The cross-section bot invariants (§5.1) — the checks no single field can make:
+ *
+ *  - a duplicated `bots.items[].id` or `workers[].id` would upsert over the row
+ *    the other entry wrote, so the second bot would silently become the first;
+ *  - a bot naming a worker that does not exist would dispatch nowhere;
+ *  - two bots bound to the same `(channel, chat)` would collide on
+ *    `bot_bindings`' primary key, and the loser would stop answering.
+ *
+ * Kept OFF `configSchema` itself so `configSchema.shape` stays available to the
+ * mapping-completeness test. Every message names the conflicting value: the
+ * aggregate error prints `path: message`, and "duplicate id" without the id is
+ * an error nobody can act on.
+ */
+const configWithBotInvariantsSchema = configSchema.superRefine((config, ctx) => {
+  const workerIds = new Set<string>();
+  (config.workers ?? []).forEach((worker, index) => {
+    if (workerIds.has(worker.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['workers', index, 'id'],
+        message: `duplicate worker id '${worker.id}'`,
+      });
+    }
+    workerIds.add(worker.id);
+  });
+
+  const bots = config.bots;
+  if (!bots) return;
+
+  const botIds = new Set<string>();
+  const bindings = new Map<string, string>();
+  bots.items.forEach((bot, index) => {
+    const path = ['bots', 'items', index];
+    if (botIds.has(bot.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [...path, 'id'],
+        message: `duplicate bot id '${bot.id}'`,
+      });
+    }
+    botIds.add(bot.id);
+
+    for (const workerId of bot.workers) {
+      if (!workerIds.has(workerId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [...path, 'workers'],
+          message: `bot '${bot.id}' references unknown worker '${workerId}'`,
+        });
+      }
+    }
+
+    for (const binding of bot.channels) {
+      const key = `${binding.channel}:${binding.chat}`;
+      const owner = bindings.get(key);
+      if (owner !== undefined && owner !== bot.id) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [...path, 'channels'],
+          message: `chat '${binding.chat}' on '${binding.channel}' is already bound to bot '${owner}'`,
+        });
+      }
+      bindings.set(key, bot.id);
+    }
+  });
+});
+
 let cachedConfig: AppConfig | null = null;
 /** Prevent concurrent loadConfig() calls from racing after resetConfig(). */
 let loadInProgress = false;
@@ -1804,7 +1994,7 @@ export function loadConfig(
       raw = buildRawFromEnv(env);
     }
 
-    const result = configSchema.safeParse(raw);
+    const result = configWithBotInvariantsSchema.safeParse(raw);
     if (!result.success) {
       const errors = result.error.issues
         .map((i) => `  ${i.path.join('.')}: ${i.message}`)

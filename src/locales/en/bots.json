@@ -1,0 +1,38 @@
+{
+  "off": "The bot layer is off (no `bots:` section, or `bots.enabled: false` in config.yaml).",
+  "usage": "Usage:\n/bot list — bots and which one owns this chat\n/bot switch <id> — rebind this chat\n/bot job <id> — one job's status and last lines\n/bot kill <id|--all> — stop one job, or every job this chat is running",
+  "list": {
+    "header": "Bots:",
+    "item": "· {{name}} ({{id}}) — agent {{agent}}{{mark}}",
+    "current": "  ← this chat",
+    "empty": "No bots are configured yet. Add a `bots:` section to config.yaml."
+  },
+  "switch": {
+    "usage": "Usage: /bot switch <id> — ids are listed by /bot list",
+    "noChat": "This message has no chat to bind. Send the command from the chat itself.",
+    "unknown": "No bot with that id: {{id}}",
+    "done": "This chat now answers as {{name}} ({{id}})."
+  },
+  "job": {
+    "usage": "Usage: /bot job <id> — ids come from worker_run",
+    "notBound": "This chat is not bound to a bot, so it has no jobs. Bind one with /bot switch <id>.",
+    "notFound": "No job {{id}} here (unknown id, or it belongs to another bot).",
+    "header": "job {{id}} — {{status}}",
+    "meta": "{{harness}} · {{worker}} · {{cwd}}",
+    "elapsed": "elapsed {{elapsed}}",
+    "exitCode": "exit code {{code}}",
+    "session": "session: {{ref}}",
+    "rejected": "refused: {{reason}}",
+    "output": "last output:\n{{lines}}",
+    "live": "still live — stop it with /bot kill {{id}}"
+  },
+  "kill": {
+    "usage": "Usage: /bot kill <id> or /bot kill --all",
+    "notBound": "This chat is not bound to a bot, so it has no jobs to stop.",
+    "notFound": "No job {{id}} here (unknown id, or it belongs to another bot).",
+    "settled": "job {{id}} had already finished ({{status}}) — nothing to stop.",
+    "done": "Stopped job {{id}}{{pid}}.",
+    "allEmpty": "No job from this chat is running.",
+    "allDone": "Stopped {{count}} job(s)."
+  }
+}

@@ -25,6 +25,8 @@ import { migrateV37 } from './migration-v37.js';
 import { migrateV38 } from './migration-v38.js';
 import { migrateV39 } from './migration-v39.js';
 import { migrateV40 } from './migration-v40.js';
+import { migrateV41 } from './migration-v41.js';
+
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
 import { createLogger } from '../app/logger.js';
@@ -343,6 +345,26 @@ export function openDatabase(dbPath: string): Database.Database {
     migrateV37(db);
   } catch (err) {
     logger.warn({ err }, '[V37] notes retention migration failed — continuing');
+  }
+
+  // v41: the bot layer's four tables (bots, bot_bindings, workers, worker_jobs).
+  // A new table set, so it runs after applySchema like v31/v32/v33 — schema.ts
+  // declares none of them and therefore has no index that could reference a
+  // missing column. Every statement is IF NOT EXISTS, so a replay is free.
+  //
+  // These tables are created at migration time like every other table in this
+  // database, NOT lazily on first enable: one schema shape beats two, and a
+  // missing table discovered at dispatch time would be a runtime error instead
+  // of a boot-time one. Nothing reads them while the layer is off, and the
+  // "created" line is DEBUG on purpose — §17.1 forbids log noise on deployments
+  // that never turn the layer on, not a silent schema.
+  try {
+    const v41Result = migrateV41(db);
+    if (v41Result.created) {
+      logger.debug('[V41] created bot tables (bots, bot_bindings, workers, worker_jobs)');
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V41] bot tables migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

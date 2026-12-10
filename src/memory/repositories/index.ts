@@ -56,3 +56,17 @@ export {
   extractQueryTerms,
 } from './memory-term-repository.js';
 export type { MemoryTermInput, MemoryTermMatch } from './memory-term-repository.js';
+
+export { BotRepository } from './bot-repository.js';
+export type { BotRow, BotBindingRow, UpsertBotInput, BindBotInput } from './bot-repository.js';
+
+export { WorkerRepository } from './worker-repository.js';
+export type { WorkerRow, WorkerStatus, UpsertWorkerInput } from './worker-repository.js';
+
+export { WorkerJobRepository } from './worker-job-repository.js';
+export type {
+  WorkerJobRow,
+  WorkerJobStatus,
+  InsertWorkerJobInput,
+  WorkerJobPatch,
+} from './worker-job-repository.js';

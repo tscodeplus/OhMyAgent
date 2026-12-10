@@ -1002,6 +1002,15 @@ export interface TransformOptions {
   /** Optional dynamic persona context. Prepended so current preferences override stale context. */
   personaContextProvider?: () => string;
   /**
+   * Bot-layer memory scope (MyDocs/BOT_FEATURE_PLAN.md §5.1): a chat bound to a
+   * bot recalls *that bot's* memories (`memory_scope: "bot:dev"`) instead of the
+   * shared user pool. `scope`/`scopeKey` are the two halves of that string.
+   *
+   * Absent (no bot, or the layer is off) leaves both recall paths byte-identical
+   * to the pre-bot behaviour — the option is pure narrowing when it is present.
+   */
+  memoryScope?: { scope: string; scopeKey?: string };
+  /**
    * Optional episodic provider (plan §6 K1-4): raw conversation excerpts for a
    * recall-shaped query, best first. Receives the turn's user text — the search
    * needs the query, unlike the persona provider.
@@ -1892,6 +1901,9 @@ export function createTransformContext(options?: TransformOptions) {
                 // `scope: 'session'` summary from any past session of this
                 // agent is a full-weight `current`-pool candidate.
                 scopeKey: sessionKey,
+                // A bot chat recalls inside the bot's scope; the session key
+                // above keeps its session-reweighting meaning either way.
+                ...(options?.memoryScope ? { accessScope: options.memoryScope } : {}),
               });
               if (snapshotMode === 'first') {
                 state.snapshotMemoryCache.set(cacheKey, memories);
@@ -1945,7 +1957,12 @@ export function createTransformContext(options?: TransformOptions) {
               const memories = await memoryRetriever.retrieve({
                 query,
                 topK: cacheProfile === 'deepseek' ? 8 : 5,
-                scope: 'user', // limit to user-scoped memories
+                // Bot chats recall inside the bot's own scope instead of the
+                // shared user pool (§5.1); no bot keeps `user`, unchanged.
+                scope: options?.memoryScope?.scope ?? 'user',
+                ...(options?.memoryScope?.scopeKey !== undefined
+                  ? { scopeKey: options.memoryScope.scopeKey }
+                  : {}),
               });
 
               if (memories.length > 0) {

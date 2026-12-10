@@ -53,6 +53,7 @@ import { readdir } from 'node:fs/promises';
 
 // Computer Use (provider logic extracted to composers/computer-use-services.ts)
 import { normalizeComputerUseSettings } from '../computer-use/settings.js';
+import { withTimeout } from '../shared/with-timeout.js';
 
 // v4 Phase 5: Orchestrator
 import { createMemoryServices } from './composers/memory-services.js';
@@ -64,6 +65,7 @@ import { createSchedulers } from './composers/scheduler-services.js';
 import { createComputerUseServices } from './composers/computer-use-services.js';
 import { createAgentServices } from './composers/agent-services.js';
 import { createMcpServices } from './composers/mcp-services.js';
+import { createBotRuntime } from './composers/bot-runtime.js';
 import { startJudgeAutopilot } from './judge-autopilot.js';
 import { JudgeEngine } from '../judge/engine.js';
 import { JudgeLedger } from '../judge/ledger.js';
@@ -829,6 +831,32 @@ async function runBootstrap(): Promise<BootstrapResult> {
   };
   servicesRef.current = services;
 
+  // ─── Bot layer (MyDocs/BOT_FEATURE_PLAN.md §17.1–17.2) ───
+  // The ONE mount block this experimental layer gets in bootstrap. With
+  // `bots:` absent or `bots.enabled: false`, `createBotRuntime` returns
+  // `undefined` before constructing anything: no repository, no router, no
+  // worker plane, no transport, and no service on `AppServices` — which is
+  // exactly what the agent assembly checks before it looks for a bot. Nothing
+  // above or below this block is reordered.
+  const botRuntime = createBotRuntime({
+    config,
+    db,
+    logger,
+    resolveAgent: (agentId) => agentManager.get(agentId),
+    policyCenter,
+    getServices: () => servicesRef.current,
+  });
+  if (botRuntime) {
+    services.bots = botRuntime;
+    // `/bot` reads the same runtime; `deps.bots` is absent while the layer is off,
+    // so the command answers "not enabled" instead of reaching a repository.
+    commandDeps.bots = {
+      router: botRuntime.router,
+      plane: botRuntime.plane,
+      jobs: botRuntime.workerJobRepository,
+    };
+  }
+
   // ─── Register WebUI routes (after services are assembled) ───
 
   // Mutable ref for onConfigReload callback — assigned later after all services
@@ -1171,6 +1199,28 @@ async function runBootstrap(): Promise<BootstrapResult> {
         // Stop periodic dedup cleanup timer
         feishuRouter.stopCleanup();
         logger.info('[OhMyAgent] Dedup cleanup timer stopped');
+
+        // Bot layer (§7.5): terminate the jobs this process started and leave
+        // their rows `orphaned`, BEFORE the database closes — the final status
+        // write is the whole point. Bounded, and never allowed to fail the
+        // shutdown path: a hung SSH must not delay process exit past the
+        // supervisor's kill window.
+        if (services.bots) {
+          // Attach the handler BEFORE racing: the loser of the race keeps running,
+          // and its final `orphanLive()` write lands after `db.close()` below. An
+          // unhandled rejection there would reach src/index.ts and turn a slow
+          // shutdown into a fatal exit — exactly the hung-SSH case this bound is for.
+          const shutdown = services.bots
+            .shutdown()
+            .catch((err: unknown) =>
+              logger.warn({ err }, '[bots] shutdown failed — process exit will reap it'),
+            );
+          try {
+            await withTimeout(shutdown, 5_000, 'bot plane shutdown timed out');
+          } catch (err) {
+            logger.warn({ err }, '[bots] shutdown did not finish — process exit will reap it');
+          }
+        }
 
         // Close Vite dev server if active
         if (viteDevServer) {

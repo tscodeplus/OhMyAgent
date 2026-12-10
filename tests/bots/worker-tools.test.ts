@@ -1,0 +1,351 @@
+/**
+ * The four `worker_*` tools (MyDocs/BOT_FEATURE_PLAN.md §5.3, §15).
+ *
+ * Two contracts are load-bearing here and neither is about formatting:
+ *
+ *  - **no approval**: every worker tool resolves to `approvalDefault: 'none'` in
+ *    the *static* capability table (`getCapabilityForTool`, which the approval
+ *    gate reads). The static table wins over runtime registration, so a missing
+ *    entry would silently fall into the fail-closed `mutating` default and put a
+ *    card in front of every dispatch — exactly what §15 rules out;
+ *  - **no synchronous long job**: `wait: true` is refused unless a `timeout_ms`
+ *    at or below the 60 s ceiling is given, because the synchronous form would
+ *    otherwise wedge the turn (§5.3).
+ */
+
+import { describe, expect, it, afterEach } from 'vitest';
+import pino from 'pino';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type Database from 'better-sqlite3';
+import type {
+  AppConfig,
+  AppServices,
+  BotConfig,
+  BotPolicyConfig,
+  WorkerConfig,
+} from '../../src/app/types';
+import { openDatabase } from '../../src/memory/db';
+import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
+import { WorkerPlane } from '../../src/bots/worker-plane';
+import {
+  getCapabilityForTool,
+  approvalRiskForTool,
+} from '../../src/policy/tool-capability-registry';
+import { createToolContext } from '../../src/tools/platform/tool-context';
+import type { ToolDefinition } from '../../src/tools/platform/tool-definition';
+import {
+  createWorkerRunToolDefinition,
+  workerRunCapability,
+} from '../../src/tools/builtins/worker/run-definition';
+import {
+  createWorkerStatusToolDefinition,
+  workerStatusCapability,
+} from '../../src/tools/builtins/worker/status-definition';
+import {
+  createWorkerOutputToolDefinition,
+  workerOutputCapability,
+} from '../../src/tools/builtins/worker/output-definition';
+import {
+  createWorkerCancelToolDefinition,
+  workerCancelCapability,
+} from '../../src/tools/builtins/worker/cancel-definition';
+import { FakeTransport } from './fake-transport';
+
+const silentLogger = pino({ level: 'silent' });
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+});
+
+function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
+  return {
+    require_approval: [],
+    undo_window_ms: 30_000,
+    confirm_irreversible: ['git_push_force', 'push_to_main', 'drop_database'],
+    max_concurrency: 2,
+    max_jobs_per_hour: 10,
+    max_wall_clock_ms: 1_800_000,
+    max_output_bytes: 8_388_608,
+    allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
+    ...overrides,
+  };
+}
+
+const WORKER: WorkerConfig = {
+  id: 'win-main',
+  host: '192.168.1.203',
+  port: 8022,
+  user: 'ThinkPad',
+  key_path: '~/.ssh/id_ed25519_worker',
+  host_key_checking: 'accept-new',
+  os: 'windows',
+  runner: 'E:/Tools/oma-runner/runner.js',
+  shell: 'node',
+  harnesses: ['codex', 'claude', 'pi', 'dsh'],
+  workspace_roots: ['E:/Code'],
+};
+
+const BOT: BotConfig = {
+  id: 'dev',
+  name: '小D',
+  agent: 'coder',
+  persona_append: '',
+  channels: [{ channel: 'feishu', chat: 'oc_test' }],
+  memory_scope: 'bot:dev',
+  workers: ['win-main'],
+  policy: policy(),
+};
+
+const CONFIG = {
+  database: { path: path.join(tmpdir(), 'oma-worker-tools', 'app.db') },
+  workers: [WORKER],
+  bots: { enabled: true, items: [BOT] },
+} as unknown as AppConfig;
+
+const CODEX_LINES = [
+  '{"id":"0","msg":{"type":"session_configured","session_id":"019a-codex"}}',
+  '{"id":"1","msg":{"type":"agent_message","message":"fixed the type error"}}',
+];
+
+interface Harness {
+  plane: WorkerPlane;
+  repo: WorkerJobRepository;
+  transport: FakeTransport;
+  tools: {
+    run: ToolDefinition;
+    status: ToolDefinition;
+    output: ToolDefinition;
+    cancel: ToolDefinition;
+  };
+}
+
+function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Harness {
+  const db: Database.Database = openDatabase(':memory:');
+  const repo = new WorkerJobRepository(db);
+  const spillDir = mkdtempSync(path.join(tmpdir(), 'oma-worker-tools-spill-'));
+  const transport = new FakeTransport(script);
+  const plane = new WorkerPlane({
+    config: CONFIG,
+    logger: silentLogger,
+    workerJobRepository: repo,
+    transport,
+    spillDir,
+  });
+  cleanups.push(async () => {
+    await plane.shutdown();
+    db.close();
+    rmSync(spillDir, { recursive: true, force: true });
+  });
+  const deps = { plane, botId: BOT.id };
+  return {
+    plane,
+    repo,
+    transport,
+    tools: {
+      run: createWorkerRunToolDefinition(deps),
+      status: createWorkerStatusToolDefinition(deps),
+      output: createWorkerOutputToolDefinition(deps),
+      cancel: createWorkerCancelToolDefinition(deps),
+    },
+  };
+}
+
+function ctx(): ReturnType<typeof createToolContext> {
+  return createToolContext({} as AppServices, {
+    sessionId: 'feishu:oc_test',
+    channel: 'feishu',
+    chatId: 'oc_test',
+  });
+}
+
+type RunArgs = {
+  harness: 'codex' | 'claude' | 'pi' | 'dsh';
+  prompt: string;
+  cwd: string;
+  worker?: string;
+  session_ref?: string;
+  timeout_ms?: number;
+  wait?: boolean;
+};
+
+function runArgs(overrides: Partial<RunArgs> = {}): RunArgs {
+  return { harness: 'codex', prompt: 'run the tests', cwd: 'E:/Code/shop', ...overrides };
+}
+
+describe('worker tool surface', () => {
+  const { tools } = setup();
+
+  it('exposes the four tools under the names the design uses', () => {
+    expect(tools.run.name).toBe('worker_run');
+    expect(tools.status.name).toBe('worker_status');
+    expect(tools.output.name).toBe('worker_output');
+    expect(tools.cancel.name).toBe('worker_cancel');
+    for (const tool of Object.values(tools)) expect(tool.category).toBe('task');
+  });
+
+  it('declares exactly the capability the approval gate resolves', () => {
+    // The gate reads `getCapabilityForTool`, not the definition, so a drift
+    // between the two is an approval decision nobody would notice.
+    expect(tools.run.capability).toEqual(getCapabilityForTool('worker_run'));
+    expect(tools.status.capability).toEqual(getCapabilityForTool('worker_status'));
+    expect(tools.output.capability).toEqual(getCapabilityForTool('worker_output'));
+    expect(tools.cancel.capability).toEqual(getCapabilityForTool('worker_cancel'));
+    expect(workerRunCapability).toEqual(getCapabilityForTool('worker_run'));
+    expect(workerStatusCapability).toEqual(getCapabilityForTool('worker_status'));
+    expect(workerOutputCapability).toEqual(getCapabilityForTool('worker_output'));
+    expect(workerCancelCapability).toEqual(getCapabilityForTool('worker_cancel'));
+  });
+
+  it('never asks for approval — the bot path is 0-click by design (§15)', () => {
+    for (const name of ['worker_run', 'worker_status', 'worker_output', 'worker_cancel']) {
+      expect(getCapabilityForTool(name).approvalDefault).toBe('none');
+    }
+    // …but the risk labels still separate dispatch/kill from the read paths.
+    expect(approvalRiskForTool('worker_status', undefined)).toBe('low');
+    expect(approvalRiskForTool('worker_output', undefined)).toBe('low');
+    expect(approvalRiskForTool('worker_run', undefined)).toBe('medium');
+    expect(approvalRiskForTool('worker_cancel', undefined)).toBe('medium');
+  });
+});
+
+describe('worker_run', () => {
+  it('dispatches asynchronously and points the model at the job id', async () => {
+    const { tools, repo } = setup({ lines: CODEX_LINES });
+    const result = await tools.run.execute(runArgs(), ctx());
+
+    expect(result.isError).toBeFalsy();
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('job job_');
+    expect(text).toContain('worker_status');
+    expect(result.metadata).toMatchObject({ status: 'running', workerId: 'win-main' });
+
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    expect(repo.findById(jobId)?.requested_by).toBe('feishu:oc_test');
+  });
+
+  it('refuses wait: true without a short timeout', async () => {
+    const { tools, transport } = setup({ lines: CODEX_LINES });
+
+    const noTimeout = await tools.run.execute(runArgs({ wait: true }), ctx());
+    expect(noTimeout.isError).toBe(true);
+    expect((noTimeout.content[0] as { text: string }).text).toContain('timeout_ms <= 60000');
+
+    const tooLong = await tools.run.execute(runArgs({ wait: true, timeout_ms: 600_000 }), ctx());
+    expect(tooLong.isError).toBe(true);
+
+    // Neither was dispatched.
+    expect(transport.requests).toHaveLength(0);
+  });
+
+  it('runs synchronously at exactly the ceiling and returns the summary', async () => {
+    const { tools } = setup({ lines: CODEX_LINES });
+    const result = await tools.run.execute(runArgs({ wait: true, timeout_ms: 60_000 }), ctx());
+
+    expect(result.isError).toBeFalsy();
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('succeeded');
+    expect(text).toContain('fixed the type error');
+  });
+
+  it('reports a refusal as an error the model can act on', async () => {
+    const { tools, transport } = setup();
+    const result = await tools.run.execute(runArgs({ cwd: 'C:/Windows' }), ctx());
+
+    expect(result.isError).toBe(true);
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('cwd_outside_workspace_roots');
+    expect(text).toContain('rejected');
+    expect(transport.requests).toHaveLength(0);
+    expect(result.metadata).toMatchObject({ status: 'rejected' });
+  });
+
+  it('passes a session_ref through so a follow-up job resumes', async () => {
+    const { tools, transport } = setup({ lines: CODEX_LINES });
+    await tools.run.execute(runArgs({ session_ref: '019a-codex' }), ctx());
+    expect(transport.requests[0].command).toContain('--resume 019a-codex');
+  });
+});
+
+describe('worker_status / worker_output / worker_cancel', () => {
+  async function dispatchOne(harness: Harness): Promise<string> {
+    const result = await harness.tools.run.execute(runArgs(), ctx());
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    // Let the background job finish so the assertions read a settled row.
+    const started = Date.now();
+    while (harness.repo.findById(jobId)?.ended_at == null) {
+      if (Date.now() - started > 3_000) throw new Error('job did not finish');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return jobId;
+  }
+
+  it('reports state, exit code and the last lines', async () => {
+    const harness = setup({ lines: CODEX_LINES });
+    const jobId = await dispatchOne(harness);
+
+    const result = await harness.tools.status.execute({ job_id: jobId }, ctx());
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('status:   success');
+    expect(text).toContain('exit:     0');
+    expect(text).toContain('session:  019a-codex');
+    expect(text).toContain('fixed the type error');
+  });
+
+  it('refuses a job that belongs to another bot or does not exist', async () => {
+    const harness = setup({ lines: CODEX_LINES });
+    const missing = await harness.tools.status.execute({ job_id: 'job_nope' }, ctx());
+    expect(missing.isError).toBe(true);
+    expect((missing.content[0] as { text: string }).text).toContain('No worker job');
+
+    const otherBot = createWorkerStatusToolDefinition({ plane: harness.plane, botId: 'other' });
+    const jobId = await dispatchOne(harness);
+    const scoped = await otherBot.execute({ job_id: jobId }, ctx());
+    expect(scoped.isError).toBe(true);
+  });
+
+  it('pages output and reports the next offset', async () => {
+    const longLine = `{"type":"message","text":"${'y'.repeat(20_000)}"}`;
+    const harness = setup({ lines: [longLine] });
+    const jobId = await dispatchOne(harness);
+
+    const first = await harness.tools.output.execute({ job_id: jobId, limit: 32 }, ctx());
+    expect(first.isError).toBeFalsy();
+    const metadata = first.metadata as { nextOffset: number; totalBytes: number; eof: boolean };
+    expect(metadata.nextOffset).toBe(32);
+    expect(metadata.totalBytes).toBeGreaterThan(20_000);
+    expect(metadata.eof).toBe(false);
+    expect((first.content[0] as { text: string }).text).toContain('bytes 0–32 of');
+
+    const second = await harness.tools.output.execute(
+      { job_id: jobId, offset: metadata.nextOffset, limit: 16 },
+      ctx(),
+    );
+    expect((second.metadata as { nextOffset: number }).nextOffset).toBe(48);
+  });
+
+  it('cancels a running job and names the pid it signalled', async () => {
+    const harness = setup({ hang: true });
+    const dispatched = await harness.tools.run.execute(runArgs(), ctx());
+    const jobId = String((dispatched.metadata as { jobId: string }).jobId);
+
+    const result = await harness.tools.cancel.execute({ job_id: jobId }, ctx());
+    expect(result.isError).toBeFalsy();
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('cancelled');
+    expect(text).toContain('Signalled local ssh pid');
+    expect(harness.repo.findById(jobId)?.status).toBe('cancelled');
+  });
+
+  it('refuses to cancel a job that already finished', async () => {
+    const harness = setup({ lines: CODEX_LINES });
+    const jobId = await dispatchOne(harness);
+    const result = await harness.tools.cancel.execute({ job_id: jobId }, ctx());
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain('not running here');
+  });
+});

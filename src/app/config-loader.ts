@@ -1213,6 +1213,32 @@ function buildConversationSearchSection(csCfg: YamlNode): Record<string, unknown
 }
 
 /**
+ * Map the `bots:` section (MyDocs/BOT_FEATURE_PLAN.md §5.1).
+ *
+ * Passed through as written: AppConfig keeps this section's keys snake_case (the
+ * same shortcut `memory.provenance_backfill` takes), and `botsSectionSchema` owns
+ * every default and every rejection, so there is no field-by-field table here to
+ * fall out of date. The absence distinction §17.1 depends on is preserved:
+ * `undefined` = no section = the layer does not exist, while an empty `bots:`
+ * (YAML null) becomes `{}` = present but disabled.
+ */
+function buildBotsSection(botsCfg: unknown): unknown {
+  if (botsCfg === undefined) return undefined;
+  if (botsCfg === null) return {};
+  return botsCfg;
+}
+
+/**
+ * Map the `workers:` section. Same pass-through as `bots:`; a non-array value is
+ * handed to zod unchanged so the startup error names `workers` instead of being
+ * swallowed here.
+ */
+function buildWorkersSection(workersCfg: unknown): unknown {
+  if (workersCfg === undefined || workersCfg === null) return undefined;
+  return workersCfg;
+}
+
+/**
  * Convert a parsed config.yaml object into the raw shape expected by configSchema.
  * Defaults are handled by the Zod schema — this function only maps keys.
  */
@@ -1504,6 +1530,10 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     mcp: buildMcpSection(mcpCfg),
 
     judge: buildJudgeSection(root.judge),
+
+    bots: buildBotsSection(root.bots),
+
+    workers: buildWorkersSection(root.workers),
 
     archive: buildArchiveSection(root.archive),
 

@@ -82,6 +82,8 @@ import { assembleAgentTools, shellModeForProfile } from './tool-pipeline.js';
 import { attachHeadFingerprint, computeHeadFingerprint, rememberHead } from './cache-head.js';
 import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
+import type { BotResolver, ResolvedBot } from '../channel/bot-router.js';
+import { resolveBotMemoryScope } from '../channel/bot-router.js';
 
 // ─── Types ───
 
@@ -658,6 +660,25 @@ export function createAgentFactory(
   let _approvalTimeoutMs = approvalTimeoutMs;
   let _shellEnabled = shellEnabled;
 
+  /**
+   * The bot that owns this chat, or `undefined` for the single-agent path
+   * (MyDocs/BOT_FEATURE_PLAN.md §4, §17.2).
+   *
+   * `getServices()?.bots` exists only while `bots.enabled`, and the router
+   * reports its own failures as a miss — this guard is the second half of that
+   * promise, because an experimental layer must not be able to fail a turn.
+   */
+  const resolveBot = (channel?: string, chatId?: string): ResolvedBot | undefined => {
+    const router: BotResolver | undefined = getServices?.()?.bots?.router;
+    if (!router) return undefined;
+    try {
+      return router.resolve(channel, chatId);
+    } catch (err) {
+      logger?.warn({ err, channel, chatId }, '[agent-factory] bot lookup failed — default path');
+      return undefined;
+    }
+  };
+
   const factory: AgentFactory = {
     updateConfig(cfg: AppConfig): void {
       configRef.current = cfg;
@@ -667,11 +688,25 @@ export function createAgentFactory(
     },
 
     create(options?: AgentCreateOptions): Agent {
+      // ── Bot layer (§4) ──
+      // A chat bound to a bot answers *as that bot*: §5.1 makes its `agent:`
+      // entry the persona/model/tool-profile source (the bot is the identity
+      // this chat was bound to, so it wins over the channel's default agent),
+      // and `persona_append` is the only sentence this layer adds — appended to
+      // the prompt tail below, never substituted for the agent's own prompt.
+      // Unknown agent ids fail at boot (bots init), so a resolved bot normally
+      // has one; the fallback chain below keeps a bot whose `agents:` entry was
+      // deleted from breaking the chat.
+      const bot = resolveBot(options?.channel, options?.chatId);
+      const botAgent = bot && agentManager ? agentManager.get(bot.agentId) : undefined;
+
       let agentConfig: ResolvedAgentConfig | undefined;
       if (agentManager) {
-        agentConfig = options?.agentId
-          ? (agentManager.get(options.agentId) ?? agentManager.getDefault(options?.channel))
-          : agentManager.getDefault(options?.channel);
+        agentConfig =
+          botAgent ??
+          (options?.agentId
+            ? (agentManager.get(options.agentId) ?? agentManager.getDefault(options?.channel))
+            : agentManager.getDefault(options?.channel));
       }
 
       // ── Model resolution (extracted to model-resolver.ts) ──
@@ -1006,6 +1041,13 @@ export function createAgentFactory(
         systemPrompt = `${systemPrompt}\n\n${compiled.promptContent}`;
       }
 
+      // §5.1: `persona_append` is the tail, so the bot's operating rules are the
+      // last thing the model reads while every inherited layer above stays
+      // intact. No bot → `systemPrompt` is untouched, byte for byte.
+      if (bot?.personaAppend) {
+        systemPrompt = systemPrompt ? `${systemPrompt}\n\n${bot.personaAppend}` : bot.personaAppend;
+      }
+
       const sessionId = options?.sessionId;
       const chatId = options?.chatId;
       const messageId = options?.messageId;
@@ -1093,6 +1135,11 @@ export function createAgentFactory(
         sessionId: sessionId ?? null,
       };
 
+      // §4: the bot's four dispatch tools. Built per bot id by the bot runtime —
+      // the tool registry itself never learns about `src/bots` (§17.2), and a
+      // non-bot chat asks for nothing at all.
+      const botWorkerTools = bot ? (getServices?.()?.bots?.workerToolsFor(bot.id) ?? []) : [];
+
       const toolPipelineResult = assembleAgentTools({
         explicitTools: options?.tools,
         toolRegistry,
@@ -1119,7 +1166,14 @@ export function createAgentFactory(
         modelInput: Array.isArray(model?.input) ? model.input : ['text'],
         contextLength: contextWindow,
         preselectedToolNames: turnContext?.preselectedToolNames,
-        extraTools: options?.extraTools,
+        // §4: the bot's `worker_*` tools are appended at Stage 5 of the pipeline,
+        // i.e. *after* filtering — a bot on a narrow agent profile must still be
+        // able to dispatch, or the bot cannot do its only job. No bot → the
+        // caller's own extras, unchanged.
+        extraTools:
+          botWorkerTools.length > 0
+            ? [...(options?.extraTools ?? []), ...botWorkerTools]
+            : options?.extraTools,
         computerUseHost,
         computerUseImageSender: options?.computerUseImageSender,
         feishuClient: feishuClient,
@@ -1356,6 +1410,10 @@ export function createAgentFactory(
           offloadConfig: configRef.current.memory.offloading,
           offloadStore: offloadStore,
           personaContextProvider: personaStore ? () => personaStore.toContextString() : undefined,
+          // §5.1: a bot chat recalls inside its own memory scope instead of the
+          // shared user pool. Absent for every other chat, which leaves both
+          // recall paths exactly as they were.
+          ...(bot ? { memoryScope: resolveBotMemoryScope(bot.memoryScope) } : {}),
           // K1-4: the episodic leg of automatic injection. Only a recall-shaped
           // turn reaches it (the transform owns that gate), and the flags are
           // read live so a config reload switches injection on/off without a

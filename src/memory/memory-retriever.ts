@@ -1156,6 +1156,15 @@ export class MemoryRetriever {
      * because there is nothing to compare the row's `scope_key` against.
      */
     scopeKey?: string;
+    /**
+     * Extra access filter on the memory's own scope (§5.1 bot memory scope).
+     *
+     * Omitted by every caller without a bot: the agent pools are the only
+     * dimension today. When set, only rows matching `scope`/`scopeKey` are
+     * candidates in every pool — it narrows, never widens, and it is kept out of
+     * the session-reweighting meaning of `scopeKey` above.
+     */
+    accessScope?: { scope: string; scopeKey?: string };
   }): Promise<RetrievedMemory[]> {
     // Short-TTL result cache — retrieveGrouped bypasses the per-pool query
     // cache, so repeated identical queries within the TTL window skip the
@@ -1164,7 +1173,7 @@ export class MemoryRetriever {
     // cross-session summaries are re-weighted.
     const normalizedQuery = options.query.replace(/\s+/g, ' ').trim().toLowerCase();
     const currentScopeKey = options.scopeKey;
-    const groupedKey = `${normalizedQuery}::a=${options.agentId}::k=${options.topK ?? ''}::min=${options.minScore ?? ''}::s=${currentScopeKey ?? ''}`;
+    const groupedKey = `${normalizedQuery}::a=${options.agentId}::k=${options.topK ?? ''}::min=${options.minScore ?? ''}::s=${currentScopeKey ?? ''}${options.accessScope ? `::xs=${options.accessScope.scope}:${options.accessScope.scopeKey ?? ''}` : ''}`;
     const cachedGrouped = this.groupedCache.get(groupedKey);
     if (cachedGrouped) return cachedGrouped;
 
@@ -1198,6 +1207,7 @@ export class MemoryRetriever {
           agentId: options.agentId,
           pool,
           includeShared: true,
+          ...(options.accessScope ?? {}),
         };
         const results = await this.retrieveWithPolicy(
           {

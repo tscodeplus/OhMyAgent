@@ -11,6 +11,7 @@ import type { ConversationSessions } from '../memory/conversation-sessions.js';
 import type { CaptureResult, NotesService } from '../notes/service-contract.js';
 import { truncate } from '../shared/truncation.js';
 import { teamModeStore } from '../agent/team-mode-store.js';
+import { handleBotCommand, type BotCommandDeps } from './bot-command.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { load as parseYaml } from 'js-yaml';
 import {
@@ -107,6 +108,13 @@ export interface CommandDeps {
    * nobody types `/note` into a chat expecting the model to answer it.
    */
   notes?: Pick<NotesService, 'capture'>;
+  /**
+   * Bot layer (`/bot`, MyDocs/BOT_FEATURE_PLAN.md §11). Absent while
+   * `bots.enabled` is false — `/bot` then says the layer is off instead of
+   * returning `null`, because forwarding `/bot list` to the model as a question
+   * is worse than answering it.
+   */
+  bots?: BotCommandDeps;
 }
 
 /** Operator context of the message that issued a slash command. */
@@ -200,6 +208,12 @@ export async function handleCommand(
     case '/note':
     case '/notes':
       return await handleNote(args, sessionKey, deps, operator);
+    case '/bot':
+      return await handleBotCommand(
+        args,
+        { sessionKey, chatId, channel: operator?.channel },
+        deps.bots,
+      );
     default:
       return null;
   }
