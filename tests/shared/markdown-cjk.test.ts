@@ -114,6 +114,28 @@ describe('fixCjkEmphasis', () => {
     expect(fixCjkEmphasis(escaped)).toBe(escaped);
   });
 
+  it('repairs a closer that the pairing must not hand to the next block', () => {
+    // Regression: the closing `**` of `**“尚未评分”**` is also a *valid opener*
+    // (`”` before, `。` after), so the miniature pairing used to give it away to
+    // the `**` of the next paragraph's `**每秒超过…**` — a blank line and a
+    // heading later, where the real parser had already reset its delimiter
+    // stack. Both halves then looked like halves of *different* pairs, the
+    // repair bailed out, and the WebUI rendered the literal `**`.
+    const report = [
+      '它的 Intelligence index 和 Terminal-Bench 4.1 都还是**“尚未评分”**。',
+      '',
+      '### 口碑',
+      '- 有帖子提到它**每秒超过 2000 tokens** 的吞吐。',
+      '',
+      '### 判断',
+      '**结论**：能用。',
+    ].join('\n');
+    expect(formattingTypes(report)).toHaveLength(2);
+    const fixed = fixCjkEmphasis(report);
+    expect(fixed).toBe(report.replace('都还是**', `都还是**${ZWSP}`));
+    expect(formattingTypes(fixed)).toHaveLength(3);
+  });
+
   it('is idempotent — every streaming delta re-runs it', () => {
     const fixed = fixCjkEmphasis(quoted);
     expect(fixCjkEmphasis(fixed)).toBe(fixed);

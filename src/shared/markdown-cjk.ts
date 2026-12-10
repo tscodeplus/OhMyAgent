@@ -181,6 +181,15 @@ function canClose(text: string, run: DelimiterRun): boolean {
   return rightFlanking(charBefore(text, run.start), charAfter(text, run.end));
 }
 
+/**
+ * Constructs that end the block a delimiter run lives in: a blank line, or a
+ * line that starts a new block (ATX/setext heading, fence, blockquote, list
+ * item, table row, thematic break). CommonMark resets its delimiter stack at
+ * every one of them, so no emphasis can span them.
+ */
+const BLOCK_BOUNDARY =
+  /\n[ \t]*(?:\n|#{1,6}(?:[ \t]|$)|`{3,}|~{3,}|[>|]|[-*+][ \t]|\d{1,9}[.)][ \t]|={2,}|[-*_][ \t]*[-*_][ \t]*[-*_])/;
+
 /** Runs that the emphasis rules can ever pair; `****`/`~~~` are rules or noise. */
 function isDelimiterRun(run: DelimiterRun): boolean {
   return run.char === '*' ? run.length <= 3 : run.length === 2;
@@ -212,17 +221,28 @@ function collectRuns(text: string, ranges: readonly Range[]): DelimiterRun[] {
  * Split the runs into the ones the renderer pairs by itself and the leftovers.
  *
  * This is CommonMark's "process emphasis" in miniature: a run that can close
- * consumes the nearest open run of the same marker and length. Everything a
- * real parser would have paired is therefore known to render correctly and
- * must not be touched — an earlier, context-free version of this module
- * inserted a ZWSP after a perfectly good closing marker (`℃**，` looks exactly
- * like an opener glued to punctuation) and shuffled the matching of the whole
- * message.
+ * consumes the nearest open run of the same marker and length, and the stack
+ * is reset wherever the block ends (`BLOCK_BOUNDARY`). Everything a real
+ * parser would have paired is therefore known to render correctly and must not
+ * be touched — an earlier, context-free version of this module inserted a ZWSP
+ * after a perfectly good closing marker (`℃**，` looks exactly like an opener
+ * glued to punctuation) and shuffled the matching of the whole message.
  */
 function splitRuns(text: string, runs: readonly DelimiterRun[]): DelimiterRun[] {
   const open: DelimiterRun[] = [];
   const leftovers: DelimiterRun[] = [];
+  let prevEnd = 0;
   for (const run of runs) {
+    // A block boundary between two runs means the parser opened a fresh
+    // delimiter stack: an open run left over from the previous paragraph can
+    // never be closed by this one. Pairing across it would credit a run the
+    // renderer rejects as "already handled" — how `**“甲”**` followed by a
+    // blank line and a later `**乙**` lost its repair entirely.
+    if (BLOCK_BOUNDARY.test(text.slice(prevEnd, run.start))) {
+      leftovers.push(...open);
+      open.length = 0;
+    }
+    prevEnd = run.end;
     if (canClose(text, run)) {
       let match = -1;
       for (let i = open.length - 1; i >= 0; i--) {

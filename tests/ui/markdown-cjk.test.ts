@@ -32,6 +32,8 @@ describe('ui markdown-cjk mirror', () => {
     '你的账户是**“一般账户',
     '',
     '没有标记的一段话',
+    // A closer that is also a valid opener must not be handed to the next block.
+    '都还是**“尚未评分”**。\n\n### 口碑\n- 有帖子提到它**每秒超过 2000 tokens** 的吞吐。',
   ];
 
   it('produces byte-identical output for both copies', () => {
