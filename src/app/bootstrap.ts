@@ -1196,6 +1196,13 @@ async function runBootstrap(): Promise<BootstrapResult> {
         throw err;
       }
       logger.info(`Server started on port ${serverPort}`);
+
+      // v44: jobs a previous process settled (or died running) whose conversation
+      // was never told. Deliberately after `listen`: a wake runs a whole agent
+      // turn with tools, and a bot layer that cannot reach its channels yet would
+      // burn the notice on a failed turn. The sweep is bounded (24 h) and runs one
+      // wake at a time, so a restart after an outage does not stall the boot.
+      botRuntime?.recoverWakes();
     },
 
     stop: async () => {
