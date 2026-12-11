@@ -11,6 +11,9 @@
  * Usage:
  *   node runner.js --harness codex --cwd /path/to/project --prompt-file - < prompt.txt
  *   node runner.js --harness claude --cwd /path/to/project --resume <session-id>
+ *   node runner.js --exec-file - --cwd <dir> < script.ps1   # one PowerShell script
+ *   node runner.js --exec-file - --elevated <root> < s.ps1   # …through the admin bridge
+ *   node runner.js --probe --job-id <id> --state-dir <dir>   # what became of a job
  *   node runner.js --kill <pid>              # taskkill /T /F, used by worker_cancel
  *   node runner.js --list                    # print the supported harness table
  *   node runner.js --exec "node -e ..." ...  # plumbing self-test, no real agent
@@ -28,7 +31,30 @@
 'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
-const { readFileSync, existsSync, realpathSync } = require('node:fs');
+const fs = require('node:fs');
+const { readFileSync, existsSync, realpathSync } = fs;
+
+/**
+ * Last `bytes` of a file, minus the partial first line.
+ *
+ * The probe hands the phone a bounded tail of the runner's own log; reading the
+ * whole file would pull a 200 MB installer log over the wire to answer "did it
+ * finish, and what did it say last".
+ */
+function readTail(file, bytes) {
+  try {
+    const size = fs.statSync(file).size;
+    const start = Math.max(0, size - bytes);
+    const fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(size - start);
+    fs.readSync(fd, buffer, 0, buffer.length, start);
+    fs.closeSync(fd);
+    const text = buffer.toString('utf8');
+    return start > 0 ? text.slice(text.indexOf('\n') + 1) : text;
+  } catch {
+    return '';
+  }
+}
 const path = require('node:path');
 
 const EXIT_UNKNOWN_HARNESS = 90;
@@ -37,6 +63,7 @@ const EXIT_SPAWN_FAILED = 92;
 const EXIT_PROMPT_FAILED = 93;
 const EXIT_USAGE = 94;
 const EXIT_TIMEOUT = 124;
+const EXIT_ELEVATED = 95;
 
 /** Windows CreateProcess caps the whole command line; keep argv prompts well under it. */
 const MAX_ARGV_PROMPT_BYTES = 24 * 1024;
@@ -111,7 +138,10 @@ function usage(message) {
     'oma-runner — run one harness in one directory and pass the stream through\n\n' +
     '  node runner.js --harness <codex|claude|pi|dsh> --cwd <dir> [--json]\n' +
     '                [--resume <session-id>] [--prompt-file <path|->] [--timeout-ms <n>]\n' +
-    '  node runner.js --exec <command> [--cwd <dir>] [--prompt-file <path|->]\n' +
+    '  node runner.js --exec <json-argv> [--cwd <dir>]        # plumbing self-test\n' +
+    '  node runner.js --exec-file <path|-> [--cwd <dir>] [--elevated <root>]\n' +
+    '                [--job-id <id>] [--state-dir <dir>] [--timeout-ms <n>]\n' +
+    '  node runner.js --probe --job-id <id> --state-dir <dir>\n' +
     '  node runner.js --kill <pid>\n' +
     '  node runner.js --list\n';
   if (message) process.stderr.write(`oma-runner: ${message}\n`);
@@ -127,6 +157,11 @@ function parseArgv(argv) {
     resume: null,
     promptFile: '-',
     exec: null,
+    execFile: null,
+    elevatedRoot: null,
+    jobId: null,
+    stateDir: null,
+    probe: false,
     kill: null,
     timeoutMs: 0,
     list: false,
@@ -154,6 +189,21 @@ function parseArgv(argv) {
         break;
       case '--exec':
         out.exec = next();
+        break;
+      case '--exec-file':
+        out.execFile = next();
+        break;
+      case '--elevated':
+        out.elevatedRoot = next();
+        break;
+      case '--job-id':
+        out.jobId = next();
+        break;
+      case '--state-dir':
+        out.stateDir = next();
+        break;
+      case '--probe':
+        out.probe = true;
         break;
       case '--kill':
         out.kill = next();
@@ -343,10 +393,366 @@ function resolveExecutable(bin, argv) {
 }
 
 // ---------------------------------------------------------------------------
+// state files (what a restart reads back)
+// ---------------------------------------------------------------------------
+
+/**
+ * Keep a copy of this job on the worker's own disk.
+ *
+ * The phone's spill file stops at the last line it *received* — a restart loses
+ * the rest, and with it the answer. `<state_dir>\<jobId>.log` keeps writing
+ * regardless, and `<jobId>.json` records the terminal state atomically, so a
+ * probe after a restart can say "success, exit 0, and here is the end of it"
+ * instead of "unknown".
+ *
+ * No state dir configured is a supported mode (older workers, quick tests): the
+ * recorder becomes a no-op and recovery simply has nothing to read.
+ */
+function createStateRecorder(opts) {
+  const enabled = Boolean(opts.stateDir && opts.jobId);
+  if (!enabled) {
+    return { write: () => {}, start: () => {}, end: () => {}, close: () => {} };
+  }
+  const dir = path.resolve(opts.stateDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const logPath = path.join(dir, `${opts.jobId}.log`);
+  const statePath = path.join(dir, `${opts.jobId}.json`);
+  const fd = fs.openSync(logPath, 'a');
+  const startedAt = Date.now();
+  let closed = false;
+  let lastPid = null;
+
+  const writeState = (state) => {
+    const tmp = `${statePath}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(state)}\n`, 'utf8');
+    fs.renameSync(tmp, statePath);
+  };
+  writeState({ startedAt, endedAt: null, exitCode: null, pid: null, jobId: opts.jobId });
+
+  return {
+    write: (chunk) => {
+      if (closed) return;
+      try {
+        fs.writeSync(fd, chunk);
+      } catch {
+        /* disk full is not a reason to kill the job */
+      }
+    },
+    start: (pid) => {
+      lastPid = pid;
+      writeState({ startedAt, endedAt: null, exitCode: null, pid, jobId: opts.jobId });
+    },
+    end: (exitCode) => {
+      if (closed) return;
+      closed = true;
+      writeState({ startedAt, endedAt: Date.now(), exitCode, pid: lastPid, jobId: opts.jobId });
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
+
+/** Alive check that also answers for a process we may not signal (EPERM = alive). */
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+/**
+ * `--probe`: one JSON line describing a job's state files.
+ *
+ * Always exits 0 — the probe answers "nothing here" as `{"found":false}`, which
+ * the phone treats as "no better information than the row already has" rather
+ * than as a transport error it should retry.
+ */
+function probe(opts) {
+  const answer = (value) => {
+    process.stdout.write(`${JSON.stringify(value)}\n`);
+  };
+  if (!opts.jobId || !opts.stateDir) {
+    answer({ found: false, error: 'probe needs --job-id and --state-dir' });
+    return;
+  }
+  const dir = path.resolve(opts.stateDir);
+  const statePath = path.join(dir, `${opts.jobId}.json`);
+  if (!existsSync(statePath)) {
+    answer({ found: false });
+    return;
+  }
+  let state;
+  try {
+    state = JSON.parse(readFileSync(statePath, 'utf8'));
+  } catch (err) {
+    answer({ found: false, error: `unreadable state: ${err && err.message}` });
+    return;
+  }
+  const endedAt = typeof state.endedAt === 'number' ? state.endedAt : null;
+  const pid = typeof state.pid === 'number' ? state.pid : null;
+  answer({
+    found: true,
+    alive: endedAt === null && processAlive(pid),
+    pid,
+    startedAt: typeof state.startedAt === 'number' ? state.startedAt : null,
+    endedAt,
+    exitCode: typeof state.exitCode === 'number' ? state.exitCode : null,
+    logBytes: (() => {
+      try {
+        return fs.statSync(path.join(dir, `${opts.jobId}.log`)).size;
+      } catch {
+        return 0;
+      }
+    })(),
+    tail: readTail(path.join(dir, `${opts.jobId}.log`), PROBE_TAIL_BYTES),
+  });
+}
+
+/** Bounded tail handed back by `--probe` (the phone summarises it further). */
+const PROBE_TAIL_BYTES = 6000;
+
+// ---------------------------------------------------------------------------
+// elevated execution (the administrator bridge)
+// ---------------------------------------------------------------------------
+
+const ELEVATED_PICKUP_MS = 60_000;
+const ELEVATED_POLL_MS = 400;
+
+function readLogChunk(file, offset) {
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= offset) return { text: '', offset };
+    const fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(size - offset);
+    fs.readSync(fd, buffer, 0, buffer.length, offset);
+    fs.closeSync(fd);
+    return { text: buffer.toString('utf8'), offset: size };
+  } catch {
+    return { text: '', offset };
+  }
+}
+
+/**
+ * Hand one script to the administrator bridge and follow its log.
+ *
+ * The runner deliberately does **not** try to elevate itself: a non-elevated
+ * process cannot, and the usual answer (a UAC prompt) is a dialog on a screen
+ * nobody is looking at. The bridge is the operator's one-time consent — a task
+ * that already runs with an administrator token — and this function is its
+ * client: drop a request, stream the log, wait for the verdict.
+ */
+async function runElevated(opts, script, recorder) {
+  const root = path.resolve(opts.elevatedRoot);
+  const inbox = path.join(root, 'inbox');
+  const outbox = path.join(root, 'outbox');
+  const id = opts.jobId || `job_${Date.now().toString(36)}`;
+  const requestPath = path.join(inbox, `${id}.json`);
+  const resultPath = path.join(outbox, `${id}.json`);
+  const logPath = path.join(outbox, `${id}.log`);
+
+  if (!existsSync(inbox)) {
+    process.stderr.write(
+      `oma-runner: elevation bridge not installed at ${root} — run oma-elevated-install.ps1 ` +
+        'as administrator on the worker once\n',
+    );
+    process.exit(EXIT_ELEVATED);
+  }
+
+  const request = {
+    id,
+    cwd: opts.cwd,
+    // UTF-8 base64 of the script: the bridge decodes and runs it with
+    // -EncodedCommand, so no quoting layer ever sees the text (§7.1).
+    script: Buffer.from(script, 'utf8').toString('base64'),
+    timeoutMs: opts.timeoutMs,
+    requestedAt: Date.now(),
+  };
+  const tmp = `${requestPath}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(request)}\n`, 'utf8');
+  fs.renameSync(tmp, requestPath);
+  process.stderr.write(`OMA-ELEVATED-REQUEST ${JSON.stringify({ id, root })}\n`);
+
+  let offset = 0;
+  const startedAt = Date.now();
+  for (;;) {
+    const chunk = readLogChunk(logPath, offset);
+    if (chunk.text) {
+      offset = chunk.offset;
+      recorder.write(chunk.text);
+      process.stdout.write(chunk.text);
+    }
+    if (existsSync(resultPath)) {
+      let result;
+      try {
+        result = JSON.parse(readFileSync(resultPath, 'utf8'));
+      } catch {
+        result = null;
+      }
+      if (result && typeof result === 'object') {
+        // One more drain: the bridge may have written the verdict and the last
+        // log line in either order.
+        const rest = readLogChunk(logPath, offset);
+        if (rest.text) {
+          recorder.write(rest.text);
+          process.stdout.write(rest.text);
+        }
+        const exitCode = typeof result.exitCode === 'number' ? result.exitCode : 1;
+        process.stderr.write(
+          `OMA-ELEVATED-DONE ${JSON.stringify({
+            id,
+            exitCode,
+            timedOut: result.timedOut === true,
+            elevated: true,
+          })}\n`,
+        );
+        recorder.end(exitCode);
+        process.stdout.write('', () => process.exit(exitCode));
+        return;
+      }
+    }
+    if (opts.timeoutMs > 0 && Date.now() - startedAt > opts.timeoutMs) {
+      process.stderr.write(`oma-runner: elevated job timed out after ${opts.timeoutMs}ms\n`);
+      recorder.end(EXIT_TIMEOUT);
+      process.exit(EXIT_TIMEOUT);
+    }
+    if (Date.now() - startedAt > ELEVATED_PICKUP_MS && existsSync(requestPath)) {
+      // Still sitting in the inbox means no bridge is running. Say so by name —
+      // "installer failed" would send the operator to the wrong place.
+      process.stderr.write(
+        `oma-runner: the elevation bridge has not picked up ${id} after ${ELEVATED_PICKUP_MS}ms — ` +
+          'is the OhMyAgentElevated task running (oma-elevated-install.ps1)?\n',
+      );
+      try {
+        fs.unlinkSync(requestPath);
+      } catch {
+        /* raced with the bridge */
+      }
+      recorder.end(EXIT_ELEVATED);
+      process.exit(EXIT_ELEVATED);
+    }
+    await new Promise((resolve) => setTimeout(resolve, ELEVATED_POLL_MS));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // run
 // ---------------------------------------------------------------------------
 
+/**
+ * Run one PowerShell script (the `exec` harness).
+ *
+ * `-EncodedCommand` takes base64 of UTF-16LE, which is the only form where
+ * nothing — quotes, `$`, a newline, a Chinese path — can be re-read as shell
+ * syntax on the way in. Output is passed through untouched, exactly like a
+ * harness's: the phone parses it either way, and the plane's spill/tail logic
+ * never learns that this job had no agent in it.
+ */
+async function runScript(opts, script, cwd, recorder) {
+  const bin = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  // `powershell -EncodedCommand` with a redirected stderr serialises its progress
+  // records as a CLIXML document, which lands in the job log as `#< CLIXML` plus
+  // an <Objs> blob in mojibake. It is noise about *our* invocation, not about the
+  // command, so it is switched off in the script preamble instead of filtered out
+  // of the output (a filter would risk eating a real error).
+  const preamble = "$ProgressPreference = 'SilentlyContinue'\n";
+  const source = `${preamble}${script}`;
+  const argv = [
+    '-NoProfile',
+    '-NonInteractive',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-EncodedCommand',
+    Buffer.from(source, 'utf16le').toString('base64'),
+  ];
+  process.stderr.write(
+    `OMA-RUNNER ${JSON.stringify({ harness: 'exec', cwd, scriptChars: source.length, elevated: false })}\n`,
+  );
+
+  let child;
+  try {
+    child = spawn(bin, argv, {
+      cwd,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, OMA_RUNNER: '1' },
+    });
+  } catch (err) {
+    process.stderr.write(`oma-runner: spawn failed (${bin}): ${err && err.message}\n`);
+    process.exit(EXIT_SPAWN_FAILED);
+  }
+  child.on('error', (err) => {
+    process.stderr.write(`oma-runner: child error: ${err && err.message}\n`);
+    recorder.end(EXIT_SPAWN_FAILED);
+    process.exit(EXIT_SPAWN_FAILED);
+  });
+  if (typeof child.pid === 'number') {
+    process.stderr.write(`OMA-PID ${child.pid}\n`);
+    recorder.start(child.pid);
+  }
+  child.stdout.on('data', (chunk) => {
+    process.stdout.write(chunk);
+    recorder.write(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    process.stderr.write(chunk);
+    recorder.write(`[stderr] ${chunk}`);
+  });
+
+  let timer = null;
+  if (opts.timeoutMs > 0) {
+    timer = setTimeout(() => {
+      process.stderr.write(`oma-runner: timeout after ${opts.timeoutMs}ms, killing ${child.pid}\n`);
+      killTree(child.pid);
+      recorder.end(EXIT_TIMEOUT);
+      process.exitCode = EXIT_TIMEOUT;
+      setTimeout(() => process.exit(EXIT_TIMEOUT), 500);
+    }, opts.timeoutMs);
+  }
+
+  const forward = () => {
+    killTree(child.pid);
+    recorder.end(EXIT_TIMEOUT);
+    process.exit(1);
+  };
+  process.on('SIGTERM', forward);
+  process.on('SIGINT', forward);
+
+  child.on('close', (code, signal) => {
+    if (timer) clearTimeout(timer);
+    const finalCode = signal ? 1 : (code ?? 1);
+    recorder.end(finalCode);
+    process.stdout.write('', () => process.exit(finalCode));
+  });
+}
+
 async function run(opts) {
+  const recorder = createStateRecorder(opts);
+
+  if (opts.execFile) {
+    const script = await readPrompt(opts.execFile);
+    const cwd = resolveCwd(opts.cwd);
+    // Elevated jobs do not spawn anything here: the runner becomes a client of
+    // the administrator bridge and streams what that bridge ran (§7.6).
+    if (opts.elevatedRoot) return runElevated({ ...opts, cwd }, script, recorder);
+    return runScript(opts, script, cwd, recorder);
+  }
+
   const prompt = await readPrompt(opts.promptFile);
   const cwd = resolveCwd(opts.cwd);
 
@@ -439,10 +845,16 @@ async function run(opts) {
   // Only announce a pid that exists: spawn ENOENT leaves child.pid undefined,
   // and the phone side parses `OMA-PID <pid>` — printing "undefined" would make
   // a failed dispatch look cancellable.
-  if (typeof child.pid === 'number') process.stderr.write(`OMA-PID ${child.pid}\n`);
+  if (typeof child.pid === 'number') {
+    process.stderr.write(`OMA-PID ${child.pid}\n`);
+    recorder.start(child.pid);
+  }
 
   child.stdout.pipe(process.stdout);
   child.stderr.pipe(process.stderr);
+  // The worker's own copy of the output for a restart to read back (§7.5).
+  child.stdout.on('data', (chunk) => recorder.write(chunk));
+  child.stderr.on('data', (chunk) => recorder.write(`[stderr] ${chunk}`));
 
   // Feed the prompt, then close stdin: an agent that waits for more input must
   // see EOF, not a hang. The prompt was already read in full above (stdin or
@@ -504,6 +916,7 @@ async function run(opts) {
       process.stderr.write(
         `OMA-RUNNER-LINGER the harness exited ${LINGER_MS}ms ago but its stdout stayed open (a child process still holds it); leaving\n`,
       );
+      recorder.end(finalCode);
       process.stdout.write('', () => process.exit(finalCode));
     }, LINGER_MS);
     lingerTimer.unref?.();
@@ -515,6 +928,7 @@ async function run(opts) {
     if (timer) clearTimeout(timer);
     if (lingerTimer) clearTimeout(lingerTimer);
     const finalCode = signal ? 1 : (code ?? 1);
+    recorder.end(finalCode);
     // process.exit() would truncate a still-buffered stdout pipe; the empty
     // write's callback runs after the pending chunks flushed.
     process.stdout.write('', () => process.exit(finalCode));
@@ -553,7 +967,10 @@ async function main() {
     return;
   }
   if (opts.kill) return killTree(opts.kill);
-  if (!opts.exec && !opts.harness) usage('--harness or --exec is required');
+  if (opts.probe) return probe(opts);
+  if (!opts.exec && !opts.execFile && !opts.harness) {
+    usage('--harness, --exec or --exec-file is required');
+  }
   return run(opts);
 }
 

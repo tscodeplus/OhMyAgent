@@ -55,6 +55,8 @@ import type { WorkerRepository } from '../../memory/repositories/worker-reposito
 import { AgentToolAdapterImpl } from '../../tools/platform/agent-tool-adapter.js';
 import type { AgentPolicyScope } from '../../policy/types.js';
 import { createWorkerRunToolDefinition } from '../../tools/builtins/worker/run-definition.js';
+import { createWorkerExecToolDefinition } from '../../tools/builtins/worker/exec-definition.js';
+import { JobRecovery } from '../../bots/job-recovery.js';
 import { createWorkerStatusToolDefinition } from '../../tools/builtins/worker/status-definition.js';
 import { createWorkerOutputToolDefinition } from '../../tools/builtins/worker/output-definition.js';
 import { createWorkerCancelToolDefinition } from '../../tools/builtins/worker/cancel-definition.js';
@@ -110,6 +112,11 @@ export interface BotRuntime {
    * Called from `bootstrap().start()` after the server listens; safe to call once.
    */
   recoverWakes(windowMs?: number): void;
+  /**
+   * Probe the workers for jobs a previous process left running, settle or watch
+   * them, and leave the rest as the boot sweep marked them (§7.5).
+   */
+  recoverJobs(): Promise<void>;
   /** Stop this process's jobs and report the rest as `orphaned` (§7.5). */
   shutdown(): Promise<void>;
 }
@@ -306,6 +313,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     const deps = { plane, health, botId, requester: requesterIdentity };
     const definitions: ToolDefinition[] = [
       createWorkerRunToolDefinition(deps),
+      createWorkerExecToolDefinition(deps),
       createWorkerStatusToolDefinition(deps),
       createWorkerOutputToolDefinition(deps),
       createWorkerCancelToolDefinition(deps),
@@ -341,7 +349,8 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   // could run, so the row is stamped `pending` and `recoverWakes()` reports the
   // interruption once the server is up. Without this the operator's transcript
   // simply stops on "Still running…" and nothing ever says otherwise.
-  const orphanedIds = botServices.workerJobRepository.listLive().map((row) => row.id);
+  const interruptedRows = botServices.workerJobRepository.listLive();
+  const orphanedIds = interruptedRows.map((row) => row.id);
   const orphaned = botServices.workerJobRepository.orphanLive();
   if (orphaned > 0) {
     logger.warn(
@@ -357,6 +366,18 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     }
   }
 
+  // §7.5: the sweep above is the pessimistic answer. The worker is asked before
+  // that answer is told to anyone: a job that finished on its own after the phone
+  // died is settled with the worker's real verdict, and one still running there is
+  // re-attached to instead of being declared lost. Runs from `recoverJobs()` after
+  // the server listens — the wake it may trigger is a whole agent turn.
+  const recovery = new JobRecovery({
+    probe: (jobId) => plane.probeJob(jobId),
+    jobs: botServices.workerJobRepository,
+    logger,
+    wake: (jobId) => wakeJob(jobId),
+  });
+
   return {
     router,
     plane,
@@ -366,6 +387,25 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     botRepository: botServices.botRepository,
     workerRepository: botServices.workerRepository,
     workerToolsFor,
+    /**
+     * Ask the workers what happened to the jobs a previous process left running.
+     *
+     * Called once from `bootstrap().start()` **before** {@link recoverWakes}: a row
+     * recovery settles carries the worker's real exit code and tail, and the wake
+     * after it should report that instead of "outcome unknown". Bounded and
+     * non-fatal — a worker that cannot be reached leaves the sweep's verdict.
+     */
+    async recoverJobs(): Promise<void> {
+      if (interruptedRows.length === 0) return;
+      try {
+        const report = await recovery.recover(interruptedRows);
+        if (report.settled > 0 || report.watching > 0) {
+          logger.info(report, '[bots] jobs recovered from the worker state files');
+        }
+      } catch (err) {
+        logger.warn({ err }, '[bots] job recovery failed — keeping the boot sweep verdicts');
+      }
+    },
     /**
      * Deliver the notices a dead process never got to send (v44).
      *
@@ -459,6 +499,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
      */
     async shutdown(): Promise<void> {
       shuttingDown = true;
+      recovery.stop();
       const liveIds = botServices.workerJobRepository.listLive().map((row) => row.id);
       await plane.shutdown();
       const endedAt = Date.now();

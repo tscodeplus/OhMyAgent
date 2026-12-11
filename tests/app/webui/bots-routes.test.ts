@@ -59,6 +59,7 @@ function botConfig(overrides: Partial<BotConfig> = {}): BotConfig {
       final_grace_ms: 5_000,
       abort_on_auth_failure: true,
       wake_on_completion: true,
+      allow_elevated: false,
       max_output_bytes: 8_388_608,
       allow_chat_commands: ['run', 'status', 'kill'],
     },

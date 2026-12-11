@@ -103,7 +103,11 @@ export type WorkerRejectionReason =
   /** `policy.max_concurrency` live jobs already (§15.4). */
   | 'concurrency_limit'
   /** `policy.max_jobs_per_hour` already spent (§15.4). */
-  | 'hourly_limit';
+  | 'hourly_limit'
+  /** The bot may not run commands as the worker's administrator (`policy.allow_elevated`). */
+  | 'elevation_not_allowed'
+  /** The worker has no elevation bridge configured (`workers[].elevated_root`). */
+  | 'elevation_not_configured';
 
 export interface WorkerRejection {
   reason: WorkerRejectionReason;
@@ -120,6 +124,8 @@ const REJECTION_REASONS: ReadonlySet<string> = new Set<WorkerRejectionReason>([
   'cwd_outside_workspace_roots',
   'concurrency_limit',
   'hourly_limit',
+  'elevation_not_allowed',
+  'elevation_not_configured',
 ]);
 
 /** JSON key of the header line a rejected row carries in `output_head`. */

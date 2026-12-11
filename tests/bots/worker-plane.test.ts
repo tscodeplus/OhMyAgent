@@ -53,6 +53,7 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     final_grace_ms: 5_000,
     abort_on_auth_failure: true,
     wake_on_completion: true,
+    allow_elevated: false,
     max_output_bytes: 8_388_608,
     allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
@@ -346,9 +347,12 @@ describe('worker plane execution', () => {
     const request = transport.requests[0];
     // The cwd is the normalised remote path (Windows separators) — the same
     // string the lock key and the row use.
-    expect(request.command).toBe(
-      'node E:/Tools/oma-runner/runner.js --harness codex --cwd E:\\Code\\shop --json --prompt-file -',
-    );
+    // The command carries the runner contract, the job id (so the worker can keep
+    // a state file for a restart to read) and no prompt (§7.1).
+    expect(request.command).toContain('node E:/Tools/oma-runner/runner.js --harness codex');
+    expect(request.command).toContain('--prompt-file -');
+    expect(request.command).toContain(`--job-id ${row.id}`);
+    expect(request.command).toContain('--cwd E:\\Code\\shop');
     expect(request.prompt).toBe('run the tests');
     expect(request.command).not.toContain('run the tests');
   });
@@ -680,5 +684,99 @@ describe('worker plane execution', () => {
     const { plane } = setup({ script: { lines: CODEX_LINES } });
     const result = await plane.run(dispatch({ wait: true, timeoutMs: 1_800_000 }));
     expect(result.status).toBe('success');
+  });
+});
+
+describe('worker plane — exec and elevation (§7.4, §7.6)', () => {
+  it('dispatches an exec job as a script on stdin, with the job id for state', async () => {
+    const { plane, transport, repo } = setup({
+      config: config({
+        workers: [worker({ harnesses: ['codex', 'exec'], state_dir: 'E:/Tools/oma-runner/state' })],
+      }),
+      script: { lines: ['Installed: 7-Zip 24.09'], exitCode: 0 },
+    });
+
+    const result = await plane.run(
+      dispatch({ harness: 'exec', prompt: 'winget install --id 7zip.7zip --silent' }),
+    );
+
+    expect(result.status).toBe('running');
+    const request = transport.requests[0];
+    expect(request.command).toContain('--exec-file -');
+    // Not a harness: no --harness/--prompt-file in the command line at all.
+    expect(request.command).not.toContain('--harness');
+    expect(request.command).toContain('--job-id');
+    expect(request.command).toContain('--state-dir E:/Tools/oma-runner/state');
+    expect(request.command).not.toContain('winget install');
+    expect(request.prompt).toBe('winget install --id 7zip.7zip --silent');
+
+    await waitFor(() => repo.findById(result.jobId)?.status === 'success');
+    expect(repo.findById(result.jobId)?.harness).toBe('exec');
+  });
+
+  it('routes an elevated exec through the bridge, and only an exec may ask', async () => {
+    const { plane, transport } = setup({
+      config: config({
+        workers: [
+          worker({
+            harnesses: ['codex', 'exec'],
+            elevated_root: 'E:/Tools/oma-runner/elevated',
+          }),
+        ],
+        bots: { enabled: true, items: [bot({ policy: policy({ allow_elevated: true }) })] },
+      }),
+      script: { lines: ['ok'], exitCode: 0 },
+    });
+
+    await plane.run(dispatch({ harness: 'exec', prompt: 'msiexec /i x.msi /qn', elevated: true }));
+    expect(transport.requests[0].command).toContain('--elevated E:/Tools/oma-runner/elevated');
+
+    // An agent CLI cannot be elevated: there is no token to hand it.
+    const refused = await plane.run(dispatch({ harness: 'codex', elevated: true }));
+    expect(refused.rejection?.reason).toBe('elevation_not_allowed');
+    expect(transport.requests).toHaveLength(1);
+  });
+
+  it('refuses elevation when the bot is not allowed to elevate', async () => {
+    const { plane, transport, repo } = setup({
+      config: config({
+        workers: [worker({ harnesses: ['exec'], elevated_root: 'E:/Tools/oma-runner/elevated' })],
+      }),
+    });
+
+    const result = await plane.run(
+      dispatch({ harness: 'exec', prompt: 'schtasks /create ...', elevated: true }),
+    );
+
+    expect(result.status).toBe('rejected');
+    expect(result.rejection?.reason).toBe('elevation_not_allowed');
+    expect(parseRejectionHead(repo.findById(result.jobId)?.output_head ?? '')?.reason).toBe(
+      'elevation_not_allowed',
+    );
+    expect(transport.requests).toHaveLength(0);
+  });
+
+  it('refuses elevation when the worker has no bridge configured', async () => {
+    const { plane, transport } = setup({
+      config: config({
+        workers: [worker({ harnesses: ['exec'] })],
+        bots: { enabled: true, items: [bot({ policy: policy({ allow_elevated: true }) })] },
+      }),
+    });
+
+    const result = await plane.run(
+      dispatch({ harness: 'exec', prompt: 'Get-Service spooler', elevated: true }),
+    );
+
+    expect(result.rejection?.reason).toBe('elevation_not_configured');
+    expect(transport.requests).toHaveLength(0);
+  });
+
+  it('answers defaultCwd from the bot’s first allowed worker, and refuses a foreign one', () => {
+    const { plane } = setup();
+    expect(plane.defaultCwd('dev')).toBe('E:/Code');
+    expect(plane.defaultCwd('dev', 'win-main')).toBe('E:/Code');
+    expect(plane.defaultCwd('dev', 'other-worker')).toBeUndefined();
+    expect(plane.defaultCwd('nope')).toBeUndefined();
   });
 });

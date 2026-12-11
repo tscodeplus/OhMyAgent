@@ -49,6 +49,15 @@ export interface JobWakeRequest {
   elapsedMs: number;
   /** The harness adapter's summary of the tail — what the model reads first. */
   summary: string;
+  /**
+   * `worker_jobs.wake_note` at the time of the wake.
+   *
+   * Set by the boot recovery to say *how* the row got here — `never_started` is the
+   * one note that changes the message: nothing ran, so re-dispatching is safe
+   * rather than risky, and telling the user "outcome unknown" would send them to
+   * check a worker that never received anything.
+   */
+  note?: string | null;
 }
 
 export interface JobWakeDeps {
@@ -90,6 +99,14 @@ export function formatJobWakeText(request: JobWakeRequest): string {
   // An orphaned job never settled here: the gateway died while it was running, so
   // nobody knows whether the far side finished. Saying "orphaned" alone reads like
   // a verdict the model could report as fact.
+  if (request.status === 'orphaned' && request.note === 'never_started') {
+    return [
+      `[system] Background job ${request.jobId} never started: the gateway restarted while it was ` +
+        `still queued (${request.harness}, cwd ${request.cwd}).`,
+      'Nothing ran on the worker, so dispatching it again is safe — tell the user that, and ' +
+        'offer to re-dispatch rather than reporting a failure.',
+    ].join('\n\n');
+  }
   if (request.status === 'orphaned') {
     return [
       `[system] Background job ${request.jobId} was interrupted after ${seconds}s ` +
@@ -177,6 +194,7 @@ export function createJobWaker(
       exitCode: row.exit_code,
       elapsedMs: Math.max(0, (row.ended_at ?? now()) - row.started_at),
       summary: row.output_tail ?? row.output_head ?? '',
+      note: row.wake_note,
     };
     const notice = formatJobWakeText(request);
 

@@ -130,6 +130,7 @@ export {
 // v4 Worker tools (bot layer, MyDocs/BOT_FEATURE_PLAN.md §5.3). Registered per
 // bot at bots-init with that bot's plane — hence factories, not module exports.
 export { createWorkerRunToolDefinition, workerRunCapability } from './worker/run-definition.js';
+export { createWorkerExecToolDefinition, workerExecCapability } from './worker/exec-definition.js';
 export {
   createWorkerStatusToolDefinition,
   workerStatusCapability,

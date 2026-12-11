@@ -10,6 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  buildProbeCommand,
   buildRemoteCommand,
   buildSshArgs,
   quoteRemoteArg,
@@ -42,9 +43,9 @@ describe('buildRemoteCommand', () => {
       os: 'windows',
     });
     expect(command).toBe(
-      'node E:/Tools/oma-runner/runner.js --harness codex --cwd E:/Code/shop --json --prompt-file -',
+      'node E:/Tools/oma-runner/runner.js --harness codex --prompt-file - --cwd E:/Code/shop --json',
     );
-    expect(command.endsWith('--prompt-file -')).toBe(true);
+    expect(command).toContain('--prompt-file -');
   });
 
   it('appends --resume for a continued conversation', () => {
@@ -127,5 +128,72 @@ describe('buildSshArgs', () => {
 
   it('passes the whole remote command as one argv element', () => {
     expect(args[args.length - 1]).toBe('node runner.js');
+  });
+});
+
+describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
+  it('turns an exec job into a script on stdin, not a harness invocation', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'exec',
+      cwd: 'E:/Code',
+      os: 'windows',
+    });
+    expect(command).toContain('--exec-file -');
+    expect(command).not.toContain('--harness');
+    expect(command).not.toContain('--prompt-file');
+  });
+
+  it('carries the job id and state dir so a restart can read the job back', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'codex',
+      cwd: 'E:/Code',
+      os: 'windows',
+      jobId: 'job_abc123',
+      stateDir: 'E:/Tools/oma-runner/state',
+    });
+    expect(command).toContain('--job-id job_abc123');
+    expect(command).toContain('--state-dir E:/Tools/oma-runner/state');
+  });
+
+  it('quotes a state dir that contains a space', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'exec',
+      cwd: 'E:/Code',
+      os: 'windows',
+      jobId: 'job_1',
+      stateDir: 'E:/Tools/oma runner/state',
+    });
+    expect(command).toContain('--state-dir "E:/Tools/oma runner/state"');
+  });
+
+  it('passes --elevated as the bridge root, never as a bare flag', () => {
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'exec',
+      cwd: 'E:/Code',
+      os: 'windows',
+      elevatedRoot: 'E:/Tools/oma-runner/elevated',
+    });
+    expect(command).toContain('--elevated E:/Tools/oma-runner/elevated');
+  });
+
+  it('builds the probe line with the job id and state dir', () => {
+    const command = buildProbeCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      os: 'windows',
+      jobId: 'job_abc',
+      stateDir: 'E:/Tools/oma-runner/state',
+    });
+    expect(command).toBe(
+      'node E:/Tools/oma-runner/runner.js --probe --json --job-id job_abc --state-dir E:/Tools/oma-runner/state',
+    );
   });
 });

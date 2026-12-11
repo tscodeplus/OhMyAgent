@@ -50,17 +50,23 @@ import {
   type OutputPage,
 } from './output-spill.js';
 import {
+  buildProbeCommand,
   buildRemoteCommand,
   SshTransport,
   toSshTarget,
   type WorkerTransport,
 } from './ssh-transport.js';
 import { checkWorkspaceRoots } from './workspace-guard.js';
+import { parseProbeOutput, type WorkerJobProbe } from './job-probe.js';
+
+export type { WorkerJobProbe } from './job-probe.js';
 
 /** Progress throttle from §16.4 — never push more than one line per 3 s. */
 export const DEFAULT_PROGRESS_INTERVAL_MS = 3_000;
 /** SIGTERM → SIGKILL grace (§7.5). */
 export const DEFAULT_KILL_GRACE_MS = 5_000;
+/** How long one boot-recovery probe may take before the link is called broken. */
+const PROBE_TIMEOUT_MS = 20_000;
 /** `max_jobs_per_hour` window. */
 const HOUR_MS = 3_600_000;
 
@@ -130,6 +136,14 @@ export interface WorkerRunInput {
   triggerMsg?: string | null;
   /** Continue a harness conversation (`--resume` / `--session-id`). */
   sessionRef?: string;
+  /**
+   * Run this job through the worker's elevation bridge (§7.6).
+   *
+   * Only `exec` jobs can carry it: an agent CLI cannot acquire a token it does not
+   * have, so an elevated codex prompt would only fail on a UAC prompt nobody is
+   * watching. Admission refuses the combination instead of dispatching it.
+   */
+  elevated?: boolean;
   /** Capped by `policy.max_wall_clock_ms`. */
   timeoutMs?: number;
   /** Await completion and return the summary — only for short runs (§5.3). */
@@ -262,6 +276,8 @@ interface JobPlan {
   adapter: HarnessAdapter;
   /** Normalised `cwd` (separators unified, `..` folded). */
   cwd: string;
+  /** Submitted through the worker's administrator bridge (§7.6). */
+  elevated: boolean;
 }
 
 type PlanResult = { ok: true; plan: JobPlan } | { ok: false; rejection: WorkerRejection };
@@ -342,6 +358,14 @@ function describeRejection(rejection: WorkerRejection): string {
       return `worker dispatch refused: ${String(
         detail.limit ?? '',
       )} jobs already running for this bot (max_concurrency)`;
+    case 'elevation_not_allowed':
+      return `elevation refused: ${String(detail.hint ?? 'policy.allow_elevated')} (${String(
+        detail.bot ?? detail.harness ?? '',
+      )})`;
+    case 'elevation_not_configured':
+      return `worker '${String(detail.worker ?? '')}' has no elevation bridge configured (${String(
+        detail.hint ?? 'workers[].elevated_root',
+      )})`;
     case 'hourly_limit':
       return `worker dispatch refused: ${String(
         detail.limit ?? '',
@@ -490,6 +514,77 @@ export class WorkerPlane {
    */
   updateConfig(config: AppConfig): void {
     this.config = config;
+  }
+
+  /**
+   * Ask the worker what became of a job this process did not dispatch (§7.5).
+   *
+   * The phone dying does not stop the far side: the ssh channel drops, the remote
+   * `oma-runner` keeps running, and its own state files are the only surviving
+   * record of what happened. A restart reads them back so a finished job is
+   * reported with its real exit code and tail, and a still-running one is
+   * re-attached to instead of being declared lost.
+   *
+   * Returns `undefined` when this job cannot be probed at all: no worker/state
+   * directory, an unknown worker, or a probe that failed to produce a JSON line.
+   * The caller then keeps today's honest "unknown" path rather than inventing one.
+   */
+  async probeJob(jobId: string): Promise<WorkerJobProbe | undefined> {
+    const row = this.jobs.findById(jobId);
+    if (!row) return undefined;
+    const worker = this.config.workers?.find((item) => item.id === row.worker_id);
+    if (!worker?.state_dir) return undefined;
+
+    const command = buildProbeCommand({
+      shell: worker.shell,
+      runner: worker.runner,
+      os: worker.os,
+      jobId,
+      stateDir: worker.state_dir,
+    });
+
+    const lines: string[] = [];
+    let stderr = '';
+    const run = this.transport.run({
+      target: toSshTarget(worker),
+      command,
+      prompt: '',
+      onStdoutLine: (line) => lines.push(line),
+      onStderrLine: (line) => {
+        stderr = `${stderr}${line}\n`;
+      },
+    });
+    // A probe is a read of one small directory; anything slower is a broken link,
+    // and waiting on it would hold the boot recovery hostage.
+    const guard = setTimeout(() => run.terminate(this.killGraceMs), PROBE_TIMEOUT_MS);
+    guard.unref?.();
+    const result = await run.done.finally(() => clearTimeout(guard));
+
+    const parsed = parseProbeOutput(lines);
+    if (!parsed) {
+      this.logger.debug(
+        { jobId, worker: worker.id, exitCode: result.exitCode, stderr: stderr.slice(0, 400) },
+        '[bots] worker job probe produced no state',
+      );
+      return undefined;
+    }
+    return { ...parsed, workerId: worker.id };
+  }
+
+  /**
+   * Where a job with no explicit `cwd` should run.
+   *
+   * `worker_exec` needs one (the workspace guard checks it) but the model should
+   * not have to know a path to run `Get-Service`. The bot's first allowed worker's
+   * first `workspace_root` is the same directory a dispatch defaults to, so the
+   * answer is never a directory the bot could not otherwise touch.
+   */
+  defaultCwd(botId: string, workerId?: string): string | undefined {
+    const bot = this.config.bots?.items.find((item) => item.id === botId);
+    const target = workerId ?? bot?.workers[0];
+    if (!target || (bot && !bot.workers.includes(target))) return undefined;
+    const worker = this.config.workers?.find((item) => item.id === target);
+    return worker?.workspace_roots[0];
   }
 
   /** One job, scoped to the bot that may see it. */
@@ -689,6 +784,26 @@ export class WorkerPlane {
 
     const adapter = getHarnessAdapter(input.harness);
     if (!adapter) return reject('harness_not_supported', { harness: input.harness });
+
+    // §7.6: elevation is a privilege grant, so it is refused before any work is
+    // planned. Three conditions, each one an operator decision:
+    //   1. the job is an exec (an agent CLI cannot hand a token to a bridge),
+    //   2. this bot may elevate (policy.allow_elevated, default false),
+    //   3. this worker has a bridge (workers[].elevated_root).
+    if (input.elevated) {
+      if (adapter.id !== 'exec') {
+        return reject('elevation_not_allowed', {
+          harness: adapter.id,
+          hint: 'elevation requires harness=exec',
+        });
+      }
+      if (!bot.policy.allow_elevated) {
+        return reject('elevation_not_allowed', { bot: bot.id, hint: 'policy.allow_elevated' });
+      }
+      if (!worker.elevated_root) {
+        return reject('elevation_not_configured', { worker: worker.id, hint: 'elevated_root' });
+      }
+    }
     if (!worker.harnesses.includes(adapter.id)) {
       return reject('harness_not_supported', {
         harness: adapter.id,
@@ -718,7 +833,14 @@ export class WorkerPlane {
 
     return {
       ok: true,
-      plan: { bot, worker, workerId: worker.id, adapter, cwd: workspace.resolvedCwd },
+      plan: {
+        bot,
+        worker,
+        workerId: worker.id,
+        adapter,
+        cwd: workspace.resolvedCwd,
+        elevated: input.elevated === true,
+      },
     };
   }
 
@@ -970,7 +1092,14 @@ export class WorkerPlane {
       harness: plan.adapter.id,
       cwd: plan.cwd,
       os: plan.worker.os,
+      jobId,
       ...(input.sessionRef ? { resume: input.sessionRef } : {}),
+      ...(plan.worker.state_dir ? { stateDir: plan.worker.state_dir } : {}),
+      // `elevated` was admitted with a root present; passing it here is what
+      // turns the runner into a client of the administrator bridge.
+      ...(plan.elevated && plan.worker.elevated_root
+        ? { elevatedRoot: plan.worker.elevated_root }
+        : {}),
     });
     this.logger.debug(
       {

@@ -711,6 +711,17 @@ export interface BotPolicyConfig {
    * job then ends as `success`. 0 disables the watchdog.
    */
   final_grace_ms: number;
+  /**
+   * May this bot run a command as the worker's administrator?
+   *
+   * Off by default because it is the one thing in this layer that escapes the
+   * user's own token: `worker_exec` with `elevated: true` is executed by the
+   * worker's elevation bridge, which runs with an administrator token and cannot
+   * show a UAC prompt. Flipping this on is the operator saying "this bot may
+   * install system-level software", and it should be one deliberate line — not a
+   * default — exactly like the harness sandbox bypass in `oma-runner` (§15.2).
+   */
+  allow_elevated: boolean;
   max_output_bytes: number;
   allow_chat_commands: string[];
 }
@@ -743,8 +754,15 @@ export interface BotsSectionConfig {
   items: BotConfig[];
 }
 
-/** The external CLIs a worker can run (§7.4). */
-export type WorkerHarnessId = 'codex' | 'claude' | 'pi' | 'dsh';
+/**
+ * What a worker can run (§7.4).
+ *
+ * `exec` is not a harness: it is one PowerShell script, sent on stdin, run by
+ * `oma-runner` instead of an agent CLI. It exists for the narrow job an agent CLI
+ * is the wrong tool for — a single documented command (`msiexec /i … /qn`) whose
+ * output is the answer — and it is the only harness that can carry `elevated`.
+ */
+export type WorkerHarnessId = 'codex' | 'claude' | 'pi' | 'dsh' | 'exec';
 
 /** One `workers[]` entry — a machine reachable over SSH (§5.1). */
 export interface WorkerConfig {
@@ -764,6 +782,23 @@ export interface WorkerConfig {
   harnesses: WorkerHarnessId[];
   /** cwd allowlist: a job's realpath must sit under one of these roots (§9.5). */
   workspace_roots: string[];
+  /**
+   * Directory on the worker where `oma-runner` leaves its own copy of a job's
+   * output and a terminal-state file (`<jobId>.log`, `<jobId>.json`).
+   *
+   * This is what makes a job survive the phone: the spill file lives on the phone
+   * and stops at the last line it received, while the runner keeps writing here
+   * whatever happens to the ssh channel. A restart probes this directory and
+   * settles the job with what really happened instead of declaring it lost.
+   */
+  state_dir?: string;
+  /**
+   * Root of the elevation bridge on the worker (see `scripts/oma-elevated-install.ps1`).
+   *
+   * Absent means `worker_exec` cannot ask for elevation and says so, rather than
+   * dispatching something that would fail on a UAC prompt nobody is watching.
+   */
+  elevated_root?: string;
 }
 
 // ---------------------------------------------------------------------------

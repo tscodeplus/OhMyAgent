@@ -71,6 +71,7 @@ function policy(): BotPolicyConfig {
     final_grace_ms: 5_000,
     abort_on_auth_failure: true,
     wake_on_completion: true,
+    allow_elevated: false,
     max_output_bytes: 65_536,
     allow_chat_commands: [],
   };

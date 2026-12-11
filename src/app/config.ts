@@ -520,6 +520,14 @@ export const botPolicySchema = z
      * final event at exit does not need.
      */
     final_grace_ms: z.coerce.number().int().nonnegative().default(5_000),
+    /**
+     * Allow `worker_exec` to run as the worker's administrator.
+     *
+     * Off by default: an elevated job runs with a token that can change the
+     * machine, and the bridge that executes it cannot prompt. Turning it on for a
+     * bot is an explicit operator decision, not something a dispatch can request.
+     */
+    allow_elevated: z.boolean().default(false),
     max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
     allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
   })
@@ -578,8 +586,12 @@ export const workerSectionSchema = z
     os: z.enum(['windows', 'linux', 'darwin']).default('windows'),
     runner: z.string().min(1),
     shell: z.string().min(1).default('node'),
-    harnesses: z.array(z.enum(['codex', 'claude', 'pi', 'dsh'])).default([]),
+    harnesses: z.array(z.enum(['codex', 'claude', 'pi', 'dsh', 'exec'])).default([]),
     workspace_roots: z.array(z.string().min(1)).default([]),
+    /** `<jobId>.log` / `<jobId>.json` on the worker — see `WorkerConfig.state_dir`. */
+    state_dir: z.string().min(1).optional(),
+    /** Elevation bridge root on the worker — see `WorkerConfig.elevated_root`. */
+    elevated_root: z.string().min(1).optional(),
   })
   .strict();
 

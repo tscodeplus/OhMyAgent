@@ -526,6 +526,21 @@ export function getCapabilityForTool(toolName: string, args?: unknown): ToolCapa
       pathAccess: 'none',
       approvalDefault: 'none',
     },
+    // One PowerShell script on a worker (§7.6). `usesShell: true` for the honest
+    // reason — the command *is* the job — but still `approvalDefault: 'none'`:
+    // the gates it answers to are `policy.allow_elevated` and the worker allowlist,
+    // and a card here would be the §15.3 prompt that cannot be answered anyway.
+    worker_exec: {
+      category: 'task',
+      readOnly: false,
+      readsFiles: false,
+      writesFiles: false,
+      usesShell: true,
+      usesNetwork: true,
+      usesComputerUse: false,
+      pathAccess: 'none',
+      approvalDefault: 'none',
+    },
     worker_status: {
       category: 'task',
       readOnly: true,

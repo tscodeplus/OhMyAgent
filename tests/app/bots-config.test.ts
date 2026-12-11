@@ -112,6 +112,9 @@ describe('bots: section', () => {
     expect(bot.policy.max_wall_clock_ms).toBe(1_800_000);
     expect(bot.policy.max_output_bytes).toBe(8_388_608);
     expect(bot.policy.allow_chat_commands).toEqual(['run', 'status', 'cancel', 'kill', 'output']);
+    // Elevation is opt-in per bot: a config that never mentions it cannot cause a
+    // command to run as the worker's administrator.
+    expect(bot.policy.allow_elevated).toBe(false);
   });
 
   it('defaults a worker port to 8022 and host key checking to accept-new', () => {
@@ -286,5 +289,46 @@ describe('workers: section', () => {
     expect(raw.workers).toBeUndefined();
     expect('bots' in raw).toBe(true);
     expect(raw.bots).toBeUndefined();
+  });
+
+  it('accepts the exec harness and the state/elevation paths', () => {
+    const config = loadFromYaml(`${MINIMAL}workers:
+  - id: win-main
+    host: 192.168.1.203
+    user: ThinkPad
+    key_path: "~/.ssh/id_worker"
+    runner: "E:/Tools/oma-runner/runner.js"
+    harnesses: [codex, exec]
+    state_dir: "E:/Tools/oma-runner/state"
+    elevated_root: "E:/Tools/oma-runner/elevated"
+    workspace_roots: ["E:/Code"]
+bots:
+  enabled: true
+  items:
+    - id: ops
+      name: 运维
+      agent: ops
+      memory_scope: "bot:ops"
+      workers: [win-main]
+      policy:
+        allow_elevated: true
+`);
+    const worker = config.workers![0];
+    expect(worker.harnesses).toEqual(['codex', 'exec']);
+    expect(worker.state_dir).toBe('E:/Tools/oma-runner/state');
+    expect(worker.elevated_root).toBe('E:/Tools/oma-runner/elevated');
+    expect(config.bots!.items[0]!.policy.allow_elevated).toBe(true);
+  });
+
+  it('leaves state_dir and elevated_root undefined when unset', () => {
+    const config = loadFromYaml(`${MINIMAL}workers:
+  - id: win-main
+    host: 192.168.1.203
+    user: ThinkPad
+    key_path: "~/.ssh/id_worker"
+    runner: "E:/Tools/oma-runner/runner.js"
+`);
+    expect(config.workers![0].state_dir).toBeUndefined();
+    expect(config.workers![0].elevated_root).toBeUndefined();
   });
 });

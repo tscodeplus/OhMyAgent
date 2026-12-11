@@ -12,14 +12,16 @@ import { codexAdapter } from './adapters/codex.js';
 import { claudeAdapter } from './adapters/claude.js';
 import { piAdapter } from './adapters/pi.js';
 import { dshAdapter } from './adapters/dsh.js';
+import { execAdapter } from './adapters/exec.js';
 
-const HARNESS_IDS: ReadonlySet<string> = new Set<string>(['codex', 'claude', 'pi', 'dsh']);
+const HARNESS_IDS: ReadonlySet<string> = new Set<string>(['codex', 'claude', 'pi', 'dsh', 'exec']);
 
 const ADAPTERS: Record<WorkerHarnessId, HarnessAdapter> = {
   codex: codexAdapter,
   claude: claudeAdapter,
   pi: piAdapter,
   dsh: dshAdapter,
+  exec: execAdapter,
 };
 
 /** True when `value` names a harness this build speaks to. */
@@ -36,5 +38,5 @@ export function getHarnessAdapter(id: string): HarnessAdapter | undefined {
 
 /** Every supported harness id, in a stable order. */
 export function listHarnessAdapters(): HarnessAdapter[] {
-  return [ADAPTERS.codex, ADAPTERS.claude, ADAPTERS.pi, ADAPTERS.dsh];
+  return [ADAPTERS.codex, ADAPTERS.claude, ADAPTERS.pi, ADAPTERS.dsh, ADAPTERS.exec];
 }

@@ -1202,6 +1202,10 @@ async function runBootstrap(): Promise<BootstrapResult> {
       // turn with tools, and a bot layer that cannot reach its channels yet would
       // burn the notice on a failed turn. The sweep is bounded (24 h) and runs one
       // wake at a time, so a restart after an outage does not stall the boot.
+      // Order matters: ask the workers first (a job that finished after the phone
+      // died is settled with its real verdict), then deliver whatever notices are
+      // still owed — including the ones recovery just produced.
+      await botRuntime?.recoverJobs();
       botRuntime?.recoverWakes();
     },
 

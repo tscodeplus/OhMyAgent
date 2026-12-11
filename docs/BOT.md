@@ -143,8 +143,10 @@ workers:
     os: windows
     runner: 'E:/Tools/oma-runner/runner.js' # absolute path on the worker
     shell: node # what runs the runner; default node
-    harnesses: [codex, claude, pi, dsh] # only what is actually installed there
+    harnesses: [codex, claude, pi, dsh, exec] # only what is actually installed there
     workspace_roots: ['E:/Code'] # cwd allowlist; a dispatch outside it is refused
+    state_dir: 'E:/Tools/oma-runner/state' # the worker's own copy of a job (restart recovery)
+    elevated_root: 'E:/Tools/oma-runner/elevated' # admin bridge; only if you installed it
 
 bots:
   enabled: true
@@ -203,8 +205,9 @@ Notes that save an afternoon:
   refusal (`rejected`), never a silent run.
 - `bots[].agent` is cross-checked at boot. A bot pointing at a missing agent fails startup naming
   both ids.
-- **Editing `bots:` or `workers:` needs a gateway restart.** Config hot-reload for this section is
-  not wired yet (`worker_jobs` survive; in-flight jobs are marked `orphaned`).
+- **Editing `bots:` or `workers:` is hot-reloaded** (`[bots] runtime reloaded` in the log). Jobs
+  already running keep the policy they were admitted with; only the next dispatch sees the new
+  values. A process that is not running yet (the phone rebooted) is covered by recovery, below.
 
 ## Step 4 — pre-flight, from the gateway machine
 
@@ -313,6 +316,72 @@ sqlite3 "$DB" "SELECT id, status, last_seen_at FROM workers;"
 Output that outgrew the 8 KB head + 8 KB tail window is in
 `~/.ohmyagent/data/worker-output/<jobId>.log`; `worker_output` pages it and the row's `output_full`
 column holds the path.
+
+## System-level installs: `worker_exec` and the elevation bridge
+
+`worker_run` drives an agent CLI, and an agent CLI cannot acquire a token it does not already have.
+So "install this for the whole machine" needs one documented command run **as the administrator** —
+that is `worker_exec`, and it is the only tool that can carry `elevated: true`.
+
+```
+worker_exec(script="winget install --id Microsoft.VisualStudio.2022.BuildTools --silent", elevated=true)
+worker_exec(script="Get-Service | Where-Object Status -eq 'Running' | Select-Object Name")
+```
+
+Three things gate it, and all three are yours to set:
+
+| Gate                               | Where                                | Default |
+| ---------------------------------- | ------------------------------------ | ------- |
+| The job is an `exec`, not an agent | `worker_exec` only                   | —       |
+| This bot may elevate               | `bots.items[].policy.allow_elevated` | `false` |
+| This worker has a bridge           | `workers[].elevated_root`            | absent  |
+
+**Install the bridge once, by hand, elevated** — this is the step a non-elevated process can never do
+for itself, and it _is_ your consent to the privilege:
+
+```powershell
+# Copy both scripts to the worker first (e.g. E:\Tools\oma-runner\), then in an
+# elevated PowerShell:
+powershell -NoProfile -ExecutionPolicy Bypass -File E:\Tools\oma-runner\oma-elevated-install.ps1
+Get-Content E:\Tools\oma-runner\elevated\bridge.json   # elevated: true means it works
+```
+
+What that buys and what it costs, plainly:
+
+- the installer registers a scheduled task (`OhMyAgentElevated`, at logon, **highest privileges**)
+  that runs `oma-elevated.ps1`; the task, not the gateway, holds the administrator token, so nothing
+  appears on screen and nothing has to be clicked during a job;
+- requests are one JSON file in `<elevated_root>\inbox`, executed **one at a time**, with output
+  streamed to `<elevated_root>\outbox\<jobId>.log` and the verdict in `<jobId>.json`;
+- **whoever can write that inbox runs code as Administrator.** The installer removes inherited
+  permissions and grants Modify only to your account and Administrators. Treat the folder as equal to
+  your password;
+- revoke with `Unregister-ScheduledTask -TaskName OhMyAgentElevated -Confirm:$false`.
+
+If the bridge is missing, an elevated job is refused at admission (`elevation_not_configured`) and a
+job that somehow reaches the runner anyway exits 95 with "the elevation bridge has not picked up"
+in the log — never a UAC prompt nobody answers.
+
+## After a reboot: what happens to jobs that were running
+
+A dispatch is one phone-side process watching one worker-side process. When the phone restarts, the
+worker usually does not: `oma-runner` keeps its child running and keeps writing. Since every job now
+carries `--job-id` and `--state-dir`, the worker also keeps `<jobId>.log` and `<jobId>.json` (start
+time, pid, then the exit code), and boot asks before it gives up:
+
+| What the worker says               | What recovery does                                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| finished (exit code recorded)      | settles the row with the real status, exit code and tail, then wakes the chat — you get the answer late, not a shrug |
+| still running (pid alive)          | keeps the row `running`, re-attaches, probes every 20 s, settles and wakes when it ends (watched up to 2 h)          |
+| no state file at all               | leaves the boot sweep's `orphaned` and the wake says the outcome is unknown                                          |
+| state file, no exit code, pid gone | `orphaned` with `runner_vanished` — the runner itself was killed, so nobody knows                                    |
+| was still `queued`                 | nothing ever ran: `never_started`, and the wake says re-dispatching is safe                                          |
+
+Nothing is re-dispatched automatically. Re-running an installer that may already have finished is a
+worse outcome than reporting it late, and the operator can always ask again.
+
+The log lines to look for: `[bots] interrupted jobs probed`, `re-attached to a job still running on
+the worker`, `interrupted job settled from the worker state file`.
 
 ## Stopping a job
 

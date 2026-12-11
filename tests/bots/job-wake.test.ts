@@ -377,4 +377,25 @@ describe('formatJobWakeText on an interrupted job', () => {
     expect(text).toContain('whether it finished on the worker side is unknown');
     expect(text).toContain('check the worker or dispatch it again');
   });
+
+  it('says nothing ran for a queued job, so a re-dispatch is safe', () => {
+    // `never_started` is the one note that changes the message: telling the user
+    // "outcome unknown" would send them to check a worker that never received it.
+    const text = formatJobWakeText({
+      jobId: 'job_queued',
+      sessionId: 'webui:proj',
+      channel: 'webui',
+      chatId: 'webui:proj',
+      harness: 'codex',
+      cwd: 'E:/Code/shop',
+      status: 'orphaned',
+      exitCode: null,
+      elapsedMs: 3_000,
+      summary: '',
+      note: 'never_started',
+    });
+    expect(text).toContain('never started');
+    expect(text).toContain('dispatching it again is safe');
+    expect(text).not.toContain('whether it finished on the worker side is unknown');
+  });
 });

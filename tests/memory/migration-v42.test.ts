@@ -76,6 +76,7 @@ function botConfig(channels: BotConfig['channels']): BotConfig {
       abort_on_auth_failure: true,
       wake_on_completion: true,
       final_grace_ms: 5_000,
+      allow_elevated: false,
       max_output_bytes: 4_096,
       allow_chat_commands: [],
     },

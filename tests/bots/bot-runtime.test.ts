@@ -77,6 +77,7 @@ function bot(overrides: Partial<BotConfig> = {}): BotConfig {
       final_grace_ms: 5_000,
       abort_on_auth_failure: true,
       wake_on_completion: true,
+      allow_elevated: false,
       max_output_bytes: 8_388_608,
       allow_chat_commands: ['run', 'status', 'kill'],
     },
@@ -503,12 +504,13 @@ describe('createBotRuntime boot sweep and shutdown', () => {
 });
 
 describe('createBotRuntime worker tools', () => {
-  it('builds the five worker tools per bot, one adapter per turn', () => {
+  it('builds the six worker tools per bot, one adapter per turn', () => {
     const { runtime } = build();
 
     const tools = runtime!.workerToolsFor('dev', botTurn());
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'worker_cancel',
+      'worker_exec',
       'worker_health',
       'worker_output',
       'worker_run',

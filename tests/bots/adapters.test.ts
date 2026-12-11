@@ -47,12 +47,16 @@ const CLAUDE_LINES = {
 };
 
 describe('harness adapter registry', () => {
-  it('lists the four harnesses the plan supports, in a stable order', () => {
+  it('lists the harnesses the plan supports, in a stable order', () => {
+    // `exec` is not an agent CLI: it runs one PowerShell script. It is in the same
+    // table because the plane, the runner flags and the WebUI's harness list all
+    // read one list, and a second vocabulary would drift.
     expect(listHarnessAdapters().map((adapter) => adapter.id)).toEqual([
       'codex',
       'claude',
       'pi',
       'dsh',
+      'exec',
     ]);
   });
 

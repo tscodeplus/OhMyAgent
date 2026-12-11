@@ -31,6 +31,15 @@ export interface FakeScript {
    * clock between lines (the ≥3 s progress throttle, §16.4).
    */
   beforeLine?: () => void;
+  /**
+   * Deliver every scripted line, then never finish on its own.
+   *
+   * This is the hang that `final_grace_ms` exists for: the harness said everything
+   * it had to say (its `final` event is in `lines`) and the transport still does
+   * not close, because on Windows a grandchild keeps the inherited stdout pipe
+   * open. Only `terminate()` ends it.
+   */
+  hangAfterLines?: boolean;
 }
 
 export type FakeScriptSource = FakeScript | ((request: WorkerTransportRequest) => FakeScript);

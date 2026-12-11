@@ -162,6 +162,12 @@ export interface RemoteCommandInput {
   os: WorkerConfig['os'];
   /** `worker_jobs.session_ref` of an earlier job — continue that conversation. */
   resume?: string;
+  /** Job id: the runner names its state files after it. */
+  jobId?: string;
+  /** `workers[].state_dir` — where those state files go. */
+  stateDir?: string;
+  /** `workers[].elevated_root` — submit through the elevation bridge. */
+  elevatedRoot?: string;
 }
 
 /**
@@ -171,21 +177,52 @@ export interface RemoteCommandInput {
  *
  * `--prompt-file -` + stdin is the invariant: the prompt is never interpolated
  * into this string, so nothing in it can be re-parsed as a second command.
+ *
+ * Two jobs use `--exec-file` instead of `--harness`: the exec adapter sends a
+ * PowerShell script, and an elevated one is *forwarded* by the runner to the
+ * administrator bridge on the worker instead of being spawned by it. Either way
+ * the payload stays on stdin — this line only ever carries the job id and paths.
  */
 export function buildRemoteCommand(input: RemoteCommandInput): string {
-  const parts = [
+  const parts = [input.shell, input.runner];
+  if (input.harness === 'exec') {
+    parts.push('--exec-file', '-');
+  } else {
+    parts.push('--harness', input.harness, '--prompt-file', '-');
+  }
+  parts.push('--cwd', input.cwd, '--json');
+  if (input.resume) parts.push('--resume', input.resume);
+  if (input.jobId) parts.push('--job-id', input.jobId);
+  if (input.stateDir) parts.push('--state-dir', input.stateDir);
+  if (input.elevatedRoot) parts.push('--elevated', input.elevatedRoot);
+  return parts.map((part) => quoteRemoteArg(part, input.os)).join(' ');
+}
+
+/**
+ * The probe line — read back what a job that outlived the phone actually did.
+ *
+ * One short command, no stdin, machine-readable stdout (`oma-runner --probe`
+ * prints a single JSON object). Used by the boot recovery, never by a dispatch.
+ */
+export function buildProbeCommand(input: {
+  shell: string;
+  runner: string;
+  os: WorkerConfig['os'];
+  jobId: string;
+  stateDir: string;
+}): string {
+  return [
     input.shell,
     input.runner,
-    '--harness',
-    input.harness,
-    '--cwd',
-    input.cwd,
+    '--probe',
     '--json',
-    '--prompt-file',
-    '-',
-  ];
-  if (input.resume) parts.push('--resume', input.resume);
-  return parts.map((part) => quoteRemoteArg(part, input.os)).join(' ');
+    '--job-id',
+    input.jobId,
+    '--state-dir',
+    input.stateDir,
+  ]
+    .map((part) => quoteRemoteArg(part, input.os))
+    .join(' ');
 }
 
 export class SshTransport implements WorkerTransport {

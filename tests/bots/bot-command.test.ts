@@ -86,6 +86,7 @@ function makeConfig(): AppConfig {
             max_concurrency: 2,
             max_jobs_per_hour: 10,
             max_wall_clock_ms: 60_000,
+            allow_elevated: false,
             max_output_bytes: 65_536,
             allow_chat_commands: [],
           },

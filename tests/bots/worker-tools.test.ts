@@ -54,6 +54,10 @@ import {
   createWorkerCancelToolDefinition,
   workerCancelCapability,
 } from '../../src/tools/builtins/worker/cancel-definition';
+import {
+  createWorkerExecToolDefinition,
+  workerExecCapability,
+} from '../../src/tools/builtins/worker/exec-definition';
 import { FakeTransport } from './fake-transport';
 
 const silentLogger = pino({ level: 'silent' });
@@ -78,6 +82,7 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     abort_on_auth_failure: true,
     wake_on_completion: true,
     final_grace_ms: 5_000,
+    allow_elevated: false,
     max_output_bytes: 8_388_608,
     allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
@@ -94,7 +99,7 @@ const WORKER: WorkerConfig = {
   os: 'windows',
   runner: 'E:/Tools/oma-runner/runner.js',
   shell: 'node',
-  harnesses: ['codex', 'claude', 'pi', 'dsh'],
+  harnesses: ['codex', 'claude', 'pi', 'dsh', 'exec'],
   workspace_roots: ['E:/Code'],
 };
 
@@ -128,6 +133,7 @@ interface Harness {
   transport: FakeTransport;
   tools: {
     run: ToolDefinition;
+    exec: ToolDefinition;
     status: ToolDefinition;
     output: ToolDefinition;
     cancel: ToolDefinition;
@@ -169,6 +175,7 @@ function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Har
     transport,
     tools: {
       run: createWorkerRunToolDefinition(deps),
+      exec: createWorkerExecToolDefinition(deps),
       status: createWorkerStatusToolDefinition(deps),
       output: createWorkerOutputToolDefinition(deps),
       cancel: createWorkerCancelToolDefinition(deps),
@@ -201,8 +208,9 @@ function runArgs(overrides: Partial<RunArgs> = {}): RunArgs {
 describe('worker tool surface', () => {
   const { tools } = setup();
 
-  it('exposes the four tools under the names the design uses', () => {
+  it('exposes the tools under the names the design uses', () => {
     expect(tools.run.name).toBe('worker_run');
+    expect(tools.exec.name).toBe('worker_exec');
     expect(tools.status.name).toBe('worker_status');
     expect(tools.output.name).toBe('worker_output');
     expect(tools.cancel.name).toBe('worker_cancel');
@@ -213,6 +221,8 @@ describe('worker tool surface', () => {
     // The gate reads `getCapabilityForTool`, not the definition, so a drift
     // between the two is an approval decision nobody would notice.
     expect(tools.run.capability).toEqual(getCapabilityForTool('worker_run'));
+    expect(tools.exec.capability).toEqual(getCapabilityForTool('worker_exec'));
+    expect(workerExecCapability).toEqual(getCapabilityForTool('worker_exec'));
     expect(tools.status.capability).toEqual(getCapabilityForTool('worker_status'));
     expect(tools.output.capability).toEqual(getCapabilityForTool('worker_output'));
     expect(tools.cancel.capability).toEqual(getCapabilityForTool('worker_cancel'));
@@ -223,13 +233,20 @@ describe('worker tool surface', () => {
   });
 
   it('never asks for approval — the bot path is 0-click by design (§15)', () => {
-    for (const name of ['worker_run', 'worker_status', 'worker_output', 'worker_cancel']) {
+    for (const name of [
+      'worker_run',
+      'worker_exec',
+      'worker_status',
+      'worker_output',
+      'worker_cancel',
+    ]) {
       expect(getCapabilityForTool(name).approvalDefault).toBe('none');
     }
     // …but the risk labels still separate dispatch/kill from the read paths.
     expect(approvalRiskForTool('worker_status', undefined)).toBe('low');
     expect(approvalRiskForTool('worker_output', undefined)).toBe('low');
     expect(approvalRiskForTool('worker_run', undefined)).toBe('medium');
+    expect(approvalRiskForTool('worker_exec', undefined)).toBe('medium');
     expect(approvalRiskForTool('worker_cancel', undefined)).toBe('medium');
   });
 });
@@ -479,5 +496,47 @@ describe('worker_status / worker_output / worker_cancel', () => {
     const result = await harness.tools.cancel.execute({ job_id: jobId }, ctx());
     expect(result.isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain('not running here');
+  });
+});
+
+describe('worker_exec', () => {
+  it('sends the script on stdin, never in the command line', async () => {
+    const { tools, transport, repo } = setup({ lines: ['Installed: 7-Zip'], resolveAfterMs: 5 });
+
+    const result = await tools.exec.execute(
+      { script: 'winget install --id 7zip.7zip --silent', cwd: 'E:/Code' },
+      ctx(),
+    );
+
+    expect(result.isError).toBeFalsy();
+    const request = transport.requests[0];
+    expect(request.prompt).toBe('winget install --id 7zip.7zip --silent');
+    expect(request.command).toContain('--exec-file -');
+    expect(request.command).not.toContain('winget');
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    expect(repo.findById(jobId)?.harness).toBe('exec');
+  });
+
+  it('defaults cwd to the worker’s first workspace root, so the model needs no path', async () => {
+    const { tools, transport, repo } = setup({ lines: ['ok'], resolveAfterMs: 5 });
+    const result = await tools.exec.execute({ script: 'Get-Date' }, ctx());
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    // The row records the resolved directory the job actually ran in.
+    expect(repo.findById(jobId)?.cwd).toContain('Code');
+    expect(transport.requests[0].command).toContain('--cwd');
+  });
+
+  it('relays the elevation refusal instead of dispatching in silence', async () => {
+    // `allow_elevated` is false in this fixture: the answer must be the reason,
+    // not a job that starts and then fails on a UAC prompt.
+    const { tools, transport } = setup({ lines: ['ok'] });
+    const result = await tools.exec.execute(
+      { script: 'msiexec /i x.msi /qn', elevated: true },
+      ctx(),
+    );
+
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain('elevation_not_allowed');
+    expect(transport.requests).toHaveLength(0);
   });
 });
