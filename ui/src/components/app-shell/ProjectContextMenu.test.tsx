@@ -1,9 +1,11 @@
 /**
  * The space row's menu.
  *
- * Three things and one rule: rename, the Bot block, then a divider and delete.
- * The Bot block is where the space differs from a chat row — it carries the
- * binding state and opens a window instead of writing a binding itself.
+ * Three items and two rules: rename, the Bot entry, delete.
+ *
+ * The binding state is not repeated here — the space row already names its Bot —
+ * so the item's wording carries the distinction instead: 绑定 Bot before the
+ * first binding, 修改 Bot 绑定 after it.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -25,9 +27,10 @@ describe('ProjectContextMenu', () => {
       />,
     );
 
-    // rename, the Bot action, delete — nothing else on a space.
+    // rename, the Bot item, delete — nothing else on a space.
     expect(screen.getAllByRole('menuitem')).toHaveLength(3);
     expect(screen.getByRole('menuitem', { name: 'Rename' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Bind Bot' })).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy();
   });
 
@@ -44,12 +47,13 @@ describe('ProjectContextMenu', () => {
       />,
     );
 
-    expect(screen.getByText('Not bound')).toBeTruthy();
+    // No badge repeating what the sidebar row already says.
+    expect(screen.queryByText('Not bound')).toBeNull();
     await userEvent.click(screen.getByRole('menuitem', { name: 'Bind Bot' }));
     expect(onOpenBotDialog).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the binding state in one fixed slot for both states', () => {
+  it('words the same item differently once a Bot answers for the space', () => {
     const { rerender } = render(
       <ProjectContextMenu
         x={10}
@@ -60,10 +64,10 @@ describe('ProjectContextMenu', () => {
         onDelete={() => {}}
       />,
     );
-    expect(screen.getByText('Not bound')).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Bind Bot' })).toBeTruthy();
 
-    // The same badge carries the names once a Bot answers for the space: a caption
-    // line that only appears when bound moved the action below it down a row.
+    // Bound: the item offers the change, and the menu keeps its three items —
+    // an extra state row would push delete down for spaces that differ by nothing.
     rerender(
       <ProjectContextMenu
         x={10}
@@ -74,12 +78,12 @@ describe('ProjectContextMenu', () => {
         onDelete={() => {}}
       />,
     );
-    expect(screen.getByText('Bound to: 小D')).toBeTruthy();
-    expect(screen.queryByText('Not bound')).toBeNull();
+    expect(screen.getByRole('menuitem', { name: 'Change Bot binding' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Bind Bot' })).toBeNull();
     expect(screen.getAllByRole('menuitem')).toHaveLength(3);
   });
 
-  it('separates rename, the Bot block and delete with two rules', () => {
+  it('separates rename, the Bot item and delete with two rules', () => {
     const { container } = render(
       <ProjectContextMenu
         x={10}
@@ -107,7 +111,6 @@ describe('ProjectContextMenu', () => {
       />,
     );
 
-    expect(screen.getByText('Bound to: 小D')).toBeTruthy();
     await userEvent.click(screen.getByRole('menuitem', { name: 'Change Bot binding' }));
     expect(onOpenBotDialog).toHaveBeenCalledTimes(1);
   });

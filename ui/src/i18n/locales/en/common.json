@@ -2091,7 +2091,6 @@
       "titleBound": "Change Bot binding",
       "forSpace": "Every chat in “{{name}}” will be answered by this Bot",
       "current": "Current",
-      "notBound": "Not bound",
       "unbindAction": "Unbind",
       "workers": "{{count}} worker(s)"
     },

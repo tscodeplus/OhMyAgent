@@ -565,11 +565,12 @@ function ProjectRow({
               the Bot it is bound to, which is the part that is not in the title. */}
           <span className="min-w-0 flex-1 truncate">{proj.name}</span>
           {botLabel && (
+            // Right-aligned, so it needs no separator — and the same emerald pill
+            // the Bot dialog uses, because it is the same fact in a different place.
             <span
-              className="max-w-[50%] shrink-0 truncate text-[12px] text-neutral-500 dark:text-neutral-400"
+              className="ml-auto max-w-[52%] shrink-0 truncate rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
               title={botLabel}
             >
-              {'| '}
               {botLabel}
             </span>
           )}
