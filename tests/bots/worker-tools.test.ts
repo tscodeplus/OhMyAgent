@@ -253,6 +253,18 @@ describe('worker_run', () => {
     expect(plane.wasAnswered(jobId)).toBe(true);
   });
 
+  it('drops the claim when the job outlives the grace, so the wake still fires', async () => {
+    // The claim is set before the wait and cleared when the wait times out: a long
+    // job must not be left "answered", or its completion push would be suppressed
+    // and the conversation would never hear the result.
+    const { tools, plane } = setup({ lines: CODEX_LINES, hang: true });
+    const result = await tools.run.execute(runArgs(), ctx());
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+
+    expect(plane.wasAnswered(jobId)).toBe(false);
+    await tools.cancel.execute({ job_id: jobId }, ctx());
+  });
+
   it('returns a long job immediately, and says it will report back', async () => {
     const { tools, repo } = setup({ lines: CODEX_LINES, hang: true });
     const result = await tools.run.execute(runArgs(), ctx());

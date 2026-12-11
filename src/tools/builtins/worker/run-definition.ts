@@ -165,11 +165,19 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
         result.status === 'cancelled' ||
         result.status === 'timeout';
       if (!settled && !args.wait) {
+        // Claimed BEFORE the wait, not after it: the plane announces a settling job
+        // to the completion waker from inside the same promise resolution that ends
+        // this wait, so a mark set afterwards loses the race — and the wake then
+        // tells the model about the result it is already holding in this turn.
+        deps.plane.markAnswered(result.jobId);
         settled = await deps.plane.waitForSettle(
           deps.botId,
           result.jobId,
           deps.graceMs ?? DEFAULT_DISPATCH_GRACE_MS,
         );
+        // A job that outlived the grace was not answered here: the wake is the only
+        // thing that will report it.
+        if (!settled) deps.plane.clearAnswered(result.jobId);
       }
 
       const lines = [describeRunResult(result)];
@@ -187,9 +195,6 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
 
       // Settled inside the grace: report it as a finished job, tail included, so
       // the model's next move is an answer rather than another tool call.
-      // The result is in this turn now, so the completion push has nothing to add:
-      // a second notice would ask the model to answer a question it just answered.
-      deps.plane.markAnswered(result.jobId);
       const view = deps.plane.getStatus(deps.botId, result.jobId);
       const finalStatus = view?.status ?? result.status;
       const seconds = view ? Math.round(((view.endedAt ?? Date.now()) - view.startedAt) / 1000) : 0;

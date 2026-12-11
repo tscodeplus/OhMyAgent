@@ -537,6 +537,11 @@ export class WorkerPlane {
     this.answered.add(jobId);
   }
 
+  /** Forget the claim — the job outlived the dispatch's grace period. */
+  clearAnswered(jobId: string): void {
+    this.answered.delete(jobId);
+  }
+
   /** True when the dispatching call already delivered this job's result. */
   wasAnswered(jobId: string): boolean {
     return this.answered.has(jobId);
