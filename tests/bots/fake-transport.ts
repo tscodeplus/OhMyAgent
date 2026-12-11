@@ -81,6 +81,7 @@ export class FakeTransport implements WorkerTransport {
         for (const line of script.stderr ?? []) request.onStderrLine?.(line);
         const finish = (): void =>
           resolveDone({ exitCode: script.exitCode ?? 0, stderr, cancelled });
+        if (script.hangAfterLines) return;
         if (script.resolveAfterMs) setTimeout(finish, script.resolveAfterMs);
         else finish();
       });

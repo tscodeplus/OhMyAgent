@@ -706,6 +706,11 @@ export interface BotPolicyConfig {
   abort_on_auth_failure: boolean;
   /** Wake the dispatching session with the result when the job settles. */
   wake_on_completion: boolean;
+  /**
+   * How long a harness may stay alive after reporting completion (`final`); the
+   * job then ends as `success`. 0 disables the watchdog.
+   */
+  final_grace_ms: number;
   max_output_bytes: number;
   allow_chat_commands: string[];
 }

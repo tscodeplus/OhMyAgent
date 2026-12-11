@@ -282,7 +282,7 @@ interface LiveJob {
    * carry their own verdict — both are the plane's decision, not the harness's
    * exit code, which is why they are recorded rather than inferred from it.
    */
-  terminatedBy?: 'cancel' | 'timeout' | 'stall' | 'auth';
+  terminatedBy?: 'cancel' | 'timeout' | 'stall' | 'auth' | 'final';
 }
 
 function createDeferred(): { promise: Promise<void>; resolve: () => void } {
@@ -855,6 +855,17 @@ export class WorkerPlane {
     // Why the plane killed the job, when it did — `state.terminatedBy` is also
     // written by cancel/timeout, and the verdict below has to tell them apart.
     let aborted: 'stall' | 'auth' | undefined;
+    /**
+     * Grace given to a harness that has reported completion to actually exit.
+     *
+     * A codex run on Windows printed its whole answer and then kept the ssh channel
+     * open for minutes: the CLI had finished, but a grandchild it spawned still held
+     * the inherited stdout pipe, so `close` never fired and the job read as
+     * "running, silent" until the model cancelled it (job_113ea4d096a5: 305 s, the
+     * answer already delivered). The adapter's `final` event is the harness saying
+     * "I am done" — this turns that into an exit instead of waiting for a pipe.
+     */
+    let finalTimer: ReturnType<typeof setTimeout> | undefined;
 
     const emit = (
       phase: WorkerProgress['phase'],
@@ -920,6 +931,24 @@ export class WorkerPlane {
       const event = plan.adapter.parseLine(line);
       if (!event) return;
       events.push(event);
+      if (event.type === 'final' && state.terminatedBy === undefined) {
+        // Restarted on every `final` and left alone by ordinary progress: a harness
+        // that keeps working after saying "task complete" resets nothing, but the
+        // job only ends early when it goes quiet afterwards.
+        if (finalTimer) clearTimeout(finalTimer);
+        const graceMs = policy.final_grace_ms;
+        if (graceMs > 0) {
+          finalTimer = setTimeout(() => {
+            if (state.terminatedBy !== undefined) return;
+            state.terminatedBy = 'final';
+            spill.append(
+              `[plane] the harness reported completion and then stayed silent for ${graceMs}ms — ending the job\n`,
+            );
+            terminateRun?.(this.killGraceMs);
+          }, graceMs);
+          finalTimer.unref?.();
+        }
+      }
       if (event.text) lastLine = event.text.trim().replace(/\s+/g, ' ').slice(0, 160);
       const nowMs = this.now();
       if (nowMs - lastEmitAt >= this.progressIntervalMs) {
@@ -1002,6 +1031,7 @@ export class WorkerPlane {
     } finally {
       clearTimeout(timer);
       if (silentTimer) clearTimeout(silentTimer);
+      if (finalTimer) clearTimeout(finalTimer);
     }
 
     if (result.error) spill.append(`[transport] ${result.error}\n`);
@@ -1016,9 +1046,13 @@ export class WorkerPlane {
             ? 'timeout'
             : state.terminatedBy === 'cancel'
               ? 'cancelled'
-              : result.exitCode === 0
+              : // The harness said it was done and we ended the process: the answer is
+                // in the log and the exit code is ours (a kill), not its verdict.
+                state.terminatedBy === 'final'
                 ? 'success'
-                : 'error';
+                : result.exitCode === 0
+                  ? 'success'
+                  : 'error';
 
     await spill.flush();
     if (spill.error) {
@@ -1027,7 +1061,9 @@ export class WorkerPlane {
 
     this.jobs.update(jobId, {
       status,
-      exitCode: result.exitCode,
+      // Our kill, not the harness's verdict: report "no exit code" rather than a
+      // SIGTERM's 143/1 dressed up as the job's own.
+      exitCode: state.terminatedBy === 'final' ? null : result.exitCode,
       outputHead: spill.head,
       outputTail: spill.tail,
       outputFull: spill.spillPath ?? null,
@@ -1054,6 +1090,7 @@ export class WorkerPlane {
         harness: plan.adapter.id,
         status,
         exitCode: result.exitCode,
+        terminatedBy: state.terminatedBy,
         chars: spill.chars,
         spilled: spill.spillPath !== undefined,
       },

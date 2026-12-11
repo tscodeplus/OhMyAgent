@@ -506,6 +506,20 @@ export const botPolicySchema = z
      * result card and the job is ended by hand or by a later turn's poll.
      */
     wake_on_completion: z.boolean().default(true),
+    /**
+     * How long a harness gets to exit after *saying* it finished.
+     *
+     * A codex run on Windows printed its full answer and then held the ssh channel
+     * open for minutes — the CLI was done, but a grandchild it spawned still owned
+     * the inherited stdout pipe, so the transport never saw `close` and the job read
+     * as "running, silent" until it was cancelled by hand (job_113ea4d096a5: 305 s
+     * with the answer already delivered). The adapter's `final` event is the
+     * harness saying "I am done"; after this long with nothing further, the plane
+     * ends the process and records the job as `success` with no exit code of its
+     * own. 0 disables the watchdog, which is what a harness that only emits its
+     * final event at exit does not need.
+     */
+    final_grace_ms: z.coerce.number().int().nonnegative().default(5_000),
     max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
     allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
   })

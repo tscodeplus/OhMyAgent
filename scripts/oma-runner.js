@@ -479,10 +479,41 @@ async function run(opts) {
     process.exit(EXIT_SPAWN_FAILED);
   });
 
+  /**
+   * How long to keep reading after the harness process is gone.
+   *
+   * On Windows a grandchild that inherited the pipes (a shell the harness spawned,
+   * a helper it left behind) keeps `close` from firing, so a CLI that finished its
+   * work holds the ssh channel open with nothing to say. One codex run printed its
+   * whole answer and then sat there for five minutes; the phone saw "running,
+   * silent" and cancelled a job that was already done. The harness's exit is the
+   * harness's verdict — drain briefly, then leave.
+   */
+  const LINGER_MS = 1500;
+  let lingerTimer = null;
+
+  child.on('exit', (code, signal) => {
+    if (finished) return;
+    lingerTimer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      const finalCode = signal ? 1 : (code ?? 1);
+      // Says "you are reading somebody else's pipe" in the job log, which is the
+      // only place this would otherwise look like a hang.
+      process.stderr.write(
+        `OMA-RUNNER-LINGER the harness exited ${LINGER_MS}ms ago but its stdout stayed open (a child process still holds it); leaving\n`,
+      );
+      process.stdout.write('', () => process.exit(finalCode));
+    }, LINGER_MS);
+    lingerTimer.unref?.();
+  });
+
   child.on('close', (code, signal) => {
     if (finished) return;
     finished = true;
     if (timer) clearTimeout(timer);
+    if (lingerTimer) clearTimeout(lingerTimer);
     const finalCode = signal ? 1 : (code ?? 1);
     // process.exit() would truncate a still-buffered stdout pipe; the empty
     // write's callback runs after the pending chunks flushed.

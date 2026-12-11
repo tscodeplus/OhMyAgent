@@ -50,6 +50,7 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     max_jobs_per_hour: 10,
     max_wall_clock_ms: 1_800_000,
     first_output_timeout_ms: 120_000,
+    final_grace_ms: 5_000,
     abort_on_auth_failure: true,
     wake_on_completion: true,
     max_output_bytes: 8_388_608,
@@ -430,6 +431,49 @@ describe('worker plane execution', () => {
     const page = await plane.readOutput('dev', result.jobId);
     expect(page?.text).toContain('short');
     expect(page?.eof).toBe(true);
+  });
+
+  it('ends a job whose harness reported completion but kept the channel open', async () => {
+    // job_113ea4d096a5: codex printed its whole answer, then a grandchild holding
+    // the inherited stdout pipe kept `close` from firing — 305 s of "running,
+    // silent" over a finished job, ended by cancelling it by hand.
+    const { plane, repo, transport } = setup({
+      config: config({
+        bots: {
+          enabled: true,
+          items: [bot({ policy: policy({ final_grace_ms: 40 }) })],
+        },
+      }),
+      script: { lines: CODEX_LINES, hangAfterLines: true },
+    });
+
+    const result = await plane.run(dispatch({ wait: true, timeoutMs: 5_000 }));
+
+    expect(result.status).toBe('success');
+    // Our kill, not the harness's verdict: no exit code to report.
+    expect(result.exitCode).toBeNull();
+    expect(transport.terminated[0]).toBe(true);
+    const row = repo.findById(result.jobId)!;
+    expect(row.status).toBe('success');
+    expect(row.exit_code).toBeNull();
+    expect(row.output_head).toContain('fixed the type error');
+  });
+
+  it('does not cut a harness that keeps working after saying it is done', async () => {
+    const { plane, transport } = setup({
+      config: config({
+        bots: { enabled: true, items: [bot({ policy: policy({ final_grace_ms: 10_000 }) })] },
+      }),
+      script: {
+        lines: [...CODEX_LINES, ...CODEX_LINES],
+        resolveAfterMs: 30,
+        exitCode: 0,
+      },
+    });
+
+    const result = await plane.run(dispatch({ wait: true, timeoutMs: 5_000 }));
+    expect(result.status).toBe('success');
+    expect(transport.terminated[0]).toBe(false);
   });
 
   it('times a job out at the request ceiling', async () => {
