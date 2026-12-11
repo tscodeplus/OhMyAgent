@@ -110,6 +110,27 @@ describe('formatMessageRows — skill segments', () => {
     ]);
   });
 
+  it('carries the job wall clock through the projection', () => {
+    // The trace note reads "后台作业结束已返回结果，耗时 5m 06s" — the duration lives on the
+    // segment, and a projection that drops it silently falls back to the old
+    // "a job settled" wording.
+    const [row] = formatMessageRows([
+      assistantRow('列完了', {
+        segments: [
+          {
+            type: 'guard',
+            kind: 'job_result',
+            text: '[system] Background job job_1 has finished: success after 305s',
+            elapsedMs: 305_691,
+          },
+          { type: 'text', content: '列完了' },
+        ],
+      }),
+    ]);
+
+    expect(row.segments?.[0]).toMatchObject({ type: 'guard', elapsedMs: 305_691 });
+  });
+
   it('projects the recorded reasoning strength into the footer', () => {
     // `auto` is resolved per turn, so a historical row must carry BOTH the
     // policy and the level it resolved to — otherwise reopening a session

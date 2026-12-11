@@ -313,6 +313,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         name?: string;
         kind?: string;
         text?: string;
+        elapsedMs?: number;
       }>) {
         if (seg.type === 'text') {
           segments.push({ type: 'text', content: seg.content || '' });
@@ -321,7 +322,14 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         } else if (seg.type === 'guard') {
           // Tool-cycle guard notice (OhMyAgent): not a chat row, only a trace
           // note. `text` is the model-facing steer, shown as a tooltip.
-          segments.push({ type: 'guard', kind: seg.kind || '', text: seg.text || '' });
+          segments.push({
+            type: 'guard',
+            kind: seg.kind || '',
+            text: seg.text || '',
+            // The job's wall clock: the trace note reads "finished, took 5m 06s"
+            // instead of a bare "a job settled".
+            ...(typeof seg.elapsedMs === 'number' ? { elapsedMs: seg.elapsedMs } : {}),
+          });
         } else if (seg.type === 'tool_call' && seg.id) {
           const tc = toolCallsById.get(seg.id);
           if (tc) {
