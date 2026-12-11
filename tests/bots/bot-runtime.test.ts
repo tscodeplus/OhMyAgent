@@ -31,6 +31,16 @@ import type { AgentPolicyScope } from '../../src/policy/types';
 import { CronDeliveryRegistry } from '../../src/cron/delivery-registry';
 import { FakeTransport } from './fake-transport';
 
+// The wake's model pinning is wiring, not resolution: `resolveModelRef` itself is
+// covered by the chat-route tests, and a real ref needs a registered provider.
+vi.mock('../../src/agent/model-resolver.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/model-resolver')>();
+  return {
+    ...actual,
+    resolveModelRef: vi.fn((ref: string) => ({ provider: ref.split('/')[0], id: ref.split('/')[1] })),
+  };
+});
+
 const silentLogger = pino({ level: 'silent' });
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -108,6 +118,7 @@ function build(
     transport?: FakeTransport;
     jobDelivery?: CronDeliveryRegistry;
     policyCenter?: PolicyCenterImpl;
+    services?: Record<string, unknown>;
   } = {},
 ) {
   const db = options.db ?? openMemoryDb();
@@ -119,7 +130,7 @@ function build(
     logger: silentLogger,
     resolveAgent: (agentId) => (agentId === 'coder' ? { id: 'coder' } : undefined),
     policyCenter: options.policyCenter,
-    getServices: () => undefined,
+    getServices: () => (options.services as never) ?? undefined,
     ...(transport ? { transport } : {}),
     ...(jobDelivery ? { jobDelivery } : {}),
   });
@@ -407,6 +418,56 @@ describe('createBotRuntime boot sweep and shutdown', () => {
     const row = new WorkerJobRepository(db).findById('job_interrupted');
     expect(row?.status).toBe('orphaned');
     expect(row?.wake_state).toBe('pending');
+  });
+
+  it('wakes with the model and reasoning level pinned in the chat input', async () => {
+    // The pin lives on the session, put there by the WebUI chat route. A wake that
+    // re-reads nothing runs on the agent's default model — the thread silently
+    // switches models right after "background job finished", which is what an
+    // operator sees as "my pick did not stick".
+    const db = openMemoryDb();
+    const repo = new WorkerJobRepository(db);
+    repo.insert({
+      id: 'job_pinned',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      prompt: 'scan PATH',
+      cwd: 'E:/Code/shop',
+      channel: 'webui',
+      chatId: 'webui:p1',
+      requestedBy: 'user',
+      startedAt: Date.now() - 60_000,
+      sessionId: 'webui:s1',
+    });
+    repo.update('job_pinned', { status: 'success', endedAt: Date.now() - 30_000 });
+    repo.markWake('job_pinned', 'pending');
+
+    const execute = vi.fn(async (_text: string, _options?: Record<string, unknown>) => ({
+      state: {
+        messages: [{ role: 'assistant', content: [{ type: 'text', text: 'finished, all green' }] }],
+      },
+    }));
+    build({
+      db,
+      services: {
+        agentService: {
+          isTurnActive: () => false,
+          notifyRunning: () => false,
+          execute,
+          getSessionModel: () => 'subq/subq-savant-1.4',
+          getSessionReasoningLevel: () => 'high',
+        },
+      },
+    }).runtime!.recoverWakes();
+
+    await vi.waitFor(() => expect(execute).toHaveBeenCalled());
+    expect(execute.mock.calls[0][1]).toMatchObject({
+      sessionId: 'webui:s1',
+      model: { provider: 'subq', id: 'subq-savant-1.4' },
+      reasoningLevel: 'high',
+    });
+    await vi.waitFor(() => expect(repo.findById('job_pinned')?.wake_state).toBe('woken'));
   });
 
   it('delivers the notices a previous process left pending, and only those', async () => {

@@ -57,6 +57,7 @@ import type { AgentPolicyScope } from '../../policy/types.js';
 import { createWorkerRunToolDefinition } from '../../tools/builtins/worker/run-definition.js';
 import { createWorkerExecToolDefinition } from '../../tools/builtins/worker/exec-definition.js';
 import { JobRecovery } from '../../bots/job-recovery.js';
+import { resolveModelRef } from '../../agent/model-resolver.js';
 import { createWorkerStatusToolDefinition } from '../../tools/builtins/worker/status-definition.js';
 import { createWorkerOutputToolDefinition } from '../../tools/builtins/worker/output-definition.js';
 import { createWorkerCancelToolDefinition } from '../../tools/builtins/worker/cancel-definition.js';
@@ -233,10 +234,27 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
       runTurn: async (request: JobWakeRequest, text: string) => {
         const services = getServices();
         if (!services?.agentService) throw new Error('agent service is not wired yet');
+        // A wake is another turn in the *same* conversation, so the model and
+        // reasoning level the operator picked in the chat input have to keep
+        // applying. They are pinned on the session by the chat route, not carried
+        // by the dispatch that started the job: re-reading them here is what keeps
+        // the post-"job finished" answer in the model the thread was started with
+        // instead of silently dropping back to the default.
+        const pinnedModel = services.agentService.getSessionModel(request.sessionId);
+        const model = pinnedModel ? resolveModelRef(pinnedModel, config) : undefined;
+        if (pinnedModel && !model) {
+          logger.warn(
+            { model: pinnedModel, sessionId: request.sessionId },
+            '[bots] pinned model could not be resolved — the wake falls back to the agent default',
+          );
+        }
+        const reasoningLevel = services.agentService.getSessionReasoningLevel(request.sessionId);
         const agent = await services.agentService.execute(text, {
           sessionId: request.sessionId,
           chatId: request.chatId,
           channel: request.channel,
+          ...(model ? { model } : {}),
+          ...(reasoningLevel ? { reasoningLevel } : {}),
           silenceReply: true,
           guardKind: 'job_result',
           guardElapsedMs: request.elapsedMs,

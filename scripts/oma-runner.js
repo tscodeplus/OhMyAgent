@@ -141,7 +141,8 @@ function usage(message) {
     '  node runner.js --exec <json-argv> [--cwd <dir>]        # plumbing self-test\n' +
     '  node runner.js --exec-file <path|-> [--cwd <dir>] [--elevated <root>]\n' +
     '                [--job-id <id>] [--state-dir <dir>] [--timeout-ms <n>]\n' +
-    '  node runner.js --probe --job-id <id> --state-dir <dir>\n' +
+    '  node runner.js --probe --job-id <id> [--state-dir <dir>] [--elevated <root>]\n' +
+    '  node runner.js --prune-state <dir>                     # retention, normally automatic\n' +
     '  node runner.js --kill <pid>\n' +
     '  node runner.js --list\n';
   if (message) process.stderr.write(`oma-runner: ${message}\n`);
@@ -162,6 +163,7 @@ function parseArgv(argv) {
     jobId: null,
     stateDir: null,
     probe: false,
+    pruneState: null,
     kill: null,
     timeoutMs: 0,
     list: false,
@@ -204,6 +206,9 @@ function parseArgv(argv) {
         break;
       case '--probe':
         out.probe = true;
+        break;
+      case '--prune-state':
+        out.pruneState = next();
         break;
       case '--kill':
         out.kill = next();
@@ -397,6 +402,85 @@ function resolveExecutable(bin, argv) {
 // ---------------------------------------------------------------------------
 
 /**
+ * How many finished jobs to keep on the worker: two files each (state + log), so
+ * 200 jobs is a few MB and enough to answer every question an interrupted chat
+ * can still ask. Older than the window goes even inside the count — two jobs a
+ * day for a year is not worth carrying on a machine we may ask about disk space.
+ */
+const STATE_KEEP_JOBS = 200;
+const STATE_KEEP_DAYS = 7;
+
+/**
+ * Delete old state/log pairs.
+ *
+ * Nobody prunes the state dir by hand, and an ops bot runs a handful of jobs a
+ * day forever: without this the directory grows until it is the disk problem the
+ * bot is supposed to be reporting. Retention is grouped by job id so a pair never
+ * half-survives — a leftover `.log` with no `.json` would make the probe report a
+ * job it cannot read.
+ */
+function pruneStateDir(dir, opts = {}) {
+  const keepJobs = opts.keepJobs ?? STATE_KEEP_JOBS;
+  const keepDays = opts.keepDays ?? STATE_KEEP_DAYS;
+  const now = opts.now ?? Date.now();
+  const maxAgeMs = keepDays * 24 * 60 * 60 * 1000;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return { deleted: 0, kept: 0, jobs: 0 };
+  }
+  const groups = new Map();
+  for (const name of entries) {
+    const full = path.join(dir, name);
+    if (name.endsWith('.tmp')) {
+      // A crash mid-rename leaves these; they belong to no job.
+      try {
+        if (now - fs.statSync(full).mtimeMs > maxAgeMs) fs.unlinkSync(full);
+      } catch {
+        /* raced with another prune */
+      }
+      continue;
+    }
+    const match = /^(.+)\.(json|log)$/.exec(name);
+    if (!match) continue;
+    const group = groups.get(match[1]) ?? { files: [], mtime: 0 };
+    try {
+      group.mtime = Math.max(group.mtime, fs.statSync(full).mtimeMs);
+    } catch {
+      continue;
+    }
+    group.files.push(full);
+    groups.set(match[1], group);
+  }
+  const ordered = [...groups.values()].sort((a, b) => b.mtime - a.mtime);
+  let deleted = 0;
+  let kept = 0;
+  ordered.forEach((group, index) => {
+    const stale = index >= keepJobs || now - group.mtime > maxAgeMs;
+    for (const file of group.files) {
+      if (!stale) {
+        kept += 1;
+        continue;
+      }
+      try {
+        fs.unlinkSync(file);
+        deleted += 1;
+      } catch {
+        /* already gone */
+      }
+    }
+  });
+  return { deleted, kept, jobs: Math.min(ordered.length, keepJobs) };
+}
+
+function pruneCommand(dir) {
+  const resolved = path.resolve(dir);
+  const result = pruneStateDir(resolved);
+  process.stdout.write(`pruned ${result.deleted} file(s), kept ${result.kept} in ${resolved}\n`);
+}
+
+/**
  * Keep a copy of this job on the worker's own disk.
  *
  * The phone's spill file stops at the last line it *received* — a restart loses
@@ -450,6 +534,14 @@ function createStateRecorder(opts) {
         fs.closeSync(fd);
       } catch {
         /* already closed */
+      }
+      // Every finished job is the right moment to prune: it is the only point
+      // where the directory is known to be quiescent, and a job that never ends
+      // (killed with the phone) leaves the next job to do it.
+      try {
+        pruneStateDir(dir);
+      } catch {
+        /* retention must never fail a job */
       }
     },
     close: () => {
@@ -1051,6 +1143,7 @@ async function main() {
     return;
   }
   if (opts.kill) return killTree(opts.kill);
+  if (opts.pruneState) return pruneCommand(opts.pruneState);
   if (opts.probe) return probe(opts);
   if (!opts.exec && !opts.execFile && !opts.harness) {
     usage('--harness, --exec or --exec-file is required');
