@@ -1,6 +1,16 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { AlertTriangle, Bot, User, Download, FileText, X, Zap, CornerUpRight } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  User,
+  Download,
+  FileText,
+  Info,
+  X,
+  Zap,
+  CornerUpRight,
+} from 'lucide-react';
 import type { Message, MessageSegment, ToolCall, ChatProviderError } from '../../types/session';
 import ToolCallCard from './ToolCallCard';
 import ToolCallsGroup from './ToolCallsGroup';
@@ -240,6 +250,35 @@ function buildSegmentGroups(segments: MessageSegment[]): SegmentRenderGroup[] {
     }
   }
   return groups;
+}
+
+/**
+ * One guard notice in the trace.
+ *
+ * A steering message the loop injected is a warning: something had to be stopped.
+ * `job_result` is not — a background job finished and the model was woken to answer
+ * it, which is the system working. Rendering that in the amber "went wrong" palette
+ * told the operator the opposite of what had happened.
+ */
+const GUARD_WARNING_CLASS =
+  'flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300';
+const GUARD_INFO_CLASS =
+  'flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300';
+
+function GuardNote({ kind, text }: { kind?: string; text?: string }) {
+  const { t } = useTranslation('common');
+  const informational = kind === 'job_result';
+  const Icon = informational ? Info : AlertTriangle;
+  return (
+    <div title={text} className={informational ? GUARD_INFO_CLASS : GUARD_WARNING_CLASS}>
+      <Icon size={13} className="mt-0.5 shrink-0" />
+      <span>
+        {t(`guardKinds.${kind || 'unknown'}`, {
+          defaultValue: text || t('guardKinds.unknown'),
+        })}
+      </span>
+    </div>
+  );
 }
 
 function MessageBubble({ message, readOnly }: MessageBubbleProps) {
@@ -600,22 +639,9 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                         </span>
                       </div>
                     ) : seg.type === 'guard' ? (
-                      // Tool-cycle guard notice: a steering message the loop
-                      // injected to stop a runaway model. Never persisted as a
-                      // chat row — it surfaces here, in the trace, with the raw
-                      // model-facing wording kept as the tooltip.
-                      <div
-                        key={`guard-${i}`}
-                        title={seg.text}
-                        className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300"
-                      >
-                        <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                        <span>
-                          {t(`guardKinds.${seg.kind || 'unknown'}`, {
-                            defaultValue: seg.text || t('guardKinds.unknown'),
-                          })}
-                        </span>
-                      </div>
+                      // Never a chat row: it surfaces here, in the trace, with the
+                      // raw model-facing wording kept as the tooltip.
+                      <GuardNote key={`guard-${i}`} kind={seg.kind} text={seg.text} />
                     ) : seg.type === 'media' && seg.media ? (
                       <div key={`media-${i}`} className="my-1">
                         {seg.media.type === 'image' ? (

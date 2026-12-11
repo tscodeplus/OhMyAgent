@@ -55,3 +55,31 @@ describe('MessageBubble', () => {
     expect(screen.getByText('step two')).toBeInTheDocument();
   });
 });
+
+describe('guard notices', () => {
+  const withGuard = (kind: string): Message =>
+    msg({
+      id: `g-${kind}`,
+      content: 'answered',
+      segments: [
+        { type: 'guard', kind, text: '[system] something happened' },
+        { type: 'text', content: 'answered' },
+      ],
+    } as Partial<Message> & { id: string });
+
+  it('renders a background-job notice as information, not as a warning', () => {
+    const { container } = render(<MessageBubble message={withGuard('job_result')} />);
+    const note = screen.getByText('A background job settled; the model was woken to answer');
+
+    // A finished job is the system working: no amber "went wrong" palette.
+    expect(note.parentElement?.className).toContain('text-neutral-600');
+    expect(note.parentElement?.className).not.toContain('amber');
+    expect(container.querySelector('.text-amber-800')).toBeNull();
+  });
+
+  it('keeps the tool-cycle guards in the warning palette', () => {
+    render(<MessageBubble message={withGuard('budget_warning')} />);
+    const note = screen.getByText('Tool budget nearly used up — the model was told to wrap up');
+    expect(note.parentElement?.className).toContain('amber');
+  });
+});
