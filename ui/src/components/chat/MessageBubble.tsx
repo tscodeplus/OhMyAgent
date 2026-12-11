@@ -291,7 +291,7 @@ function GuardNote({
   const { t } = useTranslation('common');
   const informational = kind === 'job_result';
   const Icon = informational ? Info : AlertTriangle;
-  // A job notice with the wall clock reads "finished, took 1m 29s" instead of
+  // A job notice with the wall clock reads "finished, 1m 29s" instead of
   // "a job settled": the operator's next question is always how long it took.
   const key =
     informational && typeof elapsedMs === 'number'

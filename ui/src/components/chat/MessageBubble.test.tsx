@@ -93,9 +93,7 @@ describe('guard notices', () => {
 
     // "89s" makes the operator do the division; minutes first is the shape they
     // read at a glance.
-    expect(
-      screen.getByText('Background job finished — result delivered in 1m 29s'),
-    ).toBeInTheDocument();
+    expect(screen.getByText('Background job finished in 1m 29s')).toBeInTheDocument();
   });
 
   it('keeps the tool-cycle guards in the warning palette', () => {
