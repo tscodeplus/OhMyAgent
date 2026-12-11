@@ -18,10 +18,13 @@
  *  - **one wake per job, per process.** The plane emits `finished` once, and the
  *    in-memory set is a second guard: a duplicated sink call must not produce two
  *    answers to one question.
- *  - **never into a busy session.** A turn is already streaming a reply, and a
- *    second one would split its card; `AgentService.execute` throws
- *    `SessionBusyError` for exactly this. Dropping the wake is honest — the chat's
- *    result card already said the job finished.
+ *  - **a busy session is steered, not skipped.** The first three real runs all
+ *    landed here: the model dispatches, then keeps polling, so the job ends while
+ *    that same turn is still streaming — and the wake was dropped as "mid-turn".
+ *    A notice handed to the running turn lands at its next round boundary, so the
+ *    answer arrives in the turn that asked instead of never. It is queued on the
+ *    agent's steering queue, *not* through `steer()`: a completion is not the user
+ *    answering a pending approval, and must not reject one.
  *  - **a failed wake is logged, never rethrown.** A push is a side effect of a job
  *    (§17.2): a channel that cannot be spoken to, or a model that errors, must not
  *    make the job look failed.
@@ -59,8 +62,13 @@ export interface JobWakeDeps {
   runTurn: (request: JobWakeRequest, text: string) => Promise<string>;
   /** Put the reply in front of the human: chat message, or a transcript refresh. */
   deliver: (request: JobWakeRequest, text: string) => Promise<void>;
-  /** True while the session is mid-turn (the wake would collide with it). */
+  /** True while the session is mid-turn (a second turn would split its card). */
   isBusy: (sessionId: string) => boolean;
+  /**
+   * Hand the notice to a running turn; false when there is no turn to hand it to.
+   * Without this a completion that lands mid-turn is dropped on the floor.
+   */
+  notifyRunning?: (request: JobWakeRequest, text: string) => boolean;
   /** The dispatching bot's `policy.wake_on_completion`; absent means on. */
   shouldWake?: (row: WorkerJobRow) => boolean;
   logger: Logger;
@@ -95,7 +103,7 @@ export function createJobWaker(
   deps: JobWakeDeps,
   readJob: (jobId: string) => WorkerJobRow | undefined,
 ): (jobId: string) => Promise<void> {
-  const { runTurn, deliver, isBusy, shouldWake, logger } = deps;
+  const { runTurn, deliver, isBusy, notifyRunning, shouldWake, logger } = deps;
   const now = deps.now ?? (() => Date.now());
   /** Job ids this process has already woken (or decided not to). */
   const handled = new Set<string>();
@@ -119,14 +127,6 @@ export function createJobWaker(
       logger.debug({ jobId }, '[bots] wake skipped: wake_on_completion is off for this bot');
       return;
     }
-    if (isBusy(row.session_id)) {
-      logger.debug(
-        { jobId, sessionId: row.session_id },
-        '[bots] wake skipped: the session is mid-turn (the result card already spoke)',
-      );
-      return;
-    }
-
     const request: JobWakeRequest = {
       jobId,
       sessionId: row.session_id,
@@ -139,10 +139,29 @@ export function createJobWaker(
       elapsedMs: Math.max(0, (row.ended_at ?? now()) - row.started_at),
       summary: row.output_tail ?? row.output_head ?? '',
     };
+    const notice = formatJobWakeText(request);
+
+    if (isBusy(row.session_id)) {
+      // The turn that dispatched is still running (it is polling): the notice goes
+      // into that turn, which then answers inside its own card. Delivering twice —
+      // a steer plus a pushed reply — would answer the same question in two places.
+      if (notifyRunning?.(request, notice)) {
+        logger.info(
+          { jobId, sessionId: row.session_id },
+          '[bots] wake steered into the running turn',
+        );
+      } else {
+        logger.debug(
+          { jobId, sessionId: row.session_id },
+          '[bots] wake skipped: the session is mid-turn and cannot be steered',
+        );
+      }
+      return;
+    }
 
     let text: string;
     try {
-      text = (await runTurn(request, formatJobWakeText(request))).trim();
+      text = (await runTurn(request, notice)).trim();
     } catch (err) {
       logger.warn(
         { err, jobId, sessionId: request.sessionId },

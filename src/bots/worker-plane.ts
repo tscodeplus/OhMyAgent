@@ -231,6 +231,11 @@ export interface WorkerJobView {
    */
   outputChars?: number;
   silenceMs?: number;
+  /**
+   * Whether this bot's `policy.wake_on_completion` is on, so a status read can say
+   * "you do not have to poll" — and stay quiet when the operator turned it off.
+   */
+  wakeOnCompletion?: boolean;
 }
 
 export interface WorkerOutputPage extends OutputPage {
@@ -486,6 +491,7 @@ export class WorkerPlane {
     const rejection = parseRejectionHead(row.output_head);
     const live = this.live.get(jobId);
     const progress = live?.progress?.();
+    const policy = this.config.bots?.items?.find((bot) => bot.id === row.bot_id)?.policy;
     // A live job's row has no tail yet, so the harness's running output is the
     // only thing that can prove it is working — and a poll that returns the same
     // "running" as five minutes ago is what drives a model to cancel a good job.
@@ -508,6 +514,7 @@ export class WorkerPlane {
       lastLines,
       ...(rejection ? { rejection } : {}),
       live: live !== undefined,
+      ...(policy ? { wakeOnCompletion: policy.wake_on_completion !== false } : {}),
       ...(progress
         ? {
             outputChars: progress.chars,

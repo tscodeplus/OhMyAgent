@@ -1633,6 +1633,32 @@ export class AgentService {
   }
 
   /**
+   * Deliver a system-injected notice into a turn that is already running
+   * (OhMyAgent).
+   *
+   * Deliberately not `steer()`: that one exists for a *human* message — it clears
+   * the previous steer and rejects pending approvals and user questions, because a
+   * person who types while the model waits for them has answered. A job completion
+   * (a background job reporting back, §16.3) is not an answer to anything: queueing
+   * it straight onto the agent's steering queue lets the model read it at the next
+   * round boundary without cancelling an approval the operator is still deciding.
+   *
+   * Returns false when the session has no live runtime — the caller then runs a
+   * turn of its own.
+   */
+  notifyRunning(sessionId: string, message: string, kind: 'job_result'): boolean {
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime?.turnActive) return false;
+    runtime.agent.steer({
+      role: 'user',
+      content: [{ type: 'text', text: message }],
+      timestamp: Date.now(),
+      ohmyagentGuard: kind,
+    } as AgentMessage);
+    return true;
+  }
+
+  /**
    * Swap the current ReplyDispatcher / EventBridge to a new card.
    * Finalizes the old card (preserving generated content), then creates
    * a fresh dispatcher that will create a new card when streaming starts.

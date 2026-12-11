@@ -85,6 +85,15 @@ export function createWorkerStatusToolDefinition(deps: WorkerToolDeps): ToolDefi
           .join(' ');
         lines.push(`refused:  ${view.rejection.reason}${detail ? ` (${detail})` : ''}`);
       }
+      // The dispatch prompt already says the job reports back, but a model that is
+      // polling anyway reads this at the moment it matters (§16.3).
+      if (view.live && view.wakeOnCompletion) {
+        lines.push(
+          '',
+          'note: this conversation is woken with the result when the job settles —',
+          'end the turn and answer then; polling is only for checking that it is alive.',
+        );
+      }
       if (view.lastLines) lines.push('', 'last lines:', view.lastLines);
 
       return textResult(lines.join('\n'), {
@@ -95,6 +104,7 @@ export function createWorkerStatusToolDefinition(deps: WorkerToolDeps): ToolDefi
         live: view.live,
         ...(view.outputChars === undefined ? {} : { outputChars: view.outputChars }),
         ...(view.silenceMs === undefined ? {} : { silenceMs: view.silenceMs }),
+        ...(view.wakeOnCompletion === undefined ? {} : { wakeOnCompletion: view.wakeOnCompletion }),
       });
     },
   };

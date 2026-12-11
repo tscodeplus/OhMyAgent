@@ -135,20 +135,46 @@ describe('createJobWaker', () => {
     expect(offTurn).not.toHaveBeenCalled();
   });
 
-  it('does not interrupt a session that is mid-turn', async () => {
+  it('steers the notice into a running turn instead of dropping it', async () => {
+    // What actually happened in the first three runs: the model dispatches, keeps
+    // polling, the job ends mid-turn, and the wake used to be dropped.
     const runTurn = vi.fn(async () => 'x');
+    const deliver = vi.fn(async () => {});
+    const notifyRunning = vi.fn((_request: JobWakeRequest, _text: string) => true);
     const waker = createJobWaker(
       {
         logger: silentLogger,
         runTurn,
-        deliver: vi.fn(async () => {}),
+        deliver,
+        notifyRunning,
         isBusy: () => true,
       },
       () => row(),
     );
 
     await waker('job_1');
-    // The result card already spoke; a second stream would split the turn's card.
+
+    expect(notifyRunning).toHaveBeenCalledTimes(1);
+    expect(notifyRunning.mock.calls[0][1]).toContain('job_1 has finished');
+    // One answer, in the turn that asked — no second turn, no second message.
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('drops the wake when a busy session cannot be steered either', async () => {
+    const runTurn = vi.fn(async () => 'x');
+    const waker = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn,
+        deliver: vi.fn(async () => {}),
+        notifyRunning: () => false,
+        isBusy: () => true,
+      },
+      () => row(),
+    );
+
+    await waker('job_1');
     expect(runTurn).not.toHaveBeenCalled();
   });
 
