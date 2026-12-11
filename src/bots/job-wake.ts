@@ -71,6 +71,8 @@ export interface JobWakeDeps {
   notifyRunning?: (request: JobWakeRequest, text: string) => boolean;
   /** The dispatching bot's `policy.wake_on_completion`; absent means on. */
   shouldWake?: (row: WorkerJobRow) => boolean;
+  /** True when the dispatch call already returned this job's result. */
+  alreadyAnswered?: (jobId: string) => boolean;
   logger: Logger;
   /** Test seam for the clock; defaults to `Date.now`. */
   now?: () => number;
@@ -103,7 +105,7 @@ export function createJobWaker(
   deps: JobWakeDeps,
   readJob: (jobId: string) => WorkerJobRow | undefined,
 ): (jobId: string) => Promise<void> {
-  const { runTurn, deliver, isBusy, notifyRunning, shouldWake, logger } = deps;
+  const { runTurn, deliver, isBusy, notifyRunning, shouldWake, alreadyAnswered, logger } = deps;
   const now = deps.now ?? (() => Date.now());
   /** Job ids this process has already woken (or decided not to). */
   const handled = new Set<string>();
@@ -121,6 +123,12 @@ export function createJobWaker(
       // Dispatched before v43, or from a context with no session: the chat still
       // got the result card, it just cannot be answered automatically.
       logger.debug({ jobId }, '[bots] wake skipped: the job carries no session');
+      return;
+    }
+    if (alreadyAnswered?.(jobId)) {
+      // The dispatch waited out this job and handed the tail back inside the turn
+      // that asked: one answer, already given.
+      logger.debug({ jobId }, '[bots] wake skipped: the dispatch already returned the result');
       return;
     }
     if (shouldWake && !shouldWake(row)) {

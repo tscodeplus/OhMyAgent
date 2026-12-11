@@ -135,6 +135,28 @@ describe('createJobWaker', () => {
     expect(offTurn).not.toHaveBeenCalled();
   });
 
+  it('stays silent when the dispatch already returned the result', async () => {
+    const runTurn = vi.fn(async () => 'x');
+    const notifyRunning = vi.fn(() => true);
+    const waker = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn,
+        deliver: vi.fn(async () => {}),
+        notifyRunning,
+        isBusy: () => true,
+        alreadyAnswered: (jobId) => jobId === 'job_1',
+      },
+      () => row(),
+    );
+
+    // The 30 s grace returned the tail inside the dispatching turn (§16.3): a
+    // steer would ask the model to answer what it has already answered.
+    await waker('job_1');
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(notifyRunning).not.toHaveBeenCalled();
+  });
+
   it('steers the notice into a running turn instead of dropping it', async () => {
     // What actually happened in the first three runs: the model dispatches, keeps
     // polling, the job ends mid-turn, and the wake used to be dropped.

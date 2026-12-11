@@ -190,6 +190,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
       isBusy: (sessionId) => getServices()?.agentService?.isRunning(sessionId) ?? true,
       notifyRunning: (request, text) =>
         getServices()?.agentService?.notifyRunning(request.sessionId, text, 'job_result') ?? false,
+      alreadyAnswered: (jobId) => plane.wasAnswered(jobId),
       shouldWake: (row) => {
         const bot = config.bots?.items?.find((item) => item.id === row.bot_id);
         return bot ? bot.policy.wake_on_completion !== false : true;

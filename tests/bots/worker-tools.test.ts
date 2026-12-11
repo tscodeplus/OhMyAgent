@@ -238,7 +238,7 @@ describe('worker_run', () => {
     // The common harness job takes 20–60 s; a dispatch waits that long (§16.3)
     // because the model otherwise polls, and one run re-dispatched the same job
     // 26 s in because nothing had answered it.
-    const { tools } = setup({ lines: CODEX_LINES, resolveAfterMs: 5 });
+    const { tools, plane } = setup({ lines: CODEX_LINES, resolveAfterMs: 5 });
 
     const result = await tools.run.execute(runArgs(), ctx());
     const text = (result.content[0] as { text: string }).text;
@@ -248,6 +248,9 @@ describe('worker_run', () => {
     // The tail is in hand, so the next move is an answer, not another call.
     expect(text).toContain('fixed the type error');
     expect(text).not.toContain('worker_status');
+    // …and the completion wake knows not to say it again.
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+    expect(plane.wasAnswered(jobId)).toBe(true);
   });
 
   it('returns a long job immediately, and says it will report back', async () => {

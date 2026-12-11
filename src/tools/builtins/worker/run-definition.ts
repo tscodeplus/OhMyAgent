@@ -187,6 +187,9 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
 
       // Settled inside the grace: report it as a finished job, tail included, so
       // the model's next move is an answer rather than another tool call.
+      // The result is in this turn now, so the completion push has nothing to add:
+      // a second notice would ask the model to answer a question it just answered.
+      deps.plane.markAnswered(result.jobId);
       const view = deps.plane.getStatus(deps.botId, result.jobId);
       const finalStatus = view?.status ?? result.status;
       const seconds = view ? Math.round(((view.endedAt ?? Date.now()) - view.startedAt) / 1000) : 0;

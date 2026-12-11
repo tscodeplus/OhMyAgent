@@ -363,6 +363,14 @@ export class WorkerPlane {
   private readonly killGraceMs: number;
   private readonly locks = new KeyedLock();
   private readonly live = new Map<string, LiveJob>();
+  /**
+   * Jobs whose result was handed back by their own `worker_run` call (§16.3).
+   *
+   * The dispatch waits up to 30 s for a short job, so the model already has the
+   * answer; waking the conversation again would say the same thing twice. Keyed by
+   * job id and only ever read in this process, which is where both events happen.
+   */
+  private readonly answered = new Set<string>();
 
   constructor(options: WorkerPlaneOptions) {
     this.config = options.config;
@@ -522,6 +530,16 @@ export class WorkerPlane {
           }
         : {}),
     };
+  }
+
+  /** Record that a dispatch returned this job's result itself (§16.3). */
+  markAnswered(jobId: string): void {
+    this.answered.add(jobId);
+  }
+
+  /** True when the dispatching call already delivered this job's result. */
+  wasAnswered(jobId: string): boolean {
+    return this.answered.has(jobId);
   }
 
   /**
