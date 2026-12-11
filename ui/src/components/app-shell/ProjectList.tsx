@@ -567,10 +567,9 @@ function ProjectRow({
           {botLabel && (
             // Right-aligned, so it needs no separator — and the same emerald pill
             // the Bot dialog uses, because it is the same fact in a different place.
-            <span
-              className="ml-auto max-w-[52%] shrink-0 truncate rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
-              title={botLabel}
-            >
+            // No `title`: the pill already says the name, and a tooltip that repeats
+            // it is a second copy nobody asked for on a hover-only path.
+            <span className="ml-auto max-w-[52%] shrink-0 truncate rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300">
               {botLabel}
             </span>
           )}
