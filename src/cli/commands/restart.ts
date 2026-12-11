@@ -1,73 +1,26 @@
-import { execSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { stopCommand } from './stop.js';
 import { startCommand } from './start.js';
+import { checkPortInUse, sleep } from '../utils.js';
 import { t } from '../i18n.js';
 
 /**
- * Restart through the installed process manager, when there is one.
+ * Stop, wait for the listener, start.
  *
- * `stop` + `start` races: force-stop returns before the listener is released, so
- * `start` can find the port still held and exit — leaving the gateway down after
- * a command whose whole job is to bring it back. The manager's own restart verb
- * waits for the old process to be gone before starting the new one.
+ * The wait is the whole point: `stop` goes through a process manager (runit's
+ * `sv force-stop` on Termux) and returns before the socket is released, so a
+ * bare stop-then-start can find port 9191 still held and exit — a restart that
+ * leaves the gateway down. Manager-specific restart verbs are not a better
+ * answer here: `sv restart` reports 111 even when it worked, so it cannot be
+ * checked, while "is the port free yet" is the actual precondition for `start`.
  */
-function restartViaManager(): string | null {
-  const isTermux = existsSync('/data/data/com.termux') || !!process.env.PREFIX;
-  if (isTermux && existsSync(join(process.env.PREFIX ?? '', 'var', 'service', 'ohmyagent'))) {
-    try {
-      execSync('sv restart ohmyagent 2>/dev/null', { stdio: 'ignore' });
-      return 'runit';
-    } catch {
-      /* fall through to stop + start */
-    }
-  }
-  if (process.platform === 'linux' && !isTermux) {
-    try {
-      execSync('systemctl --user restart ohmyagent 2>/dev/null', { stdio: 'ignore' });
-      return 'systemd';
-    } catch {
-      /* not installed */
-    }
-  }
-  if (process.platform === 'darwin') {
-    const plist = join(homedir(), 'Library', 'LaunchAgents', 'com.ohmyagent.plist');
-    if (existsSync(plist)) {
-      try {
-        const uid = typeof process.getuid === 'function' ? process.getuid() : '';
-        execSync(`launchctl kickstart -k gui/${uid}/com.ohmyagent 2>/dev/null`, {
-          stdio: 'ignore',
-        });
-        return 'launchd';
-      } catch {
-        /* fall through */
-      }
-    }
-  }
-  if (process.platform === 'win32') {
-    try {
-      execSync('schtasks /End /TN "OhMyAgent" 2>nul', { stdio: 'ignore' });
-      execSync('schtasks /Run /TN "OhMyAgent" 2>nul', { stdio: 'ignore' });
-      return 'schtasks';
-    } catch {
-      /* not installed */
-    }
-  }
-  return null;
-}
-
 export async function restartCommand(): Promise<void> {
   console.log(t('restart.restarting'));
   console.log('');
-  const manager = restartViaManager();
-  if (manager) {
-    console.log(`Restarted via ${manager}.`);
-    console.log('  Check: ohmyagent status');
-    return;
-  }
   await stopCommand();
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    if (!(await checkPortInUse())) break;
+    await sleep(1000);
+  }
   console.log('');
   await startCommand();
 }
