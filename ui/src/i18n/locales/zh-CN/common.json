@@ -2078,13 +2078,21 @@
     },
     "bind": {
       "menu": "绑定 Bot",
-      "rebind": "绑定新 Bot",
+      "rebind": "修改 Bot 绑定",
       "pickBot": "选择 Bot",
       "none": "还没有配置 Bot",
       "boundCaption": "已绑定：{{names}}",
       "boundSeparator": "、",
       "unbind": "取消绑定 {{name}}",
-      "unbound": "已取消绑定"
+      "unbound": "已取消绑定",
+      "section": "Bot",
+      "title": "绑定 Bot",
+      "titleBound": "修改 Bot 绑定",
+      "forSpace": "「{{name}}」里的所有对话都会交给这个 Bot 应答",
+      "current": "当前",
+      "notBound": "未绑定",
+      "unbindAction": "取消绑定",
+      "workers": "{{count}} 个 Worker"
     },
     "worker": {
       "test": "测试 SSH",

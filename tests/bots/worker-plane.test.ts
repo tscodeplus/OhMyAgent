@@ -49,6 +49,8 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     max_concurrency: 2,
     max_jobs_per_hour: 10,
     max_wall_clock_ms: 1_800_000,
+    first_output_timeout_ms: 120_000,
+    abort_on_auth_failure: true,
     max_output_bytes: 8_388_608,
     allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
@@ -418,6 +420,100 @@ describe('worker plane execution', () => {
     const row = repo.findById(result.jobId)!;
     expect(row.status).toBe('timeout');
     expect(row.output_tail).toContain('wall clock limit');
+  });
+
+  /**
+   * A harness that writes nothing at all is stuck, and waiting for the wall clock
+   * to say so costs the whole budget: a codex run with an expired OAuth token sat
+   * silent for seven minutes and the chat only learned "no output" afterwards.
+   */
+  it('kills a job that never writes anything, well before the wall clock', async () => {
+    const { plane, repo, transport } = setup({
+      config: config({
+        bots: {
+          enabled: true,
+          items: [
+            bot({ policy: policy({ first_output_timeout_ms: 40, max_wall_clock_ms: 60_000 }) }),
+          ],
+        },
+      }),
+      script: { hang: true },
+    });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    expect(result.status).toBe('timeout');
+    expect(transport.terminated[0]).toBe(true);
+    const row = repo.findById(result.jobId)!;
+    expect(row.output_tail).toContain('no output in 40ms');
+  });
+
+  it('leaves a job that is merely slow alone once it has written something', async () => {
+    const { plane, repo } = setup({
+      config: config({
+        bots: { enabled: true, items: [bot({ policy: policy({ first_output_timeout_ms: 30 }) })] },
+      }),
+      script: {
+        lines: ['{"type":"message","text":"thinking"}'],
+        exitCode: 0,
+        resolveAfterMs: 120,
+      },
+    });
+    const result = await plane.run(dispatch({ harness: 'pi', wait: true }));
+
+    expect(result.status).toBe('success');
+    expect(repo.findById(result.jobId)?.output_tail).not.toContain('no output in');
+  });
+
+  /**
+   * A 401 is retried by the harness with backoff, so the job is already lost when
+   * it appears: claude spent 153 s in `api_retry` loops on a dead key, and waiting
+   * out the wall clock is what turned one bad key into a 7-minute task.
+   */
+  it('aborts on an authentication failure instead of waiting for the retries', async () => {
+    const { plane, repo, transport } = setup({
+      script: {
+        stderr: ['ERROR codex_login::auth::manager: Failed to refresh token status=403 Forbidden'],
+        resolveAfterMs: 5_000,
+      },
+    });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    expect(result.status).toBe('error');
+    expect(transport.terminated[0]).toBe(true);
+    const row = repo.findById(result.jobId)!;
+    expect(row.status).toBe('error');
+    expect(row.output_tail).toContain('cannot authenticate');
+  });
+
+  it('keeps the retries when abort_on_auth_failure is off', async () => {
+    const { plane, repo } = setup({
+      config: config({
+        bots: {
+          enabled: true,
+          items: [
+            bot({
+              policy: policy({ abort_on_auth_failure: false, max_wall_clock_ms: 60_000 }),
+            }),
+          ],
+        },
+      }),
+      script: { lines: ['{"error_status":401,"error":"authentication_failed"}'], exitCode: 0 },
+    });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    expect(result.status).toBe('success');
+    expect(repo.findById(result.jobId)?.output_tail).not.toContain('cannot authenticate');
+  });
+
+  it('does not mistake a job that prints a 401 for a broken harness', async () => {
+    const { plane } = setup({
+      script: { lines: ['GET /admin 401 Unauthorized', 'log line: unauthorized'], exitCode: 0 },
+    });
+    const result = await plane.run(dispatch({ harness: 'pi', wait: true }));
+
+    // Reading a server log is a normal task; only harness/provider self-diagnosis
+    // counts as an authentication failure.
+    expect(result.status).toBe('success');
   });
 
   it('cancels a running job, reporting the pid it signalled', async () => {

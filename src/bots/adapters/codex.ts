@@ -25,6 +25,12 @@ import {
  * `{id, msg:{type, message|text}}` and the newer
  * `{type:'item.completed', item:{type, text}}`. Anything else is dropped —
  * `null`, never a throw.
+ *
+ * `command_execution` items are the reason a codex job does not look dead: the
+ * CLI runs its PowerShell steps in parallel and says nothing else for minutes on
+ * end, so without a progress line per command the chat card sits on "codex:
+ * running" while the harness works. One dispatched sweep ran 7 minutes like that
+ * and the agent concluded it had produced no output at all, then cancelled it.
  */
 export function parseCodexLine(line: string): WorkerEvent | null {
   const record = parseJsonObject(line);
@@ -47,6 +53,16 @@ export function parseCodexLine(line: string): WorkerEvent | null {
       return { type: 'final' };
     case 'error':
       return text ? { type: 'output', text } : null;
+    case 'command_execution': {
+      const command = stringField(payload, ['command']);
+      if (!command) return null;
+      const label = command.replace(/\s+/g, ' ').trim().slice(0, 120);
+      const exit = payload['exit_code'];
+      return {
+        type: 'progress',
+        text: typeof exit === 'number' ? `codex: ${label} → exit ${exit}` : `codex: ${label}`,
+      };
+    }
     default:
       break;
   }

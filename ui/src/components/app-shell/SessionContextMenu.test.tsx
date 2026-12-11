@@ -2,7 +2,7 @@
  * The shared row menu's bind entry (§16.6 ①).
  *
  * One item, and a second page for the bot list: the menu must not grow with the
- * number of bots, and an already-bound row must offer 取消绑定 / 绑定新 Bot
+ * number of bots, and an already-bound row must offer 取消绑定 / 修改 Bot 绑定
  * instead of the same "bind" it was born with.
  */
 
@@ -53,13 +53,15 @@ describe('SessionContextMenu', () => {
     await userEvent.click(screen.getByRole('menuitem', { name: 'Unbind 小D' }));
     expect(onUnbind).toHaveBeenCalledWith('dev');
 
-    await userEvent.click(screen.getByRole('menuitem', { name: 'Bind another Bot' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Change Bot binding' }));
     await userEvent.click(screen.getByRole('menuitem', { name: '小O' }));
     expect(onBind).toHaveBeenCalledWith('ops');
   });
 
   it('says so when no bot is configured', async () => {
-    render(<SessionContextMenu x={10} y={10} bindMenu={{ bots: [], bound: [], onBind: () => {} }} />);
+    render(
+      <SessionContextMenu x={10} y={10} bindMenu={{ bots: [], bound: [], onBind: () => {} }} />,
+    );
 
     await userEvent.click(screen.getByRole('menuitem', { name: 'Bind Bot' }));
     expect(screen.getByText('No Bots configured')).toBeTruthy();

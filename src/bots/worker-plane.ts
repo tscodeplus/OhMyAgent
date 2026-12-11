@@ -64,6 +64,30 @@ export const DEFAULT_KILL_GRACE_MS = 5_000;
 /** `max_jobs_per_hour` window. */
 const HOUR_MS = 3_600_000;
 
+/**
+ * Output that says the harness cannot authenticate, so the job can never finish.
+ *
+ * Deliberately limited to lines a *harness or provider* writes about its own
+ * credentials: a bare `401` or `unauthorized` would fire on any job that reads a
+ * server log, which is a normal thing to dispatch. Each pattern is that
+ * diagnostic in one of the three harnesses this plane drives:
+ *
+ *  - claude's `api_retry` stream event (`{"error_status":401,
+ *    "error":"authentication_failed"}`);
+ *  - codex's OAuth refresh (`codex_login::auth::manager: Failed to refresh
+ *    token … 403 Forbidden`);
+ *  - a provider rejecting the key itself (`invalid_api_key` /
+ *    `Incorrect API key provided`).
+ */
+const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
+  /"error_status"\s*:\s*401/,
+  /authentication_failed/,
+  /Failed to refresh token/,
+  /codex_login::auth/,
+  /invalid_api_key/,
+  /Incorrect API key provided/i,
+];
+
 export interface WorkerPlaneOptions {
   config: AppConfig;
   logger: Logger;
@@ -222,7 +246,13 @@ interface LiveJob {
   markFinished: () => void;
   pid?: number;
   terminate?: (graceMs: number) => void;
-  terminatedBy?: 'cancel' | 'timeout';
+  /**
+   * Why the plane ended the job: the operator cancelled it, the wall clock ran
+   * out, or the harness was stuck / could not authenticate. `stall` and `auth`
+   * carry their own verdict — both are the plane's decision, not the harness's
+   * exit code, which is why they are recorded rather than inferred from it.
+   */
+  terminatedBy?: 'cancel' | 'timeout' | 'stall' | 'auth';
 }
 
 function createDeferred(): { promise: Promise<void>; resolve: () => void } {
@@ -704,6 +734,12 @@ export class WorkerPlane {
     const startedAt = this.now();
     let lastEmitAt = 0;
     let lastLine = '';
+    // Set once the harness has written anything at all: from then on it is
+    // working, and only the wall clock may end it.
+    let sawOutput = false;
+    // Why the plane killed the job, when it did — `state.terminatedBy` is also
+    // written by cancel/timeout, and the verdict below has to tell them apart.
+    let aborted: 'stall' | 'auth' | undefined;
 
     const emit = (
       phase: WorkerProgress['phase'],
@@ -721,8 +757,50 @@ export class WorkerPlane {
       this.publish(sink, update);
     };
 
+    /**
+     * Kill the job, recording why.
+     *
+     * `run` is assigned below, so this reaches the transport through a holder:
+     * the auth check on the very first line can arrive after `run` exists but the
+     * closure must be defined before it. A call before assignment is a no-op, and
+     * cannot happen — the lines only start flowing once the transport runs.
+     */
+    let terminateRun: ((graceMs: number) => void) | undefined;
+    const abort = (reason: 'stall' | 'auth', note: string): void => {
+      spill.append(note);
+      // First reason wins: a harness that goes silent and also logs a 401 must
+      // report one verdict, not whichever timer fired second.
+      if (state.terminatedBy !== undefined) return;
+      aborted = reason;
+      state.terminatedBy = reason;
+      terminateRun?.(this.killGraceMs);
+    };
+
+    /**
+     * Feed one line through the auth check.
+     *
+     * Off by default only via `abort_on_auth_failure: false`: a 401 is retried by
+     * the harness with backoff, so waiting for it is waiting for a job that is
+     * already lost — a broken claude key spent 153 s in `api_retry` loops and a
+     * broken codex token burned the full 7-minute wall clock.
+     */
+    const checkAuth = (line: string): void => {
+      if (!policy.abort_on_auth_failure) return;
+      if (!AUTH_FAILURE_PATTERNS.some((re) => re.test(line))) return;
+      this.logger.warn(
+        { jobId, worker: plan.workerId, harness: plan.adapter.id },
+        '[bots] harness authentication failure',
+      );
+      abort(
+        'auth',
+        '[plane] harness cannot authenticate — aborted instead of waiting for its retries\n',
+      );
+    };
+
     const onStdoutLine = (line: string): void => {
       spill.append(`${line}\n`);
+      sawOutput = true;
+      checkAuth(line);
       const event = plan.adapter.parseLine(line);
       if (!event) return;
       events.push(event);
@@ -737,6 +815,8 @@ export class WorkerPlane {
       // stderr is where a failing CLI puts its actual error; keeping it in the
       // same log (and the same tail) is what makes a failed job diagnosable.
       spill.append(`[stderr] ${line}\n`);
+      sawOutput = true;
+      checkAuth(line);
     };
 
     const command = buildRemoteCommand({
@@ -772,6 +852,7 @@ export class WorkerPlane {
     });
     state.pid = run.pid;
     state.terminate = (graceMs: number) => run.terminate(graceMs);
+    terminateRun = state.terminate;
 
     const timer = setTimeout(() => {
       if (state.terminatedBy === undefined) state.terminatedBy = 'timeout';
@@ -780,24 +861,48 @@ export class WorkerPlane {
     }, timeoutMs);
     timer.unref?.();
 
+    // Silence watchdog: `max_wall_clock_ms` bounds a job that is working, this
+    // bounds one that is stuck. A harness blocked on a login prompt, a dead OAuth
+    // token or a CLI waiting on stdin writes nothing at all — codex sat silent for
+    // seven minutes on a 403 token refresh before the wall clock ended it. The
+    // timer is cleared by the first line, so a job that is merely slow is
+    // unaffected: slow jobs keep writing.
+    const firstOutputMs = policy.first_output_timeout_ms;
+    const silentTimer =
+      firstOutputMs > 0
+        ? setTimeout(() => {
+            if (sawOutput) return;
+            abort(
+              'stall',
+              `[plane] no output in ${firstOutputMs}ms — the harness is stuck (login prompt, expired credentials, or waiting on stdin); aborted\n`,
+            );
+          }, firstOutputMs)
+        : undefined;
+    silentTimer?.unref?.();
+
     let result;
     try {
       result = await run.done;
     } finally {
       clearTimeout(timer);
+      if (silentTimer) clearTimeout(silentTimer);
     }
 
     if (result.error) spill.append(`[transport] ${result.error}\n`);
     if (spill.chars === 0 && result.stderr.length > 0) spill.append(result.stderr);
 
     const status: WorkerJobStatus =
-      state.terminatedBy === 'timeout'
-        ? 'timeout'
-        : state.terminatedBy === 'cancel'
-          ? 'cancelled'
-          : result.exitCode === 0
-            ? 'success'
-            : 'error';
+      aborted === 'auth'
+        ? 'error'
+        : aborted === 'stall'
+          ? 'timeout'
+          : state.terminatedBy === 'timeout'
+            ? 'timeout'
+            : state.terminatedBy === 'cancel'
+              ? 'cancelled'
+              : result.exitCode === 0
+                ? 'success'
+                : 'error';
 
     await spill.flush();
     if (spill.error) {

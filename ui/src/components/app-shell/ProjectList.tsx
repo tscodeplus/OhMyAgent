@@ -20,7 +20,8 @@ import { useProject } from '../../contexts/ProjectContext';
 import { useBotsOverview } from '../../state/bots-store';
 import { useToast } from '../ui/Toast';
 import SessionList from './SessionList';
-import SessionContextMenu from './SessionContextMenu';
+import ProjectContextMenu from './ProjectContextMenu';
+import BotBindDialog from '../bots/BotBindDialog';
 import { useClaimBot } from '../bots/useClaimBot';
 import { useUnbindBot } from '../bots/useUnbindBot';
 import { WEBUI_CHANNEL, webuiClaimableChat } from '../bots/claimableChat';
@@ -86,6 +87,8 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
   const unbindBot = useUnbindBot();
   const [, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
+  // The space whose Bot window is open — the menu only decides *which* space.
+  const [botDialogProject, setBotDialogProject] = useState<Project | null>(null);
 
   // The space the operator asked for last — see `openEmptySpace`.
   const pendingProject = useRef<string | null>(null);
@@ -253,6 +256,23 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
     setConfirmDeleteProject(proj);
   };
 
+  /**
+   * The Bots already answering for `proj`, and the chat handle a binding names.
+   *
+   * One space = one chat handle (`webui:<projectId>`, the same handle every WebUI
+   * turn in the space runs under), so a binding covers the whole space rather than
+   * a single conversation.
+   */
+  const bindingsFor = (proj: Project) => {
+    const chat = webuiClaimableChat(proj.id);
+    const bound = claimableBots.flatMap((bot) =>
+      bot.bindings
+        .filter((b) => b.channel === WEBUI_CHANNEL && b.chatId === chat.chatId)
+        .map(() => ({ botId: bot.id, name: bot.name })),
+    );
+    return { chat, bound };
+  };
+
   const doDeleteProject = async () => {
     const proj = confirmDeleteProject;
     if (!proj) return;
@@ -378,42 +398,56 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
         onCancel={() => setConfirmDeleteProject(null)}
       />
 
-      {/* Context menu — the shared one, so this row's menu and the two lists'
-          cannot disagree about what a row offers or where the menu may sit. */}
+      {/* Space menu: rename, which Bot answers here, delete. */}
       {contextMenu && (
-        <SessionContextMenu
+        <ProjectContextMenu
           x={contextMenu.x}
           y={contextMenu.y}
+          boundNames={bindingsFor(contextMenu.project).bound.map((b) => b.name)}
           onRename={() => {
             setRenamingId(contextMenu.project.id);
             setRenameDraft(contextMenu.project.name);
             setContextMenu(null);
           }}
-          bindMenu={(() => {
-            // One space = one chat handle, so the bindings to show are the ones
-            // naming `webui:<projectId>` — the same handle the bind writes.
-            const chat = webuiClaimableChat(contextMenu.project.id);
-            const bound = claimableBots.flatMap((bot) =>
-              bot.bindings
-                .filter((b) => b.channel === WEBUI_CHANNEL && b.chatId === chat.chatId)
-                .map(() => ({ botId: bot.id, name: bot.name })),
-            );
-            return {
-              bots: claimableBots.map((bot) => ({ id: bot.id, name: bot.name })),
-              bound,
-              onBind: (botId: string) => {
-                setContextMenu(null);
-                void claimBot(botId, chat);
-              },
-              onUnbind: (botId: string) => {
-                setContextMenu(null);
-                void unbindBot(botId, chat);
-              },
-            };
-          })()}
+          onOpenBotDialog={() => {
+            setBotDialogProject(contextMenu.project);
+            setContextMenu(null);
+          }}
           onDelete={() => handleDelete(contextMenu.project)}
         />
       )}
+
+      {/* The Bot window: the menu only picks the space, this is where the binding
+          is actually chosen and written. */}
+      <BotBindDialog
+        open={botDialogProject !== null}
+        spaceName={botDialogProject?.name ?? ''}
+        bots={claimableBots.map((bot) => ({
+          id: bot.id,
+          name: bot.name,
+          agentId: bot.agentId,
+          workers: bot.workers,
+          bound: botDialogProject
+            ? bindingsFor(botDialogProject).bound.some((b) => b.botId === bot.id)
+            : false,
+        }))}
+        boundNames={botDialogProject ? bindingsFor(botDialogProject).bound.map((b) => b.name) : []}
+        onBind={async (botId: string) => {
+          if (!botDialogProject) return false;
+          return claimBot(botId, bindingsFor(botDialogProject).chat);
+        }}
+        onUnbind={async () => {
+          if (!botDialogProject) return false;
+          const { chat, bound } = bindingsFor(botDialogProject);
+          // Every Bot on this handle goes: the dialog says 取消绑定, not "unbind one
+          // of the two", and a space bound twice is a misconfiguration anyway.
+          for (const b of bound) {
+            if (!(await unbindBot(b.botId, chat))) return false;
+          }
+          return bound.length > 0;
+        }}
+        onClose={() => setBotDialogProject(null)}
+      />
     </section>
   );
 }

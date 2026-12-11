@@ -16,13 +16,13 @@ byte. That is a hard requirement, not a default.
 
 ## What runs where
 
-| Piece                     | Machine                                         | What it does                                                                     |
-| ------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
-| OhMyAgent gateway         | the phone (Termux) or wherever the gateway runs | decides to dispatch, keeps `worker_jobs`, returns the result                     |
-| `ssh` client              | the same machine                                | one `ssh` per dispatch, plus one per health probe                                |
-| sshd                      | the worker (Windows here)                       | accepts the connection on port **8022**                                          |
-| `scripts/oma-runner.js` on the worker | the worker                          | spawns the harness, pipes the prompt in, passes output and the exit code through |
-| the harness CLI           | the worker                                      | does the actual work                                                             |
+| Piece                                 | Machine                                         | What it does                                                                     |
+| ------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
+| OhMyAgent gateway                     | the phone (Termux) or wherever the gateway runs | decides to dispatch, keeps `worker_jobs`, returns the result                     |
+| `ssh` client                          | the same machine                                | one `ssh` per dispatch, plus one per health probe                                |
+| sshd                                  | the worker (Windows here)                       | accepts the connection on port **8022**                                          |
+| `scripts/oma-runner.js` on the worker | the worker                                      | spawns the harness, pipes the prompt in, passes output and the exit code through |
+| the harness CLI                       | the worker                                      | does the actual work                                                             |
 
 The runner is deliberately dumb: it never parses harness output, so upgrading `codex` or `dsh`
 never means touching it. It lives outside this repository — copy it to a stable path and point
@@ -118,14 +118,14 @@ and the harness CLIs on the worker's `PATH`.
 
 Its contract, if you ever need to replace it:
 
-| Property    | Behaviour                                                                                    |
-| ----------- | -------------------------------------------------------------------------------------------- |
-| Prompt      | read from stdin (`--prompt-file -`) or a file. Never part of the command line.               |
-| Output      | the harness's stdout/stderr, unmodified. The phone parses, not the runner.                   |
-| Exit code   | the harness's own. Runner errors use 90+ (90 unknown harness, 91 bad cwd, 92 spawn failure). |
-| Diagnostics | `OMA-PID <pid>` and one `OMA-RUNNER {json}` line on **stderr**.                              |
+| Property    | Behaviour                                                                                                        |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| Prompt      | read from stdin (`--prompt-file -`) or a file. Never part of the command line.                                   |
+| Output      | the harness's stdout/stderr, unmodified. The phone parses, not the runner.                                       |
+| Exit code   | the harness's own. Runner errors use 90+ (90 unknown harness, 91 bad cwd, 92 spawn failure).                     |
+| Diagnostics | `OMA-PID <pid>` and one `OMA-RUNNER {json}` line on **stderr**.                                                  |
 | Cancel      | `node runner.js --kill <pid>` → the whole tree: `taskkill /T /F` on Windows, the child's process group on POSIX. |
-| Input       | stdin is closed after the prompt, so an agent cannot wait for a human.                       |
+| Input       | stdin is closed after the prompt, so an agent cannot wait for a human.                                           |
 
 ## Step 3 — `config.yaml`
 
@@ -161,9 +161,22 @@ bots:
         max_concurrency: 2
         max_jobs_per_hour: 10
         max_wall_clock_ms: 1800000
+        first_output_timeout_ms: 120000
+        abort_on_auth_failure: true
         max_output_bytes: 8388608
         require_approval: [] # the bot path is 0-click by design
 ```
+
+Both new ceilings exist because one 15-minute turn was spent on them:
+
+- `first_output_timeout_ms` (default 120000) kills a job that has written **nothing**, which is a
+  harness stuck on a login prompt, an expired token or stdin. `max_wall_clock_ms` bounds a job that
+  is working; this bounds one that never started. `0` disables it.
+- `abort_on_auth_failure` (default true) ends a job the moment its log admits it cannot
+  authenticate — claude's `api_retry … "error_status":401` and codex's `Failed to refresh token
+… 403` are retried with backoff, so waiting only burns the budget. The job lands as `error` with
+  `[plane] harness cannot authenticate` in its log, and the bot's prompt tells it to switch harness
+  once instead of retrying the same one.
 
 Notes that save an afternoon:
 

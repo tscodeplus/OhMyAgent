@@ -700,6 +700,10 @@ export interface BotPolicyConfig {
   max_concurrency: number;
   max_jobs_per_hour: number;
   max_wall_clock_ms: number;
+  /** Silence budget before a dispatched job is killed as stuck; 0 disables. */
+  first_output_timeout_ms: number;
+  /** Kill a job as soon as its output shows an authentication failure. */
+  abort_on_auth_failure: boolean;
   max_output_bytes: number;
   allow_chat_commands: string[];
 }

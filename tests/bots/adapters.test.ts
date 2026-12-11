@@ -109,6 +109,48 @@ describe('codex adapter', () => {
     expect(parseCodexLine(CODEX_LINES.itemForm)).toEqual({ type: 'output', text: 'done' });
   });
 
+  /**
+   * Codex reports its shell steps as `item.started` / `item.completed` and says
+   * nothing else while it runs them in parallel — the shape that made a 7-minute
+   * sweep look like a dead job.
+   */
+  it('turns a command_execution item into a progress line', () => {
+    // Built with JSON.stringify, not a literal: the command carries both quote
+    // kinds, and an escaped one inside a JS string is not JSON any more.
+    const started = JSON.stringify({
+      type: 'item.started',
+      item: {
+        id: 'item_1',
+        type: 'command_execution',
+        command: `"pwsh.exe" -Command 'npm  ls -g --depth=0'`,
+        status: 'in_progress',
+      },
+    });
+    expect(parseCodexLine(started)).toEqual({
+      type: 'progress',
+      text: `codex: "pwsh.exe" -Command 'npm ls -g --depth=0'`,
+    });
+
+    const completed = JSON.stringify({
+      type: 'item.completed',
+      item: { type: 'command_execution', command: 'npm ls -g', exit_code: 0 },
+    });
+    expect(parseCodexLine(completed)).toEqual({
+      type: 'progress',
+      text: 'codex: npm ls -g → exit 0',
+    });
+  });
+
+  it('keeps a long command line to one short progress row', () => {
+    const command = `"pwsh.exe" -Command '${'Get-ItemProperty '.repeat(20)}'`;
+    const event = parseCodexLine(
+      JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command } }),
+    );
+
+    expect(event?.type).toBe('progress');
+    expect(event?.text?.length).toBeLessThanOrEqual('codex: '.length + 120);
+  });
+
   it('extracts the session id from the config event', () => {
     expect(parseCodexLine(CODEX_LINES.session)).toEqual({
       type: 'session',

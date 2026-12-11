@@ -2078,13 +2078,21 @@
     },
     "bind": {
       "menu": "Bind Bot",
-      "rebind": "Bind another Bot",
+      "rebind": "Change Bot binding",
       "pickBot": "Choose a Bot",
       "none": "No Bots configured",
       "boundCaption": "Bound to: {{names}}",
       "boundSeparator": ", ",
       "unbind": "Unbind {{name}}",
-      "unbound": "Unbound"
+      "unbound": "Unbound",
+      "section": "Bot",
+      "title": "Bind Bot",
+      "titleBound": "Change Bot binding",
+      "forSpace": "Every chat in “{{name}}” will be answered by this Bot",
+      "current": "Current",
+      "notBound": "Not bound",
+      "unbindAction": "Unbind",
+      "workers": "{{count}} worker(s)"
     },
     "worker": {
       "test": "Test SSH",

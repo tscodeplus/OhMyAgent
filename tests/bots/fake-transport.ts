@@ -22,6 +22,11 @@ export interface FakeScript {
   /** Never resolves until `terminate()` — for timeout / cancel / queue tests. */
   hang?: boolean;
   /**
+   * Resolve this long after the scripted lines — a job that is slow but alive,
+   * for the silence watchdog tests (it must clear on the first line and never fire).
+   */
+  resolveAfterMs?: number;
+  /**
    * Called before each stdout line: lets a test advance the plane's injected
    * clock between lines (the ≥3 s progress throttle, §16.4).
    */
@@ -74,7 +79,10 @@ export class FakeTransport implements WorkerTransport {
           request.onStdoutLine?.(line);
         }
         for (const line of script.stderr ?? []) request.onStderrLine?.(line);
-        resolveDone({ exitCode: script.exitCode ?? 0, stderr, cancelled });
+        const finish = (): void =>
+          resolveDone({ exitCode: script.exitCode ?? 0, stderr, cancelled });
+        if (script.resolveAfterMs) setTimeout(finish, script.resolveAfterMs);
+        else finish();
       });
     }
 

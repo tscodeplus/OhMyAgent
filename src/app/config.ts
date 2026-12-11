@@ -469,6 +469,33 @@ export const botPolicySchema = z
     max_concurrency: z.coerce.number().int().positive().default(2),
     max_jobs_per_hour: z.coerce.number().int().positive().default(10),
     max_wall_clock_ms: z.coerce.number().int().positive().default(1_800_000),
+    /**
+     * How long a dispatched job may stay completely silent before the plane kills
+     * it.
+     *
+     * `max_wall_clock_ms` bounds a job that is *working*; this bounds a job that
+     * is stuck with nothing to show for it — a harness blocked on a login prompt,
+     * a broken OAuth token, a CLI waiting on stdin. Without it a dead harness
+     * burns the whole wall clock before anything is reported: a codex run with an
+     * expired token sat silent for 7 minutes and was then cancelled, and the chat
+     * only learned "no output" after the fact.
+     *
+     * Measured from the dispatch, not from the last line: every harness that
+     * works emits its first event within seconds, and a job that is merely slow
+     * keeps writing. 0 disables the watchdog.
+     */
+    first_output_timeout_ms: z.coerce.number().int().nonnegative().default(120_000),
+    /**
+     * Kill the job the moment its output admits it cannot authenticate.
+     *
+     * A 401 from the provider is retried by the harness with exponential backoff —
+     * claude's `api_retry` and codex's `Failed to refresh token` both do — so the
+     * plane otherwise waits minutes for a failure that is already known and that
+     * no amount of waiting can fix. The job is reported as `error` with the reason
+     * in its log, which is what tells the dispatching agent to pick another
+     * harness instead of the same one again.
+     */
+    abort_on_auth_failure: z.boolean().default(true),
     max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
     allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
   })

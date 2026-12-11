@@ -178,6 +178,11 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     '- Do not pass `timeout_ms` — the bot policy already sets the wall-clock ceiling, and a shorter one you pick yourself kills the job mid-run.',
     '- Do not pass `wait`: a dispatch returns a job id immediately. Follow it with `worker_status` / `worker_output` instead of blocking the turn.',
     '- Report the job’s real `status` and exit code. A job that ended `timeout` or `cancelled` did not fail at its instruction — say what it reached, then continue it with `session_ref` or split it, never as “the tool is broken”.',
+    // Both sentences come from one 15-minute turn: a codex run with an expired
+    // token wrote nothing for 7 minutes and was then cancelled, and the retry went
+    // to the same harness because nothing in the result said "credentials".
+    '- A job whose log says `no output in …ms` never started: the harness is stuck (login prompt, expired credentials, waiting on stdin). Do not re-dispatch to that harness on that worker — pick another one, or say the worker needs a login.',
+    '- A job whose log says `cannot authenticate` has a broken credential for that harness. Retrying it, or re-running the same prompt with the same harness, wastes the whole budget: switch harness once, and if that fails too, report the credential problem instead of retrying again.',
   );
   return lines.join('\n');
 }

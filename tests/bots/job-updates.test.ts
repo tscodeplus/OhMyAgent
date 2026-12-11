@@ -60,6 +60,8 @@ const POLICY: BotPolicyConfig = {
   max_concurrency: 2,
   max_jobs_per_hour: 10,
   max_wall_clock_ms: 1_800_000,
+  first_output_timeout_ms: 120_000,
+  abort_on_auth_failure: true,
   max_output_bytes: 8_388_608,
   allow_chat_commands: [],
 };
