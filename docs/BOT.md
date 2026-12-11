@@ -21,7 +21,7 @@ byte. That is a hard requirement, not a default.
 | OhMyAgent gateway         | the phone (Termux) or wherever the gateway runs | decides to dispatch, keeps `worker_jobs`, returns the result                     |
 | `ssh` client              | the same machine                                | one `ssh` per dispatch, plus one per health probe                                |
 | sshd                      | the worker (Windows here)                       | accepts the connection on port **8022**                                          |
-| `runner.js` on the worker | the worker                                      | spawns the harness, pipes the prompt in, passes output and the exit code through |
+| `scripts/oma-runner.js` on the worker | the worker                          | spawns the harness, pipes the prompt in, passes output and the exit code through |
 | the harness CLI           | the worker                                      | does the actual work                                                             |
 
 The runner is deliberately dumb: it never parses harness output, so upgrading `codex` or `dsh`
@@ -103,8 +103,20 @@ ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_worker -N ''      # no passphrase: Ba
 cat ~/.ssh/id_ed25519_worker.pub                             # append this line on the worker
 ```
 
-Copy `runner.js` to the worker once, e.g. `E:/Tools/oma-runner/runner.js`, and keep it there — the
-path goes into `workers[].runner`. Its contract, if you ever need to replace it:
+The runner is versioned in this repository as `scripts/oma-runner.js` — copy it to the worker once
+(e.g. `E:/Tools/oma-runner/runner.js`) and keep it there; that path goes into `workers[].runner`.
+Nothing about it is machine-specific: no paths, no credentials, no host names. It needs Node 18+
+and the harness CLIs on the worker's `PATH`.
+
+**Windows specifics it already handles**, both of which used to fail silently:
+
+- an npm-installed CLI is a `.cmd` shim (`codex.cmd`, `claude.cmd`) and Node's `spawn` cannot run
+  one (CreateProcess only appends `.exe`) — it resolves through `where.exe`, prefers a real `.exe`,
+  and otherwise hands the command line to `cmd.exe`;
+- because of that shim path, a multi-line prompt cannot travel as an argument, so **every** harness
+  is fed on stdin (`pi` included: it used to take the prompt as argv).
+
+Its contract, if you ever need to replace it:
 
 | Property    | Behaviour                                                                                    |
 | ----------- | -------------------------------------------------------------------------------------------- |
@@ -112,7 +124,7 @@ path goes into `workers[].runner`. Its contract, if you ever need to replace it:
 | Output      | the harness's stdout/stderr, unmodified. The phone parses, not the runner.                   |
 | Exit code   | the harness's own. Runner errors use 90+ (90 unknown harness, 91 bad cwd, 92 spawn failure). |
 | Diagnostics | `OMA-PID <pid>` and one `OMA-RUNNER {json}` line on **stderr**.                              |
-| Cancel      | `node runner.js --kill <pid>` → `taskkill /pid <pid> /T /F`.                                 |
+| Cancel      | `node runner.js --kill <pid>` → the whole tree: `taskkill /T /F` on Windows, the child's process group on POSIX. |
 | Input       | stdin is closed after the prompt, so an agent cannot wait for a human.                       |
 
 ## Step 3 — `config.yaml`
