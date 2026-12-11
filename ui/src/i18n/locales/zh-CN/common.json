@@ -1304,6 +1304,7 @@
         "name": "名称",
         "agent": "Agent",
         "memoryScope": "记忆 Scope",
+        "memoryScopeHint": "默认由 Bot ID 生成（bot:<id>），留空也会自动生成；只有需要与其他 Bot 共用记忆时才手动覆盖。",
         "personaAppend": "追加人设",
         "personaAppendPlaceholder": "追加到 Agent 系统提示之后，不会替换它",
         "routing": "入口与 Worker",

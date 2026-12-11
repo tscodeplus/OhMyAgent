@@ -1304,6 +1304,7 @@
         "name": "Name",
         "agent": "Agent",
         "memoryScope": "Memory scope",
+        "memoryScopeHint": "Generated from the Bot ID (bot:<id>) and still derived when left empty; override it only to share memory with another Bot.",
         "personaAppend": "Persona append",
         "personaAppendPlaceholder": "Appended to the agent's system prompt; never replaces it",
         "routing": "Entry points and workers",

@@ -117,7 +117,6 @@ export default function BotConfigDialog({
     if (!form.id.trim()) return setError(t('settings.bots.form.idRequired'));
     if (!form.name.trim()) return setError(t('settings.bots.form.nameRequired'));
     if (!form.agent) return setError(t('settings.bots.form.agentRequired'));
-    if (!form.memoryScope.trim()) return setError(t('settings.bots.form.memoryRequired'));
     setError('');
     setSaving(true);
     const ok = await onSave({
@@ -125,7 +124,7 @@ export default function BotConfigDialog({
       name: form.name.trim(),
       agent: form.agent,
       personaAppend: form.personaAppend,
-      memoryScope: form.memoryScope.trim(),
+      memoryScope: form.memoryScope.trim() || `bot:${form.id.trim()}`,
       workers: form.workers,
       channels: form.channels.filter((channel) => channel.chat.trim()),
       policy: {
@@ -173,6 +172,7 @@ export default function BotConfigDialog({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Input
               label={t('settings.bots.form.id')}
+              required
               value={form.id}
               disabled={!isNew}
               placeholder="dev"
@@ -193,12 +193,14 @@ export default function BotConfigDialog({
             />
             <Input
               label={t('settings.bots.form.name')}
+              required
               value={form.name}
               placeholder="小D"
               onChange={(event) => patch({ name: event.target.value })}
             />
             <Select
               label={t('settings.bots.form.agent')}
+              required
               value={form.agent}
               onChange={(event) => patch({ agent: event.target.value })}
               options={agentOptions}
@@ -210,6 +212,9 @@ export default function BotConfigDialog({
               onChange={(event) => patch({ memoryScope: event.target.value })}
             />
           </div>
+          <p className="-mt-1 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
+            {t('settings.bots.form.memoryScopeHint')}
+          </p>
           <Textarea
             label={t('settings.bots.form.personaAppend')}
             value={form.personaAppend}

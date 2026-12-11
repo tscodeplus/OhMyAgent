@@ -139,6 +139,7 @@ export default function WorkerConfigDialog({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Input
               label={t('settings.bots.form.id')}
+              required
               value={form.id}
               disabled={!isNew}
               placeholder="win-main"
@@ -146,6 +147,7 @@ export default function WorkerConfigDialog({
             />
             <Input
               label={t('settings.bots.form.host')}
+              required
               value={form.host}
               placeholder="192.168.1.203"
               onChange={(event) => patch({ host: event.target.value })}
@@ -160,12 +162,14 @@ export default function WorkerConfigDialog({
             />
             <Input
               label={t('settings.bots.form.user')}
+              required
               value={form.user}
               placeholder="ThinkPad"
               onChange={(event) => patch({ user: event.target.value })}
             />
             <Input
               label={t('settings.bots.form.keyPath')}
+              required
               value={form.keyPath}
               placeholder="~/.ssh/id_ed25519"
               onChange={(event) => patch({ keyPath: event.target.value })}
@@ -191,6 +195,7 @@ export default function WorkerConfigDialog({
             />
             <Input
               label={t('settings.bots.form.runner')}
+              required
               value={form.runner}
               placeholder="E:/Tools/oma-runner/runner.js"
               onChange={(event) => patch({ runner: event.target.value })}
