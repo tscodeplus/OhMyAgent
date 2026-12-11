@@ -240,8 +240,24 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
      * `segments` as a trace note and dropped from the transcript.
      */
     let pendingGuards: GuardSegment[] = [];
+    /**
+     * Notices already written into a row of this turn.
+     *
+     * The same steering message can reach the transcript twice — a completion that
+     * is steered into a running turn is delivered at a round boundary, and both the
+     * pre-answer row and the answer row have seen it flushed ahead of their
+     * segments (§16.3). One notice per turn is what the operator needs; a second
+     * copy of "后台作业已结束" a few lines below the first reads as two jobs.
+     */
+    const emittedGuards = new Set<string>();
     const takeGuardSegments = (): GuardSegment[] => {
-      const taken = pendingGuards;
+      const taken: GuardSegment[] = [];
+      for (const guard of pendingGuards) {
+        const key = `${guard.kind}\u0000${guard.text}`;
+        if (emittedGuards.has(key)) continue;
+        emittedGuards.add(key);
+        taken.push(guard);
+      }
       pendingGuards = [];
       return taken;
     };

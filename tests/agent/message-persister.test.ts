@@ -263,6 +263,34 @@ describe('persistMessages counter semantics', () => {
     ]);
   });
 
+  it('writes the same notice once, even when the steer reaches two rows', async () => {
+    // A completion steered into a running turn is drained at a round boundary, so
+    // the pre-answer row and the answer row both see it: the operator must read
+    // "后台作业已结束" once, not once per row.
+    const { rows, repo } = setup();
+    const notice = guardMsg('job_result', '[system] Background job job_1 has finished.');
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('列一下'),
+        notice,
+        assistantMsg('继续'),
+        { ...notice, timestamp: notice.timestamp + 1 },
+        assistantMsg('已经列完了'),
+      ]),
+      sessionKey: 's-guard-dup',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const notices = rows
+      .filter((r) => r.role === 'assistant')
+      .flatMap((r) => (r.metadata ? (JSON.parse(String(r.metadata)).segments ?? []) : []))
+      .filter((seg: { type: string }) => seg.type === 'guard');
+    expect(notices).toHaveLength(1);
+  });
+
   it('attaches a guard notice to a text-only answer row too', async () => {
     const { rows, repo } = setup();
     await persistMessages({
