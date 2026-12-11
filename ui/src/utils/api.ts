@@ -12,6 +12,11 @@ import type {
   BotWorker,
   BotWorkerProbe,
   BotsOverviewPayload,
+  BotConfigInput,
+  BotConfigPayload,
+  BotConfigView,
+  WorkerConfigInput,
+  WorkerConfigView,
 } from '../types/bots';
 
 const TOKEN_KEY = 'ohmyagent_token';
@@ -398,4 +403,73 @@ export function unbindBotChat(
     `/api/bots/${encodeURIComponent(botId)}/bindings/${encodeURIComponent(channel)}/${encodeURIComponent(chatId)}`,
     { method: 'DELETE' },
   );
+}
+
+/** The editable `bots.items[]` / `workers[]` sections (Settings → Bot). */
+export function fetchBotConfig(): Promise<BotConfigPayload> {
+  return apiRequest<BotConfigPayload>('/api/bots/config');
+}
+
+/** Turn the layer on/off. A flip needs a restart; the answer says so. */
+export function setBotsEnabled(
+  enabled: boolean,
+): Promise<{ ok: boolean; enabled: boolean; restartRequired?: boolean }> {
+  return apiRequest('/api/bots/config/enabled', {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+/** Add one `bots.items[]` entry (written to config.yaml). */
+export function createBotConfig(
+  input: BotConfigInput,
+): Promise<{ ok: boolean; bot: BotConfigView }> {
+  return apiRequest('/api/bots/config/bots', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** Replace one bot; the id in the path is its identity. */
+export function updateBotConfig(
+  botId: string,
+  input: Omit<BotConfigInput, 'id'>,
+): Promise<{ ok: boolean; bot: BotConfigView }> {
+  return apiRequest(`/api/bots/config/bots/${encodeURIComponent(botId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+/** Remove one bot (its bindings go with it on the next reload). */
+export function deleteBotConfig(botId: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/bots/config/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' });
+}
+
+/** Add one `workers[]` entry. */
+export function createBotWorkerConfig(
+  input: WorkerConfigInput,
+): Promise<{ ok: boolean; worker: WorkerConfigView }> {
+  return apiRequest('/api/bots/config/workers', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** Replace one worker; the id in the path is its identity. */
+export function updateBotWorkerConfig(
+  workerId: string,
+  input: Omit<WorkerConfigInput, 'id'>,
+): Promise<{ ok: boolean; worker: WorkerConfigView }> {
+  return apiRequest(`/api/bots/config/workers/${encodeURIComponent(workerId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+/** Remove one worker; refused while any bot still names it. */
+export function deleteBotWorkerConfig(workerId: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/bots/config/workers/${encodeURIComponent(workerId)}`, {
+    method: 'DELETE',
+  });
 }

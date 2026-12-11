@@ -34,6 +34,7 @@ import { registerSearchRoutes } from './webui/search-routes.js';
 import { registerNotesRoutes } from './webui/notes-routes.js';
 import { registerCronRoutes } from './webui/cron-routes.js';
 import { registerBotsRoutes } from './webui/bots-routes.js';
+import { registerBotConfigRoutes } from './webui/bot-config-routes.js';
 import { registerApprovalRoutes } from './webui/approval-routes.js';
 import { registerSubscriptionRoutes } from './subscription/subscription-routes.js';
 import { registerMarketplaceRoutes } from './webui/marketplace-routes.js';
@@ -299,6 +300,14 @@ export async function registerWebUIRoutes(
     db: cfg.db,
     getConfig: cfg.getConfig,
     getRuntime: () => cfg.services.bots,
+  });
+
+  // Editing the layer itself (bots.items[] / workers[] / enabled) from the
+  // settings page: writes config.yaml, then hot-reloads through the same hook
+  // PUT /api/config uses.
+  registerBotConfigRoutes(app, {
+    getConfig: cfg.getConfig,
+    onConfigSaved: cfg.onConfigSaved,
   });
 
   // Approval routes — reuse the same ApprovalRequestRepository from memory services

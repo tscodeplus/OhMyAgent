@@ -1,7 +1,7 @@
 /**
- * Settings → Bots (§16.6 ②) — a *diagnostics* page, not a config editor.
+ * Settings → Bots (§16.6 ②).
  *
- * Two jobs, both of which need a live read the YAML cannot give:
+ * Two jobs:
  *
  *  1. **Which chat talks to which bot.** `bot_bindings` mixes bindings from
  *     `config.yaml` with chats claimed from the inbox, and a chat bound to the
@@ -9,36 +9,61 @@
  *     config binding is shown as such, because its unlink does not survive the
  *     next boot (§5.1 re-applies `bots.items[].channels`) — offering a button that
  *     silently reverts would be worse than disabling it with the reason.
- *  2. **"Test SSH".** The plan's acceptance step 0 (`ssh … 'node -v && codex
- *     --version'`) as one click: the probe runs server-side, writes
- *     `workers.status`, and reports per-harness presence inline. That is the only
- *     place per-harness state exists — the row stores reachability, not CLIs.
+ *  2. **The layer itself.** `bots.items[]` and `workers[]` are edited here
+ *     (`bot-config-routes.ts`), because the phone is where they run and a
+ *     hand-edited YAML on a touch keyboard is the failure mode this page exists
+ *     to remove. The save writes `config.yaml` and hot-reloads through the same
+ *     hook `PUT /api/config` uses; only the layer's on/off switch needs a
+ *     restart, which the API reports.
  *
- * Nothing here edits `config.yaml`: bot identity, workers and policy are the
- * file's, and a half-editor in a modal would be a second source of truth.
- * Immediate actions only, so no dirty-state handle is registered (same shape as
- * the MCP tab).
+ * "Test SSH" stays: the probe runs server-side, writes `workers.status`, and
+ * reports per-harness presence inline. That is the only place per-harness state
+ * exists — the row stores reachability, not CLIs.
  */
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Loader2, Unlink, X } from 'lucide-react';
+import { Check, Loader2, Pencil, Plus, Trash2, Unlink, X } from 'lucide-react';
 import AccordionItem from '../../ui/AccordionItem';
 import Spinner from '../../ui/Spinner';
-import { useToast } from '../../ui/Toast';
-import {
-  bindBotChat,
-  fetchBotBindings,
-  fetchBotWorkers,
-  testBotWorker,
-  unbindBotChat,
-} from '../../../utils/api';
-import { formatRelativeTime } from '../../../lib/utils';
-import { useBotsOverview } from '../../../state/bots-store';
+import Toggle from '../../ui/Toggle';
+import Button from '../../ui/Button';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
-import Button from '../../ui/Button';
-import type { BotBinding, BotWorker, BotWorkerProbe } from '../../../types/bots';
+import ConfirmDialog from '../../ui/ConfirmDialog';
+import { useToast } from '../../ui/Toast';
+import BotConfigDialog from '../../bots/BotConfigDialog';
+import WorkerConfigDialog from '../../bots/WorkerConfigDialog';
+import { BotLayerIcon } from '../../../lib/bot-icon';
+import {
+  bindBotChat,
+  createBotConfig,
+  createBotWorkerConfig,
+  deleteBotConfig,
+  deleteBotWorkerConfig,
+  fetchBotBindings,
+  fetchBotConfig,
+  fetchBotWorkers,
+  setBotsEnabled,
+  testBotWorker,
+  unbindBotChat,
+  updateBotConfig,
+  updateBotWorkerConfig,
+  apiRequest,
+} from '../../../utils/api';
+import { formatRelativeTime } from '../../../lib/utils';
+import { useBotsOverview, invalidateBotsOverview } from '../../../state/bots-store';
+import type {
+  BotBinding,
+  BotConfigInput,
+  BotConfigPayload,
+  BotConfigView,
+  BotWorker,
+  BotWorkerProbe,
+  WorkerConfigInput,
+  WorkerConfigView,
+} from '../../../types/bots';
+import type { Agent } from '../../../types/agent';
 
 /** Status pill for `workers.status` (unknown = never probed, §7.5). */
 function workerStatusClass(status: string): string {
@@ -48,9 +73,21 @@ function workerStatusClass(status: string): string {
   return 'bg-neutral-100 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400';
 }
 
+/** A failed API call as the toast text: the server's message, never "[object Object]". */
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === 'string' && message) return message;
+  }
+  return String(err);
+}
+
 export default function BotsSettings() {
   const { t } = useTranslation('common');
   const { showToast } = useToast();
+
+  // ── Runtime view (bindings, worker health) ──
   const [bindings, setBindings] = useState<BotBinding[] | null>(null);
   const [workers, setWorkers] = useState<BotWorker[] | null>(null);
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -60,24 +97,43 @@ export default function BotsSettings() {
   const [claimChannel, setClaimChannel] = useState('feishu');
   const [claimChatId, setClaimChatId] = useState('');
   const [claiming, setClaiming] = useState(false);
-  const { bots: knownBots } = useBotsOverview();
+  const { bots: knownBots, reload: reloadBots } = useBotsOverview();
   /** Latest probe per worker — per-harness presence lives only in a probe answer. */
   const [probes, setProbes] = useState<Record<string, BotWorkerProbe>>({});
   const [testing, setTesting] = useState<string | null>(null);
 
+  // ── Editable config (bots.items[], workers[], enabled) ──
+  const [config, setConfig] = useState<BotConfigPayload | null>(null);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [togglingEnabled, setTogglingEnabled] = useState(false);
+  const [botDialog, setBotDialog] = useState<{ open: boolean; bot: BotConfigView | null }>({
+    open: false,
+    bot: null,
+  });
+  const [workerDialog, setWorkerDialog] = useState<{
+    open: boolean;
+    worker: WorkerConfigView | null;
+  }>({ open: false, worker: null });
+  const [confirmBotDelete, setConfirmBotDelete] = useState<BotConfigView | null>(null);
+  const [confirmWorkerDelete, setConfirmWorkerDelete] = useState<WorkerConfigView | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
   const load = useCallback(async () => {
+    // The editable sections are readable whether or not the layer is on.
     try {
-      // Bindings first: its `enabled` flag is the layer's own answer, and the
-      // workers read is meaningless (empty) while the layer is off.
+      setConfig(await fetchBotConfig());
+    } catch {
+      setConfig(null);
+    }
+    try {
       const bindingPayload = await fetchBotBindings();
       setEnabled(bindingPayload.enabled);
       setBindings(bindingPayload.bindings);
-      if (!bindingPayload.enabled) {
+      if (bindingPayload.enabled) {
+        setWorkers((await fetchBotWorkers()).workers);
+      } else {
         setWorkers([]);
-        return;
       }
-      const workerPayload = await fetchBotWorkers();
-      setWorkers(workerPayload.workers);
     } catch {
       setBindings([]);
       setWorkers([]);
@@ -87,6 +143,12 @@ export default function BotsSettings() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    apiRequest<Agent[]>('/api/agents')
+      .then(setAgents)
+      .catch(() => setAgents([]));
+  }, []);
 
   const onUnlink = useCallback(
     async (binding: BotBinding) => {
@@ -122,24 +184,24 @@ export default function BotsSettings() {
   }, [claimBotId, claimChannel, claimChatId, knownBots, load, showToast, t]);
 
   const onTest = useCallback(
-    async (worker: BotWorker) => {
-      setTesting(worker.id);
+    async (workerId: string) => {
+      setTesting(workerId);
       try {
-        const result = await testBotWorker(worker.id);
+        const result = await testBotWorker(workerId);
         if (result.probe) {
-          setProbes((prev) => ({ ...prev, [worker.id]: result.probe! }));
+          setProbes((prev) => ({ ...prev, [workerId]: result.probe! }));
           showToast(
             result.ok
-              ? t('settings.bots.testOk', { worker: worker.id })
-              : t('settings.bots.testFailed', { worker: worker.id }),
+              ? t('settings.bots.testOk', { worker: workerId })
+              : t('settings.bots.testFailed', { worker: workerId }),
             result.ok ? 'success' : 'error',
           );
         } else {
-          showToast(t('settings.bots.testFailed', { worker: worker.id }), 'error');
+          showToast(t('settings.bots.testFailed', { worker: workerId }), 'error');
         }
         await load();
       } catch {
-        showToast(t('settings.bots.testFailed', { worker: worker.id }), 'error');
+        showToast(t('settings.bots.testFailed', { worker: workerId }), 'error');
       } finally {
         setTesting(null);
       }
@@ -147,7 +209,111 @@ export default function BotsSettings() {
     [load, showToast, t],
   );
 
-  if (bindings === null) {
+  /** One place for "the write landed": refresh every read the page shows. */
+  const afterSave = useCallback(async () => {
+    invalidateBotsOverview();
+    reloadBots(true);
+    await load();
+  }, [load, reloadBots]);
+
+  const onToggleEnabled = useCallback(
+    async (next: boolean) => {
+      setTogglingEnabled(true);
+      try {
+        const result = await setBotsEnabled(next);
+        showToast(
+          result.restartRequired ? t('settings.bots.restartRequired') : t('settings.bots.saved'),
+          result.restartRequired ? 'info' : 'success',
+        );
+        await afterSave();
+      } catch (err) {
+        showToast(errorText(err), 'error');
+      } finally {
+        setTogglingEnabled(false);
+      }
+    },
+    [afterSave, showToast, t],
+  );
+
+  const onSaveBot = useCallback(
+    async (input: BotConfigInput): Promise<boolean> => {
+      try {
+        if (botDialog.bot) {
+          const { id: _id, ...rest } = input;
+          await updateBotConfig(botDialog.bot.id, rest);
+        } else {
+          await createBotConfig(input);
+        }
+        showToast(t('settings.bots.saved'), 'success');
+        await afterSave();
+        return true;
+      } catch (err) {
+        showToast(errorText(err), 'error');
+        return false;
+      }
+    },
+    [afterSave, botDialog.bot, showToast, t],
+  );
+
+  const onSaveWorker = useCallback(
+    async (input: WorkerConfigInput): Promise<boolean> => {
+      try {
+        if (workerDialog.worker) {
+          const { id: _id, ...rest } = input;
+          await updateBotWorkerConfig(workerDialog.worker.id, rest);
+        } else {
+          await createBotWorkerConfig(input);
+        }
+        showToast(t('settings.bots.saved'), 'success');
+        await afterSave();
+        return true;
+      } catch (err) {
+        showToast(errorText(err), 'error');
+        return false;
+      }
+    },
+    [afterSave, showToast, t, workerDialog.worker],
+  );
+
+  const onDeleteBot = useCallback(async () => {
+    if (!confirmBotDelete) return;
+    setDeleting(true);
+    try {
+      await deleteBotConfig(confirmBotDelete.id);
+      showToast(t('settings.bots.deleted', { id: confirmBotDelete.id }), 'success');
+      await afterSave();
+    } catch (err) {
+      showToast(errorText(err), 'error');
+    } finally {
+      setDeleting(false);
+      setConfirmBotDelete(null);
+    }
+  }, [afterSave, confirmBotDelete, showToast, t]);
+
+  const onDeleteWorker = useCallback(async () => {
+    if (!confirmWorkerDelete) return;
+    setDeleting(true);
+    try {
+      await deleteBotWorkerConfig(confirmWorkerDelete.id);
+      showToast(t('settings.bots.deleted', { id: confirmWorkerDelete.id }), 'success');
+      await afterSave();
+    } catch (err) {
+      showToast(errorText(err), 'error');
+    } finally {
+      setDeleting(false);
+      setConfirmWorkerDelete(null);
+    }
+  }, [afterSave, confirmWorkerDelete, showToast, t]);
+
+  // ── Render ──
+  const runtimeById = new Map((workers ?? []).map((worker) => [worker.id, worker]));
+  const configWorkers = config?.workers ?? [];
+  const configBots = config?.bots ?? [];
+
+  const iconButton =
+    'inline-flex h-7 w-7 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200';
+
+  if (bindings === null && config === null) {
     return (
       <div className="flex h-40 items-center justify-center">
         <Spinner />
@@ -155,141 +321,225 @@ export default function BotsSettings() {
     );
   }
 
-  if (enabled === false) {
-    return (
-      <p className="text-sm text-neutral-500 dark:text-neutral-400">
-        {t('settings.bots.disabled')}
-      </p>
-    );
-  }
-
   return (
     <div className="space-y-4">
-      <AccordionItem title={t('settings.bots.bindings')} defaultOpen>
-        {bindings.length === 0 ? (
+      {/* Layer switch. Turning it on/off rebuilds the runtime, so the answer
+          says a restart is needed; everything below it is hot-applied. */}
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-neutral-200 px-3 py-2.5 dark:border-neutral-800">
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200">
+            <BotLayerIcon className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            {t('settings.bots.layerTitle')}
+          </p>
+          <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+            {config?.configured === false
+              ? t('settings.bots.notConfigured')
+              : enabled
+                ? t('settings.bots.layerOn')
+                : t('settings.bots.disabled')}
+          </p>
+        </div>
+        <Toggle
+          checked={config?.enabled ?? enabled ?? false}
+          disabled={config === null || togglingEnabled}
+          ariaLabel={t('settings.bots.layerTitle')}
+          onChange={(next) => void onToggleEnabled(next)}
+        />
+      </div>
+
+      {/* Bots: the config entries, editable. */}
+      <AccordionItem title={`${t('settings.bots.botConfig')} (${configBots.length})`} defaultOpen>
+        {configBots.length === 0 ? (
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            {t('settings.bots.noBindings')}
+            {t('settings.bots.noBots')}
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-[11px] uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                <tr>
-                  <th className="py-1 pr-3 font-semibold">{t('settings.bots.bot')}</th>
-                  <th className="py-1 pr-3 font-semibold">{t('settings.bots.channel')}</th>
-                  <th className="py-1 pr-3 font-semibold">{t('settings.bots.chat')}</th>
-                  <th className="py-1 pr-3 font-semibold">{t('settings.bots.source')}</th>
-                  <th className="py-1 font-semibold" />
-                </tr>
-              </thead>
-              <tbody>
-                {bindings.map((binding) => {
-                  const key = `${binding.botId}:${binding.channel}:${binding.chatId}`;
-                  return (
-                    <tr key={key} className="border-t border-neutral-100 dark:border-neutral-800">
-                      <td className="py-1.5 pr-3 font-medium text-neutral-800 dark:text-neutral-200">
-                        {binding.botId}
-                      </td>
-                      <td className="py-1.5 pr-3 text-neutral-600 dark:text-neutral-300">
-                        {binding.channel}
-                      </td>
-                      <td className="py-1.5 pr-3 font-mono text-[11px] text-neutral-600 dark:text-neutral-300">
-                        {binding.chatId}
-                      </td>
-                      <td className="py-1.5 pr-3 text-[11px] text-neutral-500 dark:text-neutral-400">
-                        {binding.fromConfig
-                          ? t('settings.bots.fromConfig')
-                          : t('settings.bots.claimed')}
-                      </td>
-                      <td className="py-1.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => void onUnlink(binding)}
-                          disabled={binding.fromConfig || unlinking === key}
-                          title={
-                            binding.fromConfig
-                              ? t('settings.bots.fromConfigHint')
-                              : t('settings.bots.unlink')
-                          }
-                          aria-label={t('settings.bots.unlink')}
-                          className="inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-600 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
-                        >
-                          {unlinking === key ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : (
-                            <Unlink size={11} />
-                          )}
-                          {t('settings.bots.unlink')}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+          <div className="space-y-1.5">
+            {configBots.map((bot) => (
+              <div
+                key={bot.id}
+                className="flex items-center gap-2 rounded-lg border border-neutral-200 px-2.5 py-2 dark:border-neutral-800"
+              >
+                <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-neutral-100 dark:bg-neutral-800">
+                  <BotLayerIcon
+                    className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-400"
+                    strokeWidth={1.75}
+                  />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-medium text-neutral-800 dark:text-neutral-200">
+                    {bot.name}
+                    <span className="ml-1.5 font-mono text-[10px] font-normal text-neutral-400 dark:text-neutral-500">
+                      {bot.id}
+                    </span>
+                  </p>
+                  <p className="truncate text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {[
+                      bot.agent,
+                      bot.workers.length > 0
+                        ? bot.workers.join(', ')
+                        : t('settings.bots.noWorkerBound'),
+                      t('settings.bots.channelCount', { count: bot.channels.length }),
+                    ].join(' · ')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={iconButton}
+                  aria-label={t('settings.bots.editBot')}
+                  onClick={() => setBotDialog({ open: true, bot })}
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  type="button"
+                  className={`${iconButton} hover:text-red-600 dark:hover:text-red-400`}
+                  aria-label={t('settings.bots.deleteBot')}
+                  onClick={() => setConfirmBotDelete(bot)}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
-        <p className="mt-3 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
-          {t('settings.bots.claimHint')}
-        </p>
-
-        {/* Claiming is the reason this table is not read-only: a chat id is
-            unguessable, and picking it out of an IM list lives in the inbox (§16.6 ①). */}
-        <div className="mt-3 border-t border-neutral-100 pt-3 dark:border-neutral-800">
-          <p className="mb-2 text-xs font-medium text-neutral-700 dark:text-neutral-200">
-            {t('settings.bots.claim')}
-          </p>
-          <div className="flex flex-wrap items-end gap-2">
-            <div className="w-32">
-              <Select
-                compact
-                value={claimBotId || knownBots[0]?.id || ''}
-                onChange={(event) => setClaimBotId(event.target.value)}
-                options={knownBots.map((bot) => ({ value: bot.id, label: bot.name }))}
-              />
-            </div>
-            <div className="w-28">
-              <Select
-                compact
-                value={claimChannel}
-                onChange={(event) => setClaimChannel(event.target.value)}
-                options={['feishu', 'telegram', 'wechat', 'qq', 'webui'].map((channel) => ({
-                  value: channel,
-                  label: channel,
-                }))}
-              />
-            </div>
-            <div className="min-w-40 flex-1">
-              <Input
-                compact
-                placeholder={t('settings.bots.claimChatId')}
-                value={claimChatId}
-                onChange={(event) => setClaimChatId(event.target.value)}
-              />
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void onClaim()}
-              loading={claiming}
-              disabled={!claimChatId.trim() || knownBots.length === 0}
-            >
-              {t('settings.bots.claimAction')}
-            </Button>
-          </div>
-        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          className="mt-2"
+          onClick={() => setBotDialog({ open: true, bot: null })}
+        >
+          <Plus size={12} />
+          {t('settings.bots.newBot')}
+        </Button>
       </AccordionItem>
 
-      <AccordionItem title={t('settings.bots.workers')} defaultOpen>
-        {workers === null ? (
-          <Spinner size="sm" />
-        ) : workers.length === 0 ? (
+      {/* Entry bindings: only meaningful while the runtime exists. */}
+      {enabled && (
+        <AccordionItem title={t('settings.bots.bindings')} defaultOpen>
+          {bindings && bindings.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-[11px] uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                  <tr>
+                    <th className="py-1 pr-3 font-semibold">{t('settings.bots.bot')}</th>
+                    <th className="py-1 pr-3 font-semibold">{t('settings.bots.channel')}</th>
+                    <th className="py-1 pr-3 font-semibold">{t('settings.bots.chat')}</th>
+                    <th className="py-1 pr-3 font-semibold">{t('settings.bots.source')}</th>
+                    <th className="py-1 font-semibold" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {bindings.map((binding) => {
+                    const key = `${binding.botId}:${binding.channel}:${binding.chatId}`;
+                    return (
+                      <tr key={key} className="border-t border-neutral-100 dark:border-neutral-800">
+                        <td className="py-1.5 pr-3 font-medium text-neutral-800 dark:text-neutral-200">
+                          {binding.botId}
+                        </td>
+                        <td className="py-1.5 pr-3 text-neutral-600 dark:text-neutral-300">
+                          {binding.channel}
+                        </td>
+                        <td className="py-1.5 pr-3 font-mono text-[11px] text-neutral-600 dark:text-neutral-300">
+                          {binding.chatId}
+                        </td>
+                        <td className="py-1.5 pr-3 text-[11px] text-neutral-500 dark:text-neutral-400">
+                          {binding.fromConfig
+                            ? t('settings.bots.fromConfig')
+                            : t('settings.bots.claimed')}
+                        </td>
+                        <td className="py-1.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void onUnlink(binding)}
+                            disabled={binding.fromConfig || unlinking === key}
+                            title={
+                              binding.fromConfig
+                                ? t('settings.bots.fromConfigHint')
+                                : t('settings.bots.unlink')
+                            }
+                            aria-label={t('settings.bots.unlink')}
+                            className="inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-600 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
+                          >
+                            {unlinking === key ? (
+                              <Loader2 size={11} className="animate-spin" />
+                            ) : (
+                              <Unlink size={11} />
+                            )}
+                            {t('settings.bots.unlink')}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.bots.noBindings')}
+            </p>
+          )}
+          <p className="mt-3 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
+            {t('settings.bots.claimHint')}
+          </p>
+
+          <div className="mt-3 border-t border-neutral-100 pt-3 dark:border-neutral-800">
+            <p className="mb-2 text-xs font-medium text-neutral-700 dark:text-neutral-200">
+              {t('settings.bots.claim')}
+            </p>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="w-32">
+                <Select
+                  compact
+                  value={claimBotId || knownBots[0]?.id || ''}
+                  onChange={(event) => setClaimBotId(event.target.value)}
+                  options={knownBots.map((bot) => ({ value: bot.id, label: bot.name }))}
+                />
+              </div>
+              <div className="w-28">
+                <Select
+                  compact
+                  value={claimChannel}
+                  onChange={(event) => setClaimChannel(event.target.value)}
+                  options={['feishu', 'telegram', 'wechat', 'qq', 'webui'].map((channel) => ({
+                    value: channel,
+                    label: channel,
+                  }))}
+                />
+              </div>
+              <div className="min-w-40 flex-1">
+                <Input
+                  compact
+                  placeholder={t('settings.bots.claimChatId')}
+                  value={claimChatId}
+                  onChange={(event) => setClaimChatId(event.target.value)}
+                />
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void onClaim()}
+                loading={claiming}
+                disabled={!claimChatId.trim() || knownBots.length === 0}
+              >
+                {t('settings.bots.claimAction')}
+              </Button>
+            </div>
+          </div>
+        </AccordionItem>
+      )}
+
+      {/* Workers: config entries + the live status a probe writes. */}
+      <AccordionItem title={`${t('settings.bots.workers')} (${configWorkers.length})`} defaultOpen>
+        {configWorkers.length === 0 ? (
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             {t('settings.bots.noWorkers')}
           </p>
         ) : (
-          <div className="space-y-3">
-            {workers.map((worker) => {
+          <div className="space-y-2">
+            {configWorkers.map((worker) => {
+              const live = runtimeById.get(worker.id);
               const probe = probes[worker.id];
               return (
                 <div
@@ -303,37 +553,55 @@ export default function BotsSettings() {
                     <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
                       {worker.user}@{worker.host}:{worker.port}
                     </span>
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${workerStatusClass(worker.status)}`}
-                    >
-                      {worker.status === 'ok'
-                        ? t('bots.worker.reachable')
-                        : worker.status === 'unreachable'
-                          ? t('bots.worker.unreachable')
-                          : t('bots.worker.unknown')}
+                    <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
+                      {worker.os}
                     </span>
-                    <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
-                      {worker.lastSeenAt === null
-                        ? t('bots.worker.neverSeen')
-                        : t('bots.worker.lastSeen', { ago: formatRelativeTime(worker.lastSeenAt) })}
+                    {enabled && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${workerStatusClass(
+                          live?.status ?? 'unknown',
+                        )}`}
+                      >
+                        {live?.status === 'ok'
+                          ? t('bots.worker.reachable')
+                          : live?.status === 'unreachable'
+                            ? t('bots.worker.unreachable')
+                            : t('bots.worker.unknown')}
+                      </span>
+                    )}
+                    <span className="ml-auto flex items-center gap-1">
+                      {enabled && (
+                        <button
+                          type="button"
+                          onClick={() => void onTest(worker.id)}
+                          disabled={testing !== null}
+                          className="inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-700 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                        >
+                          {testing === worker.id ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : null}
+                          {testing === worker.id ? t('bots.worker.testing') : t('bots.worker.test')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={iconButton}
+                        aria-label={t('settings.bots.editWorker')}
+                        onClick={() => setWorkerDialog({ open: true, worker })}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`${iconButton} hover:text-red-600 dark:hover:text-red-400`}
+                        aria-label={t('settings.bots.deleteWorker')}
+                        onClick={() => setConfirmWorkerDelete(worker)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void onTest(worker)}
-                      disabled={testing !== null}
-                      className="ml-auto inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-700 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
-                    >
-                      {testing === worker.id ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : null}
-                      {testing === worker.id ? t('bots.worker.testing') : t('bots.worker.test')}
-                    </button>
                   </div>
-
-                  {/* Per-harness presence: only a probe knows it, so it appears after
-                      one has run — never guessed from `workers.harnesses`, which only
-                      says what the file claims the host can run. */}
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
                     {worker.harnesses.map((harness) => {
                       const answer = probe?.harnesses.find((entry) => entry.harness === harness);
                       const present = answer?.present === true;
@@ -358,14 +626,14 @@ export default function BotsSettings() {
                         </span>
                       );
                     })}
+                    {live?.lastSeenAt != null && (
+                      <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                        {t('bots.worker.lastSeen', { ago: formatRelativeTime(live.lastSeenAt) })}
+                      </span>
+                    )}
                     {probe?.error && (
                       <span className="min-w-0 truncate text-[11px] text-red-600 dark:text-red-400">
                         {probe.error}
-                      </span>
-                    )}
-                    {probe?.nodeVersion && (
-                      <span className="font-mono text-[10px] text-neutral-400 dark:text-neutral-500">
-                        node {probe.nodeVersion}
                       </span>
                     )}
                   </div>
@@ -374,11 +642,56 @@ export default function BotsSettings() {
             })}
           </div>
         )}
+        <Button
+          variant="secondary"
+          size="sm"
+          className="mt-2"
+          onClick={() => setWorkerDialog({ open: true, worker: null })}
+        >
+          <Plus size={12} />
+          {t('settings.bots.newWorker')}
+        </Button>
       </AccordionItem>
 
       <p className="text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
         {t('settings.bots.fileHint')}
       </p>
+
+      {/* Dialogs: the write happens on 保存, a failure keeps the form open. */}
+      <BotConfigDialog
+        open={botDialog.open}
+        bot={botDialog.bot}
+        agents={agents.map((agent) => ({ id: agent.id, name: agent.name }))}
+        workers={configWorkers.map((worker) => ({ id: worker.id }))}
+        policyDefaults={config?.policyDefaults ?? ({} as BotConfigPayload['policyDefaults'])}
+        onSave={onSaveBot}
+        onClose={() => setBotDialog({ open: false, bot: null })}
+      />
+      <WorkerConfigDialog
+        open={workerDialog.open}
+        worker={workerDialog.worker}
+        onSave={onSaveWorker}
+        onClose={() => setWorkerDialog({ open: false, worker: null })}
+      />
+
+      <ConfirmDialog
+        open={confirmBotDelete !== null}
+        title={t('settings.bots.deleteBot')}
+        message={t('settings.bots.confirmDeleteBot', { id: confirmBotDelete?.id ?? '' })}
+        confirmLabel={t('sidebar.delete')}
+        loading={deleting}
+        onConfirm={() => void onDeleteBot()}
+        onCancel={() => setConfirmBotDelete(null)}
+      />
+      <ConfirmDialog
+        open={confirmWorkerDelete !== null}
+        title={t('settings.bots.deleteWorker')}
+        message={t('settings.bots.confirmDeleteWorker', { id: confirmWorkerDelete?.id ?? '' })}
+        confirmLabel={t('sidebar.delete')}
+        loading={deleting}
+        onConfirm={() => void onDeleteWorker()}
+        onCancel={() => setConfirmWorkerDelete(null)}
+      />
     </div>
   );
 }

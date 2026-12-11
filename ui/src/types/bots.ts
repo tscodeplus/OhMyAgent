@@ -181,3 +181,96 @@ export interface BotJobPayload {
   job: BotJobDetail | null;
   botId: string;
 }
+
+// ── Editable config (Settings → Bot 实验层) ──
+//
+// Mirrors `bot-config-routes.ts`. One deliberate exception to the camelCase
+// edge: `policy` keeps config.yaml's own snake_case keys, because the form
+// edits a handful of them and passes the rest through untouched — renaming
+// them here would mean a second mapping table that can drift from the schema.
+
+/** `bots.items[].policy`, exactly as config.yaml spells it. */
+export interface BotPolicyConfig {
+  require_approval: string[];
+  deny_tools: string[];
+  undo_window_ms: number;
+  confirm_irreversible: string[];
+  max_concurrency: number;
+  max_jobs_per_hour: number;
+  max_wall_clock_ms: number;
+  first_output_timeout_ms: number;
+  abort_on_auth_failure: boolean;
+  wake_on_completion: boolean;
+  final_grace_ms: number;
+  allow_elevated: boolean;
+  max_output_bytes: number;
+  allow_chat_commands: string[];
+}
+
+/** One `bots.items[]` entry as the settings form edits it. */
+export interface BotConfigView {
+  id: string;
+  name: string;
+  agent: string;
+  personaAppend: string;
+  channels: Array<{ channel: string; chat: string }>;
+  memoryScope: string;
+  workers: string[];
+  policy: BotPolicyConfig;
+}
+
+/** One `workers[]` entry as the settings form edits it. */
+export interface WorkerConfigView {
+  id: string;
+  host: string;
+  port: number;
+  user: string;
+  keyPath: string;
+  hostKeyChecking: string;
+  os: string;
+  runner: string;
+  shell: string;
+  harnesses: string[];
+  workspaceRoots: string[];
+  stateDir?: string;
+  elevatedRoot?: string;
+}
+
+/** `GET /api/bots/config` — the editable sections, defaults filled in. */
+export interface BotConfigPayload {
+  enabled: boolean;
+  configured: boolean;
+  bots: BotConfigView[];
+  workers: WorkerConfigView[];
+  /** New-bot defaults, served by the schema (never copied into the UI). */
+  policyDefaults: BotPolicyConfig;
+}
+
+/** Body of a bot create/update. */
+export interface BotConfigInput {
+  id: string;
+  name: string;
+  agent: string;
+  personaAppend: string;
+  channels: Array<{ channel: string; chat: string }>;
+  memoryScope: string;
+  workers: string[];
+  policy: BotPolicyConfig;
+}
+
+/** Body of a worker create/update. */
+export interface WorkerConfigInput {
+  id: string;
+  host: string;
+  port: number;
+  user: string;
+  keyPath: string;
+  hostKeyChecking: string;
+  os: string;
+  runner: string;
+  shell: string;
+  harnesses: string[];
+  workspaceRoots: string[];
+  stateDir?: string;
+  elevatedRoot?: string;
+}
