@@ -985,6 +985,22 @@ rm -rf dist src extensions ui/src ui/public ui/tsconfig.tsbuildinfo
 tar xzf ~/ohmyagent-deploy.tar.gz
 rm ~/ohmyagent-deploy.tar.gz
 
+# Line endings: a Windows checkout (core.autocrlf=true) ships CRLF for every text
+# file, and a `#!/usr/bin/env node\r` shebang makes the launcher die on
+# `env: 'node\r'` — the operator then has no way to restart the service. Only the
+# files where it matters (shebangs and shell scripts) are normalised; normalising
+# all of src/ on a phone costs minutes.
+for f in bin/cli.js scripts/*.js *.sh scripts/*.sh; do
+  [ -f "$f" ] && sed -i 's/\r$//' "$f"
+done
+
+# The `ohmyagent` launcher is installed once and then never revisited, so it can
+# still be an ancient copy of bin/cli.js resolving ../dist from $PREFIX/bin. Write
+# the current form (a bash wrapper pointing at THIS checkout) every deploy.
+printf '#!/usr/bin/env bash\nexec node "%s/dist/src/cli/index.js" "$@"\n' "$HOME/.ohmyagent" \
+  > "$PREFIX/bin/ohmyagent"
+chmod +x "$PREFIX/bin/ohmyagent"
+
 # Make git remote use HTTPS so git pull works without SSH keys
 if [ -d .git ]; then
   git remote set-url origin https://github.com/tscodeplus/OhMyAgent.git 2>/dev/null || true

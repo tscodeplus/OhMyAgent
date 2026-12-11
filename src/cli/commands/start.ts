@@ -65,6 +65,13 @@ function hasServiceInstalled(): boolean {
     }
   }
   if (isTermux) {
+    // The service *directory*, not `sv status`: after `sv force-stop` the service
+    // is "down", `sv status` exits non-zero, and this answered "no service" — so
+    // `ohmyagent restart` fell through to direct mode, found port 9191 still held
+    // by the dying process, and exited. A restart that stops the gateway.
+    if (existsSync(join(process.env.PREFIX ?? '', 'var', 'service', 'ohmyagent', 'run'))) {
+      return true;
+    }
     try {
       execSync('sv status ohmyagent 2>/dev/null', { stdio: 'ignore' });
       return true;
