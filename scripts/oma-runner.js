@@ -523,12 +523,14 @@ function probeBridge(root, id) {
     } catch {
       result = null;
     }
-    const endedAt = result && typeof result.endedAt === 'string' ? Date.parse(result.endedAt) : null;
+    const endedAt =
+      result && typeof result.endedAt === 'string' ? Date.parse(result.endedAt) : null;
     return {
       found: true,
       alive: false,
       pid: null,
-      startedAt: result && typeof result.startedAt === 'string' ? Date.parse(result.startedAt) : null,
+      startedAt:
+        result && typeof result.startedAt === 'string' ? Date.parse(result.startedAt) : null,
       endedAt: Number.isFinite(endedAt) ? endedAt : null,
       exitCode: result && typeof result.exitCode === 'number' ? result.exitCode : null,
       tail: readTail(logPath, PROBE_TAIL_BYTES),
