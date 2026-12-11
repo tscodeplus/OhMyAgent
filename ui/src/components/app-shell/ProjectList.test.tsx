@@ -2,7 +2,7 @@
  * The space row's Bot binding.
  *
  * A space's Bot is a property of the space, so it belongs next to its name —
- * `测试空间 Bot: 开发助手` — instead of only inside the context menu, where finding
+ * `测试空间 [🤖 开发助手]` — instead of only inside the context menu, where finding
  * out which Bot answers for a space cost a long press.
  */
 
@@ -75,10 +75,12 @@ describe('ProjectList space row', () => {
   it('names the bound Bot after the space name', async () => {
     renderList();
 
-    // The name and its Bot share one row: `测试空间 Bot: 开发助手`, the Bot in a
-    // pill at the right edge — right alignment is the separator.
+    // The name and its Bot share one row: `测试空间 [🤖 开发助手]`, the Bot in a
+    // fixed-width tag at the right edge. The tag shows the name; the full
+    // `Bot: 开发助手` binding lives in its tooltip / accessible name.
     const row = await screen.findByRole('button', { name: /测试空间/ });
-    await waitFor(() => expect(row.textContent).toContain('Bot: 开发助手'));
+    await waitFor(() => expect(row.textContent).toContain('开发助手'));
+    expect(screen.getByTitle('Bot: 开发助手')).toBeTruthy();
     expect(row.textContent).not.toContain('|');
   });
 

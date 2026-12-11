@@ -11,6 +11,7 @@ import {
   Plus,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import { apiRequest, apiRequestShared, fetchProjectSessions } from '../../utils/api';
 import { peekSessionPage, rememberNewSession } from '../../utils/session-cache';
 import { readList, rememberList } from '../../utils/list-cache';
@@ -273,10 +274,10 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
     return { chat, bound };
   };
 
-  /** `Bot：开发助手`, or empty when nothing answers for the space. */
+  /** Names of the Bots answering for the space, joined; empty when unbound. */
   const boundBotLabel = (proj: Project): string => {
     const names = bindingsFor(proj).bound.map((b) => b.name);
-    return names.length > 0 ? t('project.boundBot', { name: names.join('、') }) : '';
+    return names.join(t('bots.bind.boundSeparator'));
   };
 
   const doDeleteProject = async () => {
@@ -480,7 +481,7 @@ function ProjectRow({
   t,
 }: {
   proj: Project;
-  /** Pre-formatted `Bot：开发助手`; empty when the space has no binding. */
+  /** Names of the Bots answering for the space; empty when unbound. */
   botLabel: string;
   isSelected: boolean;
   isExpanded: boolean;
@@ -492,7 +493,7 @@ function ProjectRow({
   onRenameDraftChange: (v: string) => void;
   onRenameCommit: () => void;
   onRenameCancel: () => void;
-  t: (key: string) => string;
+  t: (key: string, opts?: Record<string, unknown>) => string;
 }) {
   const longPressProps = useLongPress((e) => {
     if (isRenaming) return;
@@ -565,12 +566,20 @@ function ProjectRow({
               the Bot it is bound to, which is the part that is not in the title. */}
           <span className="min-w-0 flex-1 truncate">{proj.name}</span>
           {botLabel && (
-            // Right-aligned, so it needs no separator — and the same emerald pill
-            // the Bot dialog uses, because it is the same fact in a different place.
-            // No `title`: the pill already says the name, and a tooltip that repeats
-            // it is a second copy nobody asked for on a hover-only path.
-            <span className="ml-auto max-w-[52%] shrink-0 truncate rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300">
-              {botLabel}
+            // No pill: a fixed-width slot keeps adjacent rows on one right edge,
+            // and plain muted text keeps the Bot from reading as a button next to
+            // the space name. The name truncates inside the slot; the full binding
+            // stays in the tooltip. Green on the icon is the only binding signal.
+            <span
+              title={t('project.boundBot', { name: botLabel })}
+              aria-label={t('project.boundBot', { name: botLabel })}
+              className="ml-auto flex h-[18px] w-[84px] shrink-0 items-center gap-1 text-[10px] font-medium text-neutral-500 dark:text-neutral-400"
+            >
+              <BotLayerIcon
+                className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                strokeWidth={2}
+              />
+              <span className="min-w-0 truncate">{botLabel}</span>
             </span>
           )}
         </button>

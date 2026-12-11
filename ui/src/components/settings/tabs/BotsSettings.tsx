@@ -261,6 +261,7 @@ export default function BotsSettings() {
             </div>
             <div className="min-w-40 flex-1">
               <Input
+                compact
                 placeholder={t('settings.bots.claimChatId')}
                 value={claimChatId}
                 onChange={(event) => setClaimChatId(event.target.value)}

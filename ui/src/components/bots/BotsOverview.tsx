@@ -13,7 +13,8 @@
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Bot, Clock, Loader2, TriangleAlert } from 'lucide-react';
+import { Clock, Loader2, TriangleAlert } from 'lucide-react';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import Spinner from '../ui/Spinner';
 import BotsEmptyState from './BotsEmptyState';
 import { useBotsLiveRefresh } from './useBotsLiveRefresh';
@@ -109,7 +110,7 @@ export default function BotsOverview() {
           >
             <div className="flex items-center gap-2">
               <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-neutral-100 dark:bg-neutral-800">
-                <Bot
+                <BotLayerIcon
                   className="h-4 w-4 text-neutral-500 dark:text-neutral-400"
                   strokeWidth={1.75}
                 />

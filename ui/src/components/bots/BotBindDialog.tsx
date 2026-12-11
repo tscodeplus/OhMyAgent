@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bot, Check, Link2Off } from 'lucide-react';
+import { Check, Link2Off } from 'lucide-react';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import Modal from '../ui/Modal';
 import Button from '../ui/Button';
 import { cn } from '../../lib/utils';
@@ -161,7 +162,7 @@ export default function BotBindDialog({
               )}
             >
               <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900">
-                <Bot className="h-4 w-4" strokeWidth={1.75} />
+                <BotLayerIcon className="h-4 w-4" strokeWidth={1.75} />
               </span>
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1.5">

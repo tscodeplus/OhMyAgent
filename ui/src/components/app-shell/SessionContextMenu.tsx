@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import {
   ArchiveRestore,
-  Bot,
   CheckSquare,
   ChevronLeft,
   Pencil,
@@ -145,7 +145,7 @@ export default function SessionContextMenu({
             onClick={() => setShowBots(true)}
             className={itemClass}
           >
-            <Bot className={iconClass} strokeWidth={1.75} />
+            <BotLayerIcon className={iconClass} strokeWidth={1.75} />
             <span>{bound.length > 0 ? t('bots.bind.rebind') : t('bots.bind.menu')}</span>
           </button>
           {bound.map((b) => (
@@ -188,7 +188,7 @@ export default function SessionContextMenu({
               onClick={() => bindMenu.onBind(bot.id)}
               className={itemClass}
             >
-              <Bot className={iconClass} strokeWidth={1.75} />
+              <BotLayerIcon className={iconClass} strokeWidth={1.75} />
               <span className="truncate">{bot.name}</span>
             </button>
           ))}

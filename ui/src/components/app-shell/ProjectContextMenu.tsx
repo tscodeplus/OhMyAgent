@@ -12,7 +12,7 @@ import { Link2, Pencil, Settings2, Trash2 } from 'lucide-react';
  * choice, not a click.
  *
  * Whether a space is bound is not repeated here: the space row in the sidebar
- * already names its Bot (`测试空间 | Bot: 开发助手`), so a badge in this menu said
+ * already names its Bot (`测试空间 [🤖 开发助手]`), so a badge in this menu said
  * the same thing twice and cost a row. The item itself carries the distinction —
  * 绑定 Bot before the first binding, 修改 Bot 绑定 after it.
  */

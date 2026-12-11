@@ -8,10 +8,13 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
    *  forwarded to the <input> — required-ness is validated in the settings
    *  layer, not by native browser tooltips. */
   required?: boolean;
+  /** Extra-compact control (h-8, text-xs) matching Select's `compact`, so an
+   *  input and a dropdown in the same toolbar row line up. */
+  compact?: boolean;
 }
 
 const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ label, error, required, className = '', id, type, ...props }, ref) => {
+  ({ label, error, required, compact = false, className = '', id, type, ...props }, ref) => {
     const inputId = id || label?.toLowerCase().replace(/\s+/g, '-');
     const isPassword = type === 'password';
     const [showPw, setShowPw] = useState(false);
@@ -33,7 +36,11 @@ const Input = forwardRef<HTMLInputElement, InputProps>(
             ref={ref}
             id={inputId}
             type={inputType}
-            className={`block w-full rounded-lg border border-neutral-300 bg-white py-2.5 text-sm text-neutral-900 placeholder:text-neutral-400 focus:outline-none dark:border-neutral-800 dark:bg-neutral-800 dark:text-neutral-100 ${isPassword ? 'pl-4 pr-10' : 'px-3'} ${error ? 'border-red-500' : ''} ${className}`}
+            className={`block w-full border border-neutral-300 bg-white text-neutral-900 placeholder:text-neutral-400 focus:outline-none dark:border-neutral-800 dark:bg-neutral-800 dark:text-neutral-100 ${
+              compact
+                ? `h-8 rounded-md text-xs ${isPassword ? 'pl-2.5 pr-8' : 'px-2.5'}`
+                : `rounded-lg py-2.5 text-sm ${isPassword ? 'pl-4 pr-10' : 'px-3'}`
+            } ${error ? 'border-red-500' : ''} ${className}`}
             {...props}
           />
           {isPassword && (

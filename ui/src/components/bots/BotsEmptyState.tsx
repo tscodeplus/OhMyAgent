@@ -9,7 +9,7 @@
  */
 
 import { useTranslation } from 'react-i18next';
-import { Bot } from 'lucide-react';
+import { BotLayerIcon } from '../../lib/bot-icon';
 
 export default function BotsEmptyState() {
   const { t } = useTranslation('common');
@@ -17,7 +17,10 @@ export default function BotsEmptyState() {
     <div className="flex h-full items-center justify-center px-8">
       <div className="max-w-md text-center">
         <div className="mb-4 inline-flex h-16 w-16 items-center justify-center rounded-2xl bg-neutral-100 dark:bg-neutral-800">
-          <Bot className="h-8 w-8 text-neutral-400 dark:text-neutral-500" strokeWidth={1.5} />
+          <BotLayerIcon
+            className="h-8 w-8 text-neutral-400 dark:text-neutral-500"
+            strokeWidth={1.5}
+          />
         </div>
         <h2 className="text-sm font-semibold text-neutral-800 dark:text-neutral-100">
           {t('bots.empty.title')}

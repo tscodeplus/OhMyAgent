@@ -38,6 +38,7 @@ import NotesSettings from './tabs/NotesSettings';
 import HarnessSettings from './tabs/HarnessSettings';
 import BotsSettings from './tabs/BotsSettings';
 import { useBotsOverview } from '../../state/bots-store';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import { isElectron } from '../../utils/env';
 import { getToken } from '../../utils/api';
 import Button from '../ui/Button';
@@ -111,7 +112,7 @@ export const SETTINGS_GROUPS: readonly SettingsTabDef[] = [
   { id: 'agents', labelKey: 'settings.groups.agents', group: 'agent', icon: Bot },
   { id: 'harness', labelKey: 'settings.groups.harness', group: 'agent', icon: Workflow },
   // Experimental, so it is filtered out while the layer is off (see `visibleGroups`).
-  { id: 'bots', labelKey: 'settings.groups.bots', group: 'agent', icon: Bot },
+  { id: 'bots', labelKey: 'settings.groups.bots', group: 'agent', icon: BotLayerIcon },
   // ── 🔌 集成 ──
   { id: 'channels', labelKey: 'settings.groups.channels', group: 'integration', icon: Share2 },
   { id: 'websearch', labelKey: 'settings.groups.websearch', group: 'integration', icon: Globe },

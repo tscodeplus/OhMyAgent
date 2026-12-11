@@ -21,6 +21,7 @@ import { useBotsOverview } from '../../state/bots-store';
 import { useWebSocket } from '../../contexts/WebSocketContext';
 import { apiRequest, fetchProjectSession } from '../../utils/api';
 import { useDesktopPlatform } from '../../utils/desktop';
+import { BotLayerIcon } from '../../lib/bot-icon';
 import { titleScrollToTopHandlers } from '../../lib/chat-scroll';
 import { rememberNewSession } from '../../utils/session-cache';
 import { useToast } from '../ui/Toast';
@@ -88,7 +89,7 @@ const BOTS_TAB: Tab = {
   id: 'bots',
   path: '/bots',
   labelKey: 'tabs.bots',
-  icon: Bot,
+  icon: BotLayerIcon,
   badgeKey: 'tabs.experimental',
 };
 
