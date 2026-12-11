@@ -200,6 +200,7 @@
     "confirmDelete": "Delete project \"{{name}}\"? This cannot be undone.",
     "confirmDeleteSession": "Delete session \"{{name}}\"?",
     "renameTitle": "Rename",
+    "boundBot": "Bot: {{name}}",
     "renamePlaceholder": "New name",
     "created": "Created",
     "createError": "Create failed",

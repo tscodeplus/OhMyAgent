@@ -346,6 +346,35 @@ describe('worker_status / worker_output / worker_cancel', () => {
     expect(text).toContain('fixed the type error');
   });
 
+  it('says a running job is working, and how long it has been quiet', async () => {
+    // The row holds no tail until the job settles, so a status read during the
+    // run is the model's only evidence that the job is alive (§16.3). The fake
+    // transport stays open after its lines, which is the window being tested.
+    const harness = setup({
+      lines: [
+        '{"type":"item.started","item":{"type":"command_execution","command":"Get-ChildItem"}}',
+      ],
+      resolveAfterMs: 5_000,
+    });
+    const started = await harness.tools.run.execute(runArgs(), ctx());
+    const jobId = String((started.metadata as { jobId: string }).jobId);
+
+    const deadline = Date.now() + 3_000;
+    let text = '';
+    do {
+      const live = await harness.tools.status.execute({ job_id: jobId }, ctx());
+      text = (live.content[0] as { text: string }).text;
+      if (text.includes('output:   ')) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    } while (Date.now() < deadline);
+
+    expect(text).toMatch(/output:\s+\d+ chars/);
+    expect(text).toContain('silence:');
+    // The command it is running, not an empty tail.
+    expect(text).toContain('Get-ChildItem');
+    await harness.tools.cancel.execute({ job_id: jobId }, ctx());
+  });
+
   it('refuses a job that belongs to another bot or does not exist', async () => {
     const harness = setup({ lines: CODEX_LINES });
     const missing = await harness.tools.status.execute({ job_id: 'job_nope' }, ctx());

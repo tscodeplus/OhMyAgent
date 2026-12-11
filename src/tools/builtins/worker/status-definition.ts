@@ -28,6 +28,13 @@ const WorkerStatusParams = Type.Object({
   // and is deliberately absent — paging belongs to worker_output.
 });
 
+/**
+ * Seconds of silence after which a status read says so out loud. The plane's own
+ * stall watchdog only covers the *first* line (`first_output_timeout_ms`), so a
+ * harness that spoke once and then blocked is exactly the case this hint is for.
+ */
+const SILENCE_HINT_SECONDS = 120;
+
 interface WorkerStatusArgs {
   job_id: string;
 }
@@ -57,6 +64,21 @@ export function createWorkerStatusToolDefinition(deps: WorkerToolDeps): ToolDefi
         `exit:     ${view.exitCode === null ? '—' : view.exitCode}`,
       ];
       if (view.sessionRef) lines.push(`session:  ${view.sessionRef}`);
+      // Liveness of a running job: characters written and seconds since the last
+      // line. Without it a poll during a healthy run reads as an empty job, and
+      // the model's only remaining option is to cancel work that is going fine.
+      if (view.outputChars !== undefined) {
+        lines.push(`output:   ${view.outputChars} chars`);
+      }
+      if (view.silenceMs !== undefined) {
+        const quiet = Math.round(view.silenceMs / 1000);
+        lines.push(
+          `silence:  ${quiet}s since the harness last wrote` +
+            (quiet >= SILENCE_HINT_SECONDS
+              ? ' — it may be stuck; the plane aborts a job that never writes at all'
+              : ''),
+        );
+      }
       if (view.rejection) {
         const detail = Object.entries(view.rejection.detail ?? {})
           .map(([key, value]) => `${key}=${String(value)}`)
@@ -71,6 +93,8 @@ export function createWorkerStatusToolDefinition(deps: WorkerToolDeps): ToolDefi
         exitCode: view.exitCode,
         sessionRef: view.sessionRef,
         live: view.live,
+        ...(view.outputChars === undefined ? {} : { outputChars: view.outputChars }),
+        ...(view.silenceMs === undefined ? {} : { silenceMs: view.silenceMs }),
       });
     },
   };

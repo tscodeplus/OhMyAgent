@@ -516,6 +516,37 @@ describe('worker plane execution', () => {
     expect(result.status).toBe('success');
   });
 
+  /**
+   * The row only learns its head/tail when the job settles, so a status poll
+   * during the run used to answer `status: running` and an empty "last lines"
+   * block. One bot polled a healthy five-minute codex scan, saw nothing, called
+   * it hung and cancelled it — the output was in the spill file the whole time.
+   */
+  it('reports what a running job is doing, not just that it is running', async () => {
+    let clock = 1_700_000_000_000;
+    const { plane } = setup({
+      script: {
+        lines: [
+          '{"type":"item.started","item":{"type":"command_execution","command":"Get-ChildItem C:\\ -Recurse"}}',
+        ],
+        resolveAfterMs: 3_000,
+      },
+      now: () => clock,
+    });
+    const result = await plane.run(dispatch());
+    await waitFor(() => (plane.getStatus('dev', result.jobId)?.outputChars ?? 0) > 0);
+
+    clock += 5_000;
+    const view = plane.getStatus('dev', result.jobId)!;
+    expect(view.live).toBe(true);
+    expect(view.outputChars).toBeGreaterThan(0);
+    expect(view.silenceMs).toBe(5_000);
+    // The running command, not an empty tail: the model can tell working from hung.
+    expect(view.lastLines).toContain('Get-ChildItem');
+
+    await plane.cancel('dev', result.jobId);
+  });
+
   it('cancels a running job, reporting the pid it signalled', async () => {
     const { plane, repo } = setup({ script: { hang: true } });
     const result = await plane.run(dispatch());

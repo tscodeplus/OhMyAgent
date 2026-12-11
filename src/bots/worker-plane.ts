@@ -210,6 +210,15 @@ export interface WorkerJobView {
   rejection?: WorkerRejection;
   /** True while this process still holds a handle (cancel can reach it). */
   live: boolean;
+  /**
+   * Characters the harness has written so far, and how long ago it last wrote.
+   * Present only while the job is live: the row learns its head/tail when the
+   * job settles, so a status poll during the run used to answer `status: running`
+   * and nothing else. A bot polling a healthy five-minute scan saw an empty
+   * "last lines" block, called the job hung, and cancelled it.
+   */
+  outputChars?: number;
+  silenceMs?: number;
 }
 
 export interface WorkerOutputPage extends OutputPage {
@@ -246,6 +255,10 @@ interface LiveJob {
   markFinished: () => void;
   pid?: number;
   terminate?: (graceMs: number) => void;
+  /** Newest output of the running job; set once its transport is up. */
+  progress?: () => { tail: string; chars: number; lastOutputAt: number };
+  /** When the harness last wrote a line (0 before the first one). */
+  lastOutputAt?: number;
   /**
    * Why the plane ended the job: the operator cancelled it, the wall clock ran
    * out, or the harness was stuck / could not authenticate. `stall` and `auth`
@@ -457,6 +470,17 @@ export class WorkerPlane {
     const row = this.jobs.findById(jobId);
     if (!row || row.bot_id !== botId) return undefined;
     const rejection = parseRejectionHead(row.output_head);
+    const live = this.live.get(jobId);
+    const progress = live?.progress?.();
+    // A live job's row has no tail yet, so the harness's running output is the
+    // only thing that can prove it is working — and a poll that returns the same
+    // "running" as five minutes ago is what drives a model to cancel a good job.
+    const lastLines = summarize(
+      row.harness,
+      progress && progress.tail.length > 0
+        ? progress.tail
+        : (row.output_tail ?? row.output_head ?? ''),
+    );
     return {
       jobId,
       status: row.status,
@@ -467,9 +491,15 @@ export class WorkerPlane {
       endedAt: row.ended_at,
       exitCode: row.exit_code,
       sessionRef: row.session_ref,
-      lastLines: summarize(row.harness, row.output_tail ?? row.output_head ?? ''),
+      lastLines,
       ...(rejection ? { rejection } : {}),
-      live: this.live.has(jobId),
+      live: live !== undefined,
+      ...(progress
+        ? {
+            outputChars: progress.chars,
+            silenceMs: Math.max(0, this.now() - progress.lastOutputAt),
+          }
+        : {}),
     };
   }
 
@@ -730,6 +760,15 @@ export class WorkerPlane {
       dir: this.spillDir,
       maxBytes: policy.max_output_bytes,
     });
+    // From here on a status poll can see what the harness is doing (§16.3):
+    // `state.progress` reads the spill's live tail, `state.lastOutputAt` answers
+    // "has it said anything lately?". Both die with the live entry.
+    state.lastOutputAt = this.now();
+    state.progress = () => ({
+      tail: spill.tail,
+      chars: spill.chars,
+      lastOutputAt: state.lastOutputAt ?? startedAt,
+    });
     const events: WorkerEvent[] = [];
     const startedAt = this.now();
     let lastEmitAt = 0;
@@ -800,6 +839,7 @@ export class WorkerPlane {
     const onStdoutLine = (line: string): void => {
       spill.append(`${line}\n`);
       sawOutput = true;
+      state.lastOutputAt = this.now();
       checkAuth(line);
       const event = plan.adapter.parseLine(line);
       if (!event) return;

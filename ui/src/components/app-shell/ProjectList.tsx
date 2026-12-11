@@ -273,6 +273,12 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
     return { chat, bound };
   };
 
+  /** `Bot：开发助手`, or empty when nothing answers for the space. */
+  const boundBotLabel = (proj: Project): string => {
+    const names = bindingsFor(proj).bound.map((b) => b.name);
+    return names.length > 0 ? t('project.boundBot', { name: names.join('、') }) : '';
+  };
+
   const doDeleteProject = async () => {
     const proj = confirmDeleteProject;
     if (!proj) return;
@@ -352,6 +358,10 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
               <div key={proj.id} className="space-y-0.5">
                 <ProjectRow
                   proj={proj}
+                  // `Test | Bot：开发助手` — the binding is a property of the space,
+                  // and reading it here saves a trip into the context menu to find
+                  // out which Bot answers for it.
+                  botLabel={boundBotLabel(proj)}
                   isSelected={isSelected}
                   isExpanded={isExpanded}
                   isRenaming={isRenaming}
@@ -456,6 +466,7 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
 
 function ProjectRow({
   proj,
+  botLabel,
   isSelected,
   isExpanded,
   isRenaming,
@@ -469,6 +480,8 @@ function ProjectRow({
   t,
 }: {
   proj: Project;
+  /** Pre-formatted `Bot：开发助手`; empty when the space has no binding. */
+  botLabel: string;
   isSelected: boolean;
   isExpanded: boolean;
   isRenaming: boolean;
@@ -548,7 +561,18 @@ function ProjectRow({
             )}
             strokeWidth={1.75}
           />
-          <span className="flex-1 truncate">{proj.name}</span>
+          {/* The name gives up room first: a long space name must not swallow
+              the Bot it is bound to, which is the part that is not in the title. */}
+          <span className="min-w-0 flex-1 truncate">{proj.name}</span>
+          {botLabel && (
+            <span
+              className="max-w-[50%] shrink-0 truncate text-[12px] text-neutral-500 dark:text-neutral-400"
+              title={botLabel}
+            >
+              {'| '}
+              {botLabel}
+            </span>
+          )}
         </button>
       )}
 

@@ -200,6 +200,7 @@
     "confirmDelete": "确定要删除对话空间 \"{{name}}\" 吗？此操作不可撤销。",
     "confirmDeleteSession": "确定要删除会话 \"{{name}}\" 吗？",
     "renameTitle": "重命名",
+    "boundBot": "Bot：{{name}}",
     "renamePlaceholder": "新名称",
     "created": "创建成功",
     "createError": "创建失败",
