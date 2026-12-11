@@ -211,6 +211,20 @@ export function autoArchiveCutoff(days: number, now: number = Date.now()): numbe
 const AUTO_ARCHIVE_EXEMPT_FILTER =
   '(archive_exempt_until IS NULL OR CAST(archive_exempt_until AS INTEGER) < ?)';
 
+/**
+ * The chat-input selectors a session was last left on.
+ *
+ * Persisted because a *server-side* turn can start before anyone opens the tab —
+ * a completion wake restored at boot, a recovered job — and it has no request
+ * carrying the operator's pick. Kept in `sessions.metadata.composer`, so the
+ * pins survive a restart without a migration and without touching `title`.
+ */
+export interface ComposerSettings {
+  agentId?: string;
+  model?: string;
+  reasoningLevel?: string;
+}
+
 export class SessionRepository {
   private readonly db: Database.Database;
 
@@ -333,6 +347,67 @@ export class SessionRepository {
           WHERE id = @id AND channel IS NULL`,
       )
       .run({ id, channel, external_chat_id: externalChatId ?? null });
+  }
+
+  /**
+   * Read the composer pins for one session.
+   *
+   * `json_extract` in SQL rather than parsing `metadata` in JS: the column also
+   * holds `title` and `usage`, and a malformed sibling key must not cost us the
+   * pins (or the pins, the metadata).
+   */
+  getComposer(id: string): ComposerSettings {
+    const row = this.db
+      .prepare("SELECT json_extract(metadata, '$.composer') AS composer FROM sessions WHERE id = ?")
+      .get(id) as { composer: string | null } | undefined;
+    if (!row?.composer) return {};
+    try {
+      const parsed = JSON.parse(String(row.composer)) as ComposerSettings;
+      const out: ComposerSettings = {};
+      if (typeof parsed?.agentId === 'string' && parsed.agentId) out.agentId = parsed.agentId;
+      if (typeof parsed?.model === 'string' && parsed.model) out.model = parsed.model;
+      if (typeof parsed?.reasoningLevel === 'string' && parsed.reasoningLevel) {
+        out.reasoningLevel = parsed.reasoningLevel;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Apply a partial update to the composer pins. `null` clears a field, absent
+   * leaves it alone.
+   *
+   * One UPDATE with `json_set`/`json_remove` so two tabs changing different
+   * selectors cannot lose each other's write (read-modify-write in JS would).
+   * Never inserts: a pin belongs to a session that exists.
+   */
+  patchComposer(
+    id: string,
+    patch: { agentId?: string | null; model?: string | null; reasoningLevel?: string | null },
+  ): void {
+    const setKeys: string[] = [];
+    const removeKeys: string[] = [];
+    const params: Record<string, unknown> = { id };
+    for (const key of ['agentId', 'model', 'reasoningLevel'] as const) {
+      const value = patch[key];
+      if (value === undefined) continue;
+      if (value === null) removeKeys.push(key);
+      else {
+        setKeys.push(key);
+        params[key] = value;
+      }
+    }
+    if (setKeys.length === 0 && removeKeys.length === 0) return;
+    let expr = "COALESCE(metadata, '{}')";
+    if (setKeys.length > 0) {
+      expr = `json_set(${expr}, ${setKeys.map((key) => `'$.composer.${key}', @${key}`).join(', ')})`;
+    }
+    if (removeKeys.length > 0) {
+      expr = `json_remove(${expr}, ${removeKeys.map((key) => `'$.composer.${key}'`).join(', ')})`;
+    }
+    this.db.prepare(`UPDATE sessions SET metadata = ${expr} WHERE id = @id`).run(params);
   }
 
   /** Write the session title column (metadata.title is kept for compatibility). */

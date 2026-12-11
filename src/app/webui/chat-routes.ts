@@ -842,7 +842,10 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
   // and session switch (survives page reloads). POST applies changes
   // immediately — the selectors must not depend on sending a message to stick.
   // Null clears a pin (back to the configured chain); absent fields are left
-  // untouched. Pins are in-memory: a gateway restart drops them.
+  // untouched. Pins are persisted on the session row (`metadata.composer`), so a
+  // restart restores the selectors — and any server-side turn that starts before
+  // the tab reconnects (a completion wake recovered at boot) runs on the operator's
+  // pick instead of the default model.
   app.get('/api/projects/:projectId/chat/session-overrides', async (request, reply) => {
     const { sessionId } = request.query as { sessionId?: string };
     if (!sessionId) {

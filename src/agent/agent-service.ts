@@ -546,6 +546,16 @@ export class AgentService {
   /** Session-pinned reasoning level (off|minimal|low|medium|high|xhigh|max)
    *  from the WebUI chat input's deep-thinking selector. */
   private sessionReasoningLevelMap = new Map<string, string>();
+  /**
+   * Sessions whose composer pins have been read back from the database.
+   *
+   * The three maps above are per-process caches, and a pin the operator chose
+   * before a restart has to outlive the process: the turn that most needs it is
+   * one nobody asked for on this process — a completion wake restored at boot.
+   * Hydration is lazy (first read of a session) so a boot does not load every
+   * conversation, and the set is how a miss is remembered as "read, none set".
+   */
+  private composerHydrated = new Set<string>();
 
   /** sessionId → feedbackId awaiting satisfaction inference from the user's
    *  next message (skill self-evolution feedback loop). */
@@ -1528,41 +1538,110 @@ export class AgentService {
   clearSessionAgentId(sessionId: string): void {
     this.sessionAgentMap.delete(sessionId);
     clearSessionAgent(sessionId);
+    this.composerHydrated.add(sessionId);
+    this.persistComposer(sessionId, { agentId: null });
   }
 
   getSessionAgentId(sessionId: string): string | undefined {
+    this.hydrateComposer(sessionId);
     return this.sessionAgentMap.get(sessionId);
   }
 
-  // ── Session-pinned chat-input selectors (model / reasoning level) ──
+  // ── Session-pinned chat-input selectors (agent / model / reasoning level) ──
   // Applied per request by the chat route; null payloads clear the pin so the
   // session falls back to the configured chain (model cfg > global default).
+  // Pins are cached here for the process and written through to
+  // `sessions.metadata.composer`, so a wake that the boot recovery starts before
+  // anyone reopens the tab still runs on the operator's choice.
+
+  /**
+   * Load a session's persisted pins into the caches once.
+   *
+   * Called from each getter: a turn that needs the model is exactly the turn
+   * that must not silently run on the default because the operator's pick was
+   * made on a previous process.
+   */
+  private hydrateComposer(sessionId: string): void {
+    if (this.composerHydrated.has(sessionId)) return;
+    this.composerHydrated.add(sessionId);
+    try {
+      const saved = this.persistence?.sessionRepository.getComposer(sessionId);
+      if (saved?.model && !this.sessionModelMap.has(sessionId)) {
+        this.sessionModelMap.set(sessionId, saved.model);
+      }
+      if (saved?.reasoningLevel && !this.sessionReasoningLevelMap.has(sessionId)) {
+        this.sessionReasoningLevelMap.set(sessionId, saved.reasoningLevel);
+      }
+      if (saved?.agentId && !this.sessionAgentMap.has(sessionId)) {
+        this.sessionAgentMap.set(sessionId, saved.agentId);
+      }
+    } catch {
+      /* A pin is a preference: an unreadable row must not fail the turn. */
+    }
+    if (this.composerHydrated.size > MAX_SESSION_ENTRIES) {
+      for (const id of this.composerHydrated) {
+        if (this.composerHydrated.size <= MAX_SESSION_ENTRIES) break;
+        this.composerHydrated.delete(id);
+      }
+    }
+    this.boundSessionEntries();
+  }
+
+  /**
+   * Write a pin change through to the session row.
+   *
+   * Never throws: the in-memory pin is what this process uses, and a failed
+   * write means "forgotten at the next restart", not "this turn fails".
+   */
+  private persistComposer(
+    sessionId: string,
+    patch: { agentId?: string | null; model?: string | null; reasoningLevel?: string | null },
+  ): void {
+    try {
+      this.persistence?.sessionRepository.patchComposer(sessionId, patch);
+    } catch (err: unknown) {
+      this.persistence?.logger?.warn(
+        { err, sessionId },
+        '[agent] could not persist chat-input pin — it will not survive a restart',
+      );
+    }
+  }
 
   setSessionModel(sessionId: string, modelRef: string): void {
     this.sessionModelMap.delete(sessionId);
     this.sessionModelMap.set(sessionId, modelRef);
+    this.composerHydrated.add(sessionId);
+    this.persistComposer(sessionId, { model: modelRef });
     this.boundSessionEntries();
   }
 
   clearSessionModel(sessionId: string): void {
     this.sessionModelMap.delete(sessionId);
+    this.composerHydrated.add(sessionId);
+    this.persistComposer(sessionId, { model: null });
   }
 
   getSessionModel(sessionId: string): string | undefined {
+    this.hydrateComposer(sessionId);
     return this.sessionModelMap.get(sessionId);
   }
 
   setSessionReasoningLevel(sessionId: string, level: string): void {
     this.sessionReasoningLevelMap.delete(sessionId);
     this.sessionReasoningLevelMap.set(sessionId, level);
+    this.composerHydrated.add(sessionId);
+    this.persistComposer(sessionId, { reasoningLevel: level });
     this.boundSessionEntries();
   }
 
   clearSessionReasoningLevel(sessionId: string): void {
     this.sessionReasoningLevelMap.delete(sessionId);
+    this.composerHydrated.add(sessionId);
+    this.persistComposer(sessionId, { reasoningLevel: null });
   }
 
   getSessionReasoningLevel(sessionId: string): string | undefined {
+    this.hydrateComposer(sessionId);
     return this.sessionReasoningLevelMap.get(sessionId);
   }
 

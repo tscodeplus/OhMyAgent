@@ -174,6 +174,40 @@ describe('AgentService', () => {
     expect(service.getSessionReasoningLevel('selector-500')).toBe('level-500');
   });
 
+  // ------------------------------------------------------------------ composer pins survive a restart
+
+  it('restores the model and reasoning pins after a process restart', () => {
+    // The pins used to be in-memory only, which meant a completion wake restored at
+    // boot — a turn nobody asks for on the new process — ran on the default model
+    // even though the operator had picked one for that conversation.
+    const store: Record<string, unknown> = {};
+    const repository = {
+      getComposer: () => ({ ...store }),
+      patchComposer: (_id: string, patch: Record<string, unknown>) => {
+        for (const [key, value] of Object.entries(patch)) {
+          if (value === null) delete store[key];
+          else store[key] = value;
+        }
+      },
+    };
+    const build = (): AgentService =>
+      new AgentService(factory as unknown as AgentFactory, () => dispatcher, {
+        sessionRepository: repository,
+      } as never);
+
+    const before = build();
+    before.setSessionModel('restart-1', 'subq/subq-savant-1.4');
+    before.setSessionReasoningLevel('restart-1', 'high');
+
+    const after = build();
+    expect(after.getSessionModel('restart-1')).toBe('subq/subq-savant-1.4');
+    expect(after.getSessionReasoningLevel('restart-1')).toBe('high');
+
+    after.clearSessionModel('restart-1');
+    expect(store.model).toBeUndefined();
+    expect(build().getSessionModel('restart-1')).toBeUndefined();
+  });
+
   // ------------------------------------------------------------------ execute: basic flow
 
   it('execute() creates agent, starts bridge, calls prompt, returns agent', async () => {

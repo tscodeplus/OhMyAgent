@@ -55,6 +55,38 @@ function createTestMemory(): string {
 }
 
 describe('SessionRepository', () => {
+  it('round-trips composer pins inside metadata without touching other keys', () => {
+    // The pins live in `sessions.metadata.composer` next to `title` and `usage`:
+    // one key must never be able to erase the others, and that is the whole reason
+    // this is json_set/json_remove in SQL rather than a parse-and-rewrite in JS.
+    const repo = new SessionRepository(db);
+    const id = uniqueId('session');
+    repo.create({
+      id,
+      chat_id: 'chat-composer',
+      user_id: 'user-1',
+      metadata: JSON.stringify({ title: 'keep me' }),
+    });
+
+    repo.patchComposer(id, { model: 'subq/subq-savant-1.4', reasoningLevel: 'high' });
+    expect(repo.getComposer(id)).toEqual({ model: 'subq/subq-savant-1.4', reasoningLevel: 'high' });
+
+    repo.patchComposer(id, { model: null });
+    expect(repo.getComposer(id)).toEqual({ reasoningLevel: 'high' });
+
+    const row = repo.findById(id);
+    expect(JSON.parse(String(row?.metadata)).title).toBe('keep me');
+  });
+
+  it('reads no composer pins from a row that never had any', () => {
+    const repo = new SessionRepository(db);
+    const id = uniqueId('session');
+    repo.create({ id, chat_id: 'chat-composer', user_id: 'user-1' });
+
+    expect(repo.getComposer(id)).toEqual({});
+    expect(repo.getComposer('missing-session')).toEqual({});
+  });
+
   it('create and findById returns correct data', () => {
     const repo = new SessionRepository(db);
     const session = repo.create({
