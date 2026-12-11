@@ -884,10 +884,15 @@ package_source() {
     git ls-files -z --others --exclude-standard
   } > "$filelist"
 
-  # Package file list + .git directory (needed for git pull on remote)
-  tar -czf "$DEPLOY_TARBALL" \
-    --null -T "$filelist" \
-    .git
+  # Package file list + .git directory (needed for git pull on remote). In a git
+  # worktree `.git` is a *file* pointing at the main checkout: it is useless on
+  # the device, and extracting a file over the device's `.git` directory fails
+  # with "Cannot open: File exists" halfway through the upgrade.
+  if [ -d .git ]; then
+    tar -czf "$DEPLOY_TARBALL" --null -T "$filelist" .git
+  else
+    tar -czf "$DEPLOY_TARBALL" --null -T "$filelist"
+  fi
 
   rm -f "$filelist"
 
