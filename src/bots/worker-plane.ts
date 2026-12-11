@@ -110,6 +110,12 @@ export interface WorkerPlaneOptions {
 export interface WorkerRunInput {
   /** The bot dispatching — its `policy` is the budget, its `workers` the allowlist. */
   botId: string;
+  /**
+   * The agent session this dispatch came from (`webui:<project>`, `feishu:<chat>`).
+   * Stored on the row so the job's completion can wake that session and the model
+   * does not have to poll for it.
+   */
+  sessionId?: string | null;
   harness: string;
   /** Sent on stdin only; never part of a command line (§7.1). */
   prompt: string;
@@ -156,6 +162,12 @@ export interface WorkerProgress {
 export interface WorkerJobUpdateContext {
   jobId: string;
   botId: string;
+  /**
+   * The agent session that dispatched the job; null when the caller had none.
+   * A sink that reports completions back into the conversation needs this — the
+   * chat id says where to speak, the session says what to resume.
+   */
+  sessionId: string | null;
   workerId: string;
   harness: string;
   channel: string;
@@ -397,6 +409,7 @@ export class WorkerPlane {
       status: slot ? 'running' : 'queued',
       triggerMsg: input.triggerMsg ?? null,
       startedAt,
+      sessionId: input.sessionId ?? null,
     });
 
     const deferred = createDeferred();
@@ -414,6 +427,7 @@ export class WorkerPlane {
     const sink = this.jobUpdates?.({
       jobId,
       botId: input.botId,
+      sessionId: input.sessionId ?? null,
       workerId: plan.workerId,
       harness: plan.adapter.id,
       channel: input.channel,

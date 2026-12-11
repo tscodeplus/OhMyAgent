@@ -176,7 +176,12 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     // same harness answered three narrow prompts in 29s, 78s and 127s.
     '- One job, one thing: keep a dispatch to what a harness finishes in about two minutes. A sweep that would take ten steps is several jobs, not one bigger prompt.',
     '- Do not pass `timeout_ms` — the bot policy already sets the wall-clock ceiling, and a shorter one you pick yourself kills the job mid-run.',
-    '- Do not pass `wait`: a dispatch returns a job id immediately. Follow it with `worker_status` / `worker_output` instead of blocking the turn.',
+    '- Do not pass `wait`: a dispatch returns a job id immediately.',
+    // Replaces "poll worker_status" advice that cost 60 rounds in one turn: the
+    // plane now wakes this conversation with the result (§16.3), so a poll loop is
+    // both unnecessary and the fastest way to exhaust the tool budget.
+    '- The job reports back: when it finishes, this conversation is woken with its status and output tail, and your reply goes to the user. End the turn after dispatching; do not poll `worker_status` in a loop.',
+    '- Poll only when you actually need to act mid-run: one `worker_status` to see whether it is alive (`output:` / `silence:` say so), and `worker_cancel` when it truly is stuck rather than silent.',
     '- Report the job’s real `status` and exit code. A job that ended `timeout` or `cancelled` did not fail at its instruction — say what it reached, then continue it with `session_ref` or split it, never as “the tool is broken”.',
     // Both sentences come from one 15-minute turn: a codex run with an expired
     // token wrote nothing for 7 minutes and was then cancelled, and the retry went

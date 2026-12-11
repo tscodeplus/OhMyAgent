@@ -22,6 +22,7 @@ import { MAX_CONTEXT_MESSAGES } from './context-transform.js';
 import { judgeSkillsDisclosure, SKILLS_DISCLOSURE_POINT_ID } from '../judge/index.js';
 import { loadConfig as loadToolSearchConfig, preselectTools } from '../tools/tool-search/index.js';
 import type { ReplyDispatcher, FooterConfig, AppServices } from '../app/types.js';
+import { createSilentDispatcher } from './silent-dispatcher.js';
 import type { SessionRepository } from '../memory/repositories/session-repository.js';
 import type { MessageRepository } from '../memory/repositories/message-repository.js';
 import type { EpisodeRepository } from '../memory/repositories/episode-repository.js';
@@ -85,6 +86,21 @@ export interface AgentServiceOptions {
   images?: ImageContent[];
   /** If set, use this dispatcher instead of creating one via the factory. Used by channels. */
   replyDispatcherOverride?: ReplyDispatcher;
+  /**
+   * Run the turn without streaming anywhere (OhMyAgent).
+   *
+   * A wake turn (a background job reporting back, §16.3) has exactly one thing to
+   * say and says it once, through the waker's own delivery. Letting it stream
+   * would need this session's channel card, which the caller does not have, and
+   * would put a card in the chat in front of a one-line answer.
+   */
+  silenceReply?: boolean;
+  /**
+   * Persist the opening message as a trace note instead of a user bubble
+   * (OhMyAgent) — the notice was injected by the system, not typed by the user.
+   * Carries the `ohmyagentGuard` kind the transcript renders.
+   */
+  guardKind?: 'job_result';
   /** Factory to create a fresh channel-specific dispatcher for followUp (/steer, /btw). */
   replyDispatcherFactory?: () => ReplyDispatcher;
   /** Channel identifier for channel-aware features (e.g. cron delivery, approval UI routing). */
@@ -879,7 +895,13 @@ export class AgentService {
     runtime.bridge?.stop();
     const dispatcher =
       options?.replyDispatcherOverride ??
-      this.replyDispatcherFactory(options?.chatId ?? '', options?.messageId, agentIdFromSession);
+      (options?.silenceReply === true
+        ? createSilentDispatcher()
+        : this.replyDispatcherFactory(
+            options?.chatId ?? '',
+            options?.messageId,
+            agentIdFromSession,
+          ));
     runtime.turnContext.chatId = options?.chatId;
     runtime.turnContext.messageId = options?.messageId;
     if (options?.channel) runtime.channel = options.channel;
@@ -1066,7 +1088,14 @@ export class AgentService {
       // (the same chain /stop uses — no duplicate abort mechanism), then give
       // the loop a bounded grace period to unwind and dispatch the failure
       // card before failing the turn.
-      await this.runTurnWithTimeout(agent, finalInput, finalImages, runtime, sessionId);
+      await this.runTurnWithTimeout(
+        agent,
+        finalInput,
+        finalImages,
+        runtime,
+        sessionId,
+        options?.guardKind,
+      );
       runtime.turnElapsed = Date.now() - turnStart;
 
       // v9: Context overflow recovery (pi-style)
@@ -1231,14 +1260,25 @@ export class AgentService {
     images: ImageContent[] | undefined,
     runtime: NonNullable<ReturnType<typeof this.runtimes.get>>,
     sessionId?: string,
+    guardKind?: 'job_result',
   ): Promise<void> {
+    // A system-injected opening message (a job completion wake) is marked so the
+    // persister keeps it out of the transcript as a user bubble (§16.3).
+    const promptArg = guardKind
+      ? {
+          role: 'user' as const,
+          content: [{ type: 'text' as const, text: input }],
+          timestamp: Date.now(),
+          ohmyagentGuard: guardKind,
+        }
+      : input;
     const timeoutMs = this.turnTimeoutMs;
     if (timeoutMs <= 0) {
-      await agent.prompt(input, images);
+      await agent.prompt(promptArg as any, images);
       return;
     }
 
-    const turnPromise = agent.prompt(input, images);
+    const turnPromise = agent.prompt(promptArg as any, images);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let resolveTimeout: ((value: boolean) => void) | undefined;

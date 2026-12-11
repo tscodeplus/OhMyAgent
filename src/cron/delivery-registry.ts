@@ -53,6 +53,15 @@ export interface CronDeliveryClient {
    * and the bot runtime falls back to that.
    */
   deliverJobUpdate?(params: JobUpdateDeliveryParams): Promise<void>;
+  /**
+   * Optional "the conversation grew an answer, refresh it" hook (§16.3).
+   *
+   * A completion wake runs a real turn, so its answer is already persisted in the
+   * session — a client that renders the transcript (the WebUI) needs to be told to
+   * reread it rather than to print a message of its own. Channels that only push
+   * text leave this out and receive the reply through `deliverNotice` instead.
+   */
+  deliverAgentAnswer?(params: { chatId: string; sessionId: string }): Promise<void>;
 }
 
 export class CronDeliveryRegistry {

@@ -642,7 +642,7 @@ export interface UserMessage {
 	 * row: the persister turns it into a trace note on the next assistant row
 	 * instead of a user bubble.
 	 */
-	ohmyagentGuard?: "budget_warning" | "budget_halt" | "repeat_failure" | "repeat_success";
+	ohmyagentGuard?: "budget_warning" | "budget_halt" | "repeat_failure" | "repeat_success" | "job_result";
 }
 
 export interface AssistantMessage {

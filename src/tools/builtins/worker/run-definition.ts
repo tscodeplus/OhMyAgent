@@ -101,6 +101,10 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
 
       const result = await deps.plane.run({
         botId: deps.botId,
+        // The completion reports back to this session (§16.3): the tool is the
+        // only place that knows which conversation asked, and a job whose session
+        // is unknown can only be announced, never answered.
+        sessionId: ctx.sessionId ?? null,
         harness: args.harness,
         prompt: args.prompt,
         cwd: args.cwd,

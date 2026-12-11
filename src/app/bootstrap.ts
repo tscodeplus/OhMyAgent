@@ -913,6 +913,12 @@ async function runBootstrap(): Promise<BootstrapResult> {
       );
       wsManager.broadcast({ type: 'system_notice', chatId, text });
     },
+    // A completion wake answered inside the session (§16.3): there is no message
+    // to print — the assistant row is already persisted — the browser only has to
+    // reread the transcript it is showing.
+    async deliverAgentAnswer({ sessionId }) {
+      wsManager.broadcast({ type: 'agent_turn_complete', sessionId, status: 'success' });
+    },
     // Bot job updates are a structured event, not a chat line: the WebUI's job
     // panel (§16.4) keys on `jobId` and never renders these as messages in the
     // transcript. The browser pushes for progress and completion both.

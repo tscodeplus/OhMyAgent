@@ -36,6 +36,13 @@ export interface WorkerJobRow {
   output_full: string | null;
   /** Harness-side conversation id, for `--resume` / `--session-id`. */
   session_ref: string | null;
+  /**
+   * The agent session that dispatched the job (`webui:<project>`, `feishu:<chat>`),
+   * so a completion can wake the conversation that is waiting for it. NOT
+   * `session_ref`, which is the harness's own resume id. Null for a job dispatched
+   * before v43 or from a context with no session.
+   */
+  session_id: string | null;
   requested_by: string;
   channel: string;
   chat_id: string;
@@ -63,6 +70,8 @@ export interface InsertWorkerJobInput {
   triggerMsg?: string | null;
   needsApproval?: boolean;
   startedAt?: number;
+  /** The dispatching agent session; see `WorkerJobRow.session_id`. */
+  sessionId?: string | null;
 }
 
 /**
@@ -108,6 +117,7 @@ function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
     output_tail: (raw.output_tail as string | null) ?? null,
     output_full: (raw.output_full as string | null) ?? null,
     session_ref: (raw.session_ref as string | null) ?? null,
+    session_id: (raw.session_id as string | null) ?? null,
     requested_by: raw.requested_by as string,
     channel: raw.channel as string,
     chat_id: raw.chat_id as string,
@@ -140,11 +150,13 @@ export class WorkerJobRepository {
         `INSERT INTO worker_jobs
            (id, bot_id, worker_id, harness, prompt, cwd, status, exit_code,
             output_head, output_tail, output_full, session_ref, requested_by,
-            channel, chat_id, trigger_msg, needs_approval, started_at, ended_at)
+            channel, chat_id, trigger_msg, needs_approval, started_at, ended_at,
+            session_id)
          VALUES
            (@id, @bot_id, @worker_id, @harness, @prompt, @cwd, @status, NULL,
             NULL, NULL, NULL, NULL, @requested_by,
-            @channel, @chat_id, @trigger_msg, @needs_approval, @started_at, NULL)`,
+            @channel, @chat_id, @trigger_msg, @needs_approval, @started_at, NULL,
+            @session_id)`,
       )
       .run({
         id: input.id,
@@ -160,6 +172,7 @@ export class WorkerJobRepository {
         trigger_msg: input.triggerMsg ?? null,
         needs_approval: input.needsApproval ? 1 : 0,
         started_at: input.startedAt ?? Date.now(),
+        session_id: input.sessionId ?? null,
       });
   }
 

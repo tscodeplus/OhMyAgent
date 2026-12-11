@@ -48,6 +48,7 @@ import {
   type JobUpdateSender,
 } from '../../channel/bot-delivery.js';
 import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
+import { createJobWaker, type JobWakeRequest } from '../../bots/job-wake.js';
 import type { WorkerJobRepository } from '../../memory/repositories/worker-job-repository.js';
 import type { BotRepository } from '../../memory/repositories/bot-repository.js';
 import type { WorkerRepository } from '../../memory/repositories/worker-repository.js';
@@ -174,6 +175,59 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   // directory, and both callers reach the same worker with the same key and port
   // (they share `toSshTarget`), so they share the multiplexed connection too.
   const transport = input.transport ?? new SshTransport({ logger });
+
+  /**
+   * Wake the conversation a job came from, once the job has settled (§16.3).
+   *
+   * Built even without a delivery registry: the wake runs a turn, and its answer
+   * is persisted regardless of whether a client exists to be told about it.
+   * `getServices()` is read per call — bootstrap finishes wiring `agentService`
+   * after this layer exists, and a wake can only happen after a job has run.
+   */
+  const wakeJob = createJobWaker(
+    {
+      logger,
+      isBusy: (sessionId) => getServices()?.agentService?.isRunning(sessionId) ?? true,
+      shouldWake: (row) => {
+        const bot = config.bots?.items?.find((item) => item.id === row.bot_id);
+        return bot ? bot.policy.wake_on_completion !== false : true;
+      },
+      runTurn: async (request: JobWakeRequest, text: string) => {
+        const services = getServices();
+        if (!services?.agentService) throw new Error('agent service is not wired yet');
+        const agent = await services.agentService.execute(text, {
+          sessionId: request.sessionId,
+          chatId: request.chatId,
+          channel: request.channel,
+          silenceReply: true,
+          guardKind: 'job_result',
+        });
+        return lastAssistantText(agent);
+      },
+      deliver: async (request, text) => {
+        const client = jobDelivery?.get(request.channel);
+        if (!client) {
+          logger.debug(
+            { jobId: request.jobId, channel: request.channel },
+            '[bots] wake answered in-session; no delivery client to notify',
+          );
+          return;
+        }
+        // A transcript client rereads what the turn already persisted; a push-only
+        // channel gets the reply as one message.
+        if (client.deliverAgentAnswer) {
+          await client.deliverAgentAnswer({
+            chatId: request.chatId,
+            sessionId: request.sessionId,
+          });
+          return;
+        }
+        await client.deliverNotice?.({ chatId: request.chatId, text });
+      },
+    },
+    (jobId) => botServices.workerJobRepository.findById(jobId),
+  );
+
   const plane = new WorkerPlane({
     config,
     logger,
@@ -181,7 +235,18 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     transport,
     // No registry → no job updates: nothing is constructed, and the plane behaves
     // exactly as it did before chat delivery existed.
-    ...(jobDelivery ? { jobUpdates: createJobUpdates(jobDelivery, logger) } : {}),
+    ...(jobDelivery
+      ? {
+          jobUpdates: createJobUpdates(jobDelivery, logger, (jobId) => {
+            // Fire-and-forget by design: the wake runs a whole agent turn, and the
+            // plane's sink chain must not be held open by it. `wakeJob` absorbs its
+            // own failures — a push is a side effect of the job, never a dependency.
+            void wakeJob(jobId).catch((err: unknown) => {
+              logger.warn({ err, jobId }, '[bots] wake task failed');
+            });
+          }),
+        }
+      : {}),
   });
   const health = new WorkerHealthProbe({
     config,
@@ -325,6 +390,27 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
  * config while `reload()` keeps the previous plane config — two views of one
  * layer that disagree, with the router admitting bots the plane cannot serve.
  */
+/**
+ * The reply of a wake turn: its last assistant text, or '' when it produced none.
+ *
+ * `execute` resolves with the live Agent, whose transcript already holds the
+ * answer — a silent turn has no dispatcher to have collected it.
+ */
+function lastAssistantText(agent: { state: { messages: Array<Record<string, any>> } }): string {
+  const messages = agent.state?.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role !== 'assistant') continue;
+    const parts = Array.isArray(message.content) ? message.content : [];
+    return parts
+      .filter((part: any) => part?.type === 'text' && typeof part.text === 'string')
+      .map((part: any) => part.text as string)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
 function syncRegistry(
   config: AppConfig,
   botServices: BotServices,
@@ -436,6 +522,12 @@ function syncRegistry(
 export function createJobUpdates(
   registry: CronDeliveryRegistry,
   logger: Logger,
+  /**
+   * Called once, after a job's completion has reached the chat (§16.3). The waker
+   * needs the settled row, which the plane has just written, so it is handed the
+   * id rather than the plan.
+   */
+  onFinished?: (jobId: string) => void,
 ): WorkerJobUpdateSinkFactory {
   const send: JobUpdateSender = async (target) => {
     const client = registry.get(target.channel);
@@ -532,6 +624,10 @@ export function createJobUpdates(
             },
           );
           if (delivered && mode === 'passive') passiveSent += 1;
+          // The human has been told; the conversation can now answer for itself.
+          // Fire-and-forget: a wake runs a whole turn and must not hold the job's
+          // sink open (the plane never awaits a sink, but the chain would).
+          if (phase === 'final') onFinished?.(job.jobId);
         })
         .catch((err: unknown) => {
           logger.debug({ err, jobId: job.jobId }, '[bots] job update failed — chain continues');

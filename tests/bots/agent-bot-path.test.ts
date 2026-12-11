@@ -224,7 +224,11 @@ const WORKER_RULES = [
   'Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
   'One job, one thing: keep a dispatch to what a harness finishes in about two minutes. A sweep that would take ten steps is several jobs, not one bigger prompt.',
   'Do not pass `timeout_ms` — the bot policy already sets the wall-clock ceiling, and a shorter one you pick yourself kills the job mid-run.',
-  'Do not pass `wait`: a dispatch returns a job id immediately. Follow it with `worker_status` / `worker_output` instead of blocking the turn.',
+  'Do not pass `wait`: a dispatch returns a job id immediately.',
+  // Replaces "poll worker_status": the plane wakes the conversation instead
+  // (§16.3), and the poll loop it used to recommend cost 60 rounds in one turn.
+  'The job reports back: when it finishes, this conversation is woken with its status and output tail, and your reply goes to the user. End the turn after dispatching; do not poll `worker_status` in a loop.',
+  'Poll only when you actually need to act mid-run: one `worker_status` to see whether it is alive (`output:` / `silence:` say so), and `worker_cancel` when it truly is stuck rather than silent.',
   'Report the job’s real `status` and exit code. A job that ended `timeout` or `cancelled` did not fail at its instruction — say what it reached, then continue it with `session_ref` or split it, never as “the tool is broken”.',
 ];
 

@@ -163,6 +163,7 @@ bots:
         max_wall_clock_ms: 1800000
         first_output_timeout_ms: 120000
         abort_on_auth_failure: true
+        wake_on_completion: true # the job reports back; do not poll for it
         max_output_bytes: 8388608
         require_approval: [] # the bot path is 0-click by design
 ```
@@ -177,6 +178,14 @@ Both new ceilings exist because one 15-minute turn was spent on them:
   legitimately needs an hour needs an hour here. Async dispatch (no `wait`) is the supported
   shape for one — `wait: true` is capped at 60 s, and polling `worker_status` is what a long job is
   for.
+- `wake_on_completion` (default true) is what replaces polling. When a job settles, the bot's
+  conversation is woken with its verdict and output tail, runs one turn, and replies — the chat also
+  gets the result card, but the _answer_ comes from the model that asked. This exists because of a
+  measurement: one five-minute scan was followed by **60 `worker_status` calls**, i.e. 60 full model
+  rounds against a 50-round tool budget, so the first turn hit the budget warning at 35 rounds and
+  half-answered. A wake is one turn instead of sixty, and it is why the prompt no longer tells the
+  bot to poll. Turn it off and the job still ends the same way; you just end up asking for the result
+  yourself.
 - `abort_on_auth_failure` (default true) ends a job the moment its log admits it cannot
   authenticate — claude's `api_retry … "error_status":401` and codex's `Failed to refresh token
 … 403` are retried with backoff, so waiting only burns the budget. The job lands as `error` with

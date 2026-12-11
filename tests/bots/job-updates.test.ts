@@ -62,6 +62,7 @@ const POLICY: BotPolicyConfig = {
   max_wall_clock_ms: 1_800_000,
   first_output_timeout_ms: 120_000,
   abort_on_auth_failure: true,
+  wake_on_completion: true,
   max_output_bytes: 8_388_608,
   allow_chat_commands: [],
 };
@@ -145,8 +146,10 @@ function dispatch(overrides: Partial<WorkerRunInput> = {}): WorkerRunInput {
 
 describe('the plane’s chat-update sink', () => {
   it('reports the job’s own address to the sink factory', async () => {
-    const { plane, contexts } = setup({});
-    await plane.run(dispatch({ triggerMsg: 'om_trigger', wait: true }));
+    const { plane, contexts, repo } = setup({});
+    const result = await plane.run(
+      dispatch({ triggerMsg: 'om_trigger', sessionId: 'qq:g:123', wait: true }),
+    );
 
     expect(contexts).toHaveLength(1);
     expect(contexts[0]).toMatchObject({
@@ -157,6 +160,10 @@ describe('the plane’s chat-update sink', () => {
       chatId: 'g:123',
       triggerMsg: 'om_trigger',
     });
+    // The session travels with the address: the chat says where to speak, the
+    // session says which conversation to resume when the job reports back (§16.3).
+    expect(contexts[0].sessionId).toBe('qq:g:123');
+    expect(repo.findById(result.jobId)?.session_id).toBe('qq:g:123');
   });
 
   it('emits throttled progress and exactly one completion, carrying the verdict', async () => {

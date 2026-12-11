@@ -75,6 +75,7 @@ function bot(overrides: Partial<BotConfig> = {}): BotConfig {
       max_wall_clock_ms: 1_800_000,
       first_output_timeout_ms: 120_000,
       abort_on_auth_failure: true,
+      wake_on_completion: true,
       max_output_bytes: 8_388_608,
       allow_chat_commands: ['run', 'status', 'kill'],
     },
@@ -571,7 +572,7 @@ describe('createBotRuntime job delivery', () => {
 
 describe('the per-job chat sink', () => {
   /** A QQ client (card) and the per-job sink built over it. */
-  function qqSink() {
+  function qqSink(onFinished?: (jobId: string) => void) {
     const updates: Array<Record<string, unknown>> = [];
     const registry = new CronDeliveryRegistry();
     registry.register('qq', {
@@ -583,9 +584,11 @@ describe('the per-job chat sink', () => {
     const sink = createJobUpdates(
       registry,
       silentLogger,
+      onFinished,
     )({
       jobId: 'job_7f3a',
       botId: 'dev',
+      sessionId: 'qq:g:123',
       workerId: 'win-main',
       harness: 'codex',
       channel: 'qq',
@@ -595,6 +598,32 @@ describe('the per-job chat sink', () => {
     })!;
     return { sink, updates };
   }
+
+  it('wakes the dispatching conversation once, after the completion', async () => {
+    const woken: string[] = [];
+    const { sink } = qqSink((jobId) => woken.push(jobId));
+
+    const progress = (line: string): void => {
+      void sink({
+        jobId: 'job_7f3a',
+        phase: 'running',
+        line,
+        elapsedMs: 1_000,
+      });
+    };
+    progress('reading');
+    await sink({
+      jobId: 'job_7f3a',
+      phase: 'finished',
+      line: 'done',
+      elapsedMs: 2_000,
+      status: 'success',
+      exitCode: 0,
+    });
+
+    // Progress is not a completion: one wake, on the completion alone.
+    expect(woken).toEqual(['job_7f3a']);
+  });
 
   it('spends four passive messages on progress and the fifth on the completion', async () => {
     // QQ allows five messages inside the passive window (§8). Spending them all on
@@ -652,6 +681,7 @@ describe('the per-job chat sink', () => {
     )({
       jobId: 'job_7f3a',
       botId: 'dev',
+      sessionId: 'qq:g:123',
       workerId: 'win-main',
       harness: 'codex',
       channel: 'qq',

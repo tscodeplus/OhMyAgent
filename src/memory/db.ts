@@ -27,6 +27,7 @@ import { migrateV39 } from './migration-v39.js';
 import { migrateV40 } from './migration-v40.js';
 import { migrateV41 } from './migration-v41.js';
 import { migrateV42 } from './migration-v42.js';
+import { migrateV43 } from './migration-v43.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -379,6 +380,17 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V42] bot_bindings.source migration failed — continuing');
+  }
+
+  // v43: `worker_jobs.session_id` — the conversation that dispatched the job, so
+  // its completion can wake that conversation instead of being polled for.
+  try {
+    const v43Result = migrateV43(db);
+    if (v43Result.added.length > 0) {
+      logger.info(`[V43] Worker job origin: added columns: ${v43Result.added.join(', ')}`);
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V43] worker_jobs.session_id migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

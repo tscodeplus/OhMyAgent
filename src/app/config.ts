@@ -496,6 +496,16 @@ export const botPolicySchema = z
      * harness instead of the same one again.
      */
     abort_on_auth_failure: z.boolean().default(true),
+    /**
+     * Wake the dispatching conversation when a job settles (§16.3).
+     *
+     * On by default because polling is what the alternative costs: one five-minute
+     * scan was followed with 60 `worker_status` calls — 60 model rounds on a
+     * 50-round budget — and the same bot cancelled a healthy job because a status
+     * read could not tell "working" from "hung". Off means the chat still gets the
+     * result card and the job is ended by hand or by a later turn's poll.
+     */
+    wake_on_completion: z.boolean().default(true),
     max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
     allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
   })
