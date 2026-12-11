@@ -108,6 +108,9 @@ prepare_deploy() {
   fi
   # `/` appears in branch-derived describes; keep the name filesystem-safe.
   DEPLOY_LABEL=$(printf '%s' "$label" | tr '/ ' '--')
+  # A worktree's .git is a file, not history: nothing of it travels, so the
+  # device's HEAD cannot advance and `verify_upgrade` must not demand it.
+  if [ -d .git ]; then SHIPPED_GIT=1; else SHIPPED_GIT=0; fi
   local stamp
   stamp=$(date +%Y%m%d-%H%M%S)
   BACKUP_REL="data/backups/pre-upgrade-${DEPLOY_LABEL}-${stamp}.db"
@@ -137,6 +140,11 @@ const { execFileSync } = require('node:child_process');
 const MODE = process.env.OMA_MODE || 'plan';
 const BACKUP_REL = process.env.OMA_BACKUP_PATH || '';
 const EXPECT_HEAD = process.env.OMA_EXPECT_HEAD || '';
+// A worktree deploy ships no .git, so the device's HEAD stays where the last
+// full deploy left it. The deploy stamp is written on the device by this run,
+// after the tarball was extracted and the build finished — that (plus the
+// restart-after-stamp check above) is what proves the source swap landed.
+const STAMP_IS_EVIDENCE = process.env.OMA_STAMP_EVIDENCE === '1';
 const STAMP_COMMIT = process.env.OMA_COMMIT || '';
 const STAMP_LABEL = process.env.OMA_LABEL || '';
 // `/proc` is the only process inspector that is always there on Termux (no
@@ -655,10 +663,16 @@ async function runReport() {
     }
   }
   if (EXPECT_HEAD) {
+    const headMatches = head === EXPECT_HEAD;
+    const stampMatches = Boolean(stamp) && stamp.commit === EXPECT_HEAD;
     judge(
-      head === EXPECT_HEAD,
+      headMatches || (STAMP_IS_EVIDENCE && stampMatches),
       'deployed commit',
-      head.slice(0, 12) + ' matches the dev box HEAD',
+      headMatches
+        ? head.slice(0, 12) + ' matches the dev box HEAD'
+        : 'device git is not advanced (worktree deploy); the deploy stamp records ' +
+          EXPECT_HEAD.slice(0, 12) +
+          ' on this install',
       'device HEAD ' + (head || '?').slice(0, 12) + ' != dev box HEAD ' + EXPECT_HEAD.slice(0, 12) + ' — the source swap did not land',
     );
   }
@@ -891,6 +905,7 @@ package_source() {
   if [ -d .git ]; then
     tar -czf "$DEPLOY_TARBALL" --null -T "$filelist" .git
   else
+    # A worktree has no history to ship (see prepare_deploy).
     tar -czf "$DEPLOY_TARBALL" --null -T "$filelist"
   fi
 
@@ -1195,6 +1210,11 @@ verify_upgrade() {
     echo "=== Live install verification (read-only) ==="
   fi
   local fails=0 status report recent
+  # `check` runs without prepare_deploy, so the worktree decision is made here
+  # too — otherwise a standalone check would demand a HEAD the device cannot have.
+  if [ -z "${SHIPPED_GIT:-}" ]; then
+    if [ -d "$PROJECT_DIR/.git" ]; then SHIPPED_GIT=1; else SHIPPED_GIT=0; fi
+  fi
   status=$(device_service_status)
   if printf '%s' "$status" | grep -q 'run:'; then
     echo -e "  ${GREEN}OK  ${NC} service — $status"
@@ -1203,7 +1223,9 @@ verify_upgrade() {
     fails=$((fails + 1))
   fi
 
-  report=$(device_node check "OMA_EXPECT_HEAD=$DEPLOY_COMMIT${BACKUP_REL:+ OMA_BACKUP_PATH=$BACKUP_REL}") ||
+  local evidence=""
+  [ "${SHIPPED_GIT:-1}" -eq 0 ] && evidence=" OMA_STAMP_EVIDENCE=1"
+  report=$(device_node check "OMA_EXPECT_HEAD=$DEPLOY_COMMIT${BACKUP_REL:+ OMA_BACKUP_PATH=$BACKUP_REL}$evidence") ||
     error "Could not run the verification helper on the device (ssh ${TERMUX_USER}@${TERMUX_HOST}:${TERMUX_PORT})"
   printf '%s\n' "$report" | sed 's/^/  /'
 
