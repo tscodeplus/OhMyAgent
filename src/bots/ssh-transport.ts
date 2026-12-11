@@ -209,20 +209,14 @@ export function buildProbeCommand(input: {
   runner: string;
   os: WorkerConfig['os'];
   jobId: string;
-  stateDir: string;
+  stateDir?: string;
+  /** `<elevated_root>`: an elevated job is owned by the bridge, not by the state files. */
+  elevatedRoot?: string;
 }): string {
-  return [
-    input.shell,
-    input.runner,
-    '--probe',
-    '--json',
-    '--job-id',
-    input.jobId,
-    '--state-dir',
-    input.stateDir,
-  ]
-    .map((part) => quoteRemoteArg(part, input.os))
-    .join(' ');
+  const parts = [input.shell, input.runner, '--probe', '--json', '--job-id', input.jobId];
+  if (input.stateDir) parts.push('--state-dir', input.stateDir);
+  if (input.elevatedRoot) parts.push('--elevated', input.elevatedRoot);
+  return parts.map((part) => quoteRemoteArg(part, input.os)).join(' ');
 }
 
 export class SshTransport implements WorkerTransport {

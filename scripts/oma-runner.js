@@ -482,13 +482,81 @@ function processAlive(pid) {
  * the phone treats as "no better information than the row already has" rather
  * than as a transport error it should retry.
  */
+/**
+ * Ask the elevation bridge about a job instead of the state files.
+ *
+ * An elevated job is not a child of the ssh session — the bridge task owns it — so
+ * it keeps running when the phone disappears, and its verdict lands in
+ * `<root>\outbox\<jobId>.json`. This is the only case where "survives a restart"
+ * is literally true on Windows: sshd kills the session's whole process tree
+ * (verified: a `Start-Process` child dies with the connection), so an unprivileged
+ * job cannot outlive the phone and is reported as lost instead of guessed at.
+ */
+function probeBridge(root, id) {
+  const base = path.resolve(root);
+  const outbox = path.join(base, 'outbox');
+  const inbox = path.join(base, 'inbox');
+  const done = path.join(base, 'done');
+  const resultPath = path.join(outbox, `${id}.json`);
+  const logPath = path.join(outbox, `${id}.log`);
+
+  if (!existsSync(base)) return { found: false, error: 'no elevation bridge' };
+
+  if (existsSync(resultPath)) {
+    let result = null;
+    try {
+      result = JSON.parse(readFileSync(resultPath, 'utf8'));
+    } catch {
+      result = null;
+    }
+    const endedAt = result && typeof result.endedAt === 'string' ? Date.parse(result.endedAt) : null;
+    return {
+      found: true,
+      alive: false,
+      pid: null,
+      startedAt: result && typeof result.startedAt === 'string' ? Date.parse(result.startedAt) : null,
+      endedAt: Number.isFinite(endedAt) ? endedAt : null,
+      exitCode: result && typeof result.exitCode === 'number' ? result.exitCode : null,
+      tail: readTail(logPath, PROBE_TAIL_BYTES),
+      via: 'bridge',
+    };
+  }
+
+  // Claimed (moved to done/) means the bridge is running it; still in inbox/ means
+  // it is queued behind another elevated job.
+  const claimed = existsSync(path.join(done, `${id}.request.json`));
+  const queued = existsSync(path.join(inbox, `${id}.json`));
+  if (claimed || queued) {
+    return {
+      found: true,
+      alive: true,
+      pid: null,
+      startedAt: null,
+      endedAt: null,
+      exitCode: null,
+      tail: readTail(logPath, PROBE_TAIL_BYTES),
+      via: 'bridge',
+    };
+  }
+  return { found: false, via: 'bridge' };
+}
+
 function probe(opts) {
   const answer = (value) => {
     process.stdout.write(`${JSON.stringify(value)}\n`);
   };
-  if (!opts.jobId || !opts.stateDir) {
+  if (!opts.jobId || (!opts.stateDir && !opts.elevatedRoot)) {
     answer({ found: false, error: 'probe needs --job-id and --state-dir' });
     return;
+  }
+  // State file first: an unprivileged job records its own verdict there. Only an
+  // elevated job has nothing there — the bridge owns that process.
+  if (opts.elevatedRoot) {
+    const bridged = probeBridge(opts.elevatedRoot, opts.jobId);
+    if (bridged.found) {
+      answer(bridged);
+      return;
+    }
   }
   const dir = path.resolve(opts.stateDir);
   const statePath = path.join(dir, `${opts.jobId}.json`);

@@ -533,14 +533,17 @@ export class WorkerPlane {
     const row = this.jobs.findById(jobId);
     if (!row) return undefined;
     const worker = this.config.workers?.find((item) => item.id === row.worker_id);
-    if (!worker?.state_dir) return undefined;
+    if (!worker?.state_dir && !worker?.elevated_root) return undefined;
 
     const command = buildProbeCommand({
       shell: worker.shell,
       runner: worker.runner,
       os: worker.os,
       jobId,
-      stateDir: worker.state_dir,
+      ...(worker.state_dir ? { stateDir: worker.state_dir } : {}),
+      // Elevated jobs are owned by the bridge's task, which outlives the ssh
+      // session — the only Windows case where a job literally survives the phone.
+      ...(worker.elevated_root ? { elevatedRoot: worker.elevated_root } : {}),
     });
 
     const lines: string[] = [];

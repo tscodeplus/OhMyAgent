@@ -772,6 +772,32 @@ describe('worker plane — exec and elevation (§7.4, §7.6)', () => {
     expect(transport.requests).toHaveLength(0);
   });
 
+  it('probes through the runner with the state dir and the bridge root', async () => {
+    // Restart recovery reads a job back from the worker; both paths have to be on
+    // one command line, because the phone does not record which one owns the job.
+    const probeScript = { lines: ['{"found":false}'] };
+    const { plane, transport } = setup({
+      config: config({
+        workers: [
+          worker({
+            state_dir: 'E:/Tools/oma-runner/state',
+            elevated_root: 'E:/Tools/oma-runner/elevated',
+          }),
+        ],
+      }),
+      script: probeScript,
+    });
+    const row = (await plane.run(dispatch({ wait: true }))).jobId;
+    transport.requests.length = 0;
+
+    await plane.probeJob(row);
+
+    const command = transport.requests[0].command;
+    expect(command).toContain('--probe');
+    expect(command).toContain('--state-dir E:/Tools/oma-runner/state');
+    expect(command).toContain('--elevated E:/Tools/oma-runner/elevated');
+  });
+
   it('answers defaultCwd from the bot’s first allowed worker, and refuses a foreign one', () => {
     const { plane } = setup();
     expect(plane.defaultCwd('dev')).toBe('E:/Code');

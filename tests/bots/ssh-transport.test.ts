@@ -196,4 +196,18 @@ describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
       'node E:/Tools/oma-runner/runner.js --probe --json --job-id job_abc --state-dir E:/Tools/oma-runner/state',
     );
   });
+
+  it('adds the bridge root so an elevated job can be probed too', () => {
+    // An elevated job has no state file: the bridge task owns the process. Without
+    // this flag recovery would call a job that is provably running "lost".
+    const command = buildProbeCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      os: 'windows',
+      jobId: 'job_abc',
+      stateDir: 'E:/Tools/oma-runner/state',
+      elevatedRoot: 'E:/Tools/oma-runner/elevated',
+    });
+    expect(command).toContain('--elevated E:/Tools/oma-runner/elevated');
+  });
 });
