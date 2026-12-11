@@ -178,6 +178,9 @@ Both new ceilings exist because one 15-minute turn was spent on them:
   legitimately needs an hour needs an hour here. Async dispatch (no `wait`) is the supported
   shape for one — `wait: true` is capped at 60 s, and polling `worker_status` is what a long job is
   for.
+- A plain dispatch waits **30 s** for the job before returning: a 20–60 s harness job is the common
+  case, and the call already owns the tool round, so the result comes back in the same call. Longer
+  jobs return `Still running` immediately and finish through `wake_on_completion`.
 - `wake_on_completion` (default true) is what replaces polling. When a job settles, the bot's
   conversation is woken with its verdict and output tail, runs one turn, and replies — the chat also
   gets the result card, but the _answer_ comes from the model that asked. This exists because of a

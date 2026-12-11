@@ -525,6 +525,38 @@ export class WorkerPlane {
   }
 
   /**
+   * Wait a bounded time for a job to settle; true when it did.
+   *
+   * Exists for the grace period a dispatch gets (§16.3): a 23–61 s harness job is
+   * the common case, and a model that has to poll for it burns a tool round per
+   * look — one run polled five times and then re-dispatched the same work in the
+   * 26 s it took the first job to finish. Waiting a little inside the call is
+   * cheaper than any of that.
+   */
+  async waitForSettle(botId: string, jobId: string, ms: number): Promise<boolean> {
+    const row = this.jobs.findById(jobId);
+    if (!row || row.bot_id !== botId) return false;
+    if (row.ended_at !== null) return true;
+    const state = this.live.get(jobId);
+    if (!state) {
+      // No live handle but no end time either: the job is queued or the row was
+      // written by another process. Report what the row says rather than wait on
+      // a promise that does not exist here.
+      return this.jobs.findById(jobId)?.ended_at != null;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([state.finished.then(() => true), timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
    * One page of a job's output (§16.5).
    *
    * A job whose output stayed inside the row's head+tail has no spill file, so

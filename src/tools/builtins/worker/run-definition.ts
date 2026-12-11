@@ -7,6 +7,7 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
+import { DEFAULT_DISPATCH_GRACE_MS } from './deps.js';
 import { describeRunResult, WORKER_SYNC_TIMEOUT_CEILING_MS, type WorkerToolDeps } from './deps.js';
 
 /**
@@ -152,16 +153,54 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
         };
       }
 
-      const lines = [describeRunResult(result)];
-      if (result.summary) lines.push('', result.summary);
-      if (result.sessionRef) lines.push('', `session_ref: ${result.sessionRef}`);
-      if (!args.wait) {
-        lines.push(
-          '',
-          `Follow it with worker_status("${result.jobId}") or worker_output("${result.jobId}").`,
+      // A short job is worth a short wait (§16.3): the dispatch already owns the
+      // tool round, so thirty more seconds turn "dispatched" into "here is the
+      // answer" for the common 20–60 s harness run — and a model that has the
+      // answer does not poll for it, nor re-dispatch it because it got impatient.
+      // Long jobs keep today's shape: the call returns `running`, the plane wakes
+      // the conversation when the job settles.
+      let settled =
+        result.status === 'success' ||
+        result.status === 'error' ||
+        result.status === 'cancelled' ||
+        result.status === 'timeout';
+      if (!settled && !args.wait) {
+        settled = await deps.plane.waitForSettle(
+          deps.botId,
+          result.jobId,
+          deps.graceMs ?? DEFAULT_DISPATCH_GRACE_MS,
         );
       }
-      return textResult(lines.join('\n'), metadata);
+
+      const lines = [describeRunResult(result)];
+      if (!settled) {
+        if (result.summary) lines.push('', result.summary);
+        if (result.sessionRef) lines.push('', `session_ref: ${result.sessionRef}`);
+        lines.push(
+          '',
+          `Still running. This conversation is woken with the result when it settles — end the turn` +
+            ` and answer then. worker_status("${result.jobId}") only to check it is alive,` +
+            ` worker_output("${result.jobId}") for more than the tail.`,
+        );
+        return textResult(lines.join('\n'), metadata);
+      }
+
+      // Settled inside the grace: report it as a finished job, tail included, so
+      // the model's next move is an answer rather than another tool call.
+      const view = deps.plane.getStatus(deps.botId, result.jobId);
+      const finalStatus = view?.status ?? result.status;
+      const seconds = view ? Math.round(((view.endedAt ?? Date.now()) - view.startedAt) / 1000) : 0;
+      lines.unshift(
+        `job ${result.jobId} finished: ${finalStatus}` +
+          (view && view.exitCode !== null ? `, exit ${view.exitCode}` : '') +
+          (seconds > 0 ? ` after ${seconds}s` : ''),
+      );
+      if (view?.lastLines) lines.push('', 'last lines:', view.lastLines);
+      if (view?.sessionRef) lines.push('', `session_ref: ${view.sessionRef}`);
+      return textResult(lines.join('\n'), {
+        ...metadata,
+        ...(view ? { status: view.status } : {}),
+      });
     },
   };
 }

@@ -157,7 +157,9 @@ function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Har
     rmSync(spillDir, { recursive: true, force: true });
   });
   const requester = new RequesterIdentityStore();
-  const deps = { plane, health, requester, botId: BOT.id };
+  // A dispatch waits for a short job (§16.3); the suite shortens that to a tick so
+  // a hanging job is still returned as `running` immediately.
+  const deps = { plane, health, requester, botId: BOT.id, graceMs: 20 };
   return {
     plane,
     repo,
@@ -232,18 +234,45 @@ describe('worker tool surface', () => {
 });
 
 describe('worker_run', () => {
-  it('dispatches asynchronously and points the model at the job id', async () => {
-    const { tools, repo } = setup({ lines: CODEX_LINES });
+  it("returns a short job's result instead of making the model poll for it", async () => {
+    // The common harness job takes 20–60 s; a dispatch waits that long (§16.3)
+    // because the model otherwise polls, and one run re-dispatched the same job
+    // 26 s in because nothing had answered it.
+    const { tools } = setup({ lines: CODEX_LINES, resolveAfterMs: 5 });
+
+    const result = await tools.run.execute(runArgs(), ctx());
+    const text = (result.content[0] as { text: string }).text;
+
+    expect(result.isError).toBeFalsy();
+    expect(text).toContain('finished: success, exit 0');
+    // The tail is in hand, so the next move is an answer, not another call.
+    expect(text).toContain('fixed the type error');
+    expect(text).not.toContain('worker_status');
+  });
+
+  it('returns a long job immediately, and says it will report back', async () => {
+    const { tools, repo } = setup({ lines: CODEX_LINES, hang: true });
     const result = await tools.run.execute(runArgs(), ctx());
 
     expect(result.isError).toBeFalsy();
     const text = (result.content[0] as { text: string }).text;
     expect(text).toContain('job job_');
-    expect(text).toContain('worker_status');
+    expect(text).toContain('Still running');
+    expect(text).toContain('woken with the result when it settles');
     expect(result.metadata).toMatchObject({ status: 'running', workerId: 'win-main' });
 
     const jobId = String((result.metadata as { jobId: string }).jobId);
     expect(repo.findById(jobId)?.requested_by).toBe('feishu:oc_test');
+    await tools.cancel.execute({ job_id: jobId }, ctx());
+  });
+
+  it('still reports the job id when the model asks for the async shape', async () => {
+    const { tools } = setup({ lines: CODEX_LINES });
+    const result = await tools.run.execute(runArgs({ wait: true, timeout_ms: 5_000 }), ctx());
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('job job_');
+    expect(text).toContain('finished: success');
   });
 
   it('records the platform sender as requested_by, and falls back to the session', async () => {

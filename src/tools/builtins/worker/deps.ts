@@ -24,7 +24,16 @@ export interface WorkerToolDeps {
   requester: RequesterIdentityStore;
   /** The bot whose session holds this tool — scopes every job lookup. */
   botId: string;
+  /**
+   * How long a plain dispatch waits for a job that is about to be done (§16.3).
+   * Defaults to {@link DEFAULT_DISPATCH_GRACE_MS}; tests shorten it so a hanging
+   * job does not make the suite take half a minute.
+   */
+  graceMs?: number;
 }
+
+/** Thirty seconds: the common harness job takes 20–60 s, a poll loop costs more. */
+export const DEFAULT_DISPATCH_GRACE_MS = 30_000;
 
 /**
  * `worker_health` reads no job row, so it is handed only the probe and the bot
