@@ -37,7 +37,10 @@ vi.mock('../../src/agent/model-resolver.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/agent/model-resolver')>();
   return {
     ...actual,
-    resolveModelRef: vi.fn((ref: string) => ({ provider: ref.split('/')[0], id: ref.split('/')[1] })),
+    resolveModelRef: vi.fn((ref: string) => ({
+      provider: ref.split('/')[0],
+      id: ref.split('/')[1],
+    })),
   };
 });
 
