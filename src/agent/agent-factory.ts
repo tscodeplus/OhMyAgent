@@ -171,6 +171,13 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     '- Use `worker_run` for harness tasks.',
     '- Use `worker_health` first when a worker’s availability is unknown.',
     '- Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
+    // Sizing rules, from a real dispatch: one prompt asking for a thirteen-step
+    // PATH + registry + npm + plugin sweep ran 714s and was cancelled, while the
+    // same harness answered three narrow prompts in 29s, 78s and 127s.
+    '- One job, one thing: keep a dispatch to what a harness finishes in about two minutes. A sweep that would take ten steps is several jobs, not one bigger prompt.',
+    '- Do not pass `timeout_ms` — the bot policy already sets the wall-clock ceiling, and a shorter one you pick yourself kills the job mid-run.',
+    '- Do not pass `wait`: a dispatch returns a job id immediately. Follow it with `worker_status` / `worker_output` instead of blocking the turn.',
+    '- Report the job’s real `status` and exit code. A job that ended `timeout` or `cancelled` did not fail at its instruction — say what it reached, then continue it with `session_ref` or split it, never as “the tool is broken”.',
   );
   return lines.join('\n');
 }
