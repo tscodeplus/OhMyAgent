@@ -64,10 +64,13 @@ function Write-BridgeStatus {
   }
   $path = Join-Path $Root 'bridge.json'
   $tmp = "$path.tmp"
-  ($status | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+  # WriteAllText, not Set-Content -Encoding UTF8: PowerShell 5.1 puts a BOM in front
+  # and the phone's JSON.parse refuses it.
+  [System.IO.File]::WriteAllText($tmp, ($status | ConvertTo-Json -Compress), $script:utf8NoBom)
   Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 
+$script:utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $script:startedAt = (Get-Date).ToUniversalTime().ToString('o')
 Write-BridgeStatus -State 'listening'
 if (-not $isAdmin) {
@@ -165,7 +168,7 @@ while ($true) {
           endedAt   = (Get-Date).ToUniversalTime().ToString('o')
         }
         $tmp = "$resultPath.tmp"
-        ($result | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8
+        [System.IO.File]::WriteAllText($tmp, ($result | ConvertTo-Json -Compress), $script:utf8NoBom)
         Move-Item -LiteralPath $tmp -Destination $resultPath -Force
         Write-BridgeStatus -State 'listening'
       }

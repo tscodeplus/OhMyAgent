@@ -464,6 +464,20 @@ function createStateRecorder(opts) {
   };
 }
 
+/**
+ * Parse a JSON file the bridge wrote.
+ *
+ * Windows PowerShell 5.1's `Set-Content -Encoding UTF8` writes a **BOM**, and
+ * `JSON.parse` refuses one. That is not cosmetic: the client polled a result it
+ * could not read and held the ssh channel open until the plane's wall clock —
+ * the exact "job finished, chat never told" symptom this whole path exists to
+ * remove. Unknown bytes at the front are stripped, not trusted.
+ */
+function parseJsonFile(file) {
+  const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  return JSON.parse(text);
+}
+
 /** Alive check that also answers for a process we may not signal (EPERM = alive). */
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -505,7 +519,7 @@ function probeBridge(root, id) {
   if (existsSync(resultPath)) {
     let result = null;
     try {
-      result = JSON.parse(readFileSync(resultPath, 'utf8'));
+      result = parseJsonFile(resultPath);
     } catch {
       result = null;
     }
@@ -566,7 +580,7 @@ function probe(opts) {
   }
   let state;
   try {
-    state = JSON.parse(readFileSync(statePath, 'utf8'));
+    state = parseJsonFile(statePath);
   } catch (err) {
     answer({ found: false, error: `unreadable state: ${err && err.message}` });
     return;
@@ -667,7 +681,7 @@ async function runElevated(opts, script, recorder) {
     if (existsSync(resultPath)) {
       let result;
       try {
-        result = JSON.parse(readFileSync(resultPath, 'utf8'));
+        result = parseJsonFile(resultPath);
       } catch {
         result = null;
       }
