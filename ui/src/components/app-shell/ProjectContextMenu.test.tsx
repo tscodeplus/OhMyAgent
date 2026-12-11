@@ -49,6 +49,51 @@ describe('ProjectContextMenu', () => {
     expect(onOpenBotDialog).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the binding state in one fixed slot for both states', () => {
+    const { rerender } = render(
+      <ProjectContextMenu
+        x={10}
+        y={10}
+        boundNames={[]}
+        onRename={() => {}}
+        onOpenBotDialog={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.getByText('Not bound')).toBeTruthy();
+
+    // The same badge carries the names once a Bot answers for the space: a caption
+    // line that only appears when bound moved the action below it down a row.
+    rerender(
+      <ProjectContextMenu
+        x={10}
+        y={10}
+        boundNames={['小D']}
+        onRename={() => {}}
+        onOpenBotDialog={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+    expect(screen.getByText('Bound to: 小D')).toBeTruthy();
+    expect(screen.queryByText('Not bound')).toBeNull();
+    expect(screen.getAllByRole('menuitem')).toHaveLength(3);
+  });
+
+  it('separates rename, the Bot block and delete with two rules', () => {
+    const { container } = render(
+      <ProjectContextMenu
+        x={10}
+        y={10}
+        boundNames={['小D']}
+        onRename={() => {}}
+        onOpenBotDialog={() => {}}
+        onDelete={() => {}}
+      />,
+    );
+
+    expect(container.querySelectorAll('.h-px')).toHaveLength(2);
+  });
+
   it('names the bound Bot and offers to change the binding', async () => {
     const onOpenBotDialog = vi.fn();
     render(

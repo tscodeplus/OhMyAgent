@@ -172,6 +172,11 @@ Both new ceilings exist because one 15-minute turn was spent on them:
 - `first_output_timeout_ms` (default 120000) kills a job that has written **nothing**, which is a
   harness stuck on a login prompt, an expired token or stdin. `max_wall_clock_ms` bounds a job that
   is working; this bounds one that never started. `0` disables it.
+- `max_wall_clock_ms` is the ceiling for a _long_ job and the only way to raise it: the
+  `worker_run` tool's `timeout_ms` can lower it per dispatch, never exceed it, so a sweep that
+  legitimately needs an hour needs an hour here. Async dispatch (no `wait`) is the supported
+  shape for one — `wait: true` is capped at 60 s, and polling `worker_status` is what a long job is
+  for.
 - `abort_on_auth_failure` (default true) ends a job the moment its log admits it cannot
   authenticate — claude's `api_retry … "error_status":401` and codex's `Failed to refresh token
 … 403` are retried with backoff, so waiting only burns the budget. The job lands as `error` with
