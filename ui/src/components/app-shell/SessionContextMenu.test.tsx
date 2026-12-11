@@ -1,8 +1,9 @@
 /**
- * The shared row menu's claim entries (§16.6 ①).
+ * The shared row menu's bind entry (§16.6 ①).
  *
- * The menu renders one item per bot the caller passes and nothing when it passes
- * none — which is how a row with no chat to bind ends up with no dead entry.
+ * One item, and a second page for the bot list: the menu must not grow with the
+ * number of bots, and an already-bound row must offer 取消绑定 / 绑定新 Bot
+ * instead of the same "bind" it was born with.
  */
 
 import { describe, expect, it, vi } from 'vitest';
@@ -11,26 +12,60 @@ import userEvent from '@testing-library/user-event';
 import '../../i18n/config';
 import SessionContextMenu from './SessionContextMenu';
 
+const bots = [
+  { id: 'dev', name: '小D' },
+  { id: 'ops', name: '小O' },
+];
+
 describe('SessionContextMenu', () => {
-  it('renders one claim entry per bot and forwards the click', async () => {
-    const onSelect = vi.fn();
+  it('offers one bind entry and lists the bots on its second page', async () => {
+    const onBind = vi.fn();
     render(
       <SessionContextMenu
         x={10}
         y={10}
         onRename={() => {}}
-        bindTargets={[{ id: 'dev', label: 'Make “空间” an entry point for 小D', onSelect }]}
+        bindMenu={{ bots, bound: [], onBind }}
         onDelete={() => {}}
       />,
     );
 
-    await userEvent.click(
-      screen.getByRole('menuitem', { name: 'Make “空间” an entry point for 小D' }),
-    );
-    expect(onSelect).toHaveBeenCalledTimes(1);
+    // The space-level wording: no bot name in the row itself.
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Bind Bot' }));
+    expect(onBind).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole('menuitem', { name: '小D' }));
+    expect(onBind).toHaveBeenCalledWith('dev');
   });
 
-  it('shows no claim entry when the caller has no chat to bind', () => {
+  it('offers unbind and rebind when the row is already bound', async () => {
+    const onBind = vi.fn();
+    const onUnbind = vi.fn();
+    render(
+      <SessionContextMenu
+        x={10}
+        y={10}
+        bindMenu={{ bots, bound: [{ botId: 'dev', name: '小D' }], onBind, onUnbind }}
+      />,
+    );
+
+    expect(screen.getByText('Bound to: 小D')).toBeTruthy();
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Unbind 小D' }));
+    expect(onUnbind).toHaveBeenCalledWith('dev');
+
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Bind another Bot' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: '小O' }));
+    expect(onBind).toHaveBeenCalledWith('ops');
+  });
+
+  it('says so when no bot is configured', async () => {
+    render(<SessionContextMenu x={10} y={10} bindMenu={{ bots: [], bound: [], onBind: () => {} }} />);
+
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Bind Bot' }));
+    expect(screen.getByText('No Bots configured')).toBeTruthy();
+  });
+
+  it('shows no bind entry when the caller has no chat to bind', () => {
     render(<SessionContextMenu x={10} y={10} onRename={() => {}} onDelete={() => {}} />);
 
     expect(screen.getAllByRole('menuitem')).toHaveLength(2);

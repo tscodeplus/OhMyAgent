@@ -2077,8 +2077,14 @@
       "webuiOnlyShort": "仅 WebUI"
     },
     "bind": {
-      "fromInbox": "设为 {{name}} 的入口",
-      "fromSession": "将「{{project}}」空间设为 {{name}} 的入口"
+      "menu": "绑定 Bot",
+      "rebind": "绑定新 Bot",
+      "pickBot": "选择 Bot",
+      "none": "还没有配置 Bot",
+      "boundCaption": "已绑定：{{names}}",
+      "boundSeparator": "、",
+      "unbind": "取消绑定 {{name}}",
+      "unbound": "已取消绑定"
     },
     "worker": {
       "test": "测试 SSH",

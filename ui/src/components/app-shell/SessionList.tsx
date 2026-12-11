@@ -22,14 +22,9 @@ import SelectionActionBar from './SelectionActionBar';
 import type { Session } from '../../types/session';
 import Spinner from '../ui/Spinner';
 import SessionContextMenu from './SessionContextMenu';
-import { useBotsOverview } from '../../state/bots-store';
-import { useClaimBot } from '../bots/useClaimBot';
-import { claimableChatForSession, isWebuiSession } from '../bots/claimableChat';
 
 interface SessionListProps {
   projectId: string;
-  /** The space these chats belong to — named in the "claim for a bot" entry. */
-  projectName: string;
   onSessionSelect: (sessionId: string) => void;
   /** Ask the shell to re-fetch the archive after an archive action. */
   onChanged?: () => void;
@@ -37,7 +32,6 @@ interface SessionListProps {
 
 export default function SessionList({
   projectId,
-  projectName,
   onSessionSelect,
   onChanged,
 }: SessionListProps) {
@@ -226,23 +220,11 @@ export default function SessionList({
     return t('chat.newSession');
   };
 
-  // §16.6 ①: the row menu is the short path to "this chat is a bot's entry
-  // point". The bots come from the same shared `/api/bots` read the shell makes.
-  const { bots: claimableBots } = useBotsOverview();
-  const claimBot = useClaimBot();
-
-  /**
-   * Wording for the claim entry. A WebUI binding names the project, not the
-   * conversation, so it must say so — every chat in the space is covered.
-   */
-  const claimLabel = (botName: string, row: Session): string =>
-    isWebuiSession(row)
-      ? t('bots.bind.fromSession', { project: projectName, name: botName })
-      : t('bots.bind.fromInbox', { name: botName });
-
-  // The chat this row would be claimed as; null drops the entry entirely rather
-  // than offering one whose click fails.
-  const contextClaim = contextMenu ? claimableChatForSession(contextMenu.session, projectId) : null;
+  // No bind entry here on purpose: a WebUI binding names the *project*, so
+  // offering it on every conversation row repeated one space-level action N
+  // times and left the operator guessing whether it applied to the row or the
+  // space. The space row owns it (ProjectList), the IM inbox keeps its own
+  // (those bindings really are per chat).
 
   // Placement (and its viewport clamp) lives in the menu component so the IM
   // inbox gets identical behaviour without copying the arithmetic.
@@ -416,18 +398,6 @@ export default function SessionList({
             setRenameDraft(sessionTitle(contextMenu.session));
             setContextMenu(null);
           }}
-          bindTargets={
-            contextClaim
-              ? claimableBots.map((bot) => ({
-                  id: bot.id,
-                  label: claimLabel(bot.name, contextMenu.session),
-                  onSelect: () => {
-                    setContextMenu(null);
-                    void claimBot(bot.id, contextClaim);
-                  },
-                }))
-              : undefined
-          }
           onArchive={() => {
             const id = contextMenu.session.id;
             setContextMenu(null);

@@ -22,7 +22,8 @@ import { useToast } from '../ui/Toast';
 import SessionList from './SessionList';
 import SessionContextMenu from './SessionContextMenu';
 import { useClaimBot } from '../bots/useClaimBot';
-import { webuiClaimableChat } from '../bots/claimableChat';
+import { useUnbindBot } from '../bots/useUnbindBot';
+import { WEBUI_CHANNEL, webuiClaimableChat } from '../bots/claimableChat';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import type { Project } from '../../types/project';
 import type { Session } from '../../types/session';
@@ -82,6 +83,7 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
   // place to claim one — every conversation in it is covered.
   const { bots: claimableBots } = useBotsOverview();
   const claimBot = useClaimBot();
+  const unbindBot = useUnbindBot();
   const [, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
 
@@ -350,7 +352,6 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
                 {isExpanded && (
                   <SessionList
                     projectId={proj.id}
-                    projectName={proj.name}
                     // Archiving a session changes the archive, not the project
                     // list — hand it the shell's refresh so 归档 repopulates.
                     onChanged={onRefresh}
@@ -388,18 +389,28 @@ export default function ProjectList({ refreshKey, onRefresh, onCreateProject }: 
             setRenameDraft(contextMenu.project.name);
             setContextMenu(null);
           }}
-          bindTargets={claimableBots.map((bot) => ({
-            id: bot.id,
-            label: t('bots.bind.fromSession', {
-              project: contextMenu.project.name,
-              name: bot.name,
-            }),
-            onSelect: () => {
-              const chat = webuiClaimableChat(contextMenu.project.id);
-              setContextMenu(null);
-              void claimBot(bot.id, chat);
-            },
-          }))}
+          bindMenu={(() => {
+            // One space = one chat handle, so the bindings to show are the ones
+            // naming `webui:<projectId>` — the same handle the bind writes.
+            const chat = webuiClaimableChat(contextMenu.project.id);
+            const bound = claimableBots.flatMap((bot) =>
+              bot.bindings
+                .filter((b) => b.channel === WEBUI_CHANNEL && b.chatId === chat.chatId)
+                .map(() => ({ botId: bot.id, name: bot.name })),
+            );
+            return {
+              bots: claimableBots.map((bot) => ({ id: bot.id, name: bot.name })),
+              bound,
+              onBind: (botId: string) => {
+                setContextMenu(null);
+                void claimBot(botId, chat);
+              },
+              onUnbind: (botId: string) => {
+                setContextMenu(null);
+                void unbindBot(botId, chat);
+              },
+            };
+          })()}
           onDelete={() => handleDelete(contextMenu.project)}
         />
       )}

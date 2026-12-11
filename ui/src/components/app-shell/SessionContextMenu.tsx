@@ -1,5 +1,15 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArchiveRestore, Bot, CheckSquare, Pencil, Archive, Trash2 } from 'lucide-react';
+import {
+  ArchiveRestore,
+  Bot,
+  CheckSquare,
+  ChevronLeft,
+  Pencil,
+  Archive,
+  Trash2,
+  Unlink,
+} from 'lucide-react';
 
 /**
  * Right-click / long-press menu for a conversation row.
@@ -27,14 +37,39 @@ export interface SessionContextMenuProps {
   /** Enter selection mode for a batch archive / restore. */
   onSelectMultiple?: () => void;
   /**
-   * Claim this conversation as a bot's entry point (§16.6 ①).
+   * Bind this row's chat to a bot (§16.6 ①).
    *
-   * One entry per configured bot: the row already knows its channel and chat id,
-   * so this is the short path the settings form's "type a chat id" stands in for.
-   * A list because a deployment can run more than one bot, and folding that into
-   * one entry would mean inventing a "current bot" the app does not have.
+   * One item, not one per bot: a menu that spelled every bot out per row grew a
+   * label the width of the popup ("将「测试空间」空间设为 小D 的入口" was clipped in
+   * half) and pushed 删除 off the bottom of a phone screen. The bot list is a
+   * second page of the same menu instead — the item count, and with it the
+   * viewport clamp, is then the same whether a deployment runs one bot or ten.
+   *
+   * `bound` carries the bindings this row already has, so the menu can offer
+   * 取消绑定 and 绑定新 Bot instead of pretending an already-bound space is new.
    */
-  bindTargets?: Array<{ id: string; label: string; onSelect: () => void }>;
+  bindMenu?: BindMenu;
+}
+
+/** One bot the operator may bind a row's chat to. */
+export interface BindMenuBot {
+  id: string;
+  name: string;
+}
+
+/** A binding the row already has. */
+export interface BindMenuBound {
+  botId: string;
+  name: string;
+}
+export interface BindMenu {
+  /** Bots the operator may bind to; empty means none are configured. */
+  bots: BindMenuBot[];
+  /** Bindings this row's chat already has — usually zero or one. */
+  bound: BindMenuBound[];
+  onBind: (botId: string) => void;
+  /** Omitted when the caller cannot unbind (a config-only binding is re-applied on boot). */
+  onUnbind?: (botId: string) => void;
 }
 
 const MENU_WIDTH = 176;
@@ -49,12 +84,22 @@ export default function SessionContextMenu({
   onArchive,
   onRestore,
   onSelectMultiple,
-  bindTargets,
+  bindMenu,
 }: SessionContextMenuProps) {
   const { t } = useTranslation('common');
+  // The bot list is a second page rather than a submenu: a flyout would have to
+  // be placed against the viewport as well, and on a phone there is no room for
+  // one to the side of a menu that is already clamped to the edge.
+  const [showBots, setShowBots] = useState(false);
+  const bound = bindMenu?.bound ?? [];
+  const bindRows = bindMenu
+    ? showBots
+      ? 1 + Math.max(1, bindMenu.bots.length)
+      : 1 + bound.length
+    : 0;
   const itemCount =
     [onRename, onRestore ?? onArchive, onDelete, onSelectMultiple].filter(Boolean).length +
-    (bindTargets?.length ?? 0);
+    bindRows;
   const height = itemCount * ITEM_HEIGHT + MENU_PADDING;
   const left = Math.max(4, Math.min(x, window.innerWidth - MENU_WIDTH - 4));
   const top = Math.max(4, Math.min(y, window.innerHeight - height - 4));
@@ -83,18 +128,72 @@ export default function SessionContextMenu({
           <span>{t('archive.restore')}</span>
         </button>
       )}
-      {bindTargets?.map((target) => (
-        <button
-          key={target.id}
-          type="button"
-          role="menuitem"
-          onClick={target.onSelect}
-          className={itemClass}
-        >
-          <Bot className={iconClass} strokeWidth={1.75} />
-          <span className="truncate">{target.label}</span>
-        </button>
-      ))}
+      {bindMenu && !showBots && (
+        <>
+          {bound.length > 0 && (
+            <div className="flex h-8 w-full items-center px-2 text-[11px] text-neutral-500 dark:text-neutral-400">
+              <span className="truncate">
+                {t('bots.bind.boundCaption', {
+                  names: bound.map((b) => b.name).join(t('bots.bind.boundSeparator')),
+                })}
+              </span>
+            </div>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setShowBots(true)}
+            className={itemClass}
+          >
+            <Bot className={iconClass} strokeWidth={1.75} />
+            <span>{bound.length > 0 ? t('bots.bind.rebind') : t('bots.bind.menu')}</span>
+          </button>
+          {bound.map((b) => (
+            <button
+              key={b.botId}
+              type="button"
+              role="menuitem"
+              onClick={() => bindMenu.onUnbind?.(b.botId)}
+              disabled={!bindMenu.onUnbind}
+              className={`${itemClass} disabled:opacity-40`}
+            >
+              <Unlink className={iconClass} strokeWidth={1.75} />
+              <span className="truncate">{t('bots.bind.unbind', { name: b.name })}</span>
+            </button>
+          ))}
+        </>
+      )}
+      {bindMenu && showBots && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => setShowBots(false)}
+            className={itemClass}
+          >
+            <ChevronLeft className={iconClass} strokeWidth={1.75} />
+            <span>{t('bots.bind.pickBot')}</span>
+          </button>
+          {bindMenu.bots.length === 0 &&
+            (() => {
+              const emptyClass =
+                'flex h-8 w-full items-center px-2 text-[12px] text-neutral-500 dark:text-neutral-400';
+              return <div className={emptyClass}>{t('bots.bind.none')}</div>;
+            })()}
+          {bindMenu.bots.map((bot) => (
+            <button
+              key={bot.id}
+              type="button"
+              role="menuitem"
+              onClick={() => bindMenu.onBind(bot.id)}
+              className={itemClass}
+            >
+              <Bot className={iconClass} strokeWidth={1.75} />
+              <span className="truncate">{bot.name}</span>
+            </button>
+          ))}
+        </>
+      )}
       {onArchive && (
         <button type="button" role="menuitem" onClick={onArchive} className={itemClass}>
           <Archive className={iconClass} strokeWidth={1.75} />

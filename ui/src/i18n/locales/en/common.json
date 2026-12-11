@@ -2077,8 +2077,14 @@
       "webuiOnlyShort": "WebUI only"
     },
     "bind": {
-      "fromInbox": "Make this {{name}}'s entry point",
-      "fromSession": "Make “{{project}}” an entry point for {{name}}"
+      "menu": "Bind Bot",
+      "rebind": "Bind another Bot",
+      "pickBot": "Choose a Bot",
+      "none": "No Bots configured",
+      "boundCaption": "Bound to: {{names}}",
+      "boundSeparator": ", ",
+      "unbind": "Unbind {{name}}",
+      "unbound": "Unbound"
     },
     "worker": {
       "test": "Test SSH",

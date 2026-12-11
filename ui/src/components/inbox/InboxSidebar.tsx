@@ -18,7 +18,8 @@ import { useToast } from '../ui/Toast';
 import { useBotsOverview } from '../../state/bots-store';
 import { useProject } from '../../contexts/ProjectContext';
 import { useClaimBot } from '../bots/useClaimBot';
-import { claimableChatForSession, isWebuiSession, type ClaimableChat } from '../bots/claimableChat';
+import { useUnbindBot } from '../bots/useUnbindBot';
+import { claimableChatForSession, type ClaimableChat } from '../bots/claimableChat';
 import type {
   InboxChannel,
   InboxChannelCount,
@@ -197,6 +198,7 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
   // menu entry only exists while the layer has bots to claim it for.
   const { bots: claimableBots } = useBotsOverview();
   const claimBot = useClaimBot();
+  const unbindBot = useUnbindBot();
   /** The default space — what a WebUI row that names no project is claimed as. */
   const { defaultProject } = useProject();
 
@@ -209,6 +211,17 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
       }
     },
     [claimBot, fetchFirstPage],
+  );
+
+  const unclaimForBot = useCallback(
+    async (botId: string, chat: ClaimableChat) => {
+      setContextMenu(null);
+      // Same label dependency as bind: the row stops naming an entry point.
+      if (await unbindBot(botId, chat)) {
+        void fetchFirstPage(false);
+      }
+    },
+    [unbindBot, fetchFirstPage],
   );
 
   // The chat this row would be claimed as. A WebUI conversation is claimed by
@@ -391,20 +404,23 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
             setRenameDraft(contextMenu.item.title ?? '');
             setContextMenu(null);
           }}
-          bindTargets={
+          bindMenu={
             contextClaim
-              ? claimableBots.map((bot) => ({
-                  id: bot.id,
-                  // A WebUI binding covers the whole space, so only the IM rows
-                  // may read "this chat".
-                  label: isWebuiSession(contextMenu.item)
-                    ? t('bots.bind.fromSession', {
-                        project: defaultProject?.name ?? '',
-                        name: bot.name,
-                      })
-                    : t('bots.bind.fromInbox', { name: bot.name }),
-                  onSelect: () => void claimForBot(bot.id, contextClaim),
-                }))
+              ? {
+                  bots: claimableBots.map((bot) => ({ id: bot.id, name: bot.name })),
+                  // An inbox row is one chat, so these are the bindings naming
+                  // exactly that handle — not the bot's other entry points.
+                  bound: claimableBots.flatMap((bot) =>
+                    bot.bindings
+                      .filter(
+                        (b) =>
+                          b.channel === contextClaim.channel && b.chatId === contextClaim.chatId,
+                      )
+                      .map(() => ({ botId: bot.id, name: bot.name })),
+                  ),
+                  onBind: (botId: string) => void claimForBot(botId, contextClaim),
+                  onUnbind: (botId: string) => void unclaimForBot(botId, contextClaim),
+                }
               : undefined
           }
           onArchive={() => {
