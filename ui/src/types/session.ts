@@ -116,6 +116,8 @@ export interface MessageSegment {
   kind?: string;
   /** Model-facing wording of a 'guard' notice (tooltip / unknown-kind fallback). */
   text?: string;
+  /** Wall-clock of the job a `job_result` notice reports, for the trace label. */
+  elapsedMs?: number;
 }
 
 export interface MessageApproval {

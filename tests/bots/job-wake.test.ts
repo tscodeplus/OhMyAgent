@@ -36,6 +36,8 @@ function row(overrides: Partial<WorkerJobRow> = {}): WorkerJobRow {
     needs_approval: false,
     started_at: 1_000,
     ended_at: 61_000,
+    wake_state: null,
+    wake_note: null,
     ...overrides,
   };
 }
@@ -183,13 +185,17 @@ describe('createJobWaker', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
-  it('drops the wake when a busy session cannot be steered either', async () => {
-    const runTurn = vi.fn(async () => 'x');
+  it('runs a wake turn when the busy session turns out to be idle', async () => {
+    // `isBusy` said mid-turn, `notifyRunning` found no live turn: the turn ended in
+    // between. Dropping the notice there is what lost completions; the fall-through
+    // is exactly what an idle session needs.
+    const runTurn = vi.fn(async () => '答复');
+    const deliver = vi.fn(async () => {});
     const waker = createJobWaker(
       {
         logger: silentLogger,
         runTurn,
-        deliver: vi.fn(async () => {}),
+        deliver,
         notifyRunning: () => false,
         isBusy: () => true,
       },
@@ -197,7 +203,29 @@ describe('createJobWaker', () => {
     );
 
     await waker('job_1');
-    expect(runTurn).not.toHaveBeenCalled();
+    expect(runTurn).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a still-busy turn as failed instead of pretending it was delivered', async () => {
+    const runTurn = vi.fn(async () => {
+      throw new Error('SessionBusyError: session is mid-turn');
+    });
+    const recordWake = vi.fn();
+    const waker = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn,
+        deliver: vi.fn(async () => {}),
+        notifyRunning: () => false,
+        isBusy: () => true,
+        recordWake,
+      },
+      () => row(),
+    );
+
+    await waker('job_1');
+    expect(recordWake).toHaveBeenCalledWith('job_1', 'failed', 'turn');
   });
 
   it('absorbs a failed turn or delivery instead of failing the job', async () => {
@@ -224,5 +252,129 @@ describe('createJobWaker', () => {
 
     await waker('job_1');
     expect(deliver).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * v44: the outcome is a row, not a log line.
+ *
+ * A wake that only existed in memory lost the notice whenever the process died
+ * between "job settled" and "session told". Recording the outcome is what lets the
+ * next boot tell "never told" (`pending`) from "already answered" (`woken`).
+ */
+describe('createJobWaker wake outcomes', () => {
+  function build(overrides: {
+    job?: Partial<WorkerJobRow>;
+    busy?: boolean;
+    steered?: boolean;
+    text?: string;
+    throwOnTurn?: boolean;
+  }) {
+    const recordWake = vi.fn();
+    const runTurn = vi.fn(async () =>
+      overrides.throwOnTurn ? Promise.reject(new Error('boom')) : (overrides.text ?? '答复'),
+    );
+    const deliver = vi.fn(async () => {});
+    const waker = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn,
+        deliver,
+        recordWake,
+        isBusy: () => overrides.busy ?? false,
+        ...(overrides.busy !== undefined
+          ? { notifyRunning: () => overrides.steered ?? false }
+          : {}),
+      },
+      () => row(overrides.job),
+    );
+    return { waker, recordWake, runTurn, deliver };
+  }
+
+  it('marks an answered wake `woken`', async () => {
+    const { waker, recordWake } = build({});
+    await waker('job_1');
+    expect(recordWake).toHaveBeenCalledWith('job_1', 'woken', 'answered');
+  });
+
+  it('marks a steered notice `woken` and a silence `woken/empty`', async () => {
+    const steered = build({ busy: true, steered: true });
+    await steered.waker('job_1');
+    expect(steered.recordWake).toHaveBeenCalledWith('job_1', 'woken', 'steered');
+
+    const quiet = build({ text: '  ' });
+    await quiet.waker('job_1');
+    expect(quiet.recordWake).toHaveBeenCalledWith('job_1', 'woken', 'empty');
+  });
+
+  it('marks the refusals `skipped` with their reason', async () => {
+    const noSession = build({ job: { session_id: null } });
+    await noSession.waker('job_1');
+    expect(noSession.recordWake).toHaveBeenCalledWith('job_1', 'skipped', 'no-session');
+
+    const answered = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn: vi.fn(async () => 'x'),
+        deliver: vi.fn(async () => {}),
+        isBusy: () => false,
+        alreadyAnswered: () => true,
+        recordWake: vi.fn(),
+      },
+      () => row(),
+    );
+    const recordWake = vi.fn();
+    const off = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn: vi.fn(async () => 'x'),
+        deliver: vi.fn(async () => {}),
+        isBusy: () => false,
+        shouldWake: () => false,
+        recordWake,
+      },
+      () => row(),
+    );
+    await answered('job_1');
+    await off('job_1');
+    expect(recordWake).toHaveBeenCalledWith('job_1', 'skipped', 'off');
+  });
+
+  it('records a delivery failure as `woken/undelivered` — the answer is persisted', async () => {
+    const recordWake = vi.fn();
+    const waker = createJobWaker(
+      {
+        logger: silentLogger,
+        runTurn: vi.fn(async () => '答复'),
+        deliver: vi.fn(async () => {
+          throw new Error('channel down');
+        }),
+        isBusy: () => false,
+        recordWake,
+      },
+      () => row(),
+    );
+    await waker('job_1');
+    expect(recordWake).toHaveBeenCalledWith('job_1', 'woken', 'undelivered');
+  });
+});
+
+describe('formatJobWakeText on an interrupted job', () => {
+  it('says the outcome is unknown rather than reporting a failure', () => {
+    const text = formatJobWakeText({
+      jobId: 'job_9',
+      sessionId: 'webui:p1',
+      channel: 'webui',
+      chatId: 'webui:p1',
+      harness: 'codex',
+      cwd: 'E:/Code',
+      status: 'orphaned',
+      exitCode: null,
+      elapsedMs: 240_000,
+      summary: '',
+    });
+    expect(text).toContain('was interrupted after 240s');
+    expect(text).toContain('whether it finished on the worker side is unknown');
+    expect(text).toContain('check the worker or dispatch it again');
   });
 });

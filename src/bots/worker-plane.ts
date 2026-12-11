@@ -1035,6 +1035,18 @@ export class WorkerPlane {
       endedAt: this.now(),
     });
 
+    // The completion notice is owed from this moment on (v44). The waker below
+    // overwrites this with what actually happened; a process that dies before it
+    // runs leaves `pending` behind, and the next boot delivers the notice instead
+    // of sweeping the row to `orphaned` and telling nobody.
+    if (input.sessionId) {
+      try {
+        this.jobs.markWake(jobId, 'pending');
+      } catch (err) {
+        this.logger.warn({ err, jobId }, '[bots] could not record the pending wake');
+      }
+    }
+
     this.logger.info(
       {
         jobId,

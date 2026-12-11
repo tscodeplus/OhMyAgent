@@ -51,7 +51,7 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     max_wall_clock_ms: 1_800_000,
     first_output_timeout_ms: 120_000,
     abort_on_auth_failure: true,
-      wake_on_completion: true,
+    wake_on_completion: true,
     max_output_bytes: 8_388_608,
     allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
@@ -302,6 +302,26 @@ describe('worker plane admission', () => {
 });
 
 // ── Execution ──
+
+describe('worker plane settle → completion notice (v44)', () => {
+  it('stamps a settled job `pending` so a wake lost to a crash is recoverable', async () => {
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const result = await plane.run(dispatch({ wait: true, sessionId: 'webui:p1' }));
+
+    // Written before the sink fires: the moment a row says "settled", the
+    // conversation is owed a notice, and only the boot recovery can still send it
+    // if this process does not survive to the wake.
+    expect(repo.findById(result.jobId)!.wake_state).toBe('pending');
+  });
+
+  it('leaves the state empty for a job with no session to report to', async () => {
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    // Nothing to wake: the chat still got the result card.
+    expect(repo.findById(result.jobId)!.wake_state).toBeNull();
+  });
+});
 
 describe('worker plane execution', () => {
   it('runs a job to success and records exit code, session and output', async () => {

@@ -643,6 +643,8 @@ export interface UserMessage {
 	 * instead of a user bubble.
 	 */
 	ohmyagentGuard?: "budget_warning" | "budget_halt" | "repeat_failure" | "repeat_success" | "job_result";
+	/** OhMyAgent: wall-clock of the job a `job_result` notice reports (trace note). */
+	ohmyagentGuardElapsedMs?: number;
 }
 
 export interface AssistantMessage {

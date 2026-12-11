@@ -18,6 +18,14 @@ import { parseEpochMs } from '../../shared/timestamp.js';
 export type WorkerJobStatus =
   'queued' | 'running' | 'success' | 'error' | 'timeout' | 'cancelled' | 'orphaned' | 'rejected';
 
+/**
+ * `worker_jobs.wake_state` (migration-v44) — whether the dispatching conversation
+ * heard how the job ended.
+ *
+ * `null` is a live row: nothing has settled, so there is nothing to report yet.
+ */
+export type WorkerJobWakeState = 'pending' | 'woken' | 'skipped' | 'failed' | 'legacy';
+
 /** A row of `worker_jobs` (migration-v41, MyDocs/BOT_FEATURE_PLAN.md §5.2). */
 export interface WorkerJobRow {
   id: string;
@@ -53,6 +61,14 @@ export interface WorkerJobRow {
   started_at: number;
   /** Epoch ms; NULL while the job has not finished. */
   ended_at: number | null;
+  /**
+   * How far the completion notice got (v44). `pending` is the only value that
+   * makes the gateway act on its own: it is what a restart left behind, and what
+   * `recoverWakes()` consumes.
+   */
+  wake_state: WorkerJobWakeState | null;
+  /** Free-form reason for the state — `steered`, `busy`, `no-session`, `stale`… */
+  wake_note: string | null;
 }
 
 export interface InsertWorkerJobInput {
@@ -89,6 +105,8 @@ export interface WorkerJobPatch {
   needsApproval?: boolean;
   startedAt?: number;
   endedAt?: number | null;
+  wakeState?: WorkerJobWakeState | null;
+  wakeNote?: string | null;
 }
 
 const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
@@ -101,6 +119,8 @@ const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
   ['needsApproval', 'needs_approval'],
   ['startedAt', 'started_at'],
   ['endedAt', 'ended_at'],
+  ['wakeState', 'wake_state'],
+  ['wakeNote', 'wake_note'],
 ];
 
 function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
@@ -125,6 +145,8 @@ function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
     needs_approval: Number(raw.needs_approval ?? 0) !== 0,
     started_at: parseEpochMs(raw.started_at),
     ended_at: raw.ended_at == null ? null : parseEpochMs(raw.ended_at),
+    wake_state: (raw.wake_state as WorkerJobWakeState | null) ?? null,
+    wake_note: (raw.wake_note as string | null) ?? null,
   };
 }
 
@@ -283,6 +305,60 @@ export class WorkerJobRepository {
          WHERE status IN ('queued','running')`,
       )
       .run(endedAt);
+    return result.changes;
+  }
+
+  /**
+   * Record how far a job's completion notice got (v44).
+   *
+   * Called from two sides: the plane stamps `pending` the moment a job settles
+   * (before the sink fires), and the waker overwrites it with the outcome. A crash
+   * in between therefore leaves `pending`, which is exactly what the boot recovery
+   * looks for — the one durable trace of "this conversation was never told".
+   */
+  markWake(id: string, state: WorkerJobWakeState, note: string | null = null): void {
+    this.db
+      .prepare('UPDATE worker_jobs SET wake_state = ?, wake_note = ? WHERE id = ?')
+      .run(state, note, id);
+  }
+
+  /**
+   * Rows whose conversation was never told how the job ended — the boot recovery's
+   * work list.
+   *
+   * `ended_at >= since` bounds it: a job from last week must not wake a
+   * conversation because the gateway restarted. `session_id IS NOT NULL` drops the
+   * pre-v43 rows that have nowhere to report to (the waker would skip them anyway).
+   */
+  listPendingWakes(since: number): WorkerJobRow[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM worker_jobs
+           WHERE wake_state = 'pending'
+             AND session_id IS NOT NULL
+             AND ended_at IS NOT NULL
+             AND ended_at >= ?
+           ORDER BY ended_at ASC`,
+        )
+        .all(since) as Record<string, unknown>[]
+    ).map(toWorkerJobRow);
+  }
+
+  /**
+   * Retire pending notices that are too old to deliver.
+   *
+   * A gateway that was off for a week would otherwise boot into a burst of wake
+   * turns for conversations nobody is waiting on any more. Returned as a count
+   * because the only thing the caller does with it is log.
+   */
+  retireStaleWakes(before: number, note = 'stale'): number {
+    const result = this.db
+      .prepare(
+        `UPDATE worker_jobs SET wake_state = 'skipped', wake_note = ?
+         WHERE wake_state = 'pending' AND ended_at IS NOT NULL AND ended_at < ?`,
+      )
+      .run(note, before);
     return result.changes;
   }
 }

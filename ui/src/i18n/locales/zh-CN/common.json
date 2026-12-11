@@ -1993,6 +1993,7 @@
     "repeat_failure": "同一工具反复失败，已提醒模型换方法",
     "repeat_success": "同一调用反复成功，已提醒模型换方法",
     "job_result": "后台作业已结束，模型被唤醒答复",
+"job_resultDone": "后台作业结束已返回结果，耗时 {{duration}}",
     "unknown": "已向模型注入引导提示"
   },
   "bots": {

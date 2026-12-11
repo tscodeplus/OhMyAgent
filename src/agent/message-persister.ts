@@ -67,7 +67,17 @@ export interface PersistMessagesOptions {
  * the UI localizes; `text` is the model-facing wording, kept as a tooltip and as
  * the fallback for a kind the UI does not know yet.
  */
-type GuardSegment = { type: 'guard'; kind: string; text: string };
+type GuardSegment = {
+  type: 'guard';
+  kind: string;
+  text: string;
+  /**
+   * How long the job ran, for `job_result` — the trace note reads better as
+   * "finished, took 1m 29s" than as a bare "a job settled", and the row is the
+   * only place that number survives.
+   */
+  elapsedMs?: number;
+};
 
 export async function persistMessages(opts: PersistMessagesOptions): Promise<void> {
   const { agent, sessionKey, runtime, messageRepository, logger, ensureSession } = opts;
@@ -542,10 +552,13 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             flushPendingAssistant(false, msg.timestamp);
             pendingAssistant = null;
           }
+          const guardElapsedMs = (msg as { ohmyagentGuardElapsedMs?: number })
+            .ohmyagentGuardElapsedMs;
           pendingGuards.push({
             type: 'guard',
             kind: guardKind,
             text: extractUserText(msg.content).trim(),
+            ...(typeof guardElapsedMs === 'number' ? { elapsedMs: guardElapsedMs } : {}),
           });
           continue;
         }

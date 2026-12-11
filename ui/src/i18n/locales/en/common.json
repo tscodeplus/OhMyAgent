@@ -1993,6 +1993,7 @@
     "repeat_failure": "A tool kept failing — the model was told to change approach",
     "repeat_success": "The same call kept succeeding — the model was told to change approach",
     "job_result": "A background job settled; the model was woken to answer",
+"job_resultDone": "Background job finished — result delivered in {{duration}}",
     "unknown": "A steering notice was injected"
   },
   "bots": {

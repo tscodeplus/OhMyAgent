@@ -102,6 +102,14 @@ export interface BotRuntime {
    * new chats.
    */
   reload(config: AppConfig): void;
+  /**
+   * Deliver completion notices a previous process never sent (v44).
+   *
+   * Rows a crash left `pending` — settled but never woken, or swept to `orphaned`
+   * at boot — are re-woken oldest first, one turn at a time, bounded by `windowMs`.
+   * Called from `bootstrap().start()` after the server listens; safe to call once.
+   */
+  recoverWakes(windowMs?: number): void;
   /** Stop this process's jobs and report the rest as `orphaned` (§7.5). */
   shutdown(): Promise<void>;
 }
@@ -152,6 +160,16 @@ export interface BotRuntimeInput {
  * Everything the caller passes is already-constructed bootstrap state; nothing
  * here reaches the network, and the only I/O is the registry upsert + the sweep.
  */
+/**
+ * How long a completion notice stays deliverable across a restart (v44).
+ *
+ * 24 h because the notice is only useful while the conversation is still waiting
+ * for it: a job that settled while the phone was off for a weekend has been
+ * answered by a human by the time the gateway comes back, and a wake turn for it
+ * would be an answer to a question nobody is holding any more.
+ */
+const WAKE_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined {
   const { config, db, logger, resolveAgent, policyCenter, getServices, jobDelivery } = input;
   const botServices: BotServices | undefined = createBotServices({ config, db, logger });
@@ -187,10 +205,20 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   const wakeJob = createJobWaker(
     {
       logger,
-      isBusy: (sessionId) => getServices()?.agentService?.isRunning(sessionId) ?? true,
+      // `isTurnActive`, not `isRunning`: a job settles while the dispatching turn is
+      // usually *inside a tool*, and `isStreaming` is false then — the wake would
+      // look at an idle session, call `execute()`, and throw `SessionBusyError`.
+      isBusy: (sessionId) => getServices()?.agentService?.isTurnActive(sessionId) ?? true,
       notifyRunning: (request, text) =>
-        getServices()?.agentService?.notifyRunning(request.sessionId, text, 'job_result') ?? false,
+        getServices()?.agentService?.notifyRunning(
+          request.sessionId,
+          text,
+          'job_result',
+          request.elapsedMs,
+        ) ?? false,
       alreadyAnswered: (jobId) => plane.wasAnswered(jobId),
+      recordWake: (jobId, state, note) =>
+        botServices.workerJobRepository.markWake(jobId, state, note ?? null),
       shouldWake: (row) => {
         const bot = config.bots?.items?.find((item) => item.id === row.bot_id);
         return bot ? bot.policy.wake_on_completion !== false : true;
@@ -204,6 +232,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
           channel: request.channel,
           silenceReply: true,
           guardKind: 'job_result',
+          guardElapsedMs: request.elapsedMs,
         });
         return lastAssistantText(agent);
       },
@@ -231,6 +260,9 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     (jobId) => botServices.workerJobRepository.findById(jobId),
   );
 
+  /** Set by `shutdown()`; a settled job then keeps its `pending` wake for the next boot. */
+  let shuttingDown = false;
+
   const plane = new WorkerPlane({
     config,
     logger,
@@ -241,6 +273,13 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     ...(jobDelivery
       ? {
           jobUpdates: createJobUpdates(jobDelivery, logger, (jobId) => {
+            // A process that is going down cannot run a turn: the plane has already
+            // written `pending` (v44), and the next boot delivers the notice with
+            // the status the shutdown sweep gives the row (`orphaned`).
+            if (shuttingDown) {
+              logger.debug({ jobId }, '[bots] wake deferred to the next boot');
+              return;
+            }
             // Fire-and-forget by design: the wake runs a whole agent turn, and the
             // plane's sink chain must not be held open by it. `wakeJob` absorbs its
             // own failures — a push is a side effect of the job, never a dependency.
@@ -297,12 +336,25 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   };
 
   // §7.5: rows left `running` by a previous process have no owner here.
+  //
+  // They also owe their conversation an answer: the process died before the wake
+  // could run, so the row is stamped `pending` and `recoverWakes()` reports the
+  // interruption once the server is up. Without this the operator's transcript
+  // simply stops on "Still running…" and nothing ever says otherwise.
+  const orphanedIds = botServices.workerJobRepository.listLive().map((row) => row.id);
   const orphaned = botServices.workerJobRepository.orphanLive();
   if (orphaned > 0) {
     logger.warn(
       { jobs: orphaned },
       '[bots] jobs left running by a previous process were marked orphaned',
     );
+    for (const jobId of orphanedIds) {
+      try {
+        botServices.workerJobRepository.markWake(jobId, 'pending');
+      } catch (err) {
+        logger.warn({ err, jobId }, '[bots] could not mark an interrupted job for its notice');
+      }
+    }
   }
 
   return {
@@ -314,6 +366,56 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     botRepository: botServices.botRepository,
     workerRepository: botServices.workerRepository,
     workerToolsFor,
+    /**
+     * Deliver the notices a dead process never got to send (v44).
+     *
+     * A job whose row says `pending` settled while nothing was listening — the
+     * gateway was killed between the row write and the wake, or the whole phone
+     * went down with the job. Boot already marked those rows `orphaned`; this runs
+     * the wakes, oldest first, one at a time so a reboot does not fire five turns
+     * at once. Called from `bootstrap().start()` after the server is listening: the
+     * wake needs the agent service and the channels, and neither is ready earlier.
+     *
+     * Bounded by `windowMs` (default 24 h): a notice for a conversation that has
+     * moved on is noise, and `retireStaleWakes` marks those `skipped` so a restart
+     * does not reconsider them.
+     */
+    recoverWakes(windowMs: number = WAKE_RECOVERY_WINDOW_MS): void {
+      const cutoff = Date.now() - windowMs;
+      let stale = 0;
+      try {
+        stale = botServices.workerJobRepository.retireStaleWakes(cutoff);
+        if (stale > 0) {
+          logger.info({ jobs: stale }, '[bots] stale completion notices retired');
+        }
+      } catch (err) {
+        logger.warn({ err }, '[bots] could not retire stale completion notices');
+      }
+      let pending: ReturnType<typeof botServices.workerJobRepository.listPendingWakes> = [];
+      try {
+        pending = botServices.workerJobRepository.listPendingWakes(cutoff);
+      } catch (err) {
+        logger.warn({ err }, '[bots] could not read pending completion notices');
+        return;
+      }
+      if (pending.length === 0) return;
+      logger.info(
+        { jobs: pending.length, ids: pending.map((row) => row.id) },
+        '[bots] delivering completion notices left by a previous process',
+      );
+      const runAll = async (): Promise<void> => {
+        for (const row of pending) {
+          try {
+            await wakeJob(row.id);
+          } catch (err) {
+            logger.warn({ err, jobId: row.id }, '[bots] recovered wake failed');
+          }
+        }
+      };
+      runAll().catch((err: unknown) => {
+        logger.warn({ err }, '[bots] completion-notice recovery failed');
+      });
+    },
     /**
      * Hot reload (§17.4).
      *
@@ -356,6 +458,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
      * afterwards catches rows no live handle owned at all.
      */
     async shutdown(): Promise<void> {
+      shuttingDown = true;
       const liveIds = botServices.workerJobRepository.listLive().map((row) => row.id);
       await plane.shutdown();
       const endedAt = Date.now();

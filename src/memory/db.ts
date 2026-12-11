@@ -28,6 +28,7 @@ import { migrateV40 } from './migration-v40.js';
 import { migrateV41 } from './migration-v41.js';
 import { migrateV42 } from './migration-v42.js';
 import { migrateV43 } from './migration-v43.js';
+import { migrateV44 } from './migration-v44.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -391,6 +392,22 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V43] worker_jobs.session_id migration failed — continuing');
+  }
+
+  // v44: `worker_jobs.wake_state` — did the conversation that dispatched a job
+  // ever hear how it ended? Rows from before this migration are `legacy` and are
+  // never re-woken; a settled job left `pending` by a dead process is re-woken at
+  // boot (see `recoverWakes`).
+  try {
+    const v44Result = migrateV44(db);
+    if (v44Result.added.length > 0) {
+      logger.info(
+        `[V44] Worker job wake state: added columns: ${v44Result.added.join(', ')}` +
+          (v44Result.backfilled > 0 ? `, ${v44Result.backfilled} row(s) marked legacy` : ''),
+      );
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V44] worker_jobs.wake_state migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

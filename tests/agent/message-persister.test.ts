@@ -291,6 +291,33 @@ describe('persistMessages counter semantics', () => {
     expect(notices).toHaveLength(1);
   });
 
+  it('carries the job wall clock onto the note so the trace can say how long it took', async () => {
+    const { rows, repo } = setup();
+    const notice = guardMsg(
+      'job_result',
+      '[system] Background job job_1 has finished: success after 89s',
+    );
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('列一下'),
+        { ...notice, ohmyagentGuardElapsedMs: 89_000 } as never,
+        assistantMsg('已经列完了'),
+      ]),
+      sessionKey: 's-guard-elapsed',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    expect(JSON.parse(String(assistant.metadata)).segments[0]).toMatchObject({
+      type: 'guard',
+      kind: 'job_result',
+      elapsedMs: 89_000,
+    });
+  });
+
   it('attaches a guard notice to a text-only answer row too', async () => {
     const { rows, repo } = setup();
     await persistMessages({

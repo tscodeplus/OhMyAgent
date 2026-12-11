@@ -265,16 +265,45 @@ const GUARD_WARNING_CLASS =
 const GUARD_INFO_CLASS =
   'flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300';
 
-function GuardNote({ kind, text }: { kind?: string; text?: string }) {
+/**
+ * `1m 29s` — the shape an operator reads at a glance, minutes first because a
+ * background job is measured in minutes and "89s" makes them do the division.
+ */
+export function formatGuardDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
+  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  return `${seconds}s`;
+}
+
+function GuardNote({
+  kind,
+  text,
+  elapsedMs,
+}: {
+  kind?: string;
+  text?: string;
+  elapsedMs?: number;
+}) {
   const { t } = useTranslation('common');
   const informational = kind === 'job_result';
   const Icon = informational ? Info : AlertTriangle;
+  // A job notice with the wall clock reads "finished, took 1m 29s" instead of
+  // "a job settled": the operator's next question is always how long it took.
+  const key =
+    informational && typeof elapsedMs === 'number'
+      ? 'guardKinds.job_resultDone'
+      : `guardKinds.${kind || 'unknown'}`;
   return (
     <div title={text} className={informational ? GUARD_INFO_CLASS : GUARD_WARNING_CLASS}>
       <Icon size={13} className="mt-0.5 shrink-0" />
       <span>
-        {t(`guardKinds.${kind || 'unknown'}`, {
+        {t(key, {
           defaultValue: text || t('guardKinds.unknown'),
+          ...(typeof elapsedMs === 'number' ? { duration: formatGuardDuration(elapsedMs) } : {}),
         })}
       </span>
     </div>
@@ -641,7 +670,12 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                     ) : seg.type === 'guard' ? (
                       // Never a chat row: it surfaces here, in the trace, with the
                       // raw model-facing wording kept as the tooltip.
-                      <GuardNote key={`guard-${i}`} kind={seg.kind} text={seg.text} />
+                      <GuardNote
+                        key={`guard-${i}`}
+                        kind={seg.kind}
+                        text={seg.text}
+                        elapsedMs={seg.elapsedMs}
+                      />
                     ) : seg.type === 'media' && seg.media ? (
                       <div key={`media-${i}`} className="my-1">
                         {seg.media.type === 'image' ? (

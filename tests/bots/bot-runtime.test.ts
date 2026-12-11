@@ -394,6 +394,98 @@ describe('createBotRuntime boot sweep and shutdown', () => {
     expect(row?.ended_at).not.toBeNull();
   });
 
+  it('owes a notice for a row a previous process left running', () => {
+    // The process died mid-job: nobody was ever told how it ended. `pending` is
+    // what makes the next boot report the interruption instead of sweeping it.
+    const db = openMemoryDb();
+    seedRunning(db, 'job_interrupted');
+
+    build({ db });
+
+    const row = new WorkerJobRepository(db).findById('job_interrupted');
+    expect(row?.status).toBe('orphaned');
+    expect(row?.wake_state).toBe('pending');
+  });
+
+  it('delivers the notices a previous process left pending, and only those', async () => {
+    const db = openMemoryDb();
+    // A settled job nobody was told about.
+    const repo = new WorkerJobRepository(db);
+    repo.insert({
+      id: 'job_pending',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      prompt: 'scan PATH',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      startedAt: Date.now() - 60_000,
+      sessionId: 'feishu:oc_123',
+    });
+    repo.update('job_pending', { status: 'success', endedAt: Date.now() - 30_000 });
+    repo.markWake('job_pending', 'pending');
+    // An already answered one, and a pre-v44 one.
+    repo.insert({
+      id: 'job_woken',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      prompt: 'x',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      startedAt: Date.now() - 60_000,
+      sessionId: 'feishu:oc_123',
+    });
+    repo.update('job_woken', { status: 'success', endedAt: Date.now() - 30_000 });
+    repo.markWake('job_woken', 'woken', 'answered');
+
+    const { runtime } = build({ db });
+    runtime!.recoverWakes();
+    await vi.waitFor(() => {
+      expect(repo.findById('job_pending')?.wake_state).not.toBe('pending');
+    });
+
+    // `getServices()` is undefined in this harness, so the wake turn cannot run —
+    // what matters is that the recovery *reached* this row and recorded the attempt
+    // instead of leaving it pending forever.
+    expect(repo.findById('job_pending')?.wake_state).toBe('failed');
+    expect(repo.findById('job_pending')?.wake_note).toBe('turn');
+    expect(repo.findById('job_woken')?.wake_note).toBe('answered');
+  });
+
+  it('retires a pending notice that is too old to deliver', async () => {
+    const db = openMemoryDb();
+    const repo = new WorkerJobRepository(db);
+    repo.insert({
+      id: 'job_old',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      prompt: 'x',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      startedAt: 1_000,
+      sessionId: 'feishu:oc_123',
+    });
+    repo.update('job_old', { status: 'success', endedAt: 2_000 });
+    repo.markWake('job_old', 'pending');
+
+    const { runtime } = build({ db });
+    runtime!.recoverWakes();
+
+    // A week-old notice would wake a conversation nobody is holding any more.
+    expect(repo.findById('job_old')).toMatchObject({
+      wake_state: 'skipped',
+      wake_note: 'stale',
+    });
+  });
+
   it('marks this process’s live jobs orphaned on shutdown, not cancelled', async () => {
     const db = openMemoryDb();
     const { runtime } = build({ db });

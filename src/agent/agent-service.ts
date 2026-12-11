@@ -101,6 +101,8 @@ export interface AgentServiceOptions {
    * Carries the `ohmyagentGuard` kind the transcript renders.
    */
   guardKind?: 'job_result';
+  /** How long the job ran, carried onto the guard note the transcript renders. */
+  guardElapsedMs?: number;
   /** Factory to create a fresh channel-specific dispatcher for followUp (/steer, /btw). */
   replyDispatcherFactory?: () => ReplyDispatcher;
   /** Channel identifier for channel-aware features (e.g. cron delivery, approval UI routing). */
@@ -1095,6 +1097,7 @@ export class AgentService {
         runtime,
         sessionId,
         options?.guardKind,
+        options?.guardElapsedMs,
       );
       runtime.turnElapsed = Date.now() - turnStart;
 
@@ -1261,6 +1264,7 @@ export class AgentService {
     runtime: NonNullable<ReturnType<typeof this.runtimes.get>>,
     sessionId?: string,
     guardKind?: 'job_result',
+    guardElapsedMs?: number,
   ): Promise<void> {
     // A system-injected opening message (a job completion wake) is marked so the
     // persister keeps it out of the transcript as a user bubble (§16.3).
@@ -1270,6 +1274,9 @@ export class AgentService {
           content: [{ type: 'text' as const, text: input }],
           timestamp: Date.now(),
           ohmyagentGuard: guardKind,
+          ...(typeof guardElapsedMs === 'number'
+            ? { ohmyagentGuardElapsedMs: guardElapsedMs }
+            : {}),
         }
       : input;
     const timeoutMs = this.turnTimeoutMs;
@@ -1646,7 +1653,12 @@ export class AgentService {
    * Returns false when the session has no live runtime — the caller then runs a
    * turn of its own.
    */
-  notifyRunning(sessionId: string, message: string, kind: 'job_result'): boolean {
+  notifyRunning(
+    sessionId: string,
+    message: string,
+    kind: 'job_result',
+    elapsedMs?: number,
+  ): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime?.turnActive) return false;
     runtime.agent.steer({
@@ -1654,6 +1666,7 @@ export class AgentService {
       content: [{ type: 'text', text: message }],
       timestamp: Date.now(),
       ohmyagentGuard: kind,
+      ...(typeof elapsedMs === 'number' ? { ohmyagentGuardElapsedMs: elapsedMs } : {}),
     } as AgentMessage);
     return true;
   }
@@ -2139,6 +2152,21 @@ export class AgentService {
   /**
    * Whether an agent is currently executing a prompt.
    */
+  /**
+   * True while a turn owns this session — the signal a caller that must not start
+   * a second turn needs.
+   *
+   * Not `isRunning()`: that one reports `agent.state.isStreaming`, which is false
+   * while a tool executes and while the loop is parked on an approval. A completion
+   * push arrives exactly in those windows (the dispatching turn is inside
+   * `worker_run`/`shell` when its job settles), so a waker asking `isRunning()`
+   * concludes "idle", calls `execute()`, and gets `SessionBusyError` — the notice
+   * is then dropped instead of steered into the turn that is waiting for it.
+   */
+  isTurnActive(sessionId: string): boolean {
+    return this.runtimes.get(sessionId)?.turnActive ?? false;
+  }
+
   isRunning(sessionId?: string): boolean {
     if (sessionId) {
       return this.runtimes.get(sessionId)?.agent.state?.isStreaming ?? false;

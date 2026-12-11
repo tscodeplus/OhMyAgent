@@ -73,6 +73,12 @@ export interface JobWakeDeps {
   shouldWake?: (row: WorkerJobRow) => boolean;
   /** True when the dispatch call already returned this job's result. */
   alreadyAnswered?: (jobId: string) => boolean;
+  /**
+   * Persist how the wake ended (v44). Optional so the waker stays usable without a
+   * repository, but the production path always passes it: without a durable
+   * outcome a restart cannot tell "already answered" from "never told".
+   */
+  recordWake?: (jobId: string, state: 'woken' | 'skipped' | 'failed', note?: string) => void;
   logger: Logger;
   /** Test seam for the clock; defaults to `Date.now`. */
   now?: () => number;
@@ -81,6 +87,19 @@ export interface JobWakeDeps {
 /** The model-facing wake message. English, like every other injected notice. */
 export function formatJobWakeText(request: JobWakeRequest): string {
   const seconds = Math.max(0, Math.round(request.elapsedMs / 1000));
+  // An orphaned job never settled here: the gateway died while it was running, so
+  // nobody knows whether the far side finished. Saying "orphaned" alone reads like
+  // a verdict the model could report as fact.
+  if (request.status === 'orphaned') {
+    return [
+      `[system] Background job ${request.jobId} was interrupted after ${seconds}s ` +
+        `(${request.harness}, cwd ${request.cwd}): the gateway restarted while it was running, ` +
+        'so whether it finished on the worker side is unknown.',
+      'Tell the user the outcome is unknown rather than that it failed — they may need to ' +
+        'check the worker or dispatch it again.',
+      'worker_output pages whatever log was captured before the restart.',
+    ].join('\n\n');
+  }
   const verdict =
     request.exitCode === null ? request.status : `${request.status}, exit ${request.exitCode}`;
   const summary = request.summary.trim();
@@ -114,6 +133,15 @@ export function createJobWaker(
     if (handled.has(jobId)) return;
     handled.add(jobId);
 
+    /** Write the outcome down; a failure to write it must not fail the wake. */
+    const record = (state: 'woken' | 'skipped' | 'failed', note?: string): void => {
+      try {
+        deps.recordWake?.(jobId, state, note);
+      } catch (err) {
+        logger.warn({ err, jobId }, '[bots] could not record the wake outcome');
+      }
+    };
+
     const row = readJob(jobId);
     if (!row) {
       logger.debug({ jobId }, '[bots] wake skipped: job row is gone');
@@ -123,16 +151,19 @@ export function createJobWaker(
       // Dispatched before v43, or from a context with no session: the chat still
       // got the result card, it just cannot be answered automatically.
       logger.debug({ jobId }, '[bots] wake skipped: the job carries no session');
+      record('skipped', 'no-session');
       return;
     }
     if (alreadyAnswered?.(jobId)) {
       // The dispatch waited out this job and handed the tail back inside the turn
       // that asked: one answer, already given.
       logger.debug({ jobId }, '[bots] wake skipped: the dispatch already returned the result');
+      record('skipped', 'answered');
       return;
     }
     if (shouldWake && !shouldWake(row)) {
       logger.debug({ jobId }, '[bots] wake skipped: wake_on_completion is off for this bot');
+      record('skipped', 'off');
       return;
     }
     const request: JobWakeRequest = {
@@ -158,13 +189,18 @@ export function createJobWaker(
           { jobId, sessionId: row.session_id },
           '[bots] wake steered into the running turn',
         );
-      } else {
-        logger.debug(
-          { jobId, sessionId: row.session_id },
-          '[bots] wake skipped: the session is mid-turn and cannot be steered',
-        );
+        record('woken', 'steered');
+        return;
       }
-      return;
+      // Busy and unsteerable: the turn ended between the check and the steer (or
+      // the runtime has no live turn). Fall through instead of dropping the
+      // notice — `runTurn` is what an idle session needs, and if the turn really is
+      // still there it throws `SessionBusyError`, which is recorded as `failed`
+      // instead of vanishing.
+      logger.debug(
+        { jobId, sessionId: row.session_id },
+        '[bots] wake could not steer the mid-turn session — running a wake turn instead',
+      );
     }
 
     let text: string;
@@ -175,11 +211,13 @@ export function createJobWaker(
         { err, jobId, sessionId: request.sessionId },
         '[bots] wake turn failed — the result card is the only report',
       );
+      record('failed', 'turn');
       return;
     }
     // A model that answered with nothing has nothing to add: the card said it.
     if (!text) {
       logger.debug({ jobId }, '[bots] wake turn produced no reply');
+      record('woken', 'empty');
       return;
     }
     try {
@@ -188,6 +226,9 @@ export function createJobWaker(
       // The turn is already persisted; a delivery failure costs the push, not the
       // answer (the transcript still has it).
       logger.warn({ err, jobId, channel: request.channel }, '[bots] wake delivery failed');
+      record('woken', 'undelivered');
+      return;
     }
+    record('woken', 'answered');
   };
 }

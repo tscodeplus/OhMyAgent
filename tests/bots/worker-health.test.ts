@@ -69,7 +69,7 @@ function policy(): BotPolicyConfig {
     max_wall_clock_ms: 60_000,
     first_output_timeout_ms: 120_000,
     abort_on_auth_failure: true,
-      wake_on_completion: true,
+    wake_on_completion: true,
     max_output_bytes: 65_536,
     allow_chat_commands: [],
   };

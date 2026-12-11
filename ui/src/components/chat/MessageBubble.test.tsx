@@ -77,6 +77,27 @@ describe('guard notices', () => {
     expect(container.querySelector('.text-amber-800')).toBeNull();
   });
 
+  it('shows how long the job took when the row carries the wall clock', () => {
+    render(
+      <MessageBubble
+        message={msg({
+          id: 'g-done',
+          content: 'answered',
+          segments: [
+            { type: 'guard', kind: 'job_result', text: '[system] job finished', elapsedMs: 89_000 },
+            { type: 'text', content: 'answered' },
+          ],
+        } as Partial<Message> & { id: string })}
+      />,
+    );
+
+    // "89s" makes the operator do the division; minutes first is the shape they
+    // read at a glance.
+    expect(
+      screen.getByText('Background job finished — result delivered in 1m 29s'),
+    ).toBeInTheDocument();
+  });
+
   it('keeps the tool-cycle guards in the warning palette', () => {
     render(<MessageBubble message={withGuard('budget_warning')} />);
     const note = screen.getByText('Tool budget nearly used up — the model was told to wrap up');
