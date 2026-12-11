@@ -39,9 +39,12 @@ upstream in v1.0.0 and is no longer local):
    closure):
    - after **3 identical consecutive tool failures** → "stop repeating it";
    - after **3 identical consecutive _successful_ calls** (same tool + canonically equal
-     arguments, `stableStringify`) → "the result is not changing, change the approach". The
-     failure streak above only ever sees `isError` results, so a model that re-reads the same
-     file forever produced no signal at all and simply burned the budget;
+     arguments, `stableStringify`, **and an unchanged result** — `resultSignature`) → "the
+     result is not changing, change the approach". The failure streak above only ever sees
+     `isError` results, so a model that re-reads the same file forever produced no signal at
+     all and simply burned the budget. Poll-shaped tools (`REPEAT_SUCCESS_EXEMPT_TOOLS`:
+     `worker_status`, `worker_output`) are exempt and break the streak: following a dispatched
+     job _is_ the same call on purpose, and steering it away cost one bot its own job tracking;
    - at **70% of `config.maxToolCycles`** → "prioritise, finish and reply, delegate the rest";
    - when `config.maxToolCycles` is reached → "tool execution is stopped, answer the user".
      Without this a looping agent spins until the turn watchdog kills the request.
@@ -167,7 +170,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.9.0: 5 files / 38 markers).
+   — the file list must match the inventory above (v1.9.0: 5 files / 40 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent

@@ -43,6 +43,33 @@ const REPEATED_FAILURE_LIMIT = 3;
  * it; the budget would otherwise be burned on calls that cannot advance.
  */
 const REPEATED_SUCCESS_LIMIT = 3;
+/**
+ * Tools whose whole contract is "ask again later" (OhMyAgent).
+ *
+ * A dispatched worker job is followed by polling `worker_status` / `worker_output`
+ * — the same call, on purpose, until the job settles. Counting that as a repeated
+ * success steered one bot away from the only way to watch its own job: a dispatch
+ * plus three status polls earned "同一调用反复成功，已提醒模型换方法" for doing exactly
+ * the right thing, and the model then switched to reading the output pane instead
+ * of checking status.
+ */
+const REPEAT_SUCCESS_EXEMPT_TOOLS = new Set(["worker_status", "worker_output"]);
+
+/**
+ * Cheap identity of a tool result's text (OhMyAgent).
+ *
+ * The repeated-success guard is about a call that cannot advance. Identical
+ * arguments alone do not prove that — polling the same command twice while its
+ * output grows is progress — so the streak also requires the *result* to be
+ * unchanged. Length plus both ends is enough to tell "same answer again" from
+ * "same question, new answer" without hashing megabytes.
+ */
+function resultSignature(result: ToolResultMessage): string {
+	const text = result.content
+		.map((part) => (part.type === "text" ? part.text : ""))
+		.join("\n");
+	return `${text.length}\u0000${text.slice(0, 256)}\u0000${text.slice(-256)}`;
+}
 /** Share of `maxToolCycles` at which the loop announces the remaining budget (OhMyAgent). */
 const BUDGET_WARNING_RATIO = 0.7;
 
@@ -213,8 +240,9 @@ async function runLoop(
 	let failureDiagnosticInjected = false;
 	let haltDiagnosticInjected = false;
 	let toolExecutionHalted = false;
-	// Same guard, for calls that SUCCEED repeatedly.
+	// Same guard, for calls that SUCCEED repeatedly and return the same bytes.
 	let lastSuccessKey: string | null = null;
+	let lastSuccessSignature: string | null = null;
 	let repeatSuccessStreak = 0;
 	let repeatSuccessDiagnosticInjected = false;
 	let budgetWarningInjected = false;
@@ -400,29 +428,45 @@ async function runLoop(
 				// detector only counts isError results, so a model that keeps re-issuing
 				// an identical call that SUCCEEDS (same file read, same search, same
 				// query) burns the whole budget with no signal at all. Identical tool +
-				// arguments, consecutively: steer once. Genuine polling (same command,
-				// changing output) is legitimate, so this demands a justification
-				// instead of blocking the call. ──
-				const succeededCallKeys: string[] = [];
+				// arguments *and* an unchanged result, consecutively: steer once.
+				// Genuine polling is legitimate, so poll-shaped tools are exempt and a
+				// result that keeps changing breaks the streak. ──
+				const succeededCalls: { key: string; signature: string }[] = [];
 				for (const result of toolResults) {
 					if (result.isError) continue;
 					const call = toolCalls.find((c) => c.id === result.toolCallId);
-					if (call) succeededCallKeys.push(`${call.name}\u0000${stableStringify(call.arguments)}`);
+					if (!call) continue;
+					// An exempt poll breaks the streak rather than being skipped: it is a
+					// different kind of round, not a quieter version of this one.
+					if (REPEAT_SUCCESS_EXEMPT_TOOLS.has(call.name)) {
+						succeededCalls.push({ key: `exempt:${call.id}`, signature: "" });
+						continue;
+					}
+					succeededCalls.push({
+						key: `${call.name}\u0000${stableStringify(call.arguments)}`,
+						signature: resultSignature(result),
+					});
 				}
-				if (succeededCallKeys.length === 1 && succeededCallKeys[0] === lastSuccessKey) {
+				if (
+					succeededCalls.length === 1 &&
+					succeededCalls[0].key === lastSuccessKey &&
+					succeededCalls[0].signature === lastSuccessSignature
+				) {
 					repeatSuccessStreak++;
-				} else if (succeededCallKeys.length === 1) {
-					lastSuccessKey = succeededCallKeys[0];
+				} else if (succeededCalls.length === 1) {
+					lastSuccessKey = succeededCalls[0].key;
+					lastSuccessSignature = succeededCalls[0].signature;
 					repeatSuccessStreak = 1;
 				} else {
 					lastSuccessKey = null;
+					lastSuccessSignature = null;
 					repeatSuccessStreak = 0;
 				}
 				if (repeatSuccessStreak >= REPEATED_SUCCESS_LIMIT && !repeatSuccessDiagnosticInjected) {
 					repeatSuccessDiagnosticInjected = true;
 					await injectGuard(
 						`[system] The same tool call with identical arguments has now succeeded ${repeatSuccessStreak} times in a row, ` +
-							`so its result is not changing and repeating it cannot make progress. Use the result you already have, ` +
+							`and its result has not changed, so repeating it cannot make progress. Use the result you already have, ` +
 							`change the arguments or the approach, or reply to the user. If this really is a polling loop, say what ` +
 							`you are waiting for before calling it again.`,
 						"repeat_success",

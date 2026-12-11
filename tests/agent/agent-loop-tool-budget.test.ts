@@ -87,14 +87,14 @@ function makeConfig(maxToolCycles?: number): AgentLoopConfig {
   };
 }
 
-async function run(config: AgentLoopConfig, streamFn: any) {
+async function run(config: AgentLoopConfig, streamFn: any, tools: any[] = [echoTool]) {
   const events: AgentEvent[] = [];
   const stream = agentLoop(
     [{ role: 'user', content: 'hi', timestamp: Date.now() } as any],
     {
       systemPrompt: '',
       messages: [],
-      tools: [echoTool],
+      tools,
     } as any,
     config,
     undefined,
@@ -232,6 +232,65 @@ describe('agentLoop tool-call budget guard', () => {
     // Key order is not a difference: all three calls are the same call.
     const guards = guardTexts(messages).filter((g) => g.includes('identical arguments'));
     expect(guards).toHaveLength(1);
+  });
+
+  /**
+   * Following a dispatched job is `worker_status` until it settles: the same call,
+   * on purpose. One bot dispatched a scan, polled the job three times, and got
+   * "同一调用反复成功，已提醒模型换方法" for it.
+   */
+  it('never steers on a poll-shaped tool, however often it is called', async () => {
+    const pollTool = {
+      name: 'worker_status',
+      label: 'Worker status',
+      description: 'Reports a dispatched job.',
+      parameters: {} as Record<string, unknown>,
+      execute: vi.fn(async () => ({
+        content: [{ type: 'text' as const, text: 'status: running' }],
+        details: null,
+      })),
+    };
+    const steps = [
+      () => toolStep('a', { job: 'job_1' }, 'worker_status'),
+      () => toolStep('b', { job: 'job_1' }, 'worker_status'),
+      () => toolStep('c', { job: 'job_1' }, 'worker_status'),
+      () => toolStep('d', { job: 'job_1' }, 'worker_status'),
+      () => textStep('done'),
+    ];
+    const streamFn = scriptedStreamFn(steps);
+
+    const { messages } = await run(makeConfig(50), streamFn, [echoTool, pollTool]);
+
+    expect(guardTexts(messages)).toHaveLength(0);
+    expect(pollTool.execute).toHaveBeenCalledTimes(4);
+  });
+
+  it('never steers while the same call keeps returning new output', async () => {
+    // Same tool, same arguments — a growing log, a queue that is draining, an
+    // elapsed-time counter. Identical arguments alone do not mean "stuck".
+    let n = 0;
+    const growingTool = {
+      name: 'tail_log',
+      label: 'Tail log',
+      description: 'Returns whatever is in the log right now.',
+      parameters: {} as Record<string, unknown>,
+      execute: vi.fn(async () => ({
+        content: [{ type: 'text' as const, text: `line ${++n}` }],
+        details: null,
+      })),
+    };
+    const steps = [
+      () => toolStep('a', { path: 'build.log' }, 'tail_log'),
+      () => toolStep('b', { path: 'build.log' }, 'tail_log'),
+      () => toolStep('c', { path: 'build.log' }, 'tail_log'),
+      () => toolStep('d', { path: 'build.log' }, 'tail_log'),
+      () => textStep('done'),
+    ];
+    const streamFn = scriptedStreamFn(steps);
+
+    const { messages } = await run(makeConfig(50), streamFn, [echoTool, growingTool]);
+
+    expect(guardTexts(messages)).toHaveLength(0);
   });
 
   it('never halts when the budget is disabled', async () => {
