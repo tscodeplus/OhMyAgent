@@ -11,9 +11,20 @@ vi.mock('../../utils/api', () => ({
   fetchBotJobOutput: (...args: unknown[]) => fetchBotJobOutput(...args),
 }));
 
+const liveState = vi.hoisted(() => ({
+  event: undefined as { jobId: string; phase: 'progress' | 'final'; text: string; timestamp: number } | undefined,
+}));
+
 vi.mock('../../state/bot-progress', () => ({
-  useBotJobEvent: () => undefined,
-  progressLineFromEvent: () => null,
+  useBotJobEvent: () => liveState.event,
+  // The real helper's contract: the last non-empty line of the frame.
+  progressLineFromEvent: (text: string) => {
+    const lines = text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    return lines.length > 0 ? lines[lines.length - 1] : null;
+  },
 }));
 
 import JobNoticeCard from './JobNoticeCard';
@@ -50,6 +61,7 @@ const detail: BotJobDetail = {
 
 describe('JobNoticeCard', () => {
   beforeEach(() => {
+    liveState.event = undefined;
     fetchBotJob.mockReset();
     fetchBotJobOutput.mockReset();
     fetchBotJob.mockResolvedValue({ enabled: true, job: detail, botId: 'dev' });
@@ -71,6 +83,33 @@ describe('JobNoticeCard', () => {
     // own hint is what keeps the header from losing "Done".
     expect(screen.getByText('· Done')).toBeInTheDocument();
     expect(fetchBotJob).not.toHaveBeenCalled();
+  });
+
+  it('shows the pushed progress line while the job runs', () => {
+    liveState.event = {
+      jobId: 'job_1',
+      phase: 'progress',
+      text: 'job_1 running\ncompiling 12/40',
+      timestamp: 1,
+    };
+    render(<JobNoticeCard jobId="job_1" />);
+
+    expect(screen.getByText(/compiling 12\/40/)).toBeInTheDocument();
+  });
+
+  it('drops the tail once the job settled: the last log line is not a summary', () => {
+    liveState.event = {
+      jobId: 'job_1',
+      phase: 'final',
+      text: 'job_1 finished\n-- typescript@5.9.2',
+      timestamp: 1,
+    };
+    render(<JobNoticeCard jobId="job_1" elapsedMs={17_000} status="success" />);
+
+    // The verdict and the duration already say what happened; the final frame's
+    // last line is whatever the log happened to end with.
+    expect(screen.queryByText(/typescript/)).toBeNull();
+    expect(screen.getByText('· Done')).toBeInTheDocument();
   });
 
   it('opens into the job row and the first output page', async () => {

@@ -92,7 +92,10 @@ export default function JobNoticeCard({
     }
   };
 
-  const liveLine = progressLineFromEvent(live?.text);
+  // Only while it is running: a `final` frame's last line is the tail of the
+  // log (`-- typescript@5.9.2`, a PowerShell error fragment), which says nothing
+  // the verdict and the duration do not already say.
+  const liveLine = live?.phase === 'progress' ? progressLineFromEvent(live.text) : null;
   const duration =
     typeof elapsedMs === 'number'
       ? formatGuardDuration(elapsedMs)
@@ -108,12 +111,12 @@ export default function JobNoticeCard({
         : undefined;
 
   return (
-    <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300">
+    <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-xs text-neutral-600 sm:py-1 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex w-full items-center gap-1.5 text-left leading-4"
+        className="flex w-full items-center gap-1.5 text-left leading-4 sm:py-0.5"
       >
         <Info size={13} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate">
