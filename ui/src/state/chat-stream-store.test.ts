@@ -64,6 +64,91 @@ describe('ChatStreamStore', () => {
     expect(store.snapshot('s1').messages.map((m) => m.id)).toEqual(['b']);
   });
 
+  // Guard notices: the live half of a trace note. `applyEvent` is private on
+  // purpose (the transport owns it), so the reducer is driven through it here
+  // rather than through a production seam added only for tests.
+  const applyEvent = (store: ChatStreamStore, event: Record<string, unknown>): void => {
+    store.echo('s1', 'p1', []);
+    const stream = store.peek('s1') as unknown as { applyEvent: (e: unknown) => void };
+    stream.applyEvent(event);
+  };
+
+  it('renders a guard notice as its own row and closes the bubble above it', () => {
+    const store = new ChatStreamStore();
+    applyEvent(store, { type: 'turn_start' });
+    applyEvent(store, { type: 'text_delta', data: 'before the notice' });
+    applyEvent(store, {
+      type: 'guard',
+      id: 'j1',
+      kind: 'job_result',
+      text: '[system] job j1 finished',
+      elapsedMs: 89_000,
+    });
+
+    const messages = store.snapshot('s1').messages;
+    const guard = messages.find((m) => m.id === 'guard-j1');
+    expect(guard?.segments).toEqual([
+      {
+        type: 'guard',
+        id: 'j1',
+        kind: 'job_result',
+        text: '[system] job j1 finished',
+        elapsedMs: 89_000,
+      },
+    ]);
+    // The answer that follows belongs below the notice, so the text streamed
+    // before it was published as the bubble above.
+    const before = messages.find((m) => m.content === 'before the notice');
+    expect(before).toBeDefined();
+    expect(messages.indexOf(before!)).toBeLessThan(messages.indexOf(guard!));
+  });
+
+  it('keeps a re-delivered guard notice in place', () => {
+    // The notice is published when the job settles and again when the model
+    // reads it; the second delivery must not move the card or add a second one.
+    const store = new ChatStreamStore();
+    const notice = {type: 'guard', id: 'j1', kind: 'job_result', text: 'done', elapsedMs: 1000};
+    applyEvent(store, notice);
+    const first = store.snapshot('s1').messages.find((m) => m.id === 'guard-j1')!;
+    applyEvent(store, notice);
+    const messages = store.snapshot('s1').messages;
+    expect(messages.filter((m) => m.id === 'guard-j1')).toHaveLength(1);
+    expect(messages.find((m) => m.id === 'guard-j1')!.created_at).toBe(first.created_at);
+  });
+
+  it('retires the live guard row once the refetch carries the same id', () => {
+    const store = new ChatStreamStore();
+    applyEvent(store, { type: 'guard', id: 'j1', kind: 'job_result', text: 'done' });
+    expect(store.snapshot('s1').messages.map((m) => m.id)).toEqual(['guard-j1']);
+
+    store.pruneAfterRefetch('s1', [
+      msg({
+        id: 'answer',
+        segments: [{ type: 'guard', id: 'j1', kind: 'job_result', text: 'done' }],
+      }),
+    ]);
+    expect(store.snapshot('s1').messages).toHaveLength(0);
+  });
+
+  it('retires a guard with no id by the wording key the server dedupes on', () => {
+    const store = new ChatStreamStore();
+    applyEvent(store, {
+      type: 'guard',
+      kind: 'repeat_success',
+      text: 'same call succeeded 3 times',
+    });
+    const liveId = `guard-repeat_success\u0000same call succeeded 3 times`;
+    expect(store.snapshot('s1').messages.map((m) => m.id)).toEqual([liveId]);
+
+    store.pruneAfterRefetch('s1', [
+      msg({
+        id: 'answer',
+        segments: [{ type: 'guard', kind: 'repeat_success', text: 'same call succeeded 3 times' }],
+      }),
+    ]);
+    expect(store.snapshot('s1').messages).toHaveLength(0);
+  });
+
   it('returns the same snapshot object until something changes', () => {
     const store = new ChatStreamStore();
     store.echo('s1', 'p1', [msg({ id: 'm1' })]);

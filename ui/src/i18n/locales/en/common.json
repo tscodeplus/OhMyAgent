@@ -2074,6 +2074,21 @@
 "job_resultDone": "Background job finished in {{duration}}",
     "unknown": "A steering notice was injected"
   },
+  "jobNotice": {
+    "status": "Status",
+    "task": "Task",
+    "command": "Command",
+    "exitCode": "Exit code",
+    "worker": "Worker",
+    "cwd": "Working directory",
+    "started": "Started",
+    "ended": "Ended",
+    "output": "Output",
+    "bytes": "{{n}} bytes total",
+    "loadMore": "Load more",
+    "loading": "Loading…",
+    "unavailable": "This job's details could not be read (it may have been cleaned up, or the bot layer is off)"
+  },
   "bots": {
     "title": "Bots",
     "running": "Running",

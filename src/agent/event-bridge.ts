@@ -9,6 +9,8 @@ import type { ReplyDispatcher, TurnPhase, Usage } from '../app/types.js';
 import type { Logger } from 'pino';
 import { computeCacheHitRate } from '../channel/usage-summary.js';
 import { i18n } from '../i18n/index.js';
+import { extractUserText } from '../shared/text-extract.js';
+import { guardNoticeId } from '../shared/guard-notice.js';
 import { buildFriendlyErrorMessage, qualifyModelRef } from './provider-error.js';
 import { getTurnReasoning } from './reasoning-display.js';
 import {
@@ -438,6 +440,37 @@ export class EventBridge {
           // counter is what tells the strip the previous tool round closed.
           this.emitPhase('reasoning', undefined, true);
           break;
+
+        case 'message_end': {
+          // A guard notice reached the model's context: the loop drained the
+          // steer, or the turn opened with one (a job wake). Published here and
+          // not at injection time, because a notice can sit in the steering
+          // queue across a round boundary (or into the next turn) and a live
+          // card must not claim something the model has not read yet.
+          const msg = event.message as {
+            role?: string;
+            content?: unknown;
+            ohmyagentGuard?: string;
+            ohmyagentGuardId?: string;
+            ohmyagentGuardElapsedMs?: number;
+          };
+          if (msg.role === 'user' && msg.ohmyagentGuard) {
+            const text = extractUserText(msg.content).trim();
+            try {
+              this.replyDispatcher.onGuardNotice?.({
+                id: guardNoticeId(msg.ohmyagentGuard, text, msg.ohmyagentGuardId),
+                kind: msg.ohmyagentGuard,
+                text,
+                ...(typeof msg.ohmyagentGuardElapsedMs === 'number'
+                  ? { elapsedMs: msg.ohmyagentGuardElapsedMs }
+                  : {}),
+              });
+            } catch {
+              /* best-effort: a live note must never fail the turn */
+            }
+          }
+          break;
+        }
 
         case 'message_update': {
           const sub = event.assistantMessageEvent;

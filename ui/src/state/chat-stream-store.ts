@@ -322,6 +322,22 @@ function isStreamOnlyCard(m: Message): boolean {
 }
 
 /**
+ * Prefix of the streaming row a live guard notice occupies.
+ *
+ * A guard is not a chat row: it is the live half of a trace note the server
+ * persists INSIDE the next assistant row. So the live row is keyed by the same
+ * id the persisted segment carries (`guard-<id>`), which is what lets a refetch
+ * retire it by identity instead of by guessing at its content.
+ */
+const GUARD_MESSAGE_PREFIX = 'guard-';
+
+function guardIdOf(m: Message): string | undefined {
+  return m.id.startsWith(GUARD_MESSAGE_PREFIX)
+    ? m.id.slice(GUARD_MESSAGE_PREFIX.length)
+    : undefined;
+}
+
+/**
  * True for cards still waiting for the user, which are pinned to the END of the
  * streaming list: they are a pause point, so anything streamed after them would
  * otherwise render below the buttons.
@@ -415,6 +431,11 @@ class SessionStream {
   private steerPending = false;
   private approvalMessages = new Map<string, Message>();
   private questionMessages = new Map<string, Message>();
+  /**
+   * Guard ids a refetch proved persisted (their trace note is in a saved row).
+   * A replayed baseline must not resurrect the live card it replaced.
+   */
+  private settledGuards = new Set<string>();
   /** Turn nesting count — `done` only stops the spinner on the last one. */
   private activeTurns = 0;
 
@@ -688,7 +709,23 @@ class SessionStream {
    */
   pruneAfterRefetch(fetched: Message[]): void {
     const fetchedIds = new Set(fetched.map((m) => m.id));
+    // Guard notices are not rows of their own in history: they are segments of
+    // the assistant row that followed them. Collect their ids from there, and
+    // remember them so a replayed baseline cannot bring the live card back.
+    const persistedGuards = new Set<string>();
+    for (const m of fetched) {
+      for (const seg of m.segments ?? []) {
+        // Same key the live notice uses: an explicit id when the notice has an
+        // identity (a job), its wording otherwise.
+        if (seg.type === 'guard') {
+          persistedGuards.add(seg.id ?? `${seg.kind || 'unknown'}\u0000${seg.text || ''}`);
+        }
+      }
+    }
+    for (const id of persistedGuards) this.settledGuards.add(id);
     const kept = this.messages.filter((m) => {
+      const guardId = guardIdOf(m);
+      if (guardId !== undefined) return !persistedGuards.has(guardId);
       if (isStreamOnlyCard(m)) return true;
       if (fetchedIds.has(m.id)) return false;
       if (this.steerEchoes.has(m.id)) return false;
@@ -711,6 +748,9 @@ class SessionStream {
       this.setMessages(kept);
     }
     if (this.completedBubbles.size > 100) this.completedBubbles.clear();
+    // Same hygiene for settled guard ids: they only exist to suppress a replay
+    // of a notice the transcript already holds.
+    if (this.settledGuards.size > 200) this.settledGuards.clear();
   }
 
   /**
@@ -1107,7 +1147,10 @@ class SessionStream {
     // side — the baseline replays only the assistant side of the turn, so
     // keep those and rebuild everything else from the log.
     this.setMessages(
-      this.messages.filter((m) => m.role === 'user' || isStreamOnlyCard(m) || m.harnessImprovement),
+      this.messages.filter(
+        (m) =>
+          m.role === 'user' || isStreamOnlyCard(m) || m.harnessImprovement || guardIdOf(m),
+      ),
     );
     this.activeTurns = 0;
     this.steerPending = false;
@@ -1434,6 +1477,45 @@ class SessionStream {
           // Nothing to record — still surface the cleared flag (see turn_start).
           this.notify();
         }
+        break;
+      }
+
+      case 'guard': {
+        // A guard notice (OhMyAgent). It is a timeline boundary, exactly like
+        // the persisted transcript splits the row there: close the bubble so
+        // the answer that follows the notice renders BELOW it.
+        //
+        // The same notice arrives twice by design: once when the job settles
+        // (so the card is live, not batched behind a long tool call) and once
+        // when the model actually reads the steer at a round boundary. The id
+        // is what makes the second one a no-op instead of a jump.
+        const guardId = event.id || `${event.kind || 'unknown'}\u0000${event.text || ''}`;
+        if (this.settledGuards.has(guardId)) break;
+        const msgId = `${GUARD_MESSAGE_PREFIX}${guardId}`;
+        const existing = this.messages.find((m) => m.id === msgId);
+        if (!existing) {
+          this.closeBubble(summarizeTurnTrace(event));
+          this.resetActivitySegment();
+        }
+        const guardMsg: Message = {
+          id: msgId,
+          session_id: this.sessionId,
+          role: 'assistant',
+          content: '',
+          segments: [
+            {
+              type: 'guard',
+              id: guardId,
+              kind: event.kind,
+              text: event.text,
+              ...(typeof event.elapsedMs === 'number' ? { elapsedMs: event.elapsedMs } : {}),
+            },
+          ],
+          // Keep the first stamp: the card marks when the job settled, and a
+          // re-delivery at the round boundary must not move it down the list.
+          created_at: existing?.created_at ?? new Date().toISOString(),
+        };
+        this.applyMessages([guardMsg]);
         break;
       }
 

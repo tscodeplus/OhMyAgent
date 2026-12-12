@@ -2074,6 +2074,21 @@
 "job_resultDone": "后台作业已结束，耗时 {{duration}}",
     "unknown": "已向模型注入引导提示"
   },
+  "jobNotice": {
+    "status": "状态",
+    "task": "任务",
+    "command": "命令",
+    "exitCode": "退出码",
+    "worker": "Worker",
+    "cwd": "工作目录",
+    "started": "开始",
+    "ended": "结束",
+    "output": "输出",
+    "bytes": "共 {{n}} 字节",
+    "loadMore": "加载更多",
+    "loading": "加载中…",
+    "unavailable": "读不到这个作业的详情（可能已被清理，或 Bot 未启用）"
+  },
   "bots": {
     "title": "Bot",
     "running": "在跑",

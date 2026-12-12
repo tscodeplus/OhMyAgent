@@ -112,10 +112,13 @@ export interface MessageSegment {
   /** Skill name for 'skill' type segments. */
   name?: string;
   /** Guard notice kind for 'guard' segments: budget_warning | budget_halt |
-   *  repeat_failure | repeat_success. Rendered as a localized trace note. */
+   *  repeat_failure | repeat_success | job_result. Rendered as a localized trace note. */
   kind?: string;
   /** Model-facing wording of a 'guard' notice (tooltip / unknown-kind fallback). */
   text?: string;
+  /** Identity shared with the live notice (see the `guard` SSE event): the
+   *  client drops its live card once a row carries this id. */
+  id?: string;
   /** Wall-clock of the job a `job_result` notice reports, for the trace label. */
   elapsedMs?: number;
 }

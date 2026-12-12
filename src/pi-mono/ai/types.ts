@@ -645,6 +645,12 @@ export interface UserMessage {
 	ohmyagentGuard?: "budget_warning" | "budget_halt" | "repeat_failure" | "repeat_success" | "job_result";
 	/** OhMyAgent: wall-clock of the job a `job_result` notice reports (trace note). */
 	ohmyagentGuardElapsedMs?: number;
+	/**
+	 * OhMyAgent: stable identity of this guard notice (a job id for `job_result`).
+	 * The persisted trace note carries the same id, so a live notice pushed to the
+	 * WebUI and the row it later becomes are one item, not two.
+	 */
+	ohmyagentGuardId?: string;
 }
 
 export interface AssistantMessage {

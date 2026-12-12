@@ -1108,6 +1108,22 @@ export interface Usage {
  */
 export type TurnPhase = 'reasoning' | 'composing' | 'tool';
 
+/**
+ * One system-injected guard notice, as a live surface sees it (OhMyAgent).
+ *
+ * `id` is the identity the persisted trace note carries too: a WebUI client can
+ * merge the live card and the row it becomes by id instead of by wording.
+ */
+export interface GuardNotice {
+  id: string;
+  /** `budget_warning` | `budget_halt` | `repeat_failure` | `repeat_success` | `job_result`. */
+  kind: string;
+  /** Model-facing wording (tooltip / unknown-kind fallback). */
+  text: string;
+  /** Wall-clock of the job a `job_result` notice reports. */
+  elapsedMs?: number;
+}
+
 export interface ReplyDispatcher {
   onStart(): void | Promise<void>;
   onTextDelta(delta: string): void;
@@ -1140,6 +1156,13 @@ export interface ReplyDispatcher {
   setReasoningStrength?(strength: { policy: string; level: string }): void;
   /** Skill activation, rendered as a step of the turn's work summary. */
   onSkillActivated?(skillName: string): void;
+  /**
+   * A guard notice entered the model's context (OhMyAgent). Optional — only
+   * surfaces that render trace notes implement it. Fired when the message is
+   * consumed by the loop, not when it is queued, so a live card never claims
+   * something the model has not read yet.
+   */
+  onGuardNotice?(notice: GuardNotice): void;
   /**
    * Stream retry/fallback progress (OhMyAgent). Optional — channels without a
    * transient status surface simply skip implementation. Fired when a model

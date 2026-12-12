@@ -131,6 +131,27 @@ describe('formatMessageRows — skill segments', () => {
     expect(row.segments?.[0]).toMatchObject({ type: 'guard', elapsedMs: 305_691 });
   });
 
+  it('carries the guard notice identity through the projection', () => {
+    // The live WebUI card is keyed by the same id; a projection that drops it
+    // leaves the client matching on wording to retire the card it already drew.
+    const [row] = formatMessageRows([
+      assistantRow('跑完了', {
+        segments: [
+          {
+            type: 'guard',
+            id: 'job_42',
+            kind: 'job_result',
+            text: '[system] Background job job_42 has finished',
+            elapsedMs: 12_000,
+          },
+          { type: 'text', content: '跑完了' },
+        ],
+      }),
+    ]);
+
+    expect(row.segments?.[0]).toMatchObject({ type: 'guard', id: 'job_42' });
+  });
+
   it('projects the recorded reasoning strength into the footer', () => {
     // `auto` is resolved per turn, so a historical row must carry BOTH the
     // policy and the level it resolved to — otherwise reopening a session

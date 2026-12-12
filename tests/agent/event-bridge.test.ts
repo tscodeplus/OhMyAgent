@@ -663,6 +663,64 @@ describe('EventBridge', () => {
   });
 
   // ------------------------------------------------------------------ token calibration pairing (review #P13)
+  // ------------------------------------------------------------------ guard notices
+  describe('guard notices', () => {
+    it('publishes a job notice with the job id as its identity', async () => {
+      const onGuardNotice = vi.fn();
+      dispatcher.onGuardNotice = onGuardNotice;
+      bridge.start(agent as never);
+      await agent.emit({
+        type: 'message_end',
+        message: {
+          role: 'user',
+          content: [{ type: 'text', text: '[system] Background job j1 has finished' }],
+          timestamp: 1,
+          ohmyagentGuard: 'job_result',
+          ohmyagentGuardId: 'j1',
+          ohmyagentGuardElapsedMs: 89_000,
+        },
+      });
+      expect(onGuardNotice).toHaveBeenCalledWith({
+        id: 'j1',
+        kind: 'job_result',
+        text: '[system] Background job j1 has finished',
+        elapsedMs: 89_000,
+      });
+    });
+
+    it('falls back to the wording as the identity when the notice has none', async () => {
+      const onGuardNotice = vi.fn();
+      dispatcher.onGuardNotice = onGuardNotice;
+      bridge.start(agent as never);
+      await agent.emit({
+        type: 'message_end',
+        message: {
+          role: 'user',
+          content: '[system] The same tool call has succeeded 3 times in a row.',
+          timestamp: 1,
+          ohmyagentGuard: 'repeat_success',
+        },
+      });
+      // Same key the persister dedupes on, so live and history agree.
+      expect(onGuardNotice).toHaveBeenCalledWith({
+        id: 'repeat_success\u0000[system] The same tool call has succeeded 3 times in a row.',
+        kind: 'repeat_success',
+        text: '[system] The same tool call has succeeded 3 times in a row.',
+      });
+    });
+
+    it('ignores a user message that is not a guard', async () => {
+      const onGuardNotice = vi.fn();
+      dispatcher.onGuardNotice = onGuardNotice;
+      bridge.start(agent as never);
+      await agent.emit({
+        type: 'message_end',
+        message: { role: 'user', content: 'hello', timestamp: 1 },
+      });
+      expect(onGuardNotice).not.toHaveBeenCalled();
+    });
+  });
+
   describe('token calibration pairing on agent_end', () => {
     const CAL_SESSION = 'sess-calibration';
 

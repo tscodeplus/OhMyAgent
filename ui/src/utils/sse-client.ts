@@ -28,6 +28,13 @@ export type SSEEventType =
   | 'approval_resolved'
   | 'approval_status'
   | 'skill_activated'
+  /**
+   * A guard notice entered the model's context (OhMyAgent): `id` is the
+   * identity the persisted trace note carries too, `kind` the label, `text`
+   * the model-facing wording and `elapsedMs` the job's wall clock. Rendered as
+   * a trace note in the timeline, then replaced by the saved row.
+   */
+  | 'guard'
   | 'stream_retry'
   | 'user_question'
   | 'user_question_resolved'
@@ -78,6 +85,11 @@ export interface SSEEvent {
   since?: number;
   /** Turn summary attached to `done` (counts and durations, never text). */
   trace?: { reasoningMs?: number; toolCount?: number; judgeCount?: number; steps?: unknown[] };
+  /** Guard notice fields (see the `guard` event). */
+  id?: string;
+  kind?: string;
+  text?: string;
+  elapsedMs?: number;
   // User question fields
   requestId?: string;
   question?: string;

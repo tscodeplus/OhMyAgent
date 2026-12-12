@@ -9,7 +9,7 @@
 import type { FastifyInstance } from 'fastify';
 import type Database from 'better-sqlite3';
 import type { AgentService } from '../../agent/agent-service.js';
-import type { ReplyDispatcher, TurnPhase, Usage, FooterConfig } from '../types.js';
+import type { ReplyDispatcher, TurnPhase, Usage, FooterConfig, GuardNotice } from '../types.js';
 import type { ProjectStore } from './project-store.js';
 import type { AgentManager } from '../../agent/agent-manager.js';
 import type { AppConfig } from '../../app/types.js';
@@ -349,6 +349,18 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     // A dedicated event: the strip renders it as a step of the timeline, and the
     // persister stores it so the settled summary keeps the activation.
     this.callback({ type: 'skill_activated', data: skillName });
+  }
+  onGuardNotice(notice: GuardNotice): void {
+    // The live half of a trace note. The id is the same one the persisted
+    // segment carries, so the client merges the two instead of showing the
+    // notice twice once the turn is saved.
+    this.callback({
+      type: 'guard',
+      id: notice.id,
+      kind: notice.kind,
+      text: notice.text,
+      ...(typeof notice.elapsedMs === 'number' ? { elapsedMs: notice.elapsedMs } : {}),
+    });
   }
   onStreamRetry(info: {
     scope: 'retry' | 'fallback';

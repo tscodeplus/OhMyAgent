@@ -1,0 +1,134 @@
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import i18n from '../../i18n/config';
+import type { BotJobDetail } from '../../types/bots';
+
+const fetchBotJob = vi.fn();
+const fetchBotJobOutput = vi.fn();
+
+vi.mock('../../utils/api', () => ({
+  fetchBotJob: (...args: unknown[]) => fetchBotJob(...args),
+  fetchBotJobOutput: (...args: unknown[]) => fetchBotJobOutput(...args),
+}));
+
+vi.mock('../../state/bot-progress', () => ({
+  useBotJobEvent: () => undefined,
+  progressLineFromEvent: () => null,
+}));
+
+import JobNoticeCard from './JobNoticeCard';
+
+beforeAll(async () => {
+  await i18n.changeLanguage('en');
+});
+
+const detail: BotJobDetail = {
+  id: 'job_1',
+  botId: 'dev',
+  workerId: 'win',
+  harness: 'exec',
+  cwd: 'E:/Code',
+  status: 'success',
+  startedAt: 1_700_000_000_000,
+  endedAt: 1_700_000_050_000,
+  exitCode: 0,
+  sessionRef: null,
+  channel: 'webui',
+  chatId: 'c1',
+  requestedBy: 'u1',
+  needsApproval: false,
+  progressLine: null,
+  rejection: null,
+  outputBytes: 20,
+  prompt: 'do the thing',
+  command: 'powershell -File thing.ps1',
+  outputHead: null,
+  outputTail: null,
+  spilled: false,
+  triggerMsg: null,
+};
+
+describe('JobNoticeCard', () => {
+  beforeEach(() => {
+    fetchBotJob.mockReset();
+    fetchBotJobOutput.mockReset();
+    fetchBotJob.mockResolvedValue({ enabled: true, job: detail, botId: 'dev' });
+  });
+
+  it('stays a one-line note until opened', () => {
+    render(<JobNoticeCard jobId="job_1" elapsedMs={89_000} />);
+
+    expect(screen.getByText('job_1')).toBeInTheDocument();
+    expect(screen.getByText('· 1m 29s')).toBeInTheDocument();
+    // Opening is the only thing that costs a request.
+    expect(fetchBotJob).not.toHaveBeenCalled();
+  });
+
+  it('opens into the job row and the first output page', async () => {
+    fetchBotJobOutput.mockResolvedValue({
+      enabled: true,
+      text: 'line one\n',
+      offset: 0,
+      nextOffset: 9,
+      totalBytes: 20,
+      eof: false,
+    });
+    render(<JobNoticeCard jobId="job_1" />);
+
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+
+    await waitFor(() => expect(screen.getByText('Done')).toBeInTheDocument());
+    expect(fetchBotJob).toHaveBeenCalledWith('job_1');
+    expect(fetchBotJobOutput).toHaveBeenCalledWith('job_1', { offset: 0, limit: 4000 });
+    expect(screen.getByText('win · exec')).toBeInTheDocument();
+    // What the job was actually asked to do, not just its verdict.
+    expect(screen.getByText('do the thing')).toBeInTheDocument();
+    expect(screen.getByText('powershell -File thing.ps1')).toBeInTheDocument();
+    expect(screen.getByText('E:/Code')).toBeInTheDocument();
+    expect(screen.getByText(/line one/)).toBeInTheDocument();
+  });
+
+  it('appends the next page instead of replacing what is shown', async () => {
+    fetchBotJobOutput
+      .mockResolvedValueOnce({
+        enabled: true,
+        text: 'line one\n',
+        offset: 0,
+        nextOffset: 9,
+        totalBytes: 20,
+        eof: false,
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        text: 'line two\n',
+        offset: 9,
+        nextOffset: 18,
+        totalBytes: 20,
+        eof: true,
+      });
+    render(<JobNoticeCard jobId="job_1" />);
+
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    await waitFor(() => expect(screen.getByText(/line one/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    await waitFor(() => expect(screen.getByText(/line two/)).toBeInTheDocument());
+    expect(fetchBotJobOutput).toHaveBeenLastCalledWith('job_1', { offset: 9, limit: 4000 });
+    // The first page is still there: the log grows, it does not page over.
+    expect(screen.getByText(/line one/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('falls back to the notice wording when the job row is gone', async () => {
+    fetchBotJob.mockRejectedValue(new Error('HTTP 404'));
+    render(<JobNoticeCard jobId="job_old" fallbackText="[system] job finished" />);
+
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/This job's details could not be read/)).toBeInTheDocument(),
+    );
+    expect(screen.getByText('HTTP 404')).toBeInTheDocument();
+    expect(screen.getByText('[system] job finished')).toBeInTheDocument();
+  });
+});

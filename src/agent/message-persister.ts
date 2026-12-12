@@ -34,7 +34,23 @@ export interface PersistMessagesOptions {
   /** Persisted message counter (mutated in-place). */
   runtime: {
     persistedMessageCount: number;
+    /**
+     * Whole-turn wall clock, known once the turn is over. Stamped on the turn's
+     * LAST row only (see `rowElapsed`).
+     */
     turnElapsed?: number;
+    /**
+     * When this turn started, so an intermediate row can report the elapsed
+     * time AT THAT ROW instead of inheriting the turn's total. Every row of a
+     * turn used to show the same number, which made the footer useless for
+     * telling one segment of a long turn from another.
+     */
+    turnStartedAt?: number;
+    /**
+     * Where the last written row ended, so the next row's footer measures only
+     * its own span. Mutated in place and reset at turn start.
+     */
+    lastRowBoundaryAt?: number;
     footerConfig?: FooterConfig;
     agentName?: string;
     /** Skill name activated for this turn (consumed on first assistant message). */
@@ -71,6 +87,12 @@ type GuardSegment = {
   type: 'guard';
   kind: string;
   text: string;
+  /**
+   * Identity shared with the live notice the WebUI already rendered (a job id
+   * for `job_result`). The client drops its live card when the row carrying
+   * this id arrives, so one notice never shows twice.
+   */
+  id?: string;
   /**
    * How long the job ran, for `job_result` — the trace note reads better as
    * "finished, took 1m 29s" than as a bare "a job settled", and the row is the
@@ -263,7 +285,11 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     const takeGuardSegments = (): GuardSegment[] => {
       const taken: GuardSegment[] = [];
       for (const guard of pendingGuards) {
-        const key = `${guard.kind}\u0000${guard.text}`;
+        // By id when the notice has one: a job is one notice even if its
+        // wording is rendered slightly differently live and in history. The
+        // wording stays the fallback key for guards with no identity of
+        // their own, which is what this dedupe has always been.
+        const key = guard.id ?? `${guard.kind}\u0000${guard.text}`;
         if (emittedGuards.has(key)) continue;
         emittedGuards.add(key);
         taken.push(guard);
@@ -313,9 +339,40 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       };
     };
 
+    /**
+     * Elapsed time to show on ONE row: the span since the previous row.
+     *
+     * The turn's rows are written in one pass at `agent_end`, so a cumulative
+     * number (the clock at each row, or worse the turn total) repeats itself:
+     * two bubbles of a four-minute turn both claimed four minutes, and the
+     * second number contained the first. Each row now reports only its own
+     * span, measured from where the previous row ended, so the numbers sum to
+     * the turn instead of nesting. The boundary is kept on the runtime because
+     * a turn is persisted in several calls (eager user row, pre-complete, error
+     * path) and each call must continue where the last one stopped.
+     */
+    const rowElapsed = (
+      isFinal: boolean,
+      boundaryTs?: number,
+      lastTs?: number,
+    ): number | undefined => {
+      const startedAt = runtime.turnStartedAt;
+      const endedAt = isFinal
+        ? startedAt !== undefined && runtime.turnElapsed !== undefined
+          ? startedAt + runtime.turnElapsed
+          : undefined
+        : (boundaryTs ?? lastTs);
+      if (startedAt === undefined || endedAt === undefined) return runtime.turnElapsed;
+      const from = runtime.lastRowBoundaryAt ?? startedAt;
+      runtime.lastRowBoundaryAt = Math.max(from, endedAt);
+      return Math.max(0, endedAt - from);
+    };
+
     const flushPendingAssistant = (isFinal: boolean, boundaryTs?: number) => {
       const pending = pendingAssistant!;
-      if (!pending || pending.blocks.length === 0) return;
+      // An empty group is still worth a row when a guard notice is waiting:
+      // the notice is a point in the timeline, and it is the row's whole content.
+      if (!pending || (pending.blocks.length === 0 && pendingGuards.length === 0)) return;
 
       // Guard notices that arrived before this row belong above its segments.
       const guardSegments = takeGuardSegments();
@@ -458,7 +515,8 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       if (pendingModelRef) meta.model = pendingModelRef;
       const agentName = agent.ohmyagent_agentName || runtime.agentName;
       if (agentName) meta.agentName = agentName;
-      if (runtime.turnElapsed) meta.elapsed = runtime.turnElapsed;
+      const rowElapsedMs = rowElapsed(isFinal, boundaryTs, pending.lastTimestamp);
+      if (rowElapsedMs) meta.elapsed = rowElapsedMs;
       if (runtime.footerConfig) meta.footerConfig = runtime.footerConfig;
       // Cache reading of the turn that produced this reply (cache-head.ts): the
       // head it was billed under plus the classified verdict, so a past 0% is
@@ -554,12 +612,25 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           }
           const guardElapsedMs = (msg as { ohmyagentGuardElapsedMs?: number })
             .ohmyagentGuardElapsedMs;
+          const guardText = extractUserText(msg.content).trim();
+          const guardId = (msg as { ohmyagentGuardId?: string }).ohmyagentGuardId;
           pendingGuards.push({
             type: 'guard',
             kind: guardKind,
-            text: extractUserText(msg.content).trim(),
+            text: guardText,
+            // Only a real identity is stored. A guard with none is still
+            // deduped by its wording, and the client derives the same key.
+            ...(guardId ? { id: guardId } : {}),
             ...(typeof guardElapsedMs === 'number' ? { elapsedMs: guardElapsedMs } : {}),
           });
+          // The notice happened HERE, not before whatever the model does next.
+          // Carrying it into the next assistant group made history read as if
+          // the whole later answer had already been produced when the job
+          // settled (the live card was drawn on time, the saved one was not).
+          // So it gets its own row, stamped at the notice.
+          pendingAssistant = { blocks: [], lastTimestamp: msg.timestamp };
+          flushPendingAssistant(false, msg.timestamp);
+          pendingAssistant = null;
           continue;
         }
         if (pendingAssistant !== null) {
@@ -728,7 +799,8 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             if (msgModelRef) meta.model = msgModelRef;
             const agentName = agent.ohmyagent_agentName || runtime.agentName;
             if (agentName) meta.agentName = agentName;
-            if (runtime.turnElapsed) meta.elapsed = runtime.turnElapsed;
+            const streamElapsed = rowElapsed(false, undefined, msg.timestamp);
+            if (streamElapsed) meta.elapsed = streamElapsed;
             if (runtime.footerConfig) meta.footerConfig = runtime.footerConfig;
             const streamHead = getHeadFingerprint(agent);
             if (streamHead)

@@ -305,6 +305,8 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         name?: string;
         kind?: string;
         text?: string;
+        id?: string;
+        elapsedMs?: number;
       }> = [];
       for (const seg of meta.segments as Array<{
         type: string;
@@ -326,6 +328,10 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
             type: 'guard',
             kind: seg.kind || '',
             text: seg.text || '',
+            // The notice's identity, shared with the live event that already
+            // rendered it: without it the client has to match on wording to
+            // retire the live card, and a job whose wording differs lingers twice.
+            ...(seg.id ? { id: seg.id } : {}),
             // The job's wall clock: the trace note reads "finished, took 5m 06s"
             // instead of a bare "a job settled".
             ...(typeof seg.elapsedMs === 'number' ? { elapsedMs: seg.elapsedMs } : {}),

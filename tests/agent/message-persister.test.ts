@@ -246,7 +246,7 @@ describe('persistMessages counter semantics', () => {
 
     // Both notices survive as trace segments, in injection order.
     const segments = rows
-      .filter((r) => r.role === 'assistant')
+      .filter((r) => r.role === 'assistant' && r.metadata)
       .flatMap((r) => (JSON.parse(String(r.metadata)).segments ?? []) as Array<{ type: string }>)
       .filter((seg) => seg.type === 'guard');
     expect(segments).toEqual([
@@ -318,7 +318,64 @@ describe('persistMessages counter semantics', () => {
     });
   });
 
-  it('attaches a guard notice to a text-only answer row too', async () => {
+  it('carries the job id onto the guard segment so the live card can be retired', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑一下'),
+        {
+          ...guardMsg('job_result', '[system] Background job j1 has finished'),
+          ohmyagentGuardId: 'j1',
+          ohmyagentGuardElapsedMs: 12_000,
+        } as never,
+        assistantMsg('跑完了'),
+      ]),
+      sessionKey: 's-guard-id',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    expect(JSON.parse(String(assistant.metadata)).segments[0]).toMatchObject({
+      type: 'guard',
+      kind: 'job_result',
+      id: 'j1',
+      elapsedMs: 12_000,
+    });
+  });
+
+  it('dedupes by id, so one job is one note even when its wording changes', async () => {
+    const { rows, repo } = setup();
+    const t = Date.now();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑一下', t),
+        { ...guardMsg('job_result', 'first wording', t + 1), ohmyagentGuardId: 'j1' } as never,
+        assistantMsg('中间答复', t + 2),
+        { ...guardMsg('job_result', 'second wording', t + 3), ohmyagentGuardId: 'j1' } as never,
+        assistantMsg('最终答复', t + 4),
+      ]),
+      sessionKey: 's-guard-dedupe',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const guardSegments = rows
+      .filter((r) => r.role === 'assistant')
+      .flatMap((r) => JSON.parse(String(r.metadata ?? '{}')).segments ?? [])
+      .filter((seg: { type: string }) => seg.type === 'guard');
+    expect(guardSegments).toHaveLength(1);
+    expect(guardSegments[0]).toMatchObject({ id: 'j1', text: 'first wording' });
+  });
+
+  it('gives a guard notice its own row ahead of the answer', async () => {
+    // The notice is a point in time. Attaching it to the next assistant group
+    // made history read as if the whole later answer had already happened when
+    // the job settled, so it is written where it arrived.
     const { rows, repo } = setup();
     await persistMessages({
       agent: makeAgent([
@@ -333,16 +390,81 @@ describe('persistMessages counter semantics', () => {
       ensureSession: () => {},
     } as never);
 
-    const assistant = rows.find((r) => r.role === 'assistant')!;
-    expect(JSON.parse(String(assistant.metadata)).segments).toEqual([
+    const assistantRows = rows.filter((r) => r.role === 'assistant');
+    expect(assistantRows.map((r) => r.content)).toEqual(['', '已经查过了']);
+    expect(JSON.parse(String(assistantRows[0]!.metadata)).segments).toEqual([
       {
         type: 'guard',
         kind: 'repeat_success',
         text: '[system] The same tool call has succeeded 3 times in a row.',
       },
-      { type: 'text', content: '已经查过了' },
     ]);
-    expect(assistant.content).toBe('已经查过了');
+  });
+
+  it('keeps the notice above the work that followed it', async () => {
+    // The row that used to absorb the notice also held everything the model did
+    // afterwards, so the card rendered above an answer that came much later.
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑'),
+        assistantToolCall('tc1'),
+        guardMsg('job_result', '[system] Background job job_1 has finished.'),
+        assistantToolCall('tc2'),
+        assistantMsg('两步都完成了'),
+      ]),
+      sessionKey: 's-guard-order',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const shapes = rows
+      .filter((r) => r.role === 'assistant')
+      .map((r) => {
+        const meta = r.metadata ? JSON.parse(String(r.metadata)) : {};
+        const segs = (meta.segments ?? []) as Array<{ type: string }>;
+        return [...segs.map((seg) => seg.type), ...(r.content ? ['text'] : [])].join('+');
+      });
+    // Notice row first (it has nothing but the note), and the answer row that
+    // follows no longer carries it.
+    expect(shapes[0]).toBe('guard');
+    expect(shapes.slice(1).some((shape) => shape.includes('guard'))).toBe(false);
+    expect(shapes[shapes.length - 1]).toContain('text');
+  });
+});
+
+describe('persistMessages footer elapsed', () => {
+  it('gives each row only its own span, so the numbers do not nest', async () => {
+    // Every row of a turn used to carry `turnElapsed`, so two bubbles of a
+    // four-minute turn both claimed four minutes and the second contained the
+    // first. Each row now reports the time since the previous row ended.
+    const { rows, repo } = setup();
+    const t0 = 1_700_000_000_000;
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑', t0),
+        guardMsg('budget_warning', '[system] budget', t0 + 20_000),
+        assistantMsg('答复', t0 + 50_000),
+      ]),
+      sessionKey: 's-row-elapsed',
+      runtime: { persistedMessageCount: 0, turnStartedAt: t0, turnElapsed: 50_000 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistantRows = rows.filter((r) => r.role === 'assistant');
+    const guardRow = assistantRows.find((r) =>
+      (JSON.parse(String(r.metadata ?? '{}')).segments ?? []).some(
+        (seg: { type: string }) => seg.type === 'guard',
+      ),
+    )!;
+    expect(JSON.parse(String(guardRow.metadata)).elapsed).toBe(20_000);
+    const answerRow = assistantRows[assistantRows.length - 1]!;
+    // 50s turn - 20s already reported = this row's own 30s, not the total.
+    expect(JSON.parse(String(answerRow.metadata)).elapsed).toBe(30_000);
   });
 });
 

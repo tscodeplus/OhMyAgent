@@ -27,6 +27,8 @@ import { REMARK_PLUGINS } from '../ui/markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
+import { formatGuardDuration } from '../../utils/format-duration';
+import JobNoticeCard from './JobNoticeCard';
 
 /** Thinking levels the reasoning dictionary has labels for (anything else renders raw). */
 const REASONING_LABELS = new Set([
@@ -259,25 +261,10 @@ function buildSegmentGroups(segments: MessageSegment[]): SegmentRenderGroup[] {
  * `job_result` is not — a background job finished and the model was woken to answer
  * it, which is the system working. Rendering that in the amber "went wrong" palette
  * told the operator the opposite of what had happened.
- */
-const GUARD_WARNING_CLASS =
+ */const GUARD_WARNING_CLASS =
   'flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300';
 const GUARD_INFO_CLASS =
   'flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300';
-
-/**
- * `1m 29s` — the shape an operator reads at a glance, minutes first because a
- * background job is measured in minutes and "89s" makes them do the division.
- */
-export function formatGuardDuration(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, '0')}m`;
-  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
-  return `${seconds}s`;
-}
 
 function GuardNote({
   kind,
@@ -668,14 +655,24 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                         </span>
                       </div>
                     ) : seg.type === 'guard' ? (
-                      // Never a chat row: it surfaces here, in the trace, with the
-                      // raw model-facing wording kept as the tooltip.
-                      <GuardNote
-                        key={`guard-${i}`}
-                        kind={seg.kind}
-                        text={seg.text}
-                        elapsedMs={seg.elapsedMs}
-                      />
+                      // Never a chat row: it surfaces here, in the trace. A job
+                      // notice knows its job id, so it opens into that job's row
+                      // and log instead of being a sentence with a tooltip.
+                      seg.kind === 'job_result' && seg.id ? (
+                        <JobNoticeCard
+                          key={`guard-${seg.id}`}
+                          jobId={seg.id}
+                          elapsedMs={seg.elapsedMs}
+                          fallbackText={seg.text}
+                        />
+                      ) : (
+                        <GuardNote
+                          key={seg.id ? `guard-${seg.id}` : `guard-${i}`}
+                          kind={seg.kind}
+                          text={seg.text}
+                          elapsedMs={seg.elapsedMs}
+                        />
+                      )
                     ) : seg.type === 'media' && seg.media ? (
                       <div key={`media-${i}`} className="my-1">
                         {seg.media.type === 'image' ? (

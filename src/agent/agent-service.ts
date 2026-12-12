@@ -48,6 +48,7 @@ import { waitForIdleWithTimeout } from '../shared/with-timeout.js';
 import { subscribeToolRunAudit } from './tool-audit.js';
 import { readInjectionReferences } from './context-transform.js';
 import { extractText } from '../shared/text-extract.js';
+import { guardNoticeId } from '../shared/guard-notice.js';
 import {
   toolSilenceWindowMs,
   type RuntimeBudgetedTool,
@@ -103,6 +104,13 @@ export interface AgentServiceOptions {
   guardKind?: 'job_result';
   /** How long the job ran, carried onto the guard note the transcript renders. */
   guardElapsedMs?: number;
+  /**
+   * Stable identity of the guard notice (the job id for a wake turn). It rides
+   * on the injected message and on the persisted trace note, so the live card a
+   * WebUI client renders and the row it becomes later reconcile by id instead of
+   * by wording.
+   */
+  guardId?: string;
   /** Factory to create a fresh channel-specific dispatcher for followUp (/steer, /btw). */
   replyDispatcherFactory?: () => ReplyDispatcher;
   /** Channel identifier for channel-aware features (e.g. cron delivery, approval UI routing). */
@@ -489,6 +497,10 @@ export class AgentService {
       auditUnsubscribe?: () => void;
       persistedMessageCount: number;
       turnElapsed?: number;
+      /** When the current turn started, for per-row elapsed times in the footer. */
+      turnStartedAt?: number;
+      /** Where the last persisted row of this turn ended (see rowElapsed). */
+      lastRowBoundaryAt?: number;
       /** Agent message count at the start of the current turn. Tool-call
        *  extraction (completion metrics, harness failure context) only
        *  considers messages after this baseline, so historical failures
@@ -960,6 +972,9 @@ export class AgentService {
     // cannot match its own query. Stamped before prompt() so the very first
     // transform call of the turn already sees it.
     runtime.turnContext.turnStartedAt = turnStart;
+    // A new turn starts its footer clock at zero: the rows of this turn are
+    // measured against each other, never against the previous turn's last row.
+    runtime.lastRowBoundaryAt = undefined;
 
     // Baseline for the current turn's message window — tool-call extraction
     // (completion metrics, harness failure analysis) only considers messages
@@ -972,6 +987,9 @@ export class AgentService {
     if (this.persistence && sessionId) {
       runtime.bridge.setPreCompleteCallback(async () => {
         // Compute elapsed now — agent_end has already fired so the turn is over.
+        // `turnStartedAt` is what lets the persister time each row against its
+        // own boundary: the turn total is only right for the last row.
+        runtime.turnStartedAt = turnStart;
         runtime.turnElapsed = Date.now() - turnStart;
         await this.persistMessages(agent, sessionId, runtime);
       });
@@ -1108,6 +1126,7 @@ export class AgentService {
         sessionId,
         options?.guardKind,
         options?.guardElapsedMs,
+        options?.guardId,
       );
       runtime.turnElapsed = Date.now() - turnStart;
 
@@ -1275,6 +1294,7 @@ export class AgentService {
     sessionId?: string,
     guardKind?: 'job_result',
     guardElapsedMs?: number,
+    guardId?: string,
   ): Promise<void> {
     // A system-injected opening message (a job completion wake) is marked so the
     // persister keeps it out of the transcript as a user bubble (§16.3).
@@ -1287,6 +1307,7 @@ export class AgentService {
           ...(typeof guardElapsedMs === 'number'
             ? { ohmyagentGuardElapsedMs: guardElapsedMs }
             : {}),
+          ...(guardId ? { ohmyagentGuardId: guardId } : {}),
         }
       : input;
     const timeoutMs = this.turnTimeoutMs;
@@ -1737,6 +1758,7 @@ export class AgentService {
     message: string,
     kind: 'job_result',
     elapsedMs?: number,
+    guardId?: string,
   ): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime?.turnActive) return false;
@@ -1746,7 +1768,24 @@ export class AgentService {
       timestamp: Date.now(),
       ohmyagentGuard: kind,
       ...(typeof elapsedMs === 'number' ? { ohmyagentGuardElapsedMs: elapsedMs } : {}),
-    } as AgentMessage);
+      ...(guardId ? { ohmyagentGuardId: guardId } : {}),
+    });
+    // Publish the card NOW, not when the model gets around to reading the notice.
+    // The steering queue is drained at a round boundary, which can be minutes
+    // away while a long tool call runs: batching the notices there is what made
+    // the operator see every job finish, then the cards appear one after the
+    // other. The notice itself still rides the queue for the model.
+    try {
+      const text = message.trim();
+      runtime.turnContext.replyDispatcher?.onGuardNotice?.({
+        id: guardNoticeId(kind, text, guardId),
+        kind,
+        text,
+        ...(typeof elapsedMs === 'number' ? { elapsedMs } : {}),
+      });
+    } catch {
+      /* best-effort: a live note must never fail the job or the turn */
+    }
     return true;
   }
 
@@ -2264,6 +2303,8 @@ export class AgentService {
     runtime: {
       persistedMessageCount: number;
       turnElapsed?: number;
+      turnStartedAt?: number;
+      lastRowBoundaryAt?: number;
       footerConfig?: FooterConfig;
       agentName?: string;
       /** Channel + transport chat handle captured when the turn started. The
