@@ -28,11 +28,16 @@
 #   bash scripts/deploy-termux.sh check                 # Read-only: verify the live upgrade
 #   bash scripts/deploy-termux.sh check --local         # same, run ON the device
 #   DELETE_DATABASE=true bash scripts/deploy-termux.sh  # Deploy with a fresh DB
+#   bash scripts/deploy-termux.sh setup-key             # one-time: install the deploy key
 #   bash scripts/deploy-termux.sh start|stop|restart|status|logs
 #
 # Config:
-#   Reads ~/.ssh/termux_askpass for SSH password by default.
-#   Override with env vars: TERMUX_HOST / TERMUX_PORT / TERMUX_USER
+#   SSH uses a dedicated deploy key (ed25519), never a password. The key lives
+#   at ~/.ssh/termux_deploy_ed25519 and is generated on first use; its public
+#   half must be in the device's ~/.ssh/authorized_keys once:
+#     bash scripts/deploy-termux.sh setup-key   # prints the exact command
+#   Override with env vars: TERMUX_HOST / TERMUX_PORT / TERMUX_USER /
+#                           TERMUX_SSH_KEY
 # ============================================================================
 
 set -euo pipefail
@@ -41,6 +46,9 @@ set -euo pipefail
 TERMUX_HOST="${TERMUX_HOST:-192.168.1.201}"
 TERMUX_PORT="${TERMUX_PORT:-8022}"
 TERMUX_USER="${TERMUX_USER:-u0_a4}"
+# Dedicated deploy key: separate from the user's own keys, so it can be
+# revoked on the device without touching anything else.
+TERMUX_SSH_KEY="${TERMUX_SSH_KEY:-${HOME}/.ssh/termux_deploy_ed25519}"
 TERMUX_PROJECT_DIR="${TERMUX_PROJECT_DIR:-~/.ohmyagent}"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_TARBALL="/tmp/ohmyagent-deploy.tar.gz"
@@ -59,26 +67,97 @@ warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error() { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 
 # ─── SSH setup ───
-setup_ssh() {
-  export SSH_ASKPASS="${HOME}/.ssh/termux_askpass"
-  export SSH_ASKPASS_REQUIRE="force"
-  export DISPLAY=:0
+# Key-only authentication. SSH_OPTS is filled by setup_ssh() and reused by
+# every ssh/scp call, so no command can accidentally fall back to a password.
+SSH_OPTS=()
 
-  if [ ! -f "$SSH_ASKPASS" ]; then
-    warn "SSH_ASKPASS script not found: $SSH_ASKPASS"
-    warn "Creating temporary askpass..."
-    mkdir -p "$(dirname "$SSH_ASKPASS")"
-    if [ -n "${TERMUX_PASSWORD:-}" ]; then
-      echo "#!/bin/sh"; echo "echo '${TERMUX_PASSWORD}'" > "$SSH_ASKPASS"
-      chmod 700 "$SSH_ASKPASS"
-    else
-      error "Set TERMUX_PASSWORD env var or create $SSH_ASKPASS"
-    fi
+# Create the deploy key on first use: ed25519, no passphrase (it is a deploy
+# credential, not an interactive login key) and 0600 permissions.
+# NTFS has no POSIX modes: chmod is a no-op on a Windows mount, and the
+# Windows OpenSSH client refuses a private key any other principal can read
+# ("bad permissions ... this private key will be ignored"). Restrict the ACL to
+# the current user whenever icacls is available (Git Bash / MSYS).
+restrict_key_acl() {
+  command -v icacls >/dev/null 2>&1 || return 0
+  local win_key
+  win_key=$(cygpath -w "$TERMUX_SSH_KEY" 2>/dev/null || printf '%s' "$TERMUX_SSH_KEY")
+  icacls "$win_key" /inheritance:r /grant:r "${USERNAME:-${USER:-$(whoami)}}:F" >/dev/null 2>&1 || true
+}
+
+ensure_deploy_key() {
+  local dir
+  dir=$(dirname "$TERMUX_SSH_KEY")
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  if [ ! -f "$TERMUX_SSH_KEY" ]; then
+    info "Generating deploy key: $TERMUX_SSH_KEY (ed25519, no passphrase)"
+    ssh-keygen -q -t ed25519 -N '' -C "ohmyagent-deploy@$(hostname 2>/dev/null || echo dev)" -f "$TERMUX_SSH_KEY"
+    info "Public key: ${TERMUX_SSH_KEY}.pub"
+  fi
+  chmod 600 "$TERMUX_SSH_KEY" 2>/dev/null || true
+  restrict_key_acl
+}
+
+setup_ssh() {
+  ensure_deploy_key
+  SSH_OPTS=(
+    -i "$TERMUX_SSH_KEY"
+    -o IdentitiesOnly=yes
+    -o StrictHostKeyChecking=no
+    -o ConnectTimeout=10
+    -o BatchMode=yes
+  )
+  # One probe, so a key that is not authorized yet fails here with the fix
+  # instead of halfway through a deploy.
+  if ! ssh "${SSH_OPTS[@]}" -p "$TERMUX_PORT" "${TERMUX_USER}@${TERMUX_HOST}" true 2>/dev/null; then
+    error "Key auth failed for ${TERMUX_USER}@${TERMUX_HOST}:${TERMUX_PORT} with $TERMUX_SSH_KEY
+       Authorize the key on the device once: bash scripts/deploy-termux.sh setup-key"
+  fi
+}
+
+# One-time authorization. A fresh Termux install has no SSH password to
+# bootstrap with, so this only PRINTS what to paste into Termux on the phone
+# (or run over an already trusted channel): no password is ever asked for,
+# stored, or sent.
+authorize_deploy_key() {
+  ensure_deploy_key
+  local pub
+  # A private key without its .pub (deleted by hand) is re-derived, not
+  # regenerated: the private half is the part the device will trust.
+  if [ ! -f "${TERMUX_SSH_KEY}.pub" ]; then
+    ssh-keygen -y -f "$TERMUX_SSH_KEY" > "${TERMUX_SSH_KEY}.pub"
+  fi
+  pub=$(cat "${TERMUX_SSH_KEY}.pub")
+
+  # The printed ssh command is only valid in the environment this script runs
+  # in: Windows OpenSSH (PowerShell) cannot read a WSL/MSYS path and WSL cannot
+  # read a C:/ path. On MSYS the path is therefore shown in Windows form.
+  local shown_key="$TERMUX_SSH_KEY"
+  if command -v cygpath >/dev/null 2>&1; then
+    shown_key=$(cygpath -m "$TERMUX_SSH_KEY")
+  fi
+
+  echo "Deploy key: $TERMUX_SSH_KEY"
+  echo "Public key:"
+  echo "  $pub"
+  echo ""
+  echo "Run this once in Termux on the device (${TERMUX_USER}@${TERMUX_HOST}):"
+  echo "  mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+  echo "  grep -qxF '$pub' ~/.ssh/authorized_keys || echo '$pub' >> ~/.ssh/authorized_keys"
+  echo ""
+  echo "Then verify from here:"
+  echo "  ssh -i \"$shown_key\" -p $TERMUX_PORT ${TERMUX_USER}@${TERMUX_HOST} true && echo OK"
+  echo ""
+  echo "Run it in the same environment as this script (a /home/... path does not"
+  echo "work in PowerShell; a C:/ path does not work in WSL)."
+  if command -v icacls >/dev/null 2>&1; then
+    echo "If Windows OpenSSH reports 'bad permissions' for the private key, restrict its ACL:"
+    echo "  icacls \"$shown_key\" /inheritance:r /grant:r \"\$env:USERNAME:F\""
   fi
 }
 
 ssh_cmd() {
-  ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p "$TERMUX_PORT" "${TERMUX_USER}@${TERMUX_HOST}" "$@"
+  ssh "${SSH_OPTS[@]}" -p "$TERMUX_PORT" "${TERMUX_USER}@${TERMUX_HOST}" "$@"
 }
 
 # Run a bash script on the device (or here, with --local). The script arrives on
@@ -99,7 +178,15 @@ prepare_deploy() {
   cd "$PROJECT_DIR"
   DEPLOY_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
   if [ -z "$DEPLOY_COMMIT" ]; then
-    error "Not a git repository: $PROJECT_DIR (needed to label the backup and verify the deployed commit)"
+    # A git worktree stores an absolute gitdir in .git. When that path is a
+    # Windows path (E:/Code/...), WSL's git cannot resolve it while Git Bash
+    # can, so a deploy started from PowerShell via `bash` (= WSL bash) fails
+    # here even though the repository is fine.
+    local hint=""
+    if [ -f .git ]; then
+      hint=" — .git is a worktree pointer to '$(sed -n 's/^gitdir: //p' .git)', which WSL git cannot resolve; run this script with Git Bash (C:/Program Files/Git/bin/bash.exe) instead"
+    fi
+    error "Not a git repository: $PROJECT_DIR (needed to label the backup and verify the deployed commit)$hint"
   fi
   local label
   label=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)
@@ -919,7 +1006,7 @@ package_source() {
 # ─── Transfer ───
 transfer() {
   info "Transferring to Termux..."
-  scp -o StrictHostKeyChecking=no -P "$TERMUX_PORT" \
+  scp "${SSH_OPTS[@]}" -P "$TERMUX_PORT" \
     "$DEPLOY_TARBALL" "${TERMUX_USER}@${TERMUX_HOST}:~/ohmyagent-deploy.tar.gz"
   info "Transfer complete"
 }
@@ -1271,7 +1358,7 @@ verify_upgrade() {
     echo "                         sv up ohmyagent"
   else
     echo "       Restore it with : bash scripts/deploy-termux.sh stop"
-    echo "                         ssh -p ${TERMUX_PORT} ${TERMUX_USER}@${TERMUX_HOST} \"cd ~/.ohmyagent && mv data/app.db data/app.db.failed && rm -f data/app.db-wal data/app.db-shm && cp $backup_shown data/app.db\""
+    echo "                         ssh -i ${TERMUX_SSH_KEY} -p ${TERMUX_PORT} ${TERMUX_USER}@${TERMUX_HOST} \"cd ~/.ohmyagent && mv data/app.db data/app.db.failed && rm -f data/app.db-wal data/app.db-shm && cp $backup_shown data/app.db\""
     echo "                         bash scripts/deploy-termux.sh start"
   fi
   return 1
@@ -1424,6 +1511,9 @@ main() {
       fi
       do_check
       ;;
+    setup-key)
+      authorize_deploy_key
+      ;;
     start)
       setup_ssh
       start_service
@@ -1444,8 +1534,9 @@ main() {
       do_logs
       ;;
     *)
-      echo "Usage: $0 {deploy|verify|preflight|check|start|stop|restart|status|logs} [--local]"
+      echo "Usage: $0 {deploy|verify|preflight|check|start|stop|restart|status|logs|setup-key} [--local]"
       echo ""
+      echo "  setup-key - One-time: print the deploy public key and how to authorize it on the device"
       echo "  deploy    - Upgrade (backup → swap → build → boot-migrate → verify)"
       echo "  verify    - Read-only: what an upgrade would do (aliases: preflight, --dry-run)"
       echo "  check     - Read-only: verify the live install (health, commit, migrations, row counts)"

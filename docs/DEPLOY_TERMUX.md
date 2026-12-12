@@ -487,6 +487,30 @@ upgrade does need from you is a snapshot that predates the schema change, and a
 way to tell "the new code started and migrated" apart from "something is
 listening and it might be yesterday's process".
 
+### SSH access from the dev box
+
+Deployment authenticates with a **dedicated key**, never a password:
+`~/.ssh/termux_deploy_ed25519` (override with `TERMUX_SSH_KEY`). The script
+generates it on first use. A fresh Termux install has no SSH password to
+bootstrap with, so the public half is authorized by hand once:
+
+```bash
+# on the dev box, from the repository root
+bash scripts/deploy-termux.sh setup-key   # prints the public key + the command to run in Termux
+```
+
+Run the printed command in Termux on the device (it appends the key to
+`~/.ssh/authorized_keys`), and run the printed `ssh` check in the **same
+environment** as the script: a WSL path (`/home/...`) is not valid in
+PowerShell, and a `C:/` path is not valid in WSL. On Windows OpenSSH, a
+`bad permissions` error means the private key's ACL is too open (`chmod` does
+nothing on NTFS) — fix it with
+`icacls <key> /inheritance:r /grant:r "$env:USERNAME:F"`. No password is ever
+asked for, stored, or sent.
+Every command afterwards uses the key only (`BatchMode=yes`), so a missing key
+fails immediately with the fix instead of prompting mid-deploy. To revoke
+access, delete the key's line from `~/.ssh/authorized_keys` on the device.
+
 `scripts/deploy-termux.sh` does both. An upgrade is one command:
 
 ```bash
