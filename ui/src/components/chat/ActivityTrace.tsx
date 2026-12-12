@@ -708,7 +708,7 @@ export function TraceSummaryLine({
                     </span>
                   </div>
                 ) : (
-                  <ToolStep key={`s-${i}`} toolCall={byId.get(step.id)} />
+                  <ToolStep key={`s-${i}`} toolCall={byId.get(step.id)} name={step.name} />
                 ),
               )
             : rows.map((toolCall) => (
@@ -733,13 +733,15 @@ export function TraceSummaryLine({
  * partial write, or metadata pruned by an older build) still renders its name
  * instead of vanishing from the count — the summary said how many ran.
  */
-function ToolStep({ toolCall }: { toolCall?: ToolCall }) {
+function ToolStep({ toolCall, name }: { toolCall?: ToolCall; name?: string }) {
   const { t } = useTranslation('common');
   if (!toolCall) {
     return (
       <div className="flex items-center gap-1 px-1 text-xs text-neutral-400 dark:text-neutral-500">
         <Wrench size={11} className="shrink-0" />
-        <span>{t('chat.trace.toolMissing')}</span>
+        <span>
+          {name ? t('chat.trace.toolMissingNamed', { name }) : t('chat.trace.toolMissing')}
+        </span>
       </div>
     );
   }

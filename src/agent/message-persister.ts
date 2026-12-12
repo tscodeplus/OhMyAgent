@@ -65,6 +65,17 @@ export interface PersistMessagesOptions {
     turnTrace?: TurnTraceAccumulator & {
       /** Tool call id → measured duration, written onto each persisted call. */
       tools?: Map<string, number>;
+      /**
+       * How many of `steps` the rows already written this turn have claimed.
+       *
+       * A turn is persisted more than once (pre-complete, overflow recovery,
+       * the final flush), and each call used to restart the trace from step 0:
+       * the second batch then reported work its rows never did, and every
+       * replayed tool step landed on a row that does not own the call. The
+       * cursor makes the steps a single stream across calls, mutated in place
+       * and reset at turn start.
+       */
+      stepsWritten?: number;
     };
   };
   messageRepository: MessageRepository;
@@ -272,6 +283,16 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
 
     let pendingAssistant: PendingAssistant | null = null;
     /**
+     * Tool calls of a group that was dropped for having no text.
+     *
+     * The drop is deliberate (a tool-only round is not a reply, and the live
+     * stream discards such a bubble too), but the trace keeps its steps: the
+     * summary above the next row still counts that work. Persisting the calls
+     * nowhere made that step unjoinable, so the timeline degraded to "tool call
+     * (details unavailable)". They ride into the next written row instead.
+     */
+    let carriedBlocks: PendingAssistant['blocks'] = [];
+    /**
      * Steering notices the tool-cycle guard injected since the last persisted
      * assistant row (OhMyAgent). They are NOT chat rows: the guard message only
      * exists to steer the model, so it is folded into the next assistant row's
@@ -311,7 +332,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
      * boundary, so no row claims work that belongs to another.
      */
     let remainingTrace: TurnTraceAccumulator | undefined = runtime.turnTrace
-      ? { steps: [...runtime.turnTrace.steps] }
+      ? { steps: runtime.turnTrace.steps.slice(runtime.turnTrace.stepsWritten ?? 0) }
       : undefined;
 
     /**
@@ -322,12 +343,21 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
      */
     const takeRowTrace = (isFinal: boolean, boundaryTs?: number): TraceSnapshot | undefined => {
       if (!remainingTrace) return undefined;
+      /** Count the snapshot as claimed so a later persist call of the same turn
+       *  starts where this one stopped instead of replaying it. */
+      const claim = (taken: number): void => {
+        if (runtime.turnTrace) {
+          runtime.turnTrace.stepsWritten = (runtime.turnTrace.stepsWritten ?? 0) + taken;
+        }
+      };
       if (isFinal || boundaryTs === undefined) {
         const all = summarizeTrace(remainingTrace);
+        claim(remainingTrace.steps.length);
         remainingTrace = { steps: [] };
         return all;
       }
       const parts = splitTraceAt(remainingTrace, boundaryTs);
+      claim(parts.before.steps.length);
       remainingTrace = parts.after;
       return summarizeTrace(parts.before);
     };
@@ -379,6 +409,13 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       // An empty group is still worth a row when a guard notice is waiting:
       // the notice is a point in the timeline, and it is the row's whole content.
       if (!pending || (pending.blocks.length === 0 && pendingGuards.length === 0)) return;
+
+      // Calls carried from a dropped group belong to this row: the trace kept
+      // their steps, and this is the next row that can own them.
+      if (carriedBlocks.length > 0) {
+        pending.blocks = [...carriedBlocks, ...pending.blocks];
+        carriedBlocks = [];
+      }
 
       // Guard notices that arrived before this row belong above its segments.
       const guardSegments = takeGuardSegments();
@@ -452,7 +489,14 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       // the turn will have (a tool-only halt, a media-only answer), and an
       // error has to be reported even without text.
       const hasError = !!pending.errorMessage && !turnSucceeded;
-      if (!content.trim() && !isFinal && !hasError && guardSegments.length === 0) return;
+      if (!content.trim() && !isFinal && !hasError && guardSegments.length === 0) {
+        // The row is dropped, but its steps are not: re-carry the calls so the
+        // next written row owns them (see carriedBlocks).
+        for (const block of pending.blocks) {
+          if (block.type === 'toolCall') carriedBlocks.push(block);
+        }
+        return;
+      }
 
       // 3. Build segments from block order when tool calls or skill are present
       let segments:
@@ -727,7 +771,12 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         const hasToolCalls =
           Array.isArray(msg.content) && msg.content.some((block: any) => block.type === 'toolCall');
         const pendingHasToolCalls =
-          pendingAssistant !== null && pendingAssistant.blocks.some((b) => b.type === 'toolCall');
+          (pendingAssistant !== null &&
+            pendingAssistant.blocks.some((b) => b.type === 'toolCall')) ||
+          // A carried call is a tool call of the group that comes next: routing
+          // a text-only message to the plain row path would leave it behind and
+          // its step would land on a row with no call to join.
+          carriedBlocks.length > 0;
 
         // Persist immediately when no tool calls are involved
         if (!hasToolCalls && !pendingHasToolCalls) {

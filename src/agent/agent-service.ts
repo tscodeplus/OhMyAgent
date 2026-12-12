@@ -534,6 +534,10 @@ export class AgentService {
       turnTrace?: TurnTraceAccumulator & {
         /** Tool call id → measured duration, persisted onto each tool call. */
         tools?: Map<string, number>;
+        /** Steps the rows already written this turn have claimed (see the
+         *  persister): one turn can persist more than once, and each call must
+         *  continue the trace instead of replaying it. */
+        stepsWritten?: number;
       };
       /** Timestamp of the last turn on this session — idle-TTL eviction key. */
       lastTouchedAt: number;
@@ -943,6 +947,9 @@ export class AgentService {
     // reasoning/tool events arrive, the persister reads it at agent_end.
     runtime.turnTrace = dispatcherAny.turnTrace as
       (TurnTraceAccumulator & { tools?: Map<string, number> }) | undefined;
+    // A new turn starts the trace cursor at zero: the previous turn's steps are
+    // not this dispatcher's.
+    if (runtime.turnTrace) runtime.turnTrace.stepsWritten = 0;
     // Clear cached approval session so each turn gets a fresh tracker
     (runtime.turnContext as Record<string, unknown>).approvalSession = undefined;
     runtime.bridge = new EventBridge(dispatcher, this.persistence?.logger);

@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import i18n from '../../i18n/config';
@@ -128,6 +128,27 @@ describe('TraceSummaryLine', () => {
     const location = useLocation();
     return <span data-testid="location">{location.pathname + location.search}</span>;
   }
+
+  it('names a tool step whose call never landed instead of a bare “missing”', () => {
+    // The call can be absent from the row (a dropped tool-only round, a row
+    // written by an older build). The step still knows which tool ran, so the
+    // timeline should say so rather than only that details are gone.
+    render(
+      <MemoryRouter>
+        <TraceSummaryLine
+          trace={{
+            reasoningMs: 0,
+            toolCount: 1,
+            judgeCount: 0,
+            steps: [{ type: 'tool', id: 'tc1', name: 'worker_exec' }],
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    expect(screen.getByText(/worker_exec/)).toBeInTheDocument();
+  });
 
   it('opens the ledger for a settled judge step', async () => {
     render(

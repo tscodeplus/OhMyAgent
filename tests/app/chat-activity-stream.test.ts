@@ -327,7 +327,9 @@ describe('POST /chat — activity stream contract', () => {
       'tool',
       'thinking',
     ]);
-    expect(done.trace.steps[1]).toEqual({ type: 'tool', id: 'call-1' });
+    // The name rides along so a row whose call never landed can still say
+    // which tool ran.
+    expect(done.trace.steps[1]).toEqual({ type: 'tool', id: 'call-1', name: 'bash' });
     expect(JSON.stringify(done.trace)).not.toContain('look at the repo');
   });
 });

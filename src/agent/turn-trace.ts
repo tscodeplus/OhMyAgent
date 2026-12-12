@@ -19,7 +19,12 @@
 /** A step with the server timestamp that placed it inside the turn. */
 export type TimedTraceStep =
   | { type: 'thinking'; ms: number; at: number }
-  | { type: 'tool'; id: string; at: number }
+  /**
+   * `name` is the tool's own name, carried for the case where the call itself
+   * never reaches a row: the summary can then still say WHICH tool ran instead
+   * of degrading to a bare "tool call (details unavailable)".
+   */
+  | { type: 'tool'; id: string; at: number; name?: string }
   /**
    * One judge-kernel decision (`id` is the decision point, e.g. `tool.risk`).
    * A judge call is work the turn waited for — blocking the tool or the round
@@ -50,7 +55,7 @@ export interface TurnTraceAccumulator {
 /** One step as emitted on the wire and stored in `metadata.trace`. */
 export type TraceStepSnapshot =
   | { type: 'thinking'; ms: number }
-  | { type: 'tool'; id: string }
+  | { type: 'tool'; id: string; name?: string }
   | {
       type: 'judge';
       id: string;
@@ -139,5 +144,6 @@ function stripTimestamp(step: TimedTraceStep): TraceStepSnapshot {
       ...(step.fallbackReason ? { fallbackReason: step.fallbackReason } : {}),
     };
   }
-  return { type: 'tool', id: step.id };
+  // Spread-when-present: an older row without a name keeps its exact shape.
+  return { type: 'tool', id: step.id, ...(step.name ? { name: step.name } : {}) };
 }

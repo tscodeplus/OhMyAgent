@@ -88,6 +88,7 @@
       "tools": "工具调用：{{n}} 次",
       "details": "查看过程详情",
       "toolMissing": "工具调用（详情缺失）",
+      "toolMissingNamed": "{{name}}（详情缺失）",
       "thinkingOf": "思考 {{duration}}",
       "elapsedOf": "耗时 {{duration}}",
       "durationMs": "{{ms}} 毫秒",

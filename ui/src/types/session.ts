@@ -212,8 +212,12 @@ export interface TurnTrace {
 
 export type TraceStep =
   | { type: 'thinking'; ms: number }
-  /** `id` joins the step to a persisted call in the same message's `tool_calls`. */
-  | { type: 'tool'; id: string }
+  /**
+   * `id` joins the step to a persisted call in the same message's `tool_calls`.
+   * `name` is the tool's own name, kept for rows whose call never landed: the
+   * timeline can then still say which tool ran.
+   */
+  | { type: 'tool'; id: string; name?: string }
   /**
    * `id` is the judge decision point (`tool.risk`, `memory.inject`, …). The
    * decision itself (`action`, `source`, `fallbackReason`) is stored with the

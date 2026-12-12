@@ -455,9 +455,11 @@ describe('persistMessages counter semantics', () => {
         const segs = (meta.segments ?? []) as Array<{ type: string }>;
         return [...segs.map((seg) => seg.type), ...(r.content ? ['text'] : [])].join('+');
       });
-    // Notice row first (it has nothing but the note), and the answer row that
-    // follows no longer carries it.
-    expect(shapes[0]).toBe('guard');
+    // Notice row first, and the answer row that follows no longer carries it.
+    // The notice row also owns the tool call the round above it never wrote
+    // (that round had no text): the call's step is in this row's trace, so the
+    // row must carry the call or the timeline can only say it is missing.
+    expect(shapes[0]).toBe('guard+tool_call');
     expect(shapes.slice(1).some((shape) => shape.includes('guard'))).toBe(false);
     expect(shapes[shapes.length - 1]).toContain('text');
   });
@@ -866,6 +868,68 @@ describe('persistMessages row timestamps', () => {
     // remaining trace and the row that DOES get written reports them.
     const final = JSON.parse(String(rows[rows.length - 1]!.metadata));
     expect(final.trace.toolCount).toBe(1);
+    // And the call rides along, so the summary's step is joinable: reporting a
+    // tool whose parameters/output landed nowhere is what rendered as “tool
+    // call (details unavailable)”.
+    expect(final.tool_calls).toEqual([
+      expect.objectContaining({ id: 'c2', name: 'echo', arguments: { n: 1 } }),
+    ]);
+    expect(final.segments).toEqual([
+      { type: 'tool_call', id: 'c2' },
+      { type: 'text', content: 'no' },
+    ]);
+  });
+
+  it('does not replay the trace when one turn persists twice', async () => {
+    // A turn can be persisted more than once (pre-complete, overflow recovery,
+    // final flush). Each call used to restart the summary from step 0, so the
+    // rows written by the second call reported work the first call's rows
+    // already owned - and every replayed tool step landed on a row that did not
+    // carry its call, which the WebUI can only render as “details unavailable”.
+    const t0 = 1_700_006_000_000;
+    const { rows, repo } = setup();
+    const runtime = {
+      persistedMessageCount: 0,
+      turnTrace: {
+        steps: [{ type: 'tool', id: 'tc1', at: t0 + 1_000 }],
+      },
+    };
+    const messages = [
+      userMsg('q', t0),
+      assistantToolCall('tc1', t0 + 500),
+      assistantMsg('a1', t0 + 2_000),
+    ];
+
+    await persistMessages({
+      agent: makeAgent(messages),
+      sessionKey: 's-twice',
+      runtime,
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    // The turn continues and persists again with the steps that followed.
+    runtime.turnTrace.steps.push({ type: 'tool', id: 'tc2', at: t0 + 3_000 } as never);
+    await persistMessages({
+      agent: makeAgent([
+        ...messages,
+        assistantToolCall('tc2', t0 + 2_500),
+        assistantMsg('a2', t0 + 4_000),
+      ]),
+      sessionKey: 's-twice',
+      runtime,
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const metas = rows.map((r) => (r.metadata ? JSON.parse(String(r.metadata)) : {}));
+    const final = metas[metas.length - 1];
+    // Only the steps this call's rows own.
+    expect(final.trace.steps).toEqual([{ type: 'tool', id: 'tc2' }]);
+    expect(final.trace.toolCount).toBe(1);
+    expect(final.tool_calls).toEqual([expect.objectContaining({ id: 'tc2' })]);
   });
 
   it('writes one row per message a merged steer was built from', async () => {

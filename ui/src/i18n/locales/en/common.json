@@ -88,6 +88,7 @@
       "tools": "Tool calls: {{n}}",
       "details": "Show what it did",
       "toolMissing": "tool call (details unavailable)",
+      "toolMissingNamed": "{{name}} (details unavailable)",
       "thinkingOf": "thought {{duration}}",
       "elapsedOf": "{{duration}} total",
       "durationMs": "{{ms}} ms",
