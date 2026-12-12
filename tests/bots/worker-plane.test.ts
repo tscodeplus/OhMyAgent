@@ -71,6 +71,7 @@ function worker(overrides: Partial<WorkerConfig> = {}): WorkerConfig {
     os: 'windows',
     runner: 'E:/Tools/oma-runner/runner.js',
     shell: 'node',
+    exec_shell: 'powershell',
     harnesses: ['codex', 'claude', 'pi', 'dsh'],
     workspace_roots: ['E:/Code', 'D:/data'],
     ...overrides,
@@ -733,6 +734,35 @@ describe('worker plane — exec and elevation (§7.4, §7.6)', () => {
 
     // An agent CLI cannot be elevated: there is no token to hand it.
     const refused = await plane.run(dispatch({ harness: 'codex', elevated: true }));
+    expect(refused.rejection?.reason).toBe('elevation_not_allowed');
+    expect(transport.requests).toHaveLength(1);
+  });
+
+  it('sends the worker exec_shell and refuses elevation when it is not PowerShell', async () => {
+    const { plane, transport } = setup({
+      config: config({
+        workers: [
+          worker({
+            os: 'linux',
+            harnesses: ['exec'],
+            exec_shell: 'bash',
+            elevated_root: '/opt/oma/elevated',
+            workspace_roots: ['/srv/app'],
+          }),
+        ],
+        bots: { enabled: true, items: [bot({ policy: policy({ allow_elevated: true }) })] },
+      }),
+      script: { lines: ['ok'], exitCode: 0 },
+    });
+
+    await plane.run(dispatch({ harness: 'exec', prompt: 'echo hi', cwd: '/srv/app' }));
+    expect(transport.requests[0].command).toContain('--exec-shell bash');
+
+    // The bridge runs `-EncodedCommand`: a bash script would be handed to
+    // PowerShell, so the dispatch is refused before it starts.
+    const refused = await plane.run(
+      dispatch({ harness: 'exec', prompt: 'systemctl restart x', cwd: '/srv/app', elevated: true }),
+    );
     expect(refused.rejection?.reason).toBe('elevation_not_allowed');
     expect(transport.requests).toHaveLength(1);
   });

@@ -160,6 +160,11 @@ export interface RemoteCommandInput {
   harness: string;
   cwd: string;
   os: WorkerConfig['os'];
+  /**
+   * `workers[].exec_shell` for an `exec` job: which interpreter the runner hands
+   * the script to. Absent leaves the runner's own default (PowerShell).
+   */
+  execShell?: 'powershell' | 'bash';
   /** `worker_jobs.session_ref` of an earlier job — continue that conversation. */
   resume?: string;
   /** Job id: the runner names its state files after it. */
@@ -179,14 +184,18 @@ export interface RemoteCommandInput {
  * into this string, so nothing in it can be re-parsed as a second command.
  *
  * Two jobs use `--exec-file` instead of `--harness`: the exec adapter sends a
- * PowerShell script, and an elevated one is *forwarded* by the runner to the
- * administrator bridge on the worker instead of being spawned by it. Either way
- * the payload stays on stdin — this line only ever carries the job id and paths.
+ * script (PowerShell by default, see `--exec-shell`), and an elevated one is
+ * *forwarded* by the runner to the administrator bridge on the worker instead of
+ * being spawned by it. Either way the payload stays on stdin — this line only
+ * ever carries the job id and paths. `--exec-shell` names the interpreter for
+ * that script (`workers[].exec_shell`), so the runner never has to guess from the
+ * platform.
  */
 export function buildRemoteCommand(input: RemoteCommandInput): string {
   const parts = [input.shell, input.runner];
   if (input.harness === 'exec') {
     parts.push('--exec-file', '-');
+    if (input.execShell) parts.push('--exec-shell', input.execShell);
   } else {
     parts.push('--harness', input.harness, '--prompt-file', '-');
   }

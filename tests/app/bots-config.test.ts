@@ -131,6 +131,9 @@ describe('bots: section', () => {
     expect(worker.host_key_checking).toBe('accept-new');
     expect(worker.os).toBe('windows');
     expect(worker.shell).toBe('node');
+    // PowerShell is the historical contract; the WebUI seeds it from `os` and
+    // the operator can still pick bash.
+    expect(worker.exec_shell).toBe('powershell');
     expect(worker.harnesses).toEqual([]);
     expect(worker.workspace_roots).toEqual([]);
   });
@@ -299,6 +302,7 @@ describe('workers: section', () => {
     key_path: "~/.ssh/id_worker"
     runner: "E:/Tools/oma-runner/runner.js"
     harnesses: [codex, exec]
+    exec_shell: bash
     state_dir: "E:/Tools/oma-runner/state"
     elevated_root: "E:/Tools/oma-runner/elevated"
     workspace_roots: ["E:/Code"]
@@ -315,6 +319,7 @@ bots:
 `);
     const worker = config.workers![0];
     expect(worker.harnesses).toEqual(['codex', 'exec']);
+    expect(worker.exec_shell).toBe('bash');
     expect(worker.state_dir).toBe('E:/Tools/oma-runner/state');
     expect(worker.elevated_root).toBe('E:/Tools/oma-runner/elevated');
     expect(config.bots!.items[0]!.policy.allow_elevated).toBe(true);

@@ -586,6 +586,13 @@ export const workerSectionSchema = z
     os: z.enum(['windows', 'linux', 'darwin']).default('windows'),
     runner: z.string().min(1),
     shell: z.string().min(1).default('node'),
+    /**
+     * Interpreter for `exec` scripts (§7.4). `powershell` is the default and the
+     * only one the elevation bridge speaks; `bash` is what a Linux/macOS worker
+     * normally wants (pwsh is not usually installed there). The WebUI fills it
+     * from `os` on create and still lets the operator override it.
+     */
+    exec_shell: z.enum(['powershell', 'bash']).default('powershell'),
     harnesses: z.array(z.enum(['codex', 'claude', 'pi', 'dsh', 'exec'])).default([]),
     workspace_roots: z.array(z.string().min(1)).default([]),
     /** `<jobId>.log` / `<jobId>.json` on the worker — see `WorkerConfig.state_dir`. */

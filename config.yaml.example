@@ -711,6 +711,7 @@ channels:
 #     os: windows
 #     runner: "E:/Tools/oma-runner/runner.js"
 #     shell: node                    # node, not PowerShell (quoting, §7.1)
+#     exec_shell: powershell         # interpreter for `exec` scripts: powershell | bash
 #     harnesses: [codex, claude, pi, dsh]
 #     workspace_roots:               # a job's cwd must sit under one of these
 #       - "E:/Code"

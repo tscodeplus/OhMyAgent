@@ -62,6 +62,8 @@ export interface WorkerConfigView {
   os: string;
   runner: string;
   shell: string;
+  /** `powershell` | `bash` — the interpreter `exec` scripts run under. */
+  execShell: string;
   harnesses: string[];
   workspaceRoots: string[];
   stateDir?: string;
@@ -145,6 +147,7 @@ function workerView(worker: WorkerConfig): WorkerConfigView {
     os: worker.os,
     runner: worker.runner,
     shell: worker.shell,
+    execShell: worker.exec_shell,
     harnesses: [...worker.harnesses],
     workspaceRoots: [...worker.workspace_roots],
     stateDir: worker.state_dir,
@@ -178,6 +181,7 @@ function workerToYaml(worker: WorkerConfig): Record<string, unknown> {
     os: worker.os,
     runner: worker.runner,
     shell: worker.shell,
+    exec_shell: worker.exec_shell,
     harnesses: [...worker.harnesses],
     workspace_roots: [...worker.workspace_roots],
   };
@@ -406,6 +410,7 @@ export function registerBotConfigRoutes(app: FastifyInstance, cfg: BotConfigRout
       os: body.os,
       runner: body.runner,
       shell: body.shell,
+      exec_shell: body.execShell,
       harnesses: body.harnesses,
       workspace_roots: body.workspaceRoots,
       state_dir: body.stateDir,
@@ -448,6 +453,7 @@ export function registerBotConfigRoutes(app: FastifyInstance, cfg: BotConfigRout
       os: body.os,
       runner: body.runner,
       shell: body.shell,
+      exec_shell: body.execShell,
       harnesses: body.harnesses,
       workspace_roots: body.workspaceRoots,
       state_dir: body.stateDir,

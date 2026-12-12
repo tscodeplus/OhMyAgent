@@ -143,6 +143,7 @@ workers:
     os: windows
     runner: 'E:/Tools/oma-runner/runner.js' # absolute path on the worker
     shell: node # what runs the runner; default node
+    exec_shell: powershell # exec scripts: powershell (default) | bash
     harnesses: [codex, claude, pi, dsh, exec] # only what is actually installed there
     workspace_roots: ['E:/Code'] # cwd allowlist; a dispatch outside it is refused
     state_dir: 'E:/Tools/oma-runner/state' # the worker's own copy of a job (restart recovery)
@@ -327,6 +328,15 @@ that is `worker_exec`, and it is the only tool that can carry `elevated: true`.
 worker_exec(script="winget install --id Microsoft.VisualStudio.2022.BuildTools --silent", elevated=true)
 worker_exec(script="Get-Service | Where-Object Status -eq 'Running' | Select-Object Name")
 ```
+
+The script's interpreter is the worker's `exec_shell`: `powershell` by default, or `bash` on a
+Linux/macOS box where you would rather not install `pwsh` (`powershell -EncodedCommand` on Windows,
+`bash -s` on POSIX; the script itself always travels on stdin either way). The WebUI fills it from
+the worker's `os` when you create one and still lets you override it. `bash` also means no
+elevation: the bridge runs PowerShell, so an elevated `exec` job on a bash worker is refused
+instead of being handed to the wrong interpreter. Both `--exec-shell` and the probe's `--check`
+are runner features: an older copy on the worker answers with its usage text, so copy the current
+`scripts/oma-runner.js` over after upgrading the gateway.
 
 Three things gate it, and all three are yours to set:
 

@@ -11,8 +11,10 @@
  * Three properties follow from being an exec rather than a harness:
  *
  *  - **the script travels on stdin**, like a prompt: `oma-runner --exec-file -`
- *    reads it and hands `powershell -EncodedCommand <base64>` the bytes, so a
- *    quote, `$` or newline in the script can never become a second command (§7.1);
+ *    reads it and hands it to the interpreter named by `--exec-shell`
+ *    (`workers[].exec_shell`): `powershell -EncodedCommand <base64>` by default,
+ *    or `bash -s` on a host where that is the native shell. Either way a quote,
+ *    `$` or newline in the script can never become a second command (§7.1);
  *  - **every stdout line is output**, because there is no event stream to parse —
  *    the tail *is* the command's answer;
  *  - **it cannot resume**: there is no conversation, so `session_ref` is refused
@@ -44,9 +46,14 @@ export function parseExecLine(line: string): WorkerEvent | null {
 export const execAdapter: HarnessAdapter = {
   id: 'exec',
   // The audit mirror of the far side's argv (§7.4). The script itself is NOT part
-  // of it: it travels on stdin, exactly like a prompt, so the logged argv stays a
-  // constant and a log file cannot leak a command containing a secret.
-  buildArgv: () => ['--exec-file', '-'],
+  // of it: it travels on stdin, exactly like a prompt, so the logged argv can
+  // never leak a command containing a secret. The interpreter is a runner flag,
+  // not script text, so it is the one thing that varies here.
+  buildArgv: ({ execShell }) => [
+    '--exec-file',
+    '-',
+    ...(execShell ? ['--exec-shell', execShell] : []),
+  ],
   parseLine: parseExecLine,
   supportsResume: false,
   extractSessionId: () => undefined,

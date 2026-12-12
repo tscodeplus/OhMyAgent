@@ -162,7 +162,12 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     const worker = workersById.get(id);
     if (!worker) continue;
     const harnesses = worker.harnesses.length > 0 ? worker.harnesses.join(', ') : 'none';
-    lines.push(`- ${worker.id} — ${worker.os}, host ${worker.host}, harnesses: ${harnesses}`);
+    // The exec interpreter is a fact the model must know before writing a
+    // worker_exec script: PowerShell syntax sent to bash fails in confusing ways.
+    const exec = worker.harnesses.includes('exec') ? ` (exec: ${worker.exec_shell})` : '';
+    lines.push(
+      `- ${worker.id} — ${worker.os}, host ${worker.host}, harnesses: ${harnesses}${exec}`,
+    );
   }
   if (lines.length === 2) return undefined;
 

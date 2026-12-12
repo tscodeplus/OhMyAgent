@@ -242,6 +242,7 @@ function jobCommand(config: AppConfig, row: WorkerJobRow): string | null {
     harness: row.harness,
     cwd: row.cwd,
     os: worker.os,
+    ...(row.harness === 'exec' ? { execShell: worker.exec_shell } : {}),
     ...(row.session_ref ? { resume: row.session_ref } : {}),
   });
 }

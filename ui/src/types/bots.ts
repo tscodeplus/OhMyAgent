@@ -230,6 +230,8 @@ export interface WorkerConfigView {
   os: string;
   runner: string;
   shell: string;
+  /** `powershell` | `bash` — the interpreter `exec` scripts run under. */
+  execShell: string;
   harnesses: string[];
   workspaceRoots: string[];
   stateDir?: string;
@@ -269,6 +271,7 @@ export interface WorkerConfigInput {
   os: string;
   runner: string;
   shell: string;
+  execShell: string;
   harnesses: string[];
   workspaceRoots: string[];
   stateDir?: string;

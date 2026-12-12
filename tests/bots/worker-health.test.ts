@@ -87,6 +87,7 @@ const WORKER: WorkerConfig = {
   os: 'windows',
   runner: 'E:/Tools/oma-runner/runner.js',
   shell: 'node',
+  exec_shell: 'powershell',
   harnesses: ['codex', 'dsh'],
   workspace_roots: ['E:/Code'],
 };
@@ -169,9 +170,41 @@ describe('the probe command (§13 step 0 in one round trip)', () => {
     );
   });
 
-  it('never names the runner: a health check runs no agent', () => {
+  it('names no runner for agent harnesses: a health check runs no agent', () => {
     expect(buildProbeCommand(WORKER)).not.toContain('runner.js');
     expect(buildProbeCommand(WORKER)).not.toContain('--prompt-file');
+  });
+
+  it('checks exec through the runner instead of `exec --version`', () => {
+    // `exec` is not a CLI: on POSIX it is a shell builtin and on Windows it does
+    // not exist, so `exec --version` was red on every worker. The runner's own
+    // --check tests what an exec job needs.
+    const worker: WorkerConfig = {
+      ...WORKER,
+      harnesses: ['exec'],
+      elevated_root: 'E:/Tools/oma-elevated',
+    };
+    const command = buildProbeCommand(worker);
+
+    expect(command).toContain(
+      'node E:/Tools/oma-runner/runner.js --check --exec-shell powershell --elevated E:/Tools/oma-elevated',
+    );
+    expect(command).toContain('echo OMA-HEALTH-ok-exec');
+    expect(command).not.toContain('exec --version');
+  });
+
+  it('quotes a runner path with a space and carries the configured interpreter', () => {
+    const worker: WorkerConfig = {
+      ...WORKER,
+      harnesses: ['exec'],
+      runner: 'E:/Tools/oma runner/runner.js',
+      exec_shell: 'bash',
+      os: 'linux',
+    };
+    const command = buildProbeCommand(worker);
+
+    expect(command).toContain("'E:/Tools/oma runner/runner.js' --check --exec-shell bash");
+    expect(command).not.toContain('--elevated');
   });
 
   it('parses presence, absence and the version line that precedes a marker', () => {

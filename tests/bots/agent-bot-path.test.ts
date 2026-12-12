@@ -167,6 +167,7 @@ const WORKER = {
   os: 'windows' as const,
   runner: 'E:/Tools/oma-runner/runner.js',
   shell: 'node',
+  exec_shell: 'powershell' as const,
   harnesses: ['codex', 'claude'] as const,
   workspace_roots: ['E:/Code'],
 };
@@ -176,13 +177,16 @@ const WORKER = {
  * list (empty = a bot that only answers), while `config.workers` is where the
  * ids resolve to a host, an OS and a harness set.
  */
-function configWithWorkers(workers: string[] = ['win-main']): AppConfig {
+function configWithWorkers(
+  workers: string[] = ['win-main'],
+  workerOverrides: Record<string, unknown> = {},
+): AppConfig {
   const config = makeConfig();
   const withBots = config as unknown as {
     workers: unknown[];
     bots: { enabled: boolean; items: unknown[] };
   };
-  withBots.workers = [WORKER];
+  withBots.workers = [{ ...WORKER, ...workerOverrides }];
   withBots.bots = {
     enabled: true,
     items: [
@@ -574,6 +578,16 @@ describe('worker capability block', () => {
     expect(prompt).toContain('192.168.1.203');
     expect(prompt).toContain('harnesses: codex, claude');
     for (const rule of WORKER_RULES) expect(prompt).toContain(rule);
+  });
+
+  it('names the exec interpreter, so the model writes bash for a bash worker', () => {
+    // worker_exec's tool description is language-neutral; without this the model
+    // would send PowerShell to a Linux box and read a confusing bash error.
+    const agent = factoryFor(
+      configWithWorkers(['win-main'], { harnesses: ['exec'], exec_shell: 'bash' }),
+    ).create({ channel: 'feishu', chatId: 'oc_123' });
+
+    expect(agent.state.systemPrompt).toContain('harnesses: exec (exec: bash)');
   });
 
   it('adds no block when the bot lists no workers', () => {

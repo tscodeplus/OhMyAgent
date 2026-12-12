@@ -97,13 +97,23 @@ export interface WorkerProbeResult {
  *   `node -v && echo OMA-HEALTH-ok-node || echo OMA-HEALTH-missing-node && codex --version …`
  *
  * Built only from `workers:` config — the harness ids are a closed set
- * (`WorkerHarnessId`), and `shell` is the same value {@link buildRemoteCommand}
- * already interpolates — so nothing here is user text.
+ * (`WorkerHarnessId`), `shell`/`runner`/`elevated_root` are paths already quoted
+ * by {@link quoteRemoteArg}, and `exec_shell` is a closed enum — so nothing here
+ * is user text.
+ *
+ * `exec` is the one harness that is not a CLI: it is `oma-runner` in a mode, so
+ * `exec --version` answered nothing (on POSIX `exec` is a shell builtin and
+ * errors; on Windows it does not exist at all). Its check is the runner's own
+ * `--check`, which tests what an exec job actually needs: the interpreter named
+ * by `exec_shell` is runnable, and the elevation bridge exists when configured.
  */
 export function buildProbeCommand(worker: WorkerConfig): string {
   const checks: Array<{ key: string; command: string }> = [
     { key: 'node', command: `${quoteRemoteArg(worker.shell, worker.os)} -v` },
-    ...worker.harnesses.map((harness) => ({ key: harness, command: `${harness} --version` })),
+    ...worker.harnesses.map((harness) => ({
+      key: harness,
+      command: harness === 'exec' ? execCheckCommand(worker) : `${harness} --version`,
+    })),
   ];
   return checks
     .map(
@@ -111,6 +121,26 @@ export function buildProbeCommand(worker: WorkerConfig): string {
         `${command} && echo ${MARKER_PREFIX}ok-${key} || echo ${MARKER_PREFIX}missing-${key}`,
     )
     .join(' && ');
+}
+
+/**
+ * `oma-runner --check` for this worker, with the same shape a dispatch uses.
+ *
+ * A wrong `runner` path is still answered: the shell fails, the `||` marker
+ * fires, and the card says `exec` missing instead of hiding it in stderr.
+ */
+function execCheckCommand(worker: WorkerConfig): string {
+  const parts = [
+    quoteRemoteArg(worker.shell, worker.os),
+    quoteRemoteArg(worker.runner, worker.os),
+    '--check',
+    '--exec-shell',
+    worker.exec_shell,
+  ];
+  if (worker.elevated_root) {
+    parts.push('--elevated', quoteRemoteArg(worker.elevated_root, worker.os));
+  }
+  return parts.join(' ');
 }
 
 /** What the marker lines say, independent of anything else the command printed. */

@@ -1340,6 +1340,8 @@
         "os": "OS",
         "runner": "Runner path",
         "shell": "Shell",
+        "execShell": "exec interpreter",
+        "execShellHint": "Which interpreter runs worker_exec scripts. Changing the OS refills it with that platform's native shell (Windows → powershell, others → bash); you can still override it. Elevated jobs are PowerShell only.",
         "harnesses": "Harnesses",
         "noHarnesses": "No harness selected",
         "searchHarnesses": "Search harnesses…",

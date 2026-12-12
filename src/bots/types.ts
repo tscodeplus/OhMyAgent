@@ -55,8 +55,16 @@ export interface HarnessAdapter {
    * `--harness/--cwd/--prompt-file/--json` (§7.2) — so this is the phone-side
    * mirror of what the far side executes: it is logged per job for the audit
    * trail (§15.4) and it is what a direct transport (§14.1) will send.
+   *
+   * `execShell` is `workers[].exec_shell`: only the `exec` adapter has anything
+   * to do with it (it is a runner flag, not a CLI flag), and it is passed in so
+   * the audit line matches the command the runner really received.
    */
-  buildArgv(opts: { cwd: string; resume?: string }): string[];
+  buildArgv(opts: {
+    cwd: string;
+    resume?: string;
+    execShell?: 'powershell' | 'bash';
+  }): string[];
   /**
    * Can this harness continue an earlier conversation?
    *

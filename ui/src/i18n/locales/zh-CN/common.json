@@ -1340,6 +1340,8 @@
         "os": "操作系统",
         "runner": "Runner 路径",
         "shell": "Shell",
+        "execShell": "exec 解释器",
+        "execShellHint": "worker_exec 脚本用哪种解释器：切换操作系统会自动填成该平台的原生 shell（Windows → powershell，其他 → bash），仍可手动改。提权任务只支持 powershell。",
         "harnesses": "可用 Harness",
         "noHarnesses": "未选择 Harness",
         "searchHarnesses": "搜索 Harness…",

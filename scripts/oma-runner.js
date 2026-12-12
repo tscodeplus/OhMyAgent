@@ -12,6 +12,8 @@
  *   node runner.js --harness codex --cwd /path/to/project --prompt-file - < prompt.txt
  *   node runner.js --harness claude --cwd /path/to/project --resume <session-id>
  *   node runner.js --exec-file - --cwd <dir> < script.ps1   # one PowerShell script
+ *   node runner.js --exec-file - --exec-shell bash < s.sh     # …or a bash script
+ *   node runner.js --check --exec-shell powershell             # can exec run here?
  *   node runner.js --exec-file - --elevated <root> < s.ps1   # …through the admin bridge
  *   node runner.js --probe --job-id <id> --state-dir <dir>   # what became of a job
  *   node runner.js --kill <pid>              # taskkill /T /F, used by worker_cancel
@@ -140,7 +142,9 @@ function usage(message) {
     '                [--resume <session-id>] [--prompt-file <path|->] [--timeout-ms <n>]\n' +
     '  node runner.js --exec <json-argv> [--cwd <dir>]        # plumbing self-test\n' +
     '  node runner.js --exec-file <path|-> [--cwd <dir>] [--elevated <root>]\n' +
-    '                [--job-id <id>] [--state-dir <dir>] [--timeout-ms <n>]\n' +
+    '                [--exec-shell powershell|bash] [--job-id <id>] [--state-dir <dir>] [--timeout-ms <n>]\n' +
+    '  node runner.js --check [--exec-shell powershell|bash] [--elevated <root>]\n' +
+    '                                    # pre-flight: is the exec interpreter (and bridge) usable?\n' +
     '  node runner.js --probe --job-id <id> [--state-dir <dir>] [--elevated <root>]\n' +
     '  node runner.js --prune-state <dir>                     # retention, normally automatic\n' +
     '  node runner.js --kill <pid>\n' +
@@ -159,6 +163,9 @@ function parseArgv(argv) {
     promptFile: '-',
     exec: null,
     execFile: null,
+    /** Interpreter for --exec-file: null = PowerShell, the historical default. */
+    execShell: null,
+    check: false,
     elevatedRoot: null,
     jobId: null,
     stateDir: null,
@@ -194,6 +201,17 @@ function parseArgv(argv) {
         break;
       case '--exec-file':
         out.execFile = next();
+        break;
+      case '--exec-shell': {
+        const value = next();
+        if (value !== 'powershell' && value !== 'bash') {
+          usage(`--exec-shell must be powershell or bash (got ${value})`);
+        }
+        out.execShell = value;
+        break;
+      }
+      case '--check':
+        out.check = true;
         break;
       case '--elevated':
         out.elevatedRoot = next();
@@ -830,33 +848,47 @@ async function runElevated(opts, script, recorder) {
 // ---------------------------------------------------------------------------
 
 /**
- * Run one PowerShell script (the `exec` harness).
+ * Run one `exec` script: PowerShell by default, bash when the worker says so.
  *
- * `-EncodedCommand` takes base64 of UTF-16LE, which is the only form where
- * nothing — quotes, `$`, a newline, a Chinese path — can be re-read as shell
- * syntax on the way in. Output is passed through untouched, exactly like a
- * harness's: the phone parses it either way, and the plane's spill/tail logic
- * never learns that this job had no agent in it.
+ * The interpreter is `workers[].exec_shell`, passed as `--exec-shell` by the
+ * plane, not inferred from the platform: a Linux host usually has bash and
+ * rarely pwsh, a Windows host has PowerShell and maybe Git Bash, and the
+ * elevation bridge is PowerShell-only either way.
+ *
+ * PowerShell: `-EncodedCommand` takes base64 of UTF-16LE, which is the only form
+ * where nothing — quotes, `$`, a newline, a Chinese path — can be re-read as
+ * shell syntax on the way in. Bash: `bash -s` reads the script from stdin, the
+ * same property for the same reason (it never reaches the command line).
+ * Output is passed through untouched, exactly like a harness's: the phone parses
+ * it either way, and the plane's spill/tail logic never learns that this job had
+ * no agent in it.
  */
 async function runScript(opts, script, cwd, recorder) {
-  const bin = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const execShell = opts.execShell === 'bash' ? 'bash' : 'powershell';
+  const bin =
+    execShell === 'bash' ? 'bash' : process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
   // `powershell -EncodedCommand` with a redirected stderr serialises its progress
   // records as a CLIXML document, which lands in the job log as `#< CLIXML` plus
   // an <Objs> blob in mojibake. It is noise about *our* invocation, not about the
   // command, so it is switched off in the script preamble instead of filtered out
   // of the output (a filter would risk eating a real error).
-  const preamble = "$ProgressPreference = 'SilentlyContinue'\n";
+  const preamble = execShell === 'powershell' ? "$ProgressPreference = 'SilentlyContinue'\n" : '';
   const source = `${preamble}${script}`;
-  const argv = [
-    '-NoProfile',
-    '-NonInteractive',
-    '-ExecutionPolicy',
-    'Bypass',
-    '-EncodedCommand',
-    Buffer.from(source, 'utf16le').toString('base64'),
-  ];
+  const argv =
+    execShell === 'bash'
+      ? // --noprofile/--norc: the analogue of -NoProfile, so a user's rc file
+        // cannot add output the job never produced.
+        ['--noprofile', '--norc', '-s']
+      : [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-EncodedCommand',
+          Buffer.from(source, 'utf16le').toString('base64'),
+        ];
   process.stderr.write(
-    `OMA-RUNNER ${JSON.stringify({ harness: 'exec', cwd, scriptChars: source.length, elevated: false })}\n`,
+    `OMA-RUNNER ${JSON.stringify({ harness: 'exec', execShell, cwd, scriptChars: source.length, elevated: false })}\n`,
   );
 
   let child;
@@ -865,7 +897,8 @@ async function runScript(opts, script, cwd, recorder) {
       cwd,
       windowsHide: true,
       detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // bash reads the script from stdin; PowerShell gets it as an argument.
+      stdio: [execShell === 'bash' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: { ...process.env, OMA_RUNNER: '1' },
     });
   } catch (err) {
@@ -877,6 +910,12 @@ async function runScript(opts, script, cwd, recorder) {
     recorder.end(EXIT_SPAWN_FAILED);
     process.exit(EXIT_SPAWN_FAILED);
   });
+  if (execShell === 'bash') {
+    // A spawn that failed (ENOENT) closes stdin under us; that error is already
+    // reported by the 'error' handler above, so it must not also crash here.
+    child.stdin.on('error', () => {});
+    child.stdin.end(source);
+  }
   if (typeof child.pid === 'number') {
     process.stderr.write(`OMA-PID ${child.pid}\n`);
     recorder.start(child.pid);
@@ -915,6 +954,45 @@ async function runScript(opts, script, cwd, recorder) {
     recorder.end(finalCode);
     process.stdout.write('', () => process.exit(finalCode));
   });
+}
+
+/**
+ * `--check`: the pre-flight the health probe runs instead of `exec --version`.
+ *
+ * It answers the question the probe actually cares about — can this worker run
+ * an exec job? — with the same facts the job would depend on: the interpreter
+ * is runnable (a real `exit 0`, so a broken install is caught, not just a
+ * missing name) and, when one was named, the elevation bridge is installed.
+ * Reasons go to stderr; the exit code is the whole answer (0 = usable), which
+ * keeps this out of the probe's marker grammar.
+ */
+function runCheck(opts) {
+  const execShell = opts.execShell === 'bash' ? 'bash' : 'powershell';
+  const bin =
+    execShell === 'bash' ? 'bash' : process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const argv =
+    execShell === 'bash'
+      ? ['--noprofile', '--norc', '-c', 'exit 0']
+      : ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'];
+  // Short on purpose: a wedged interpreter must fail the check, not eat the
+  // probe's whole 15s budget.
+  const result = spawnSync(bin, argv, { stdio: 'ignore', timeout: 10_000, windowsHide: true });
+  const problems = [];
+  if (result.error) {
+    problems.push(`${bin} could not be started (${result.error.code || result.error.message})`);
+  } else if (result.status !== 0) {
+    problems.push(`${bin} exited ${result.status}`);
+  }
+  if (opts.elevatedRoot) {
+    const inbox = path.join(path.resolve(opts.elevatedRoot), 'inbox');
+    if (!existsSync(inbox)) problems.push(`elevation bridge not installed at ${inbox}`);
+  }
+  if (problems.length > 0) {
+    for (const problem of problems) process.stderr.write(`oma-runner: check: ${problem}\n`);
+    process.exit(1);
+  }
+  process.stderr.write(`oma-runner: check ok (${execShell} via ${bin})\n`);
+  process.exit(0);
 }
 
 async function run(opts) {
@@ -1145,6 +1223,8 @@ async function main() {
   if (opts.kill) return killTree(opts.kill);
   if (opts.pruneState) return pruneCommand(opts.pruneState);
   if (opts.probe) return probe(opts);
+  // A check is a question about the host, not a job: it needs no harness.
+  if (opts.check) return runCheck(opts);
   if (!opts.exec && !opts.execFile && !opts.harness) {
     usage('--harness, --exec or --exec-file is required');
   }

@@ -757,10 +757,11 @@ export interface BotsSectionConfig {
 /**
  * What a worker can run (§7.4).
  *
- * `exec` is not a harness: it is one PowerShell script, sent on stdin, run by
- * `oma-runner` instead of an agent CLI. It exists for the narrow job an agent CLI
- * is the wrong tool for — a single documented command (`msiexec /i … /qn`) whose
- * output is the answer — and it is the only harness that can carry `elevated`.
+ * `exec` is not a harness: it is one script, sent on stdin, run by `oma-runner`
+ * instead of an agent CLI. It exists for the narrow job an agent CLI is the wrong
+ * tool for — a single documented command (`msiexec /i … /qn`) whose output is the
+ * answer — and it is the only harness that can carry `elevated`. The script's
+ * interpreter is `WorkerConfig.exec_shell` (PowerShell by default).
  */
 export type WorkerHarnessId = 'codex' | 'claude' | 'pi' | 'dsh' | 'exec';
 
@@ -779,6 +780,15 @@ export interface WorkerConfig {
   runner: string;
   /** Interpreter that runs `runner` — `node` rather than PowerShell (§7.1). */
   shell: string;
+  /**
+   * Interpreter for `exec` scripts (§7.4): `powershell` (default) or `bash`.
+   *
+   * Kept per worker because it is a property of the machine, not of the job: a
+   * Linux host has bash and rarely pwsh, a Windows host has PowerShell and maybe
+   * Git Bash, and the elevation bridge is PowerShell-only either way. The WebUI
+   * seeds it from `os` and lets the operator override it.
+   */
+  exec_shell: 'powershell' | 'bash';
   harnesses: WorkerHarnessId[];
   /** cwd allowlist: a job's realpath must sit under one of these roots (§9.5). */
   workspace_roots: string[];

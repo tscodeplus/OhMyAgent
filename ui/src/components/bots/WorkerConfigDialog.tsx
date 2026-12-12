@@ -11,6 +11,17 @@ import type { WorkerConfigInput, WorkerConfigView } from '../../types/bots';
 /** The harness ids `workerSectionSchema` accepts. */
 const HARNESSES = ['codex', 'claude', 'pi', 'dsh', 'exec'];
 
+/**
+ * What `exec` scripts run under by default for an OS: PowerShell is the native
+ * shell of Windows, bash of everything else (pwsh is a rare install there).
+ *
+ * Only a starting value: the field stays editable, and an existing worker's
+ * saved value is never replaced by it.
+ */
+function defaultExecShell(os: string): string {
+  return os === 'windows' ? 'powershell' : 'bash';
+}
+
 interface WorkerConfigDialogProps {
   open: boolean;
   /** Null = create. */
@@ -30,6 +41,7 @@ interface FormState {
   os: string;
   runner: string;
   shell: string;
+  execShell: string;
   harnesses: string[];
   workspaceRoots: string;
   stateDir: string;
@@ -47,6 +59,8 @@ function toForm(worker: WorkerConfigView | null): FormState {
     os: worker?.os ?? 'windows',
     runner: worker?.runner ?? '',
     shell: worker?.shell ?? 'node',
+    // A saved worker keeps its own choice; a new one starts from its OS.
+    execShell: worker?.execShell ?? defaultExecShell(worker?.os ?? 'windows'),
     harnesses: worker?.harnesses ?? [],
     workspaceRoots: (worker?.workspaceRoots ?? []).join('\n'),
     stateDir: worker?.stateDir ?? '',
@@ -97,6 +111,7 @@ export default function WorkerConfigDialog({
       os: form.os,
       runner: form.runner.trim(),
       shell: form.shell.trim() || 'node',
+      execShell: form.execShell,
       harnesses: form.harnesses,
       workspaceRoots: form.workspaceRoots
         .split('\n')
@@ -191,7 +206,13 @@ export default function WorkerConfigDialog({
                 { value: 'linux', label: 'linux' },
                 { value: 'darwin', label: 'darwin' },
               ]}
-              onChange={(event) => patch({ os: event.target.value })}
+              // Picking an OS refills exec_shell with that platform's native
+              // shell; the field below stays editable for the odd box that has
+              // the other one installed.
+              onChange={(event) => {
+                const os = event.target.value;
+                patch({ os, execShell: defaultExecShell(os) });
+              }}
             />
             <Input
               label={t('settings.bots.form.runner')}
@@ -206,7 +227,19 @@ export default function WorkerConfigDialog({
               placeholder="node"
               onChange={(event) => patch({ shell: event.target.value })}
             />
+            <Select
+              label={t('settings.bots.form.execShell')}
+              value={form.execShell}
+              options={[
+                { value: 'powershell', label: 'powershell' },
+                { value: 'bash', label: 'bash' },
+              ]}
+              onChange={(event) => patch({ execShell: event.target.value })}
+            />
           </div>
+          <p className="text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
+            {t('settings.bots.form.execShellHint')}
+          </p>
         </section>
 
         <section className="space-y-3 border-t border-neutral-100 pt-4 dark:border-neutral-800">

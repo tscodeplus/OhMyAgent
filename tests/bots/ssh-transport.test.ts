@@ -184,6 +184,30 @@ describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
     expect(command).toContain('--elevated E:/Tools/oma-runner/elevated');
   });
 
+  it('names the exec interpreter only for an exec job', () => {
+    const exec = buildRemoteCommand({
+      shell: 'node',
+      runner: '/opt/oma/runner.js',
+      harness: 'exec',
+      cwd: '/srv/app',
+      os: 'linux',
+      execShell: 'bash',
+    });
+    expect(exec).toContain('--exec-file - --exec-shell bash');
+
+    // A harness job has no script interpreter: the flag would be noise the
+    // runner rejects as unknown.
+    const codex = buildRemoteCommand({
+      shell: 'node',
+      runner: '/opt/oma/runner.js',
+      harness: 'codex',
+      cwd: '/srv/app',
+      os: 'linux',
+      execShell: 'bash',
+    });
+    expect(codex).not.toContain('--exec-shell');
+  });
+
   it('builds the probe line with the job id and state dir', () => {
     const command = buildProbeCommand({
       shell: 'node',

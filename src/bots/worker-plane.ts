@@ -789,10 +789,12 @@ export class WorkerPlane {
     if (!adapter) return reject('harness_not_supported', { harness: input.harness });
 
     // §7.6: elevation is a privilege grant, so it is refused before any work is
-    // planned. Three conditions, each one an operator decision:
+    // planned. Four conditions, each one an operator decision:
     //   1. the job is an exec (an agent CLI cannot hand a token to a bridge),
     //   2. this bot may elevate (policy.allow_elevated, default false),
-    //   3. this worker has a bridge (workers[].elevated_root).
+    //   3. this worker has a bridge (workers[].elevated_root),
+    //   4. the worker's exec_shell is PowerShell: the bridge runs the script with
+    //      `-EncodedCommand`, so a bash script would be handed to PowerShell.
     if (input.elevated) {
       if (adapter.id !== 'exec') {
         return reject('elevation_not_allowed', {
@@ -805,6 +807,12 @@ export class WorkerPlane {
       }
       if (!worker.elevated_root) {
         return reject('elevation_not_configured', { worker: worker.id, hint: 'elevated_root' });
+      }
+      if (worker.exec_shell !== 'powershell') {
+        return reject('elevation_not_allowed', {
+          worker: worker.id,
+          hint: 'the elevation bridge only runs PowerShell (workers[].exec_shell)',
+        });
       }
     }
     if (!worker.harnesses.includes(adapter.id)) {
@@ -1095,6 +1103,7 @@ export class WorkerPlane {
       harness: plan.adapter.id,
       cwd: plan.cwd,
       os: plan.worker.os,
+      ...(plan.adapter.id === 'exec' ? { execShell: plan.worker.exec_shell } : {}),
       jobId,
       ...(input.sessionRef ? { resume: input.sessionRef } : {}),
       ...(plan.worker.state_dir ? { stateDir: plan.worker.state_dir } : {}),
@@ -1115,6 +1124,7 @@ export class WorkerPlane {
         harnessArgv: plan.adapter.buildArgv({
           cwd: plan.cwd,
           ...(input.sessionRef ? { resume: input.sessionRef } : {}),
+          ...(plan.adapter.id === 'exec' ? { execShell: plan.worker.exec_shell } : {}),
         }),
       },
       '[bots] worker job starting',

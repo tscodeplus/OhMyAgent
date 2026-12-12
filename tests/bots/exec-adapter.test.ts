@@ -16,6 +16,14 @@ describe('exec adapter', () => {
     // The script travels on stdin; the logged argv stays constant, so an audit
     // log cannot leak a command that carries a token.
     expect(execAdapter.buildArgv({ cwd: 'E:/Code' })).toEqual(['--exec-file', '-']);
+    // The interpreter is the worker's choice, so it is part of the audited argv
+    // exactly when the plane sends it.
+    expect(execAdapter.buildArgv({ cwd: 'E:/Code', execShell: 'bash' })).toEqual([
+      '--exec-file',
+      '-',
+      '--exec-shell',
+      'bash',
+    ]);
     expect(execAdapter.supportsResume).toBe(false);
     expect(execAdapter.extractSessionId([])).toBeUndefined();
   });

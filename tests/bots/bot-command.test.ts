@@ -56,6 +56,7 @@ const worker: WorkerConfig = {
   os: 'windows',
   runner: 'E:/Tools/oma-runner/runner.js',
   shell: 'node',
+  exec_shell: 'powershell',
   harnesses: ['codex'],
   workspace_roots: ['E:/Code'],
 };
