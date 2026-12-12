@@ -1759,6 +1759,7 @@ export class AgentService {
     kind: 'job_result',
     elapsedMs?: number,
     guardId?: string,
+    status?: string,
   ): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime?.turnActive) return false;
@@ -1769,6 +1770,7 @@ export class AgentService {
       ohmyagentGuard: kind,
       ...(typeof elapsedMs === 'number' ? { ohmyagentGuardElapsedMs: elapsedMs } : {}),
       ...(guardId ? { ohmyagentGuardId: guardId } : {}),
+      ...(status ? { ohmyagentGuardStatus: status } : {}),
     });
     // Publish the card NOW, not when the model gets around to reading the notice.
     // The steering queue is drained at a round boundary, which can be minutes
@@ -1782,6 +1784,7 @@ export class AgentService {
         kind,
         text,
         ...(typeof elapsedMs === 'number' ? { elapsedMs } : {}),
+        ...(status ? { status } : {}),
       });
     } catch {
       /* best-effort: a live note must never fail the job or the turn */

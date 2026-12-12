@@ -346,6 +346,34 @@ describe('persistMessages counter semantics', () => {
     });
   });
 
+  it('carries the job verdict onto the guard segment so the header needs no request', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑一下'),
+        {
+          ...guardMsg('job_result', '[system] Background job j2 has finished'),
+          ohmyagentGuardId: 'j2',
+          ohmyagentGuardStatus: 'success',
+        } as never,
+        assistantMsg('跑完了'),
+      ]),
+      sessionKey: 's-guard-status',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    expect(JSON.parse(String(assistant.metadata)).segments[0]).toMatchObject({
+      type: 'guard',
+      kind: 'job_result',
+      id: 'j2',
+      status: 'success',
+    });
+  });
+
   it('dedupes by id, so one job is one note even when its wording changes', async () => {
     const { rows, repo } = setup();
     const t = Date.now();

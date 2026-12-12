@@ -31,7 +31,8 @@ export type SSEEventType =
   /**
    * A guard notice entered the model's context (OhMyAgent): `id` is the
    * identity the persisted trace note carries too, `kind` the label, `text`
-   * the model-facing wording and `elapsedMs` the job's wall clock. Rendered as
+   * the model-facing wording, `elapsedMs` the job's wall clock and `status` its
+   * verdict. Rendered as
    * a trace note in the timeline, then replaced by the saved row.
    */
   | 'guard'
@@ -90,6 +91,8 @@ export interface SSEEvent {
   kind?: string;
   text?: string;
   elapsedMs?: number;
+  /** Verdict of the job a `job_result` notice reports (`success`, `error`, …). */
+  status?: string;
   // User question fields
   requestId?: string;
   question?: string;

@@ -453,6 +453,7 @@ export class EventBridge {
             ohmyagentGuard?: string;
             ohmyagentGuardId?: string;
             ohmyagentGuardElapsedMs?: number;
+            ohmyagentGuardStatus?: string;
           };
           if (msg.role === 'user' && msg.ohmyagentGuard) {
             const text = extractUserText(msg.content).trim();
@@ -464,6 +465,7 @@ export class EventBridge {
                 ...(typeof msg.ohmyagentGuardElapsedMs === 'number'
                   ? { elapsedMs: msg.ohmyagentGuardElapsedMs }
                   : {}),
+                ...(msg.ohmyagentGuardStatus ? { status: msg.ohmyagentGuardStatus } : {}),
               });
             } catch {
               /* best-effort: a live note must never fail the turn */

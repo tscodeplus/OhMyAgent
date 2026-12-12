@@ -99,6 +99,12 @@ type GuardSegment = {
    * only place that number survives.
    */
   elapsedMs?: number;
+  /**
+   * The job's verdict, for `job_result` (`success`, `error`, …): the card's header
+   * shows it before anything is opened, and after a reload the row is the only
+   * source left.
+   */
+  status?: string;
 };
 
 export async function persistMessages(opts: PersistMessagesOptions): Promise<void> {
@@ -614,6 +620,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             .ohmyagentGuardElapsedMs;
           const guardText = extractUserText(msg.content).trim();
           const guardId = (msg as { ohmyagentGuardId?: string }).ohmyagentGuardId;
+          const guardStatus = (msg as { ohmyagentGuardStatus?: string }).ohmyagentGuardStatus;
           pendingGuards.push({
             type: 'guard',
             kind: guardKind,
@@ -622,6 +629,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             // deduped by its wording, and the client derives the same key.
             ...(guardId ? { id: guardId } : {}),
             ...(typeof guardElapsedMs === 'number' ? { elapsedMs: guardElapsedMs } : {}),
+            ...(guardStatus ? { status: guardStatus } : {}),
           });
           // The notice happened HERE, not before whatever the model does next.
           // Carrying it into the next assistant group made history read as if

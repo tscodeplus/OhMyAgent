@@ -307,6 +307,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         text?: string;
         id?: string;
         elapsedMs?: number;
+        status?: string;
       }> = [];
       for (const seg of meta.segments as Array<{
         type: string;
@@ -316,6 +317,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         kind?: string;
         text?: string;
         elapsedMs?: number;
+        status?: string;
       }>) {
         if (seg.type === 'text') {
           segments.push({ type: 'text', content: seg.content || '' });
@@ -335,6 +337,9 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
             // The job's wall clock: the trace note reads "finished, took 5m 06s"
             // instead of a bare "a job settled".
             ...(typeof seg.elapsedMs === 'number' ? { elapsedMs: seg.elapsedMs } : {}),
+            // The verdict, so the card's header reads "job_x · done · 50s"
+            // without opening the job (and without a live event).
+            ...(seg.status ? { status: seg.status } : {}),
           });
         } else if (seg.type === 'tool_call' && seg.id) {
           const tc = toolCallsById.get(seg.id);

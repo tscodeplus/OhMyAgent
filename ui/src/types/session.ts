@@ -121,6 +121,8 @@ export interface MessageSegment {
   id?: string;
   /** Wall-clock of the job a `job_result` notice reports, for the trace label. */
   elapsedMs?: number;
+  /** Verdict of the job a `job_result` notice reports (`success`, `error`, …). */
+  status?: string;
 }
 
 export interface MessageApproval {

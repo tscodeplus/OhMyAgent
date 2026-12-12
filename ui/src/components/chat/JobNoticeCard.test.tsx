@@ -64,6 +64,15 @@ describe('JobNoticeCard', () => {
     expect(fetchBotJob).not.toHaveBeenCalled();
   });
 
+  it('shows the verdict the row carried, before anything is opened', () => {
+    render(<JobNoticeCard jobId="job_1" elapsedMs={49_000} status="success" />);
+
+    // A reloaded page has no live event and has not fetched the job: the row's
+    // own hint is what keeps the header from losing "Done".
+    expect(screen.getByText('· Done')).toBeInTheDocument();
+    expect(fetchBotJob).not.toHaveBeenCalled();
+  });
+
   it('opens into the job row and the first output page', async () => {
     fetchBotJobOutput.mockResolvedValue({
       enabled: true,

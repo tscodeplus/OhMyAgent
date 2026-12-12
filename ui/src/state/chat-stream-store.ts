@@ -1509,6 +1509,7 @@ class SessionStream {
               kind: event.kind,
               text: event.text,
               ...(typeof event.elapsedMs === 'number' ? { elapsedMs: event.elapsedMs } : {}),
+              ...(event.status ? { status: event.status } : {}),
             },
           ],
           // Keep the first stamp: the card marks when the job settled, and a

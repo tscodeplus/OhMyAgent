@@ -360,6 +360,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
       kind: notice.kind,
       text: notice.text,
       ...(typeof notice.elapsedMs === 'number' ? { elapsedMs: notice.elapsedMs } : {}),
+      ...(notice.status ? { status: notice.status } : {}),
     });
   }
   onStreamRetry(info: {
@@ -563,7 +564,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
     const startedAt = Date.now();
     if (toolCallId) {
       this.toolStartedAt.set(toolCallId, startedAt);
-      this.turnTrace.steps.push({ type: 'tool', id: toolCallId, at: startedAt });
+      this.turnTrace.steps.push({ type: 'tool', id: toolCallId, at: startedAt, name });
     }
     this.callback({
       type: 'tool_call_start',

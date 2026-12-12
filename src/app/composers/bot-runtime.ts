@@ -224,6 +224,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
           'job_result',
           request.elapsedMs,
           request.jobId,
+          request.status,
         ) ?? false,
       alreadyAnswered: (jobId) => plane.wasAnswered(jobId),
       recordWake: (jobId, state, note) =>

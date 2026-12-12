@@ -663,6 +663,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                           key={`guard-${seg.id}`}
                           jobId={seg.id}
                           elapsedMs={seg.elapsedMs}
+                          status={seg.status}
                           fallbackText={seg.text}
                         />
                       ) : (

@@ -1122,6 +1122,8 @@ export interface GuardNotice {
   text: string;
   /** Wall-clock of the job a `job_result` notice reports. */
   elapsedMs?: number;
+  /** Verdict of the job a `job_result` notice reports (`success`, `error`, …). */
+  status?: string;
 }
 
 export interface ReplyDispatcher {

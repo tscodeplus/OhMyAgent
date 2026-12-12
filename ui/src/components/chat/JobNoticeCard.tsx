@@ -27,11 +27,22 @@ export interface JobNoticeCardProps {
   jobId: string;
   /** Wall clock carried by the notice, shown before the detail is loaded. */
   elapsedMs?: number;
+  /**
+   * Verdict carried by the notice. The job row is the better source once the
+   * card is opened, but a reloaded page has only the row, and the header must
+   * still say "done" without a request.
+   */
+  status?: string;
   /** Model-facing wording, kept as the fallback when the job row is gone. */
   fallbackText?: string;
 }
 
-export default function JobNoticeCard({ jobId, elapsedMs, fallbackText }: JobNoticeCardProps) {
+export default function JobNoticeCard({
+  jobId,
+  elapsedMs,
+  status: statusHint,
+  fallbackText,
+}: JobNoticeCardProps) {
   const { t } = useTranslation('common');
   const [open, setOpen] = useState(false);
   const [detail, setDetail] = useState<BotJobDetail | null>(null);
@@ -90,19 +101,19 @@ export default function JobNoticeCard({ jobId, elapsedMs, fallbackText }: JobNot
         : undefined;
   const status = detail
     ? t(`bots.jobStatus.${detail.status}`, { defaultValue: detail.status })
-    : live
-      ? live.phase === 'final'
-        ? t('bots.jobStatus.success')
-        : t('bots.jobStatus.running')
-      : undefined;
+    : live?.phase === 'progress'
+      ? t('bots.jobStatus.running')
+      : statusHint
+        ? t(`bots.jobStatus.${statusHint}`, { defaultValue: statusHint })
+        : undefined;
 
   return (
-    <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300">
+    <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        className="flex w-full items-center gap-1.5 py-0.5 text-left leading-4"
+        className="flex w-full items-center gap-1.5 text-left leading-4"
       >
         <Info size={13} className="shrink-0" />
         <span className="min-w-0 flex-1 truncate">
