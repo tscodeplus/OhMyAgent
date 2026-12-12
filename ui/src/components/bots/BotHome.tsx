@@ -18,15 +18,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router-dom';
-import {
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  ExternalLink,
-  MessageSquare,
-  TriangleAlert,
-  X,
-} from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, ExternalLink, TriangleAlert } from 'lucide-react';
 import { cancelBotJob, fetchBotBoard, fetchBotJobs } from '../../utils/api';
 import { useToast } from '../ui/Toast';
 import Spinner from '../ui/Spinner';
@@ -46,7 +38,6 @@ export default function BotHome() {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
   /** Ticks the elapsed time of running cards. */
   const [now, setNow] = useState(() => Date.now());
   /** Bumped after an action so the chat panel re-reads which transcript to show. */
@@ -164,7 +155,6 @@ export default function BotHome() {
 
   const bot = board.bot;
   const chatBindings = bot.bindings.filter((binding: BotBinding) => binding.channel !== 'webui');
-  const webuiBound = bot.bindings.some((binding: BotBinding) => binding.channel === 'webui');
   const chatColumn = <BotChatPanel botId={bot.id} refreshKey={refreshKey} />;
   const recentAll = [...board.recent, ...olderRecent];
   const newestDone = recentAll[0];
@@ -310,38 +300,6 @@ export default function BotHome() {
           {chatColumn}
         </div>
       </div>
-
-      {/* Narrow: the chat is one tap away, never a second column on a phone. */}
-      {!chatOpen && (
-        <button
-          type="button"
-          onClick={() => setChatOpen(true)}
-          aria-label={t('bots.chat.open')}
-          className="fixed bottom-5 right-5 z-20 inline-flex h-11 items-center gap-1.5 rounded-full bg-neutral-900 px-4 text-xs font-medium text-white shadow-lg transition-transform hover:scale-105 lg:hidden dark:bg-neutral-100 dark:text-neutral-900"
-        >
-          <MessageSquare size={14} />
-          {t('bots.chat.title')}
-        </button>
-      )}
-      {chatOpen && (
-        <div className="fixed inset-0 z-30 flex flex-col bg-white lg:hidden dark:bg-neutral-950">
-          <div className="flex shrink-0 items-center justify-between border-b border-neutral-200 px-3 py-2 pt-safe dark:border-neutral-800">
-            <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
-              {t('bots.chat.title')}
-              {webuiBound && chatBindings.length === 0 ? ` · ${t('bots.chat.webuiOnlyShort')}` : ''}
-            </span>
-            <button
-              type="button"
-              onClick={() => setChatOpen(false)}
-              aria-label={t('common.close')}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-neutral-500 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800"
-            >
-              <X size={16} />
-            </button>
-          </div>
-          <div className="min-h-0 flex-1">{chatColumn}</div>
-        </div>
-      )}
     </div>
   );
 }

@@ -573,7 +573,7 @@ function ProjectRow({
             <span
               title={t('project.boundBot', { name: botLabel })}
               aria-label={t('project.boundBot', { name: botLabel })}
-              className="ml-auto flex h-[18px] w-[84px] shrink-0 items-center gap-1 text-[10px] font-medium text-neutral-500 dark:text-neutral-400"
+              className="ml-auto flex h-[18px] w-[84px] shrink-0 items-center gap-1 pl-[3em] text-[10px] font-medium text-neutral-500 dark:text-neutral-400"
             >
               <BotLayerIcon
                 className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400"
