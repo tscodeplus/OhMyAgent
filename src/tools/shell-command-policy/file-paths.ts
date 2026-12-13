@@ -124,6 +124,17 @@ export function expandPathVariables(rawPath: string): string | null {
 }
 
 /**
+ * Split a path fragment into components, accepting either separator (a symlink
+ * target on Windows can be written with forward slashes).
+ */
+function splitComponents(value: string): string[] {
+  return value
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((c) => c !== '' && c !== '.');
+}
+
+/**
  * Kernel-style canonicalization of an absolute path.
  *
  * Components are resolved left to right with lstat/readlink, which applies
@@ -138,15 +149,17 @@ export function expandPathVariables(rawPath: string): string | null {
  * Components that do not exist yet (e.g. files about to be created) are
  * appended verbatim after the deepest existing prefix; a symlink loop is
  * cut off after MAX_SYMLINK_DEPTH links (remaining components verbatim).
+ *
+ * An absolute link target carries its drive in `path.parse().root`, so the
+ * root is stripped from the target before splitting. Splitting the whole
+ * target would leave the leading `C:` as an ordinary component, and joining
+ * that back onto the root yields `C:\C:\Users\...` — a path no filesystem
+ * has, which silently defeated every caller's boundary check.
  */
 export function resolveSymlinks(p: string): string {
   const MAX_SYMLINK_DEPTH = 40;
   const root = path.parse(p).root;
-  const components = p
-    .slice(root.length)
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter((c) => c !== '' && c !== '.');
+  const components = splitComponents(p.slice(root.length));
 
   let current = root; // canonical prefix resolved so far
   let linkBudget = MAX_SYMLINK_DEPTH;
@@ -182,16 +195,15 @@ export function resolveSymlinks(p: string): string {
       if (--linkBudget <= 0) {
         return path.resolve(path.join(current, ...components.slice(i)));
       }
-      const targetComponents = linkTarget
-        .replace(/\\/g, '/')
-        .split('/')
-        .filter((x) => x !== '' && x !== '.');
-      if (path.isAbsolute(linkTarget)) {
-        current = path.parse(linkTarget).root;
-      }
-      // Relative targets are reprocessed against `current` (the link's
-      // canonical parent dir). Splice so the target's own symlinks and `..`
-      // are resolved with kernel semantics too.
+      // An absolute target restarts from its own root; a relative one is
+      // reprocessed against `current` (the link's canonical parent dir).
+      // Splice so the target's own symlinks and `..` are resolved with kernel
+      // semantics too.
+      const targetRoot = path.isAbsolute(linkTarget) ? path.parse(linkTarget).root : '';
+      const targetComponents = splitComponents(
+        targetRoot ? linkTarget.slice(targetRoot.length) : linkTarget,
+      );
+      if (targetRoot) current = targetRoot;
       components.splice(i, 1, ...targetComponents);
       continue;
     }

@@ -16,8 +16,9 @@ import {
   checkFilePathsOutsideRoots,
   getReadOnlyShellBlockReason,
   classifyCommand,
+  resolveSymlinks,
 } from '../../src/tools/shell-command-policy';
-import type { NormalizedShellCommand } from '../../src/tools/shell-command-policy';
+import type { NormalizedShellCommand, ShellDialect } from '../../src/tools/shell-command-policy';
 import { canCreateSymlinks } from '../helpers/symlink-support';
 
 describe('normalizeCommand', () => {
@@ -60,10 +61,20 @@ describe('normalizeCommand', () => {
     expect(result.args).toEqual(['hello world', 'foo', 'bar baz']);
   });
 
-  it('handles escaped spaces', () => {
-    const result = normalizeCommand('echo hello\\ world');
+  it('handles escaped spaces under a POSIX shell', () => {
+    const result = normalizeCommand('echo hello\\ world', 'posix');
     expect(result.program).toBe('echo');
     expect(result.args).toEqual(['hello world']);
+  });
+
+  it('keeps backslashes literal under cmd, where they are path separators', () => {
+    // The shell tool runs `shell: true`, i.e. cmd.exe on Windows, where `^`
+    // escapes and `\` separates path components. Reading `\` as an escape
+    // turned every `C:\Users\...` argument into `C:Users...`, so an in-root
+    // path looked like an unresolved relative one at the boundary check.
+    const result = normalizeCommand(String.raw`type C:\Users\me\notes.txt`, 'cmd');
+    expect(result.program).toBe('type');
+    expect(result.args).toEqual([String.raw`C:\Users\me\notes.txt`]);
   });
 
   it('handles empty string', () => {
@@ -572,7 +583,8 @@ describe('expandPathVariables', () => {
 
 describe('getReadOnlyShellBlockReason', () => {
   const profile = 'restricted'; // scope-level label; read-only shell mode is now set via scope.readOnly, not derived from profile
-  const blocked = (cmd: string): boolean => getReadOnlyShellBlockReason(cmd, profile) !== null;
+  const blocked = (cmd: string, dialect?: ShellDialect): boolean =>
+    getReadOnlyShellBlockReason(cmd, profile, dialect) !== null;
   const blockedReason = (cmd: string): string | null => getReadOnlyShellBlockReason(cmd, profile);
 
   it('allows plain read-only commands', () => {
@@ -656,9 +668,37 @@ describe('getReadOnlyShellBlockReason', () => {
   it('treats newlines as command separators (no single-segment bypass)', () => {
     expect(blocked('echo hello\nrm -rf ~/x')).toBe(true);
     expect(blocked('echo hello\n# comment\ncat /tmp/a')).toBe(false);
-    // Line continuation stays a single read-only segment
-    expect(blocked('ls \\\n-la')).toBe(false);
+    // Line continuation stays a single read-only segment (POSIX semantics:
+    // cmd has no backslash continuation, so this is pinned to the POSIX
+    // dialect rather than to whichever platform runs the suite).
+    expect(blocked('ls \\\n-la', 'posix')).toBe(false);
   });
+});
+
+describe('resolveSymlinks', () => {
+  it.skipIf(!canCreateSymlinks)(
+    'canonicalizes an absolute link target to the path realpath reports',
+    () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oma-resolve-'));
+      try {
+        const realDir = path.join(tmp, 'real');
+        const link = path.join(tmp, 'link');
+        fs.mkdirSync(realDir, { recursive: true });
+        fs.writeFileSync(path.join(realDir, 'f.txt'), 'x');
+        // An absolute target is the case that broke on Windows: the drive
+        // segment stayed in the component list and path.join re-prefixed it,
+        // producing `C:\C:\Users\...` — a path no filesystem has, so every
+        // boundary check downstream compared against a location nobody owned.
+        fs.symlinkSync(realDir, link);
+
+        const resolved = resolveSymlinks(link);
+        expect(resolved).toBe(fs.realpathSync(link));
+        expect(resolved).not.toMatch(/^[A-Za-z]:\\[A-Za-z]:/);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // ─── curl/wget classification (H5: case-insensitive methods + data flags) ───

@@ -4,12 +4,34 @@
 
 import type { NormalizedShellCommand } from './types.js';
 
-function parseCommandParts(command: string): string[] {
+/**
+ * Which shell's escaping rules the tokenizer applies.
+ *
+ * `posix`: `\` escapes the next character (and a lone quote can be escaped).
+ * `cmd`: `\` is an ordinary character — `shell: true` runs cmd.exe on Windows,
+ * where `^` is the escape character and `\` is the path separator. Reading it
+ * as an escape turned every `C:\Users\...` argument into `C:Users...` before
+ * the boundary check saw it, so in-root Windows paths were reported as outside
+ * the sandbox while the token no longer resembled the file anyone opened.
+ */
+export type ShellDialect = 'posix' | 'cmd';
+
+/** The dialect of the shell these commands actually run under. */
+export function defaultShellDialect(): ShellDialect {
+  return process.platform === 'win32' ? 'cmd' : 'posix';
+}
+
+function escapesWithBackslash(dialect: ShellDialect): boolean {
+  return dialect === 'posix';
+}
+
+function parseCommandParts(command: string, dialect: ShellDialect): string[] {
   const parts: string[] = [];
   let current = '';
   let inSingleQuote = false;
   let inDoubleQuote = false;
   let escapeNext = false;
+  const backslashEscapes = escapesWithBackslash(dialect);
 
   for (const ch of command) {
     if (escapeNext) {
@@ -18,7 +40,7 @@ function parseCommandParts(command: string): string[] {
       continue;
     }
 
-    if (ch === '\\' && !inSingleQuote) {
+    if (ch === '\\' && backslashEscapes && !inSingleQuote) {
       escapeNext = true;
       continue;
     }
@@ -73,11 +95,14 @@ function detectSecretsInCommand(command: string): boolean {
   return secretPatterns.some((p) => p.test(command));
 }
 
-export function normalizeCommand(rawCommand: string): NormalizedShellCommand {
+export function normalizeCommand(
+  rawCommand: string,
+  dialect: ShellDialect = defaultShellDialect(),
+): NormalizedShellCommand {
   const trimmed = rawCommand.trim();
   const normalized = trimmed.replace(/\s+/g, ' ');
 
-  const parts = parseCommandParts(normalized);
+  const parts = parseCommandParts(normalized, dialect);
   const program = parts[0] ?? '';
   const args = parts.slice(1);
 
@@ -92,7 +117,10 @@ export function normalizeCommand(rawCommand: string): NormalizedShellCommand {
   };
 }
 
-export function splitCommandSegments(rawCommand: string): NormalizedShellCommand[] {
+export function splitCommandSegments(
+  rawCommand: string,
+  dialect: ShellDialect = defaultShellDialect(),
+): NormalizedShellCommand[] {
   const sanitized = stripCommentOnlyLines(rawCommand);
   if (!sanitized) return [];
 
@@ -101,6 +129,7 @@ export function splitCommandSegments(rawCommand: string): NormalizedShellCommand
   let inSingleQuote = false;
   let inDoubleQuote = false;
   let escapeNext = false;
+  const backslashEscapes = escapesWithBackslash(dialect);
 
   for (let i = 0; i < sanitized.length; i++) {
     const ch = sanitized[i];
@@ -112,7 +141,7 @@ export function splitCommandSegments(rawCommand: string): NormalizedShellCommand
       continue;
     }
 
-    if (ch === '\\' && !inSingleQuote) {
+    if (ch === '\\' && backslashEscapes && !inSingleQuote) {
       escapeNext = true;
       current += ch;
       continue;
@@ -164,5 +193,5 @@ export function splitCommandSegments(rawCommand: string): NormalizedShellCommand
   const trimmed = current.trim();
   if (trimmed) segments.push(trimmed);
 
-  return segments.map((segment) => normalizeCommand(segment));
+  return segments.map((segment) => normalizeCommand(segment, dialect));
 }

@@ -15,7 +15,8 @@ export type {
 } from './types.js';
 
 // Parser
-export { normalizeCommand, splitCommandSegments } from './parser.js';
+export { normalizeCommand, splitCommandSegments, defaultShellDialect } from './parser.js';
+export type { ShellDialect } from './parser.js';
 
 // Pattern matcher
 export {
@@ -44,6 +45,7 @@ export { READ_ONLY_PROGRAMS } from './file-paths.js';
 export {
   extractFilePaths,
   resolveFilePath,
+  resolveSymlinks,
   expandPathVariables,
   checkFilePathsOutsideRoots,
 } from './file-paths.js';

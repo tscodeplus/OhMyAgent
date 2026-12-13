@@ -1,9 +1,14 @@
 import { READ_ONLY_PROGRAMS } from './file-paths.js';
 import { normalizeCommand, splitCommandSegments } from './parser.js';
+import type { ShellDialect } from './parser.js';
 import type { NormalizedShellCommand } from './types.js';
 
-export function getReadOnlyShellBlockReason(command: string, toolsProfile: string): string | null {
-  const segments = splitCommandSegments(command);
+export function getReadOnlyShellBlockReason(
+  command: string,
+  toolsProfile: string,
+  dialect?: ShellDialect,
+): string | null {
+  const segments = splitCommandSegments(command, dialect);
   for (const segment of segments) {
     if (!READ_ONLY_PROGRAMS.has(segment.program)) {
       return `Program "${segment.program}" is blocked by read-only shell mode (toolsProfile: ${toolsProfile})`;

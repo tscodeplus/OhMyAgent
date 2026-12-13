@@ -17,6 +17,8 @@ export type {
   CommandClassification,
 } from './shell-command-policy/types.js';
 
+export type { ShellDialect } from './shell-command-policy/parser.js';
+
 export {
   normalizeCommand,
   splitCommandSegments,
@@ -36,6 +38,7 @@ export {
   getReadOnlyShellBlockReason,
   extractFilePaths,
   resolveFilePath,
+  resolveSymlinks,
   expandPathVariables,
   checkFilePathsOutsideRoots,
   assessCommandRisk,
