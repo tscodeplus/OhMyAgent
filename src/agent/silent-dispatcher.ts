@@ -16,9 +16,23 @@
 
 import type { ReplyDispatcher } from '../app/types.js';
 
-export function createSilentDispatcher(): ReplyDispatcher {
+/**
+ * Marker the attach path reads: a silent dispatcher has no client behind it, so
+ * a WebUI SSE dispatcher may take its place mid-turn without stealing a stream
+ * from anyone (see AgentService.attachDispatcher).
+ */
+export interface SilentDispatcher extends ReplyDispatcher {
+  readonly silent: true;
+}
+
+export function isSilentDispatcher(dispatcher: ReplyDispatcher | undefined): boolean {
+  return (dispatcher as Partial<SilentDispatcher> | undefined)?.silent === true;
+}
+
+export function createSilentDispatcher(): SilentDispatcher {
   const noop = (): void => {};
   return {
+    silent: true as const,
     onStart: noop,
     onTextDelta: noop,
     onReasoningDelta: noop,

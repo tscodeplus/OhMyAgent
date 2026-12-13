@@ -49,7 +49,12 @@ export type SSEEventType =
    */
   | 'resume'
   | 'idle'
-  | 'resume_unavailable';
+  | 'resume_unavailable'
+  /**
+   * A streaming steer found the turn already owned by another client: the
+   * message was injected there, so this connection has nothing left to show.
+   */
+  | 'steer_delivered';
 
 export interface SSEEvent {
   type: SSEEventType;

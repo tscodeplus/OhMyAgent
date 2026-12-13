@@ -1176,3 +1176,84 @@ describe('chat stream store — a steer keeps the running turn visible', () => {
     expect(snapshot.activity).toBeNull();
   });
 });
+
+describe('chat stream store — a busy rejection is retried as a steer', () => {
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    chatStreamStore.reset();
+  });
+
+  it('retries a SessionBusyError as a streaming steer on its own stream', () => {
+    // A wake turn keeps the session busy after the stream the tab was watching
+    // ended, so the tab believes it is idle and POSTs a new turn. The server
+    // rejects it: the message has to become a steer instead of a dead bubble.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+
+    mock.calls[0]!.onEvent({
+      type: 'error',
+      error: 'Session already has a turn in flight: session-1',
+    });
+
+    expect(mock.calls).toHaveLength(2);
+    expect(mock.calls[1]!.url).toBe('/api/projects/project-1/chat/steer');
+    expect(mock.calls[1]!.body).toMatchObject({
+      sessionId: 'session-1',
+      message: 'hi',
+      clientMsgId: 'client-msg-0001',
+      stream: true,
+    });
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(true);
+  });
+
+  it('reports a second busy rejection as a real error', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    mock.calls[0]!.onEvent({ type: 'error', error: 'Session already has a turn in flight' });
+    mock.calls[1]!.onEvent({ type: 'error', error: 'Session already has a turn in flight' });
+
+    expect(mock.calls).toHaveLength(2);
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(false);
+  });
+});
+
+describe('chat stream store — a steer that missed its turn is re-sent', () => {
+  beforeEach(() => {
+    mock.calls.length = 0;
+  });
+
+  afterEach(() => {
+    chatStreamStore.reset();
+  });
+
+  it('retries the message as a new turn when the steer finds the session idle', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    // Busy rejection -> the message is retried as a steer.
+    mock.calls[0]!.onEvent({ type: 'error', error: 'Session already has a turn in flight' });
+    expect(mock.calls[1]!.url).toBe('/api/projects/project-1/chat/steer');
+    // The turn ended before the attach: the steer answers idle.
+    mock.calls[1]!.onEvent({ type: 'idle' });
+
+    expect(mock.calls).toHaveLength(3);
+    expect(mock.calls[2]!.url).toBe('/api/projects/project-1/chat');
+    expect(mock.calls[2]!.body).toMatchObject({ message: 'hi', clientMsgId: 'client-msg-0001' });
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(true);
+  });
+
+  it('settles after one retry instead of looping', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    mock.calls[0]!.onEvent({ type: 'error', error: 'Session already has a turn in flight' });
+    mock.calls[1]!.onEvent({ type: 'idle' });
+    // Second round: busy again, steer again, idle again -> no third POST.
+    mock.calls[2]!.onEvent({ type: 'error', error: 'Session already has a turn in flight' });
+    mock.calls[3]!.onEvent({ type: 'idle' });
+
+    expect(mock.calls).toHaveLength(4);
+    expect(chatStreamStore.snapshot('session-1').sending).toBe(false);
+  });
+});

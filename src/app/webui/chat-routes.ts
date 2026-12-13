@@ -1406,12 +1406,17 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
       sessionId,
       message: rawMessage,
       clientMsgId,
+      stream,
     } = request.body as {
       sessionId?: string;
       message?: string;
       /** The WebUI's own bubble id — the persisted steer row reuses it so the
        *  client echo dedupes by exact id once the turn-end refetch lands. */
       clientMsgId?: string;
+      /** Ask for an SSE response of our own. Needed when the running turn has no
+       *  client-facing stream to steer through (a wake turn: see the branch at
+       *  the end of this handler). */
+      stream?: boolean;
     };
 
     if (!sessionId || !rawMessage?.trim()) {
@@ -1455,6 +1460,140 @@ export function registerChatRoutes(app: FastifyInstance, cfg: ChatRouteConfig): 
           return reply.send({ ok: true, reply: result.reply });
         }
       }
+    }
+
+    // ── Streaming steer: answer on this response ──
+    //
+    // A wake turn (a finished background job reporting back, §16.3) runs the
+    // agent with a silent dispatcher: the message is processed, but nothing
+    // renders it. When the operator types during that window the WebUI holds no
+    // live stream to steer through, so this response becomes the turn's
+    // dispatcher and the answer streams back on it. The message is never
+    // dropped: if the turn ends in the meantime it is run as its own turn on
+    // this same response, and if another client owns the stream the steer is
+    // delivered there and this caller is told so.
+    if (stream === true && !rawMessage.trim().startsWith('/')) {
+      reply.raw.writeHead(200, SSE_HEADERS);
+      let ended = false;
+      const endReply = (): void => {
+        if (ended) return;
+        ended = true;
+        clearInterval(pingTimer);
+        try {
+          reply.raw.end();
+        } catch {
+          /* already closed */
+        }
+      };
+      const writeFrame = (data: Record<string, unknown>): void => {
+        try {
+          reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+        } catch {
+          /* connection already closed */
+        }
+      };
+      const sendSSE = (data: Record<string, unknown>): void => {
+        writeFrame(data);
+        // The turn's terminal event ends this response: the dispatcher below is
+        // the only writer and it emitted everything it had.
+        if (data.type === 'done' || data.type === 'error') endReply();
+      };
+      const pingTimer = setInterval(() => {
+        try {
+          reply.raw.write(': ping\n\n');
+        } catch {
+          /* connection already closed */
+        }
+      }, 15_000);
+      reply.raw.on('close', () => clearInterval(pingTimer));
+
+      const dispatcher = new SSEReplyDispatcher(
+        sendSSE,
+        cfg.getFooterConfig?.(),
+        cfg.db,
+        sessionId,
+        app.log,
+        cfg.harnessApprovalRegistry,
+        cfg.getShowReasoning?.() ?? true,
+      );
+
+      // 1. Take over a silent turn (a wake turn): nothing renders it, so this
+      //    stream steals nothing from anyone. Same order as the POST route:
+      //    the message must be in the steering queue BEFORE pending approvals
+      //    resolve, so the loop finds it on resume.
+      if (cfg.agentService.canAttachDispatcher(sessionId)) {
+        // Backstop: the attach emits turn_start, and a turn that ends right
+        // after must still close this response even if the terminal event never
+        // reaches the dispatcher. Delayed so the dispatcher's own frame wins.
+        cfg.agentService.onNextAgentEnd(sessionId, () => setTimeout(endReply, 2_000));
+        if (await cfg.agentService.attachDispatcher(sessionId, dispatcher)) {
+          debugLog('/chat/steer (stream) — attached and steering', {
+            sessionId,
+            msg: rawMessage.trim().slice(0, 40),
+          });
+          cfg.agentService.rejectPendingApprovals(sessionId, 'steered');
+          if (cfg.agentService.steer(sessionId, rawMessage.trim(), safeClientMsgId)) return;
+          // The turn ended between the attach and the queue write: fall through
+          // and answer the message as a turn of its own.
+        }
+      } else {
+        // 2. Another client owns the stream: deliver the message there instead
+        //    of opening a second rendering of the same turn.
+        cfg.agentService.rejectPendingApprovals(sessionId, 'steered');
+        if (cfg.agentService.steer(sessionId, rawMessage.trim(), safeClientMsgId)) {
+          sendSSE({ type: 'steer_delivered' });
+          endReply();
+          return;
+        }
+      }
+
+      // 3. No turn to join: run the message here, wired like a POST /chat turn.
+      const approvalSender = createWebUIApprovalSender(sendSSE, cfg.db, sessionId, app.log, () =>
+        dispatcher.notePause(),
+      );
+      const userQuestionSender = createWebUIUserQuestionSender(
+        sendSSE,
+        cfg.db,
+        sessionId,
+        app.log,
+        () => dispatcher.notePause(),
+      );
+      const questionSessionKey = `webui:${sessionId}`;
+      cfg.userQuestionSenderRegistry?.set(questionSessionKey, userQuestionSender);
+      const pinnedModelRef = cfg.agentService.getSessionModel(sessionId);
+      const pinnedModel = pinnedModelRef
+        ? resolveModelRef(pinnedModelRef, cfg.getConfig?.())
+        : undefined;
+      const pinnedReasoning = cfg.agentService.getSessionReasoningLevel(sessionId);
+      const agentId = cfg.agentService.getSessionAgentId(sessionId) ?? project.agent_id;
+      try {
+        await cfg.agentService.execute(rawMessage.trim(), {
+          sessionId,
+          chatId: `webui:${projectId}`,
+          projectId,
+          ...(agentId ? { agentId } : {}),
+          ...(pinnedModel ? { model: pinnedModel } : {}),
+          ...(pinnedReasoning ? { reasoningLevel: pinnedReasoning } : {}),
+          replyDispatcherOverride: dispatcher,
+          channel: 'webui',
+          channelApprovalSender: approvalSender,
+          extraTools: [createSendMediaTool()],
+          eagerPersistUserMessage: true,
+          clientMsgId: safeClientMsgId,
+        });
+      } catch (err) {
+        // A turn started in between after all: deliver into it rather than lose
+        // the message, and only report a real failure.
+        if (cfg.agentService.steer(sessionId, rawMessage.trim(), safeClientMsgId)) {
+          sendSSE({ type: 'steer_delivered' });
+        } else {
+          sendSSE({ type: 'error', error: err instanceof Error ? err.message : String(err) });
+        }
+      } finally {
+        cfg.userQuestionSenderRegistry?.delete(questionSessionKey);
+        endReply();
+      }
+      return;
     }
 
     // Fallback: plain text — steer the running agent. Unlike Feishu we

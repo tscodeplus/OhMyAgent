@@ -446,6 +446,18 @@ class SessionStream {
    * never delivered them (the turn ended first) — see {@link pruneAfterRefetch}.
    */
   private steerEchoes = new Set<string>();
+  /**
+   * The turn request whose POST is in flight, kept so a `SessionBusyError` can
+   * be retried as a steer instead of being reported as a dead turn: the UI only
+   * starts a new turn when it believes the session is idle, so a busy answer
+   * means its view was stale (a wake turn runs the conversation after the
+   * stream it was watching ended).
+   */
+  private lastSend?: SendTurnParams;
+  /** One steer retry per turn: a second busy rejection is a real error. */
+  private steerRetried = false;
+  /** Fresh-turn retries after a steer that found the session already idle. */
+  private busyRetries = 0;
 
   private abort: AbortController | null = null;
   /**
@@ -570,6 +582,9 @@ class SessionStream {
     this.thinkingFlag = false;
     this.retryStatusValue = null;
     this.steerPending = false;
+    this.lastSend = params;
+    this.steerRetried = false;
+    this.busyRetries = 0;
     this.resetActivity();
     this.lastActivity = Date.now();
     if (!params.preserveContent) {
@@ -1368,8 +1383,36 @@ class SessionStream {
         break;
       }
 
+      case 'steer_delivered': {
+        // The steer went into a turn another client is rendering: the message
+        // is delivered, but nothing streams back here and there is nothing to
+        // retry. Settle quietly.
+        this.activeTurns = 0;
+        this.sendingFlag = false;
+        this.thinkingFlag = false;
+        this.liveFlag = false;
+        this.steerPending = false;
+        this.activity = null;
+        this.activityEntries = [];
+        this.abortTransport();
+        this.notify();
+        this.notifyTurnComplete();
+        this.scheduleGc();
+        break;
+      }
+
       case 'idle':
       case 'resume_unavailable': {
+        // The steer's own stream answered idle: the turn ended between the busy
+        // rejection and the attach, so the message was never delivered. The
+        // session is idle now, so retry it as a fresh turn instead of dropping
+        // it. Bounded: a second idle settles normally.
+        if (event.type === 'idle' && this.steerRetried && this.lastSend && this.busyRetries < 1) {
+          this.busyRetries += 1;
+          this.steerRetried = false;
+          this.restartTurn(this.lastSend);
+          break;
+        }
         // Nothing to recover on the server: stop pretending we are streaming.
         // The turn we thought was live finished (or was lost) while this page
         // was away, so its terminal event is gone for good — the persisted
@@ -1834,6 +1877,7 @@ class SessionStream {
       }
 
       case 'error': {
+        if (this.steerAfterBusy(event)) break;
         this.failTurn(event);
         break;
       }
@@ -1994,6 +2038,7 @@ class SessionStream {
       // A settled turn replayed from a live baseline is history for this
       // connection, not its end: the reopen handler decides what follows.
       if (!this.replaying) {
+        this.lastSend = undefined;
         this.abortTransport();
         this.notify();
         this.notifyTurnComplete();
@@ -2002,6 +2047,91 @@ class SessionStream {
     } else {
       this.notify();
     }
+  }
+
+  /**
+   * The POST was rejected because the session already has a turn in flight
+   * (`SessionBusyError`). The UI only starts a new turn when it believes the
+   * session is idle, so a busy answer proves its view was stale: a wake turn
+   * (a finished background job reporting back) can run the conversation after
+   * the stream it was watching ended.
+   *
+   * Instead of settling a dead turn, retry the same message as a steer on a
+   * stream of its own. The server attaches it to the running turn when nothing
+   * else is rendering it (`POST /chat/steer` with `stream: true`), so the
+   * answer streams back here exactly like a normal reply.
+   */
+  private steerAfterBusy(event: SSEEvent): boolean {
+    const errorText = String(event.error ?? '');
+    if (!/turn in flight/i.test(errorText)) return false;
+    const params = this.lastSend;
+    if (!params || this.steerRetried) return false;
+    this.steerRetried = true;
+    devLog('[chatStream] POST rejected as busy — retrying the message as a steer', {
+      sessionId: this.sessionId.slice(0, 8),
+    });
+    this.abortTransport();
+    // The rejected turn never opened a bubble (execute threw before agent_start),
+    // so the turn counter starts clean for the stream we are about to attach.
+    this.activeTurns = 0;
+    this.sendingFlag = true;
+    this.thinkingFlag = true;
+    this.liveFlag = true;
+    this.steerPending = true;
+    this.lastActivity = Date.now();
+    this.openTransport((handlers) =>
+      sseClient.start(
+        `/api/projects/${this.projectId}/chat/steer`,
+        {
+          sessionId: this.sessionId,
+          message: params.content,
+          clientMsgId: params.clientMsgId,
+          stream: true,
+        },
+        handlers.onEvent,
+        handlers.onError,
+        handlers.onChunk,
+        handlers.onEnd,
+      ),
+    );
+    this.notify();
+    return true;
+  }
+
+  /**
+   * Re-send the turn's message as a fresh turn on a new POST stream.
+   *
+   * Used when a steer missed its turn: the session is idle again, so the
+   * request that was rejected as busy would now be accepted. The user message
+   * is already in the list under its client id, so it is not applied again.
+   */
+  private restartTurn(params: SendTurnParams): void {
+    devLog('[chatStream] steer missed its turn — retrying the message as a new turn');
+    this.abortTransport();
+    this.activeTurns = 0;
+    this.steerPending = false;
+    this.sendingFlag = true;
+    this.thinkingFlag = true;
+    this.liveFlag = true;
+    this.lastActivity = Date.now();
+    this.openTransport((handlers) =>
+      sseClient.start(
+        `/api/projects/${this.projectId}/chat`,
+        {
+          sessionId: this.sessionId,
+          message: params.content,
+          clientMsgId: params.clientMsgId,
+          agentId: params.agentId,
+          model: params.model,
+          reasoningLevel: params.reasoningLevel,
+        },
+        handlers.onEvent,
+        handlers.onError,
+        handlers.onChunk,
+        handlers.onEnd,
+      ),
+    );
+    this.notify();
   }
 
   private failTurn(event: SSEEvent): void {
@@ -2018,6 +2148,7 @@ class SessionStream {
     this.steerPending = false;
     this.activity = null;
     this.activityEntries = [];
+    this.lastSend = undefined;
     if (!this.replaying) this.abortTransport();
 
     const errorText = event.error || '';

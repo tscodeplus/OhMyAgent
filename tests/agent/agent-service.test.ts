@@ -2151,4 +2151,44 @@ describe('AgentService', () => {
       expect(options.turnContext.preselectedToolNames).toEqual(['mcp__excel_tool__file']);
     });
   });
+
+  // -------------------------------------------------- attaching to a silent turn
+
+  describe('attachDispatcher', () => {
+    it('lets a client dispatcher take over a running silent turn', async () => {
+      const agent = createMockAgent();
+      let finish!: () => void;
+      agent.prompt.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const factory = createMockFactory(agent);
+      const attached = createMockDispatcher();
+      const service = new AgentService(factory as unknown as AgentFactory, () => dispatcher);
+
+      // A wake turn: the agent runs, but its dispatcher says nothing.
+      const turn = service.execute('report back', { sessionId: 's-attach', silenceReply: true });
+      await vi.waitFor(() => expect(service.canAttachDispatcher('s-attach')).toBe(true));
+
+      await expect(service.attachDispatcher('s-attach', attached)).resolves.toBe(true);
+      // turn_start is emitted by the attach: the client had no agent_start to wait for.
+      expect(attached.onStart).toHaveBeenCalledTimes(1);
+      // The turn now has a visible dispatcher: a second attach must not steal it.
+      expect(service.canAttachDispatcher('s-attach')).toBe(false);
+
+      finish();
+      await turn;
+    });
+
+    it('refuses when no turn is running', async () => {
+      const service = new AgentService(
+        createMockFactory() as unknown as AgentFactory,
+        () => dispatcher,
+      );
+      expect(service.canAttachDispatcher('s-idle')).toBe(false);
+      await expect(service.attachDispatcher('s-idle', createMockDispatcher())).resolves.toBe(false);
+    });
+  });
 });

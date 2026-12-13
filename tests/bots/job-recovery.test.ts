@@ -147,14 +147,15 @@ describe('job recovery', () => {
     close();
   });
 
-  it('says nothing ran for a queued row and lets the wake offer a re-dispatch', async () => {
+  it('says nothing ran for a queued row and wakes the chat to offer a re-dispatch', async () => {
     const { jobs, close } = setup();
     const row = insertRow(jobs, { status: 'queued' });
     const probeSpy = vi.fn(async () => probe());
+    const wake = vi.fn(async () => {});
     const recovery = new JobRecovery({
       probe: probeSpy,
       jobs,
-      wake: async () => {},
+      wake,
       logger: silentLogger,
     });
 
@@ -164,6 +165,8 @@ describe('job recovery', () => {
     // A queued job never reached the worker: probing it would be guessing.
     expect(probeSpy).not.toHaveBeenCalled();
     expect(jobs.findById(row.id)!.wake_note).toBe('never_started');
+    // The row never runs, so no completion wake can fire: recovery delivers it.
+    expect(wake).toHaveBeenCalledWith(row.id);
     close();
   });
 

@@ -115,6 +115,7 @@ function setup(
     transport?: WorkerTransport;
     progressIntervalMs?: number;
     now?: () => number;
+    logger?: pino.Logger;
   } = {},
 ): Harness {
   const db = openDatabase(':memory:');
@@ -123,7 +124,7 @@ function setup(
   const transport = new FakeTransport(options.script ?? { exitCode: 0 });
   const plane = new WorkerPlane({
     config: options.config ?? config(),
-    logger: silentLogger,
+    logger: options.logger ?? silentLogger,
     workerJobRepository: repo,
     transport: options.transport ?? transport,
     spillDir,
@@ -254,6 +255,25 @@ describe('worker plane admission', () => {
     await plane.run(dispatch({ cwd: 'E:/Code/first' }));
     const second = await plane.run(dispatch({ cwd: 'C:/Windows' }));
     expect(second.rejection?.reason).toBe('cwd_outside_workspace_roots');
+  });
+
+  it('queues a second job on the same directory and names the holder in the log', async () => {
+    const lines: Array<Record<string, any>> = [];
+    const logger = pino({ level: 'info' }, {
+      write: (line: string) => lines.push(JSON.parse(line) as Record<string, any>),
+    } as any);
+    const { plane } = setup({ logger, script: { hang: true } });
+    const first = await plane.run(dispatch({ cwd: 'E:/Code/a' }));
+    expect(first.status).toBe('running');
+
+    const second = await plane.run(dispatch({ cwd: 'E:/Code/a' }));
+    expect(second.status).toBe('queued');
+    // The wait is on an in-process lock: the log is the only way to tell a
+    // slow job from a stuck one.
+    const queued = lines.find(
+      (l) => l.msg === '[bots] worker job queued behind another job on the same directory',
+    );
+    expect(queued?.holder?.jobId).toBe(first.jobId);
   });
 
   it('enforces max_concurrency on live jobs', async () => {

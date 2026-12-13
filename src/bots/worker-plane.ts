@@ -386,6 +386,12 @@ export class WorkerPlane {
   private readonly progressIntervalMs: number;
   private readonly killGraceMs: number;
   private readonly locks = new KeyedLock();
+  /**
+   * Who holds each (worker, cwd) slot, for the queue log. In-process only, like
+   * the lock itself: a restarted gateway has nothing to report about the jobs
+   * the previous process held.
+   */
+  private readonly lockHolders = new Map<string, { jobId: string; at: number }>();
   private readonly live = new Map<string, LiveJob>();
   /**
    * Jobs whose result was handed back by their own `worker_run` call (§16.3).
@@ -431,6 +437,7 @@ export class WorkerPlane {
     const plan = planResult.plan;
     const lockKey = lockKeyFor(plan.workerId, plan.cwd);
     const slot = this.locks.tryAcquire(lockKey);
+    if (slot) this.lockHolders.set(lockKey, { jobId, at: this.now() });
     const startedAt = this.now();
 
     this.jobs.insert({
@@ -448,6 +455,24 @@ export class WorkerPlane {
       startedAt,
       sessionId: input.sessionId ?? null,
     });
+
+    if (!slot) {
+      // A queued job waits on an in-process lock, so "who holds it" is the only
+      // question that separates a slow job from a stuck one. Without this line
+      // the wait is invisible until it is cancelled at the next restart.
+      const holder = this.lockHolders.get(lockKey);
+      this.logger.info(
+        {
+          jobId,
+          worker: plan.workerId,
+          cwd: plan.cwd,
+          holder: holder
+            ? { jobId: holder.jobId, heldMs: Math.max(0, this.now() - holder.at) }
+            : null,
+        },
+        '[bots] worker job queued behind another job on the same directory',
+      );
+    }
 
     const deferred = createDeferred();
     const state: LiveJob = {
@@ -935,6 +960,7 @@ export class WorkerPlane {
         }
       }
 
+      this.lockHolders.set(lockKeyFor(plan.workerId, plan.cwd), { jobId, at: this.now() });
       this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
       await this.runTransport(jobId, plan, input, state, sink);
     } catch (err) {
@@ -949,6 +975,8 @@ export class WorkerPlane {
         exitCode: null,
       });
     } finally {
+      const lockKey = lockKeyFor(plan.workerId, plan.cwd);
+      if (this.lockHolders.get(lockKey)?.jobId === jobId) this.lockHolders.delete(lockKey);
       slot?.();
       this.live.delete(jobId);
       state.markFinished();

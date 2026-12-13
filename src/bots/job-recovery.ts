@@ -111,6 +111,10 @@ export class JobRecovery {
     // different sentence from "we do not know" — the wake says so.
     if (row.status === 'queued') {
       this.markPending(row.id, 'never_started');
+      // The row is already `orphaned` (the boot sweep wrote that) and it will
+      // never run, so no completion wake will ever fire for it. Deliver the
+      // notice now, or the conversation that dispatched it is never told.
+      await this.wakeSafely(row.id);
       report.unknown += 1;
       return;
     }

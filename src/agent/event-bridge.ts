@@ -118,6 +118,17 @@ export class EventBridge {
   }
 
   /**
+   * Re-target this bridge at another dispatcher without touching anything else
+   * it owns (the pre-complete persist callback, the run's phase/round state).
+   * Used when a client attaches to a turn that had no client-facing dispatcher
+   * (see AgentService.attachDispatcher): swapping the dispatcher alone would
+   * lose the persistence wiring, so the bridge is kept and only its sink moves.
+   */
+  setDispatcher(dispatcher: ReplyDispatcher): void {
+    this.replyDispatcher = dispatcher;
+  }
+
+  /**
    * Strip <think>...</think> blocks from text delta.
    * Uses a nesting-depth counter to handle (unlikely but possible) nested
    * <think> tags emitted by the model.

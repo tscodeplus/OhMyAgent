@@ -22,7 +22,8 @@ import { MAX_CONTEXT_MESSAGES } from './context-transform.js';
 import { judgeSkillsDisclosure, SKILLS_DISCLOSURE_POINT_ID } from '../judge/index.js';
 import { loadConfig as loadToolSearchConfig, preselectTools } from '../tools/tool-search/index.js';
 import type { ReplyDispatcher, FooterConfig, AppServices } from '../app/types.js';
-import { createSilentDispatcher } from './silent-dispatcher.js';
+import { createSilentDispatcher, isSilentDispatcher } from './silent-dispatcher.js';
+import { getTurnReasoning } from './reasoning-display.js';
 import type { SessionRepository } from '../memory/repositories/session-repository.js';
 import type { MessageRepository } from '../memory/repositories/message-repository.js';
 import type { EpisodeRepository } from '../memory/repositories/episode-repository.js';
@@ -1671,6 +1672,75 @@ export class AgentService {
   getSessionReasoningLevel(sessionId: string): string | undefined {
     this.hydrateComposer(sessionId);
     return this.sessionReasoningLevelMap.get(sessionId);
+  }
+
+  /**
+   * Whether a client-facing dispatcher may take over the running turn.
+   *
+   * True only when the session has a live turn AND nothing is currently
+   * rendering it: the wake turn a finished background job runs (and any other
+   * `silenceReply` turn) streams through a silent dispatcher, so attaching an
+   * SSE dispatcher steals nothing from another client. A turn already owned by
+   * a visible stream answers false and keeps its dispatcher.
+   */
+  canAttachDispatcher(sessionId: string): boolean {
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime?.turnActive) return false;
+    return isSilentDispatcher(runtime.turnContext.replyDispatcher);
+  }
+
+  /**
+   * Attach a client-facing dispatcher to the running turn (see
+   * {@link canAttachDispatcher}). The EventBridge is re-targeted, not rebuilt:
+   * its pre-complete persist callback belongs to this turn and must survive,
+   * and the run's phase/round state is what the new dispatcher continues from.
+   *
+   * The caller owns the dispatcher's transport (the WebUI steer SSE) and is
+   * expected to steer the message that made it attach.
+   */
+  async attachDispatcher(sessionId: string, dispatcher: ReplyDispatcher): Promise<boolean> {
+    const runtime = this.runtimes.get(sessionId);
+    // No bridge means no live run to re-target: attaching would only leave
+    // turnContext pointing at a dispatcher nothing streams through.
+    if (
+      !runtime?.turnActive ||
+      !runtime.bridge ||
+      !isSilentDispatcher(runtime.turnContext.replyDispatcher)
+    ) {
+      return false;
+    }
+    runtime.turnContext.replyDispatcher = dispatcher;
+    runtime.bridge.setDispatcher(dispatcher);
+    // The persister reads these off the runtime at agent_end; the attached
+    // dispatcher is now the one accumulating the turn's trace and footer. Only
+    // overwrite what the dispatcher actually carries: a dispatcher without a
+    // trace must not erase the one the turn already accumulated.
+    const dispatcherAny = dispatcher as unknown as Record<string, unknown>;
+    if (dispatcherAny.turnTrace) {
+      runtime.turnTrace = dispatcherAny.turnTrace as typeof runtime.turnTrace;
+    }
+    if (dispatcherAny.footerConfig) {
+      runtime.footerConfig = dispatcherAny.footerConfig as FooterConfig;
+    }
+    if (!runtime.agentName && dispatcherAny.agentName) {
+      runtime.agentName = dispatcherAny.agentName as string;
+    }
+    const stateModel = runtime.agent.state.model;
+    if (stateModel?.provider && stateModel.id) {
+      dispatcher.setModel?.(`${stateModel.provider}/${stateModel.id}`);
+    }
+    const reasoning = getTurnReasoning(runtime.agent);
+    if (reasoning) dispatcher.setReasoningStrength?.(reasoning);
+    const agentId = this.sessionAgentMap.get(sessionId);
+    const agentName = agentId ? this.getServices?.()?.agentManager?.get(agentId)?.name : undefined;
+    if (agentName) dispatcher.setAgentName?.(agentName);
+    try {
+      await dispatcher.onStart?.();
+    } catch (err) {
+      this.persistence?.logger?.warn({ err, sessionId }, 'attachDispatcher: onStart failed');
+    }
+    this.persistence?.logger?.info({ sessionId }, 'client dispatcher attached to the running turn');
+    return true;
   }
 
   /**
