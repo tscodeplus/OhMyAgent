@@ -22,6 +22,12 @@ import { syncLanguageToServer } from './utils/syncLanguage';
 import i18n from './i18n/config';
 import type { Session } from './types/session';
 
+/** The row `GET /api/sessions/latest` returns: newest chat across every space. */
+interface LatestProjectSession {
+  id: string;
+  projectId: string;
+}
+
 function HomePage() {
   const navigate = useNavigate();
   const { selectedProjectId, setSelectedSessionId } = useProject();
@@ -38,7 +44,21 @@ function HomePage() {
       return;
     }
     (async () => {
-      // Try to find the most recently active session
+      // Newest chat across EVERY space first. Resolving it per project (the
+      // default space's first page) showed that space's newest conversation
+      // even when another space had been active more recently, so a refresh
+      // or restart landed on the wrong chat.
+      try {
+        const latest = await apiRequest<LatestProjectSession | null>('/api/sessions/latest');
+        if (latest) {
+          setSelectedSessionId(latest.id);
+          navigate(`/p/${latest.projectId}/s/${latest.id}`, { replace: true });
+          return;
+        }
+      } catch {
+        /* older server or transient failure — fall back to the default space */
+      }
+      // Try to find the most recently active session of the default space
       try {
         // The bootstrap already brought page one (see SessionList): reusing it
         // skips a round trip that costs about a second behind a tunnel. An

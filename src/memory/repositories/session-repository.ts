@@ -422,6 +422,27 @@ export class SessionRepository {
   }
 
   /**
+   * The most recently active project chat across every space.
+   *
+   * The WebUI's home route opens this row on load. Asking a single project
+   * (the default space's first page) answered with that space's newest chat
+   * even when another space had been active more recently, so a refresh
+   * landed on the wrong conversation. Archived chats are skipped for the same
+   * reason the project list skips them, and IM inbox rows have no project to
+   * open them under.
+   */
+  latestProjectSession(): { id: string; project_id: string } | undefined {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.project_id FROM sessions s
+          WHERE s.project_id IS NOT NULL AND s.archived_at IS NULL
+          ORDER BY s.updated_at DESC, s.id DESC
+          LIMIT 1`,
+      )
+      .get() as { id: string; project_id: string } | undefined;
+  }
+
+  /**
    * A project's own chats (the 对话 list in the sidebar), newest activity first.
    *
    * Paged with the same `(updated_at, id)` cursor as the inbox and archive:

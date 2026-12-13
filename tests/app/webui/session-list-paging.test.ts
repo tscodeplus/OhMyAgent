@@ -167,4 +167,29 @@ describe('project session list paging', () => {
     expect(next.messages.map((m: { content: string }) => m.content)).toEqual(['first']);
     expect(next.hasMore).toBe(false);
   });
+
+  it('reports the newest chat across every space, not one space’s newest', async () => {
+    seedSession('proj-1-new', { updatedAt: 2000 });
+    seedSession('proj-2-newest', { projectId: 'proj-2', updatedAt: 3000 });
+
+    const body = (await app.inject({ method: 'GET', url: '/api/sessions/latest' })).json();
+    expect(body).toEqual({ id: 'proj-2-newest', projectId: 'proj-2' });
+  });
+
+  it('latest skips archived chats and IM inbox rows', async () => {
+    seedSession('archived', { updatedAt: 5000, archived: true });
+    db.prepare(
+      `INSERT INTO sessions (id, chat_id, user_id, project_id, title, created_at, updated_at)
+       VALUES ('inbox', 'feishu:chat', 'im-user', NULL, 'inbox', '9000', '9000')`,
+    ).run();
+    seedSession('open', { updatedAt: 1000 });
+
+    const body = (await app.inject({ method: 'GET', url: '/api/sessions/latest' })).json();
+    expect(body).toEqual({ id: 'open', projectId: 'proj-1' });
+  });
+
+  it('latest is null when no project chat exists', async () => {
+    const body = (await app.inject({ method: 'GET', url: '/api/sessions/latest' })).json();
+    expect(body).toBeNull();
+  });
 });

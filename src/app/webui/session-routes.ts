@@ -105,6 +105,15 @@ export function registerSessionRoutes(
 ): void {
   const sessionRepository = new SessionRepository(db);
 
+  // Most recently active project chat across every space, or null when there
+  // is none. The WebUI's home route opens this row on load; resolving it per
+  // project (the default space's first page) landed on that space's newest
+  // chat even when another space had been active more recently.
+  app.get('/api/sessions/latest', async (_request, reply) => {
+    const latest = sessionRepository.latestProjectSession();
+    return reply.send(latest ? { id: latest.id, projectId: latest.project_id } : null);
+  });
+
   // Create session
   app.post('/api/projects/:projectId/sessions', async (request, reply) => {
     const { projectId } = request.params as { projectId: string };
