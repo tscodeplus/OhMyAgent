@@ -79,7 +79,7 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
     name: 'worker_exec',
     label: 'Exec on worker',
     description:
-      'Run one script on a LAN worker and stream its output. The interpreter is the worker\'s ' +
+      "Run one script on a LAN worker and stream its output. The interpreter is the worker's " +
       'exec_shell (PowerShell by default, bash when the worker capability block says so). Use it ' +
       'for a single documented command (an installer, a service query, a registry read) — not for ' +
       'work that needs reasoning; that is worker_run. elevated: true runs it as the worker ' +

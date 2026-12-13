@@ -107,7 +107,7 @@ describe('ChatStreamStore', () => {
     // The notice is published when the job settles and again when the model
     // reads it; the second delivery must not move the card or add a second one.
     const store = new ChatStreamStore();
-    const notice = {type: 'guard', id: 'j1', kind: 'job_result', text: 'done', elapsedMs: 1000};
+    const notice = { type: 'guard', id: 'j1', kind: 'job_result', text: 'done', elapsedMs: 1000 };
     applyEvent(store, notice);
     const first = store.snapshot('s1').messages.find((m) => m.id === 'guard-j1')!;
     applyEvent(store, notice);

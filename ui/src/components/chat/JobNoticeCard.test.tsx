@@ -12,7 +12,8 @@ vi.mock('../../utils/api', () => ({
 }));
 
 const liveState = vi.hoisted(() => ({
-  event: undefined as { jobId: string; phase: 'progress' | 'final'; text: string; timestamp: number } | undefined,
+  event: undefined as
+    { jobId: string; phase: 'progress' | 'final'; text: string; timestamp: number } | undefined,
 }));
 
 vi.mock('../../state/bot-progress', () => ({

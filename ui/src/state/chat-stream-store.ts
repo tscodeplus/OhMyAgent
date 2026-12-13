@@ -1163,8 +1163,7 @@ class SessionStream {
     // keep those and rebuild everything else from the log.
     this.setMessages(
       this.messages.filter(
-        (m) =>
-          m.role === 'user' || isStreamOnlyCard(m) || m.harnessImprovement || guardIdOf(m),
+        (m) => m.role === 'user' || isStreamOnlyCard(m) || m.harnessImprovement || guardIdOf(m),
       ),
     );
     this.activeTurns = 0;

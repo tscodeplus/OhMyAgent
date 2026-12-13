@@ -32,7 +32,10 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function run(args: string[], input = ''): { status: number | null; stdout: string; stderr: string } {
+function run(
+  args: string[],
+  input = '',
+): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, [runner, ...args], {
     input,
     encoding: 'utf8',
@@ -52,7 +55,10 @@ const HAS_POWERSHELL = canRun(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Co
 
 describe('runner exec interpreter', () => {
   it.skipIf(!HAS_BASH)('runs a bash script from stdin and passes its output through', () => {
-    const result = run(['--exec-file', '-', '--exec-shell', 'bash'], "printf 'hello from bash\\n'\n");
+    const result = run(
+      ['--exec-file', '-', '--exec-shell', 'bash'],
+      "printf 'hello from bash\\n'\n",
+    );
 
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('hello from bash');
@@ -90,7 +96,13 @@ describe('runner exec interpreter', () => {
   });
 
   it.skipIf(!HAS_BASH)('--check fails when the elevation bridge is not installed', () => {
-    const result = run(['--check', '--exec-shell', 'bash', '--elevated', path.join(dir, 'missing')]);
+    const result = run([
+      '--check',
+      '--exec-shell',
+      'bash',
+      '--elevated',
+      path.join(dir, 'missing'),
+    ]);
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('elevation bridge not installed');

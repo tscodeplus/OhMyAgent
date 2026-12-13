@@ -30,11 +30,7 @@ interface SessionListProps {
   onChanged?: () => void;
 }
 
-export default function SessionList({
-  projectId,
-  onSessionSelect,
-  onChanged,
-}: SessionListProps) {
+export default function SessionList({ projectId, onSessionSelect, onChanged }: SessionListProps) {
   const { t } = useTranslation('common');
   const navigate = useNavigate();
   const { sessionId } = useParams();

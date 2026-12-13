@@ -60,11 +60,7 @@ export interface HarnessAdapter {
    * to do with it (it is a runner flag, not a CLI flag), and it is passed in so
    * the audit line matches the command the runner really received.
    */
-  buildArgv(opts: {
-    cwd: string;
-    resume?: string;
-    execShell?: 'powershell' | 'bash';
-  }): string[];
+  buildArgv(opts: { cwd: string; resume?: string; execShell?: 'powershell' | 'bash' }): string[];
   /**
    * Can this harness continue an earlier conversation?
    *
