@@ -749,12 +749,29 @@ export class EventBridge {
   }
 }
 
+/**
+ * The part of pi-ai's `Usage` this bridge reads.
+ *
+ * Spelled out rather than `any`: the footer, the cache verdict and the per-turn
+ * usage line all read these fields, so a shape change upstream should fail the
+ * build instead of silently logging an undefined cost or a cache hit rate
+ * computed from `undefined` arithmetic.
+ */
+interface AssistantUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+  cost: { total: number };
+}
+
 function findLastAssistantMessage(
   messages: Array<{
     role: string;
     stopReason?: string;
     errorMessage?: string;
-    usage?: any;
+    usage?: AssistantUsage;
     provider?: string;
     model?: string;
     responseId?: string;
@@ -766,7 +783,7 @@ function findLastAssistantMessage(
         role: 'assistant';
         stopReason: string;
         errorMessage?: string;
-        usage: any;
+        usage: AssistantUsage;
         provider?: string;
         model?: string;
         /** Provider-side response id (`chatcmpl-…`). Carries the relay's

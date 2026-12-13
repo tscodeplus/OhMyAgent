@@ -9,6 +9,8 @@ import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.
 import { shouldRouteToDesktopBridge } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { writeFileNoFollow } from '../../../shared/safe-fs.js';
+import { errorMessage } from '../../../shared/errors.js';
+import { asText } from '../../../shared/coerce.js';
 
 export const fileWriteCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -48,11 +50,11 @@ export function createFileWriteToolDefinition(): ToolDefinition {
           );
           if (result.ok) {
             const data = result.data as { content?: string } | undefined;
-            return textResult(data?.content ?? String(result.data ?? ''));
+            return textResult(data?.content ?? asText(result.data));
           }
           return errorResult(result.error ?? 'Unknown desktop bridge error');
-        } catch (err: any) {
-          return errorResult(`Desktop bridge error: ${err.message}`);
+        } catch (err) {
+          return errorResult(`Desktop bridge error: ${errorMessage(err)}`);
         }
       }
 
@@ -61,8 +63,8 @@ export function createFileWriteToolDefinition(): ToolDefinition {
         // Symlink-safe write: O_NOFOLLOW closes the policy-check→write TOCTOU gap.
         const bytesWritten = writeFileNoFollow(resolvedPath, args.content);
         return textResult(`Successfully wrote ${bytesWritten} bytes to ${resolvedPath}`);
-      } catch (err: any) {
-        return errorResult(`Failed to write file: ${err.message ?? String(err)}`);
+      } catch (err) {
+        return errorResult(`Failed to write file: ${errorMessage(err)}`);
       }
     },
   };

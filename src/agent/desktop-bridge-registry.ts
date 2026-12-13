@@ -9,6 +9,7 @@
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import pino from 'pino';
+import { errorMessage } from '../shared/errors.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -238,8 +239,8 @@ export class DesktopBridgeRegistry {
             args,
           }),
         );
-      } catch (err: any) {
-        settle(() => reject(new Error(`Failed to send tool call: ${err.message}`)));
+      } catch (err) {
+        settle(() => reject(new Error(`Failed to send tool call: ${errorMessage(err)}`)));
       }
     });
   }
@@ -247,11 +248,15 @@ export class DesktopBridgeRegistry {
   // ── Message handling ──────────────────────────────────────────────────────
 
   private handleMessage(connectionId: string, raw: WebSocket.RawData): void {
+    // RawData is Buffer | ArrayBuffer | Buffer[], and `raw.toString()` on the
+    // array case is Array.prototype.toString — the comma-joined buffers, which
+    // is not JSON and not something a log line can be read from either.
+    const text = rawDataText(raw);
     let msg: Record<string, unknown>;
     try {
-      msg = JSON.parse(raw.toString());
+      msg = JSON.parse(text);
     } catch {
-      log.debug({ raw: raw.toString().slice(0, 200) }, 'DesktopBridge: dropping malformed message');
+      log.debug({ raw: text.slice(0, 200) }, 'DesktopBridge: dropping malformed message');
       return;
     }
 
@@ -322,4 +327,14 @@ export class DesktopBridgeRegistry {
       conn.ws.send(JSON.stringify(msg));
     }
   }
+}
+
+/**
+ * A WebSocket frame as text. `Buffer[]` is the case `String()` gets wrong: it
+ * joins the chunks with commas instead of concatenating them.
+ */
+function rawDataText(raw: WebSocket.RawData): string {
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8');
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8');
+  return raw.toString('utf8');
 }

@@ -125,3 +125,32 @@ export class DatabaseError extends OhMyAgentError {
     this.name = 'DatabaseError';
   }
 }
+
+// ── Reading a caught value without `any` ────────────────────────────────────
+
+/**
+ * The message of a thrown value.
+ *
+ * `catch (err: any)` was the house style, and it silently accepted anything:
+ * the compiler could not tell `err.message` from a typo, and the annotation
+ * spread through 58 handlers. These readers take `unknown` instead, so a catch
+ * clause stays honest and every other use of the value has to be narrowed.
+ */
+export function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if (typeof err === 'number' || typeof err === 'boolean') return String(err);
+  if (err && typeof err === 'object') {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === 'string') return message;
+  }
+  // Deliberately not String(err): `[object Object]` is worse than a hint.
+  return 'Unknown error';
+}
+
+/** The `code` a Node-style error carries (`ENOENT`, `ELOOP`, …), when it has one. */
+export function errorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
+}

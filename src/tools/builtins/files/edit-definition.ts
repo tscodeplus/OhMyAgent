@@ -9,6 +9,7 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { writeFileNoFollow } from '../../../shared/safe-fs.js';
+import { errorCode, errorMessage } from '../../../shared/errors.js';
 
 export const fileEditCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -92,11 +93,11 @@ export function createFileEditToolDefinition(): ToolDefinition {
         // Write back (symlink-safe: O_NOFOLLOW closes the check→write TOCTOU gap).
         writeFileNoFollow(resolvedPath, newContent);
         return textResult(`Successfully replaced ${occurrences} occurrence(s) in ${resolvedPath}`);
-      } catch (err: any) {
-        if (err.code === 'ENOENT') {
+      } catch (err) {
+        if (errorCode(err) === 'ENOENT') {
           return errorResult(`File not found: ${args.filePath}`);
         }
-        return errorResult(`Failed to edit file: ${err.message ?? String(err)}`);
+        return errorResult(`Failed to edit file: ${errorMessage(err)}`);
       }
     },
   };

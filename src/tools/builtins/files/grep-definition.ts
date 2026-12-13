@@ -9,6 +9,7 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { matchGlobStrict } from '../../../shared/glob.js';
+import { errorMessage } from '../../../shared/errors.js';
 
 export const grepCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -108,10 +109,8 @@ export function createGrepToolDefinition(): ToolDefinition {
         let regex: RegExp;
         try {
           regex = new RegExp(args.pattern);
-        } catch (err: any) {
-          return errorResult(
-            `Invalid regex pattern: "${args.pattern}". ${err.message ?? String(err)}`,
-          );
+        } catch (err) {
+          return errorResult(`Invalid regex pattern: "${args.pattern}". ${errorMessage(err)}`);
         }
 
         const searchPath = args.path ? path.resolve(ctx.cwd, args.path) : process.cwd();
@@ -145,8 +144,8 @@ export function createGrepToolDefinition(): ToolDefinition {
         }
 
         return textResult(results.join('\n'));
-      } catch (err: any) {
-        return errorResult(`Failed to search: ${err.message ?? String(err)}`);
+      } catch (err) {
+        return errorResult(`Failed to search: ${errorMessage(err)}`);
       }
     },
   };

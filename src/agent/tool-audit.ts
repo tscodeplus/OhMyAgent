@@ -10,12 +10,13 @@ import type { AgentEvent } from '../pi-mono/agent/types.js';
 import type { ToolRunRepository } from '../memory/repositories/tool-run-repository.js';
 import { truncate } from '../shared/truncation.js';
 import { extractText } from '../shared/text-extract.js';
+import { asText } from '../shared/coerce.js';
 
 // ── Helpers ──
 
 function summarizeToolArgs(args: unknown): string {
   if (!args || typeof args !== 'object') {
-    return truncate(String(args ?? ''), 240);
+    return truncate(asText(args), 240);
   }
   if (
     'command' in (args as Record<string, unknown>) &&

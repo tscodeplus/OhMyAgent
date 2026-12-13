@@ -10,6 +10,7 @@ import { createFileSearchTool } from '../file-search-tool.js';
 import type { FileReadToolOptions } from '../file-read-tool.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { globToRegExp } from '../../../shared/glob.js';
+import { errorMessage } from '../../../shared/errors.js';
 
 export const fileSearchToolCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -65,8 +66,8 @@ async function executeApprovedSearch(args: {
       return textResult(`No files matching pattern "${args.pattern}" in ${args.directory}`);
     }
     return textResult(results.join('\n'), { count: results.length });
-  } catch (err: any) {
-    return errorResult(`File search error: ${err.message ?? String(err)}`);
+  } catch (err) {
+    return errorResult(`File search error: ${errorMessage(err)}`);
   }
 }
 

@@ -11,6 +11,7 @@ import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { globToRegExp } from '../../../shared/glob.js';
+import { errorMessage } from '../../../shared/errors.js';
 
 export const globCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -64,8 +65,8 @@ export function createGlobToolDefinition(): ToolDefinition<GlobArgs> {
         }
 
         return textResult(results.join('\n'), { count: results.length });
-      } catch (error: any) {
-        return errorResult(`Glob error: ${error.message}`);
+      } catch (error) {
+        return errorResult(`Glob error: ${errorMessage(error)}`);
       }
     },
   };

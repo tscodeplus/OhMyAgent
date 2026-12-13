@@ -12,6 +12,7 @@ import { resolve } from 'node:path';
 import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
+import { asText } from '../../../shared/coerce.js';
 
 export const imageToTextCapability: ToolCapabilityDescriptor = {
   category: 'multimodal',
@@ -81,7 +82,7 @@ export function createImageToTextToolDefinition(): ToolDefinition {
         );
       }
 
-      const modelRef = String(bridgeCfg.modelRef ?? legacyVision.modelRef ?? '');
+      const modelRef = asText(bridgeCfg.modelRef) || asText(legacyVision.modelRef);
       if (!modelRef) {
         return errorResult('No vision bridge model configured (multimodal.image.bridge.modelRef).');
       }
@@ -100,7 +101,7 @@ export function createImageToTextToolDefinition(): ToolDefinition {
       // global provider key (configured under Models & Routing) works for all three
       // multimodal sections and the bridge no longer needs its own API Key field.
       let apiKey: string | undefined =
-        String(bridgeCfg.apiKey ?? legacyVision.apiKey ?? '') || undefined;
+        asText(bridgeCfg.apiKey) || asText(legacyVision.apiKey) || undefined;
       if (!apiKey && config.customProviders) {
         const cp = config.customProviders.find((p) => p.provider === provider);
         apiKey = cp?.apiKey;

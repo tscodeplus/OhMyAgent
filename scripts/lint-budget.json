@@ -1,11 +1,11 @@
 {
-  "@typescript-eslint/no-explicit-any": 571,
-  "@typescript-eslint/no-floating-promises": 101,
-  "react-hooks/exhaustive-deps": 18,
-  "@typescript-eslint/no-base-to-string": 12,
-  "@typescript-eslint/no-unsafe-assignment": 97,
-  "@typescript-eslint/no-unsafe-argument": 57,
-  "@typescript-eslint/no-unsafe-member-access": 221,
+  "@typescript-eslint/no-explicit-any": 568,
+  "@typescript-eslint/no-floating-promises": 95,
+  "react-hooks/exhaustive-deps": 17,
+  "@typescript-eslint/no-base-to-string": 0,
+  "@typescript-eslint/no-unsafe-assignment": 91,
+  "@typescript-eslint/no-unsafe-argument": 55,
+  "@typescript-eslint/no-unsafe-member-access": 191,
   "@typescript-eslint/no-unsafe-return": 18,
   "@typescript-eslint/no-unsafe-call": 13
 }

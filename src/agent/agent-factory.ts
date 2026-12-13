@@ -37,6 +37,8 @@ import type { ApprovalUiPort } from './approval-ui-port.js';
 import type { AgentManager } from './agent-manager.js';
 import type { ResolvedAgentConfig } from './config-types.js';
 import type { ComputerUseHost } from '../computer-use/computer-host.js';
+import { activeSkillForSession, activateSkill } from './skill-activator.js';
+import { fieldText } from '../shared/coerce.js';
 import { PendingApprovalStore } from './approval-store.js';
 
 import type { PromptManager } from '../prompt/prompt-manager.js';
@@ -209,12 +211,11 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
  */
 function sortToolsByName(tools: readonly unknown[]): unknown[] {
   return [...tools].sort((a, b) => {
-    const an = String((a as { name?: unknown })?.name ?? '');
-    const bn = String((b as { name?: unknown })?.name ?? '');
+    const an = fieldText(a, 'name');
+    const bn = fieldText(b, 'name');
     return an < bn ? -1 : an > bn ? 1 : 0;
   });
 }
-import { activeSkillForSession, activateSkill } from './skill-activator.js';
 
 function mergeProviderKeys(
   apiKeys: Record<string, string>,

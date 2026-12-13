@@ -11,6 +11,7 @@ import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import type { ToolExecutionResult } from '../../platform/tool-result.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
+import { errorMessage } from '../../../shared/errors.js';
 
 export const lspCapability: ToolCapabilityDescriptor = {
   category: 'file',
@@ -84,8 +85,8 @@ export function createLspToolDefinition(): ToolDefinition<LspArgs> {
             return errorResult(`Unknown action: ${unknownAction}`);
           }
         }
-      } catch (error: any) {
-        return errorResult(`LSP error: ${error.message}`);
+      } catch (error) {
+        return errorResult(`LSP error: ${errorMessage(error)}`);
       }
     },
   };

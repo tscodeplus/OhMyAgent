@@ -26,6 +26,7 @@
 import { createHash } from 'node:crypto';
 import type { Agent } from '../pi-mono/agent/agent.js';
 import type { AgentTool } from '../pi-mono/agent/types.js';
+import { fieldText } from '../shared/coerce.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -604,8 +605,7 @@ export function computePrefixFingerprint(
     const serialized = stableMessage(message);
     chars.push(serialized.length);
     hashes.push(createHash('sha1').update(serialized).digest('hex').slice(0, 16));
-    const record = message as { role?: unknown; type?: unknown } | null;
-    const role = String(record?.role ?? record?.type ?? '?');
+    const role = fieldText(message, 'role') || fieldText(message, 'type') || '?';
     roles.push(role);
     // Previews identify the message that moved, and 200 sessions × 400 messages
     // of 90 chars would be megabytes for a diagnostic. The head region is what

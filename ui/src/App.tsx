@@ -40,10 +40,10 @@ function HomePage() {
       // project id arrives later (e.g. the first ensure-default attempt
       // was 401-rejected with a stale token, then retried successfully) —
       // an empty dependency array here would strand the app on /dashboard.
-      navigate('/dashboard', { replace: true });
+      void navigate('/dashboard', { replace: true });
       return;
     }
-    (async () => {
+    void (async () => {
       // Newest chat across EVERY space first. Resolving it per project (the
       // default space's first page) showed that space's newest conversation
       // even when another space had been active more recently, so a refresh
@@ -52,7 +52,7 @@ function HomePage() {
         const latest = await apiRequest<LatestProjectSession | null>('/api/sessions/latest');
         if (latest) {
           setSelectedSessionId(latest.id);
-          navigate(`/p/${latest.projectId}/s/${latest.id}`, { replace: true });
+          void navigate(`/p/${latest.projectId}/s/${latest.id}`, { replace: true });
           return;
         }
       } catch {
@@ -69,7 +69,7 @@ function HomePage() {
           : (await fetchProjectSessions(pid, { limit: 1 })).items[0];
         if (latest) {
           setSelectedSessionId(latest.id);
-          navigate(`/p/${pid}/s/${latest.id}`, { replace: true });
+          void navigate(`/p/${pid}/s/${latest.id}`, { replace: true });
           return;
         }
       } catch {
@@ -82,9 +82,9 @@ function HomePage() {
           body: JSON.stringify({ baseTitle: i18n.t('chat.newSession') }),
         });
         setSelectedSessionId(session.id);
-        navigate(`/p/${pid}/s/${session.id}`, { replace: true });
+        void navigate(`/p/${pid}/s/${session.id}`, { replace: true });
       } catch {
-        navigate(`/p/${pid}`, { replace: true });
+        void navigate(`/p/${pid}`, { replace: true });
       }
     })();
   }, [selectedProjectId, setSelectedSessionId, navigate]);

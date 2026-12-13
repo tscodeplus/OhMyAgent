@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import type { AppConfig } from '../../app/types.js';
+import { asText } from '../../shared/coerce.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -60,7 +61,7 @@ export function loadConfig(appConfig?: AppConfig): ToolSearchConfig {
 
   // enabled
   let enabled: ToolSearchConfig['enabled'] = DEFAULTS.enabled;
-  const rawEnabled = String((raw as Record<string, unknown>).enabled ?? DEFAULTS.enabled)
+  const rawEnabled = asText((raw as Record<string, unknown>).enabled, DEFAULTS.enabled)
     .trim()
     .toLowerCase();
   if (rawEnabled === 'auto' || rawEnabled === 'on' || rawEnabled === 'off') {
@@ -90,7 +91,7 @@ export function loadConfig(appConfig?: AppConfig): ToolSearchConfig {
 
   // preselect
   let preselect: ToolSearchConfig['preselect'] = DEFAULTS.preselect;
-  const rawPreselect = String((raw as Record<string, unknown>).preselect ?? DEFAULTS.preselect)
+  const rawPreselect = asText((raw as Record<string, unknown>).preselect, DEFAULTS.preselect)
     .trim()
     .toLowerCase();
   if (rawPreselect === 'auto' || rawPreselect === 'on' || rawPreselect === 'off') {

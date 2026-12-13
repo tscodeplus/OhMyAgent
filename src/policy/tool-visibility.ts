@@ -5,6 +5,7 @@
 import type { ToolProfileId, AgentPolicyScope } from './types.js';
 import { isMcpToolVisible, toMcpVisibilityScope } from './mcp-visibility.js';
 import { matchesAnyToolPattern } from './tool-pattern.js';
+import { fieldText } from '../shared/coerce.js';
 
 export const PROFILE_TOOLS: Record<ToolProfileId, string[]> = {
   // restricted: read-only + memory + basic session. No shell (structural write
@@ -172,9 +173,7 @@ export interface ToolVisibilityPolicy {
 export function filterDeniedTools<T>(tools: readonly T[], scope: AgentPolicyScope): T[] {
   const denied = scope.deniedTools;
   if (!denied || denied.length === 0) return [...tools];
-  return tools.filter(
-    (tool) => !matchesAnyToolPattern(denied, String((tool as { name?: unknown })?.name ?? '')),
-  );
+  return tools.filter((tool) => !matchesAnyToolPattern(denied, fieldText(tool, 'name')));
 }
 
 export class ToolVisibilityPolicyImpl implements ToolVisibilityPolicy {

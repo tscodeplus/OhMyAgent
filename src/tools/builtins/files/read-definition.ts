@@ -8,9 +8,11 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import { shouldRouteToDesktopBridge } from '../../platform/tool-context.js';
 import { expandHomePath } from '../../../shared/path-utils.js';
+import { errorMessage } from '../../../shared/errors.js';
 import { i18n } from '../../../i18n/index.js';
 import { MAX_READ_CHARS, isPagedRead, readFilePaged } from '../files/paged-read.js';
 import { createFileReadTool, type FileReadToolDeps } from '../file-read-tool.js';
+import { asText } from '../../../shared/coerce.js';
 
 const MAX_FILE_SIZE = MAX_READ_CHARS;
 
@@ -57,7 +59,7 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
           const result = await ctx.desktopBridge.callTool('file_read', args, 30_000);
           if (result.ok) {
             const data = result.data as { content?: string } | undefined;
-            const content = data?.content ?? String(result.data ?? '');
+            const content = data?.content ?? asText(result.data);
             // Include a desktop-bridge:// link so the WebUI can trigger a
             // native Save-As dialog via Electron IPC — no gateway caching needed.
             const fileName = path.basename(rawPath);
@@ -68,9 +70,11 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
             content: [{ type: 'text' as const, text: `Error reading file: ${result.error}` }],
             isError: true,
           };
-        } catch (err: any) {
+        } catch (err) {
           return {
-            content: [{ type: 'text' as const, text: `Desktop bridge error: ${err.message}` }],
+            content: [
+              { type: 'text' as const, text: `Desktop bridge error: ${errorMessage(err)}` },
+            ],
             isError: true,
           };
         }
@@ -130,9 +134,9 @@ export function createFileReadToolDefinition(deps: FileReadToolDeps): ToolDefini
           } finally {
             await handle.close();
           }
-        } catch (e: any) {
+        } catch (e) {
           return {
-            content: [{ type: 'text', text: `Error reading file: ${e.message}` }],
+            content: [{ type: 'text', text: `Error reading file: ${errorMessage(e)}` }],
             isError: true,
           };
         }
