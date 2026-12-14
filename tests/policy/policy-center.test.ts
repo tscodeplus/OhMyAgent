@@ -202,6 +202,37 @@ describe('PolicyCenterImpl path argument extraction', () => {
     expect(checkReuse).toHaveBeenCalledWith('session-1', 'tool', 'computer_use open_app 记事本');
     expect(decision.allowed).toBe(true);
   });
+
+  it('scopes a computer_use approval subject to the selected device', async () => {
+    const check = vi.fn(() => ({ allowed: true }));
+    const checkReuse = vi.fn(async () => ({ canReuse: true, decision: 'approve_always' }));
+    const center = makePolicyCenter(check, checkReuse);
+
+    await center.evaluateToolCall({
+      toolName: 'computer_use',
+      capability: {
+        category: 'computer_use',
+        readOnly: false,
+        writesFiles: false,
+        readsFiles: false,
+        usesShell: false,
+        usesNetwork: false,
+        usesComputerUse: true,
+        pathAccess: 'none',
+        approvalDefault: 'high_risk',
+      },
+      args: { action: 'open_app', target: '记事本', device: 'windows-desktop' },
+      sessionId: 'session-1',
+      agentId: 'agent-1',
+      policyScope: scope({ computerUseEnabled: true }),
+    });
+
+    expect(checkReuse).toHaveBeenCalledWith(
+      'session-1',
+      'tool',
+      'computer_use open_app windows-desktop:记事本',
+    );
+  });
 });
 
 describe('PolicyCenterImpl policy mode handling', () => {

@@ -70,6 +70,7 @@ export function resolveAgentConfig(global: AppConfig, agent: AgentConfig): Resol
     spawn,
     extensions,
     channels,
+    computer_use_device: agent.computer_use_device,
     _source: {
       systemPromptFrom: agent.system_prompt ? 'agent' : 'global',
       modelPrimaryFrom: agent.model?.primary ? 'agent' : 'global',

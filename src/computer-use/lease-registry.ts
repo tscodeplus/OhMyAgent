@@ -62,6 +62,7 @@ export class ComputerLeaseRegistry {
     ctx: Ctx,
     target: {
       providerId: string;
+      deviceId?: string;
       appId?: string;
       windowId?: string | null;
       allowedActions?: string[];
@@ -77,6 +78,7 @@ export class ComputerLeaseRegistry {
       sessionPath: ctx.sessionPath ?? '',
       agentId: ctx.agentId ?? '',
       providerId: target.providerId,
+      deviceId: target.deviceId,
       appId: target.appId ?? '',
       windowId: target.windowId ?? undefined,
       createdAt: new Date(this.now()).toISOString(),

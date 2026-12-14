@@ -11,6 +11,8 @@ export interface Ctx {
   };
   accessMode?: string; // 'operate' | 'read-only'
   providerId?: string;
+  /** Pinned device for this agent/session; resolved by the host when set. */
+  deviceId?: string;
 }
 
 export interface ProviderStatus {
@@ -128,6 +130,8 @@ export interface Lease {
   sessionPath: string;
   agentId: string;
   providerId: string;
+  /** Machine this lease controls. Missing on legacy host-built leases. */
+  deviceId?: string;
   appId: string;
   windowId?: string;
   createdAt: string;
@@ -145,6 +149,9 @@ export interface Target {
   processId?: number;
   windowId?: string;
   providerId?: string;
+  /** Explicit target device; `platform` selects the only device on that OS. */
+  deviceId?: string;
+  platform?: string;
   /** If true, only focus an already-running app without launching it. */
   activateOnly?: boolean;
 }

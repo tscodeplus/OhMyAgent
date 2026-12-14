@@ -345,6 +345,8 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
                 id: opts.modelId ?? '',
                 input: modelInput as ('text' | 'image' | 'audio')[],
               },
+              // Agent-level device pin: tool calls without a `device` use it.
+              deviceId: opts.agentConfig?.computer_use_device,
             }),
             {
               sendImage: sendComputerUseImage,

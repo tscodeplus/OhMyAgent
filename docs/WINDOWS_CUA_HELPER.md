@@ -90,29 +90,43 @@ provider captures the URL and token when it is constructed.
 
 ## 3. Configure the Termux gateway
 
-`config.yaml`:
+`config.yaml` — register the Windows helper as a **device**:
+
+```yaml
+computer_use:
+  enabled: true
+  default_device: windows-desktop
+  devices:
+    windows-desktop:
+      platform: windows
+      provider: windows-helper
+      label: 主力 Windows 台式机
+      aliases: [windows, 台式机, 电脑]
+      windows_helper:
+        url: http://100.125.47.56:8765 # Windows Tailscale IP
+        token: ${CUA_HELPER_TOKEN}
+```
+
+Restart the gateway. The agent can now pass `device: "windows-desktop"` (or
+`platform: "windows"`) to `computer_use`, and `list_devices` shows the machine
+with its availability.
+
+The legacy shape still works as a single-device setup (it is folded into a
+device with id `windows`):
 
 ```yaml
 computer_use:
   enabled: true
   provider: windows-helper
   windows_helper:
-    url: http://100.125.47.56:8765 # Windows Tailscale IP
+    url: http://100.125.47.56:8765
     token: ${CUA_HELPER_TOKEN}
 ```
 
-Restart the gateway. Explicit `provider: windows-helper` makes the helper the
-default. Alternatively use `per_platform_provider.android: windows:helper`
-(Termux reports `process.platform = "android"`).
-
-`per_platform_provider` outranks `provider:`, so a leftover
-`per_platform_provider.android: node` from a phone-control setup silently wins
-over `provider: windows-helper`. Remove that entry — the gateway logs a warning
-when the two disagree.
-
-If the gateway also controls the phone through `node.url`, keep `provider:
-auto` and use `per_platform_provider.android: windows:helper` only when the
-Windows desktop should win on Termux.
+When the gateway also controls a phone/Linux host, prefer `devices:` and
+`default_device:` — see `docs/COMPUTER_USE.md`. `per_platform_provider` keys off
+the **gateway** platform (`android` on Termux), not the target, so it is kept
+only for backward compatibility.
 
 ## 4. Verify
 

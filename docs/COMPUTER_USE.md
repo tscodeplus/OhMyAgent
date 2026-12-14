@@ -1,0 +1,199 @@
+# Computer Use: devices and provider routing
+
+Computer Use controls **machines**, not protocols. A device is a named machine
+(`phone`, `windows-desktop`, `mac-mini`, `linux-box`); its provider
+(`node`, `windows-helper`, `ssh`, `local`) is an implementation detail. The
+agent selects a device; the gateway picks the protocol.
+
+This is what lets one Termux gateway drive an Android phone, a Windows desktop,
+a Mac and a Linux box at the same time without reconfiguring between calls.
+
+```
+computer_use tool
+  └─ device: "windows-desktop"          ← agent-facing selection
+       └─ provider: windows-helper      ← transport
+            └─ Session-1 helper on the Windows machine
+```
+
+## Configuration
+
+```yaml
+computer_use:
+  enabled: true
+  default_device: windows-desktop
+
+  devices:
+    phone:
+      platform: android
+      provider: node
+      label: 我的手机
+      aliases: [手机, phone]
+      node:
+        url: http://127.0.0.1:8473
+        token: ${MIMIC_TOKEN}
+
+    windows-desktop:
+      platform: windows
+      provider: windows-helper
+      label: 主力 Windows 台式机
+      aliases: [windows, 台式机, 电脑]
+      windows_helper:
+        url: http://100.125.47.56:8765
+        token: ${CUA_HELPER_TOKEN}
+
+    mac-mini:
+      platform: darwin
+      provider: ssh
+      ssh:
+        host: 192.168.1.50
+        user: me
+        key_path: ~/.ssh/id_ed25519
+        display: ':0'
+
+    linux-box:
+      platform: linux
+      provider: ssh
+      ssh:
+        host: 192.168.1.60
+        user: me
+        key_path: ~/.ssh/id_ed25519
+        display: ':0'
+```
+
+Every field can also be written flat on the device when the provider only needs
+those fields:
+
+```yaml
+devices:
+  windows-desktop:
+    platform: windows
+    provider: windows-helper
+    url: http://192.168.1.203:8765
+    token: ${CUA_HELPER_TOKEN}
+  phone:
+    platform: android
+    provider: node
+    url: http://127.0.0.1:8473
+```
+
+Device fields:
+
+| Field                             | Meaning                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `platform`                        | `android` \| `windows` \| `darwin` \| `linux` (aliases: `win32`, `macos`, `osx` normalized)      |
+| `provider`                        | `node` \| `windows-helper` \| `ssh` \| `local` (also accepts `windows:helper`, `windows_helper`) |
+| `label`, `aliases`                | Human names the model matches user wording against                                               |
+| `allowed_apps`                    | Per-device app allowlist; when set it **replaces** the global `allowed_apps`                     |
+| `enabled: false`                  | Skips the device without deleting its config                                                     |
+| `ssh` / `node` / `windows_helper` | Provider connection block (same shape as the legacy top-level sections)                          |
+
+`computer_use.devices` is the only shape that supports multiple machines per
+protocol. `platform` is required for routing by platform and should be set for
+SSH devices.
+
+### Legacy configuration
+
+Existing configs keep working. When `devices:` is absent, the legacy blocks are
+folded into devices with these ids:
+
+| Legacy block                                | Device id | Platform                  |
+| ------------------------------------------- | --------- | ------------------------- |
+| `computer_use.node.url`                     | `phone`   | `android`                 |
+| `computer_use.windows_helper.url`           | `windows` | `windows`                 |
+| `computer_use.ssh` (host + user + key_path) | `ssh`     | `ssh.platform` or `linux` |
+| gateway's own OS (non-Termux)               | `local`   | its platform              |
+
+`provider:` and `per_platform_provider:` are retained for compatibility:
+`provider: windows-helper` selects the `windows` device as the default.
+`per_platform_provider` keys off the **gateway** platform (`android` on Termux),
+not the target machine — prefer `default_device` and `device:`.
+
+## Tool usage
+
+The tool description lists the configured devices. All actions accept:
+
+- `device: "<id>"` — explicit machine.
+- `platform: "windows" | "android" | "darwin" | "linux"` — convenience shortcut,
+  valid only when exactly one device has that platform.
+
+`action: "list_devices"` returns live availability plus labels/aliases:
+
+```
+windows-desktop | platform=windows | provider=windows:helper | available | 主力 Windows 台式机
+phone           | platform=android | provider=node             | available | 我的手机
+```
+
+Examples:
+
+```jsonc
+{ "action": "open_app",        "device": "windows-desktop", "target": "chrome" }
+{ "action": "send_screenshot", "device": "windows-desktop", "fullscreen": true }
+{ "action": "view_screen",     "platform": "android" }
+{ "action": "list_devices" }
+```
+
+## Resolution rules
+
+For `open_app` / `focus_app` / `close_app` / `list_apps`:
+
+1. explicit `device`
+2. explicit `platform` (must match exactly one device)
+3. `default_device`
+4. the only registered device
+5. otherwise `DEVICE_REQUIRED` with the candidate list
+
+For follow-up actions (`view_screen`, `click`, `type_text`, …) the active lease
+pins the device. An explicit `device`/`platform` that disagrees with the lease
+fails with `DEVICE_MISMATCH` instead of sending input to the wrong machine.
+Opening an app on another device takes over the single active lease.
+
+Errors are deliberate — the gateway never silently falls back to another
+machine or to `mock`:
+
+| Code               | Meaning                                               |
+| ------------------ | ----------------------------------------------------- |
+| `DEVICE_REQUIRED`  | Several devices configured, none selected, no default |
+| `DEVICE_NOT_FOUND` | Unknown id or no device with the requested platform   |
+| `DEVICE_AMBIGUOUS` | `platform` matches multiple devices; pass `device`    |
+| `DEVICE_MISMATCH`  | Lease belongs to another device                       |
+
+## Approvals and permissions
+
+- App approval is scoped by `(device, app)`: approving Chrome on the phone does
+  not unlock Chrome on the desktop.
+- A device's `allowed_apps` replaces the global list for that device.
+- Policy approval subjects include the device (`computer_use open_app <device>:<app>`)
+  when a device was selected.
+
+## Pinning an agent to a device
+
+```yaml
+agents:
+  desktop-assistant:
+    name: Desktop Assistant
+    computer_use_device: windows-desktop
+```
+
+Tool calls from that agent use the pinned device as their default. An explicit
+`device` in the call still wins.
+
+## Provider capabilities and limits
+
+| Provider         | Target           | Notes                                                                                                                                                                                              |
+| ---------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `windows-helper` | Windows          | **Only working remote Windows path.** Runs in Session 1; see `docs/WINDOWS_CUA_HELPER.md`                                                                                                          |
+| `node`           | Android          | mimic accessibility service over HTTP; ADB optional for wake/lock                                                                                                                                  |
+| `ssh`            | Linux / macOS    | Remote accessibility (AT-SPI / macOS AX). On a Linux target the SSH session must be able to recover the user's `DBUS_SESSION_BUS_ADDRESS`; the action layer does this from the running bus process |
+| `ssh`            | Windows          | **Not usable with stock Windows OpenSSH**: the session is in Session 0, so UIA sees no windows and screenshots are black. Use `windows-helper`                                                     |
+| `local`          | gateway's own OS | Windows/WSL, macOS, Linux; not registered on Termux                                                                                                                                                |
+
+## Operations
+
+- The device registry is built at startup. Adding/removing devices or changing a
+  provider URL/token requires a gateway restart; hot reload only refreshes the
+  settings snapshot.
+- `list_devices` probes availability with a 5 s cache, so repeated calls in one
+  turn are cheap.
+- Device ids are stable and referenced by logs (`deviceId`), leases, approval
+  subjects and agent pins — renaming one is a breaking change for stored agent
+  config.

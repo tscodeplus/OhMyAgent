@@ -287,7 +287,11 @@ function approvalSubjects(toolName: string, args: unknown): string[] {
       typeof record.target === 'string' &&
       record.target.trim()
     ) {
-      return computerUseApprovalSubjectCandidates(record.action, record.target);
+      return computerUseApprovalSubjectCandidates(
+        record.action,
+        record.target,
+        computerUseDeviceKey(record),
+      );
     }
   }
 
@@ -303,13 +307,22 @@ function approvalSubject(toolName: string, args: unknown): string {
       typeof record.target === 'string' &&
       record.target.trim()
     ) {
-      return computerUseApprovalSubject(record.action, record.target);
+      return computerUseApprovalSubject(record.action, record.target, computerUseDeviceKey(record));
     }
   }
 
   const pathArg = extractPathArgument(args);
   if (pathArg) return `${toolName} ${pathArg}`;
   return `${toolName} ${JSON.stringify(args ?? {})}`;
+}
+
+/** Approval subjects are device-scoped so an approval cannot leak across machines. */
+function computerUseDeviceKey(record: Record<string, unknown>): string | undefined {
+  if (typeof record.device === 'string' && record.device.trim()) return record.device.trim();
+  if (typeof record.platform === 'string' && record.platform.trim()) {
+    return `platform:${record.platform.trim()}`;
+  }
+  return undefined;
 }
 
 function pathApprovalSubject(toolName: string, path: string): string {

@@ -215,6 +215,62 @@ computer_use:
     expect(settings.node.adb?.serial).toBe('emulator-5554');
     expect(settings.node.adb?.manageScreen).toBe(true);
   });
+
+  it('yaml → computer_use.devices + default_device', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oma-cu-devices-'));
+    const yamlPath = join(dir, 'config.yaml');
+    writeFileSync(
+      yamlPath,
+      `provider:
+  primary: openai/gpt-4o
+  api_key: sk-test
+computer_use:
+  enabled: true
+  default_device: desktop
+  devices:
+    desktop:
+      platform: windows
+      provider: windows-helper
+      label: 主力台式机
+      aliases: [pc, 电脑]
+      allowed_apps: [notepad]
+      url: http://192.168.1.10:8765
+      token: helper-token
+    phone:
+      platform: android
+      provider: node
+      node:
+        url: http://127.0.0.1:8473
+    mac:
+      platform: darwin
+      provider: ssh
+      ssh:
+        host: 192.168.1.30
+        user: me
+        key_path: ~/.ssh/id_ed25519
+        port: 22
+`,
+      'utf-8',
+    );
+    resetConfig();
+
+    const config = loadConfig({ CONFIG_FILE: yamlPath });
+    const settings = normalizeComputerUseSettings(config.computerUse);
+    expect(settings.defaultDevice).toBe('desktop');
+    const byId = new Map(settings.devices.map((d) => [d.deviceId, d]));
+    expect(byId.get('desktop')).toMatchObject({
+      platform: 'windows',
+      provider: 'windows-helper',
+      label: '主力台式机',
+      aliases: ['pc', '电脑'],
+      allowedApps: ['notepad'],
+      windowsHelper: { url: 'http://192.168.1.10:8765', token: 'helper-token' },
+    });
+    expect(byId.get('phone')).toMatchObject({ platform: 'android', provider: 'node' });
+    expect(byId.get('phone')?.node.url).toBe('http://127.0.0.1:8473');
+    expect(byId.get('mac')).toMatchObject({ platform: 'darwin', provider: 'ssh' });
+    expect(byId.get('mac')?.ssh.keyPath).toBe('~/.ssh/id_ed25519');
+  });
 });
 
 describe('uiLanguage precedence (env is default-only)', () => {

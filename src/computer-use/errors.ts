@@ -15,6 +15,10 @@ export const COMPUTER_USE_ERRORS = {
   TARGET_NOT_FOUND: 'Target element not found in snapshot',
   ELEMENT_STALE_TREE: 'Element belongs to a stale accessibility tree, refresh the snapshot',
   ELEMENT_NO_ACTION: 'Element does not expose a performable action',
+  DEVICE_NOT_FOUND: 'No Computer Use device matches the request',
+  DEVICE_AMBIGUOUS: 'Multiple Computer Use devices match the platform',
+  DEVICE_REQUIRED: 'No Computer Use device selected',
+  DEVICE_MISMATCH: 'The active lease belongs to a different device',
 } as const;
 
 export type ComputerUseErrorCode = keyof typeof COMPUTER_USE_ERRORS;

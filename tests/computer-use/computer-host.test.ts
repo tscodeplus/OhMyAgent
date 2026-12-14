@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { ComputerUseHost } from '../../src/computer-use/computer-host';
 import { ComputerProviderRegistry } from '../../src/computer-use/provider-registry';
 import { ComputerLeaseRegistry } from '../../src/computer-use/lease-registry';
+import { ComputerDeviceRegistry } from '../../src/computer-use/device-registry';
 import { createMockComputerProvider } from '../../src/computer-use/providers/mock-provider';
 import { normalizeComputerUseSettings } from '../../src/computer-use/settings';
 import type { Ctx } from '../../src/computer-use/types';
@@ -449,5 +450,167 @@ describe('ComputerUseHost', () => {
       expect(after!.status).toBe('released');
       expect(leaseRegistry.getActiveLease()).toBeNull();
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multi-device routing
+// ---------------------------------------------------------------------------
+
+describe('ComputerUseHost — devices', () => {
+  function createMultiDeviceHost(options?: {
+    defaultDeviceId?: string;
+    allowedApps?: string[];
+    isolated?: boolean;
+  }) {
+    const devices = new ComputerDeviceRegistry();
+    const win = createMockComputerProvider({ providerId: 'win-provider' });
+    const phone = createMockComputerProvider({ providerId: 'phone-provider' });
+    if (options?.isolated === false) {
+      win.capabilities = { ...win.capabilities, isolated: false };
+      phone.capabilities = { ...phone.capabilities, isolated: false };
+    }
+    devices.register({
+      deviceId: 'win',
+      platform: 'windows',
+      providerId: 'win-provider',
+      aliases: [],
+      provider: win,
+    });
+    devices.register({
+      deviceId: 'phone',
+      platform: 'android',
+      providerId: 'phone-provider',
+      aliases: [],
+      provider: phone,
+    });
+
+    const leases = new ComputerLeaseRegistry();
+    const settings = normalizeComputerUseSettings();
+    const host = new ComputerUseHost({
+      devices,
+      defaultDeviceId: options?.defaultDeviceId,
+      leases,
+      platform: 'linux',
+      getSettings: () => ({
+        ...settings,
+        enabled: true,
+        allowedApps: options?.allowedApps ?? ['*'],
+        allowedAgents: [],
+      }),
+    });
+    return { host, devices, win, phone };
+  }
+
+  it('uses the explicitly selected device', async () => {
+    const { host } = createMultiDeviceHost();
+    const lease = await host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'win' });
+    expect(lease.deviceId).toBe('win');
+    expect(lease.providerId).toBe('win-provider');
+  });
+
+  it('resolves a platform when exactly one device matches it', async () => {
+    const { host } = createMultiDeviceHost();
+    const lease = await host.createLease(baseCtx, { appName: 'app.notes', platform: 'windows' });
+    expect(lease.deviceId).toBe('win');
+  });
+
+  it('refuses to guess when several devices match the platform', async () => {
+    const { host, devices } = createMultiDeviceHost();
+    const second = createMockComputerProvider({ providerId: 'win-2' });
+    devices.register({
+      deviceId: 'win-2',
+      platform: 'windows',
+      providerId: 'win-2',
+      aliases: [],
+      provider: second,
+    });
+
+    await expect(
+      host.createLease(baseCtx, { appName: 'app.notes', platform: 'windows' }),
+    ).rejects.toMatchObject({ code: 'DEVICE_AMBIGUOUS' });
+  });
+
+  it('requires a device when several are configured and none is the default', async () => {
+    const { host } = createMultiDeviceHost();
+    await expect(host.createLease(baseCtx, { appName: 'app.notes' })).rejects.toMatchObject({
+      code: 'DEVICE_REQUIRED',
+    });
+  });
+
+  it('uses default_device when the call does not name one', async () => {
+    const { host } = createMultiDeviceHost({ defaultDeviceId: 'phone' });
+    const lease = await host.createLease(baseCtx, { appName: 'app.notes' });
+    expect(lease.deviceId).toBe('phone');
+  });
+
+  it('rejects reading a lease through a different device selection', async () => {
+    const { host } = createMultiDeviceHost();
+    const lease = await host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'win' });
+
+    await expect(
+      host.getAppState(baseCtx, lease.leaseId, { platform: 'android' }),
+    ).rejects.toMatchObject({ code: 'DEVICE_MISMATCH' });
+  });
+
+  it('releases the previous device lease when switching machines', async () => {
+    const { host } = createMultiDeviceHost();
+    await host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'win' });
+    const second = await host.createLease(baseCtx, {
+      appName: 'app.notes',
+      deviceId: 'phone',
+    });
+
+    const status = await host.getStatus(baseCtx);
+    expect(second.deviceId).toBe('phone');
+    expect(status.activeLease?.deviceId).toBe('phone');
+  });
+
+  it('scopes app approval to the device allowlist', async () => {
+    const { host, devices } = createMultiDeviceHost({
+      isolated: false,
+      allowedApps: ['app.notes'],
+    });
+    // Give the phone its own, narrower allowlist.
+    const phone = devices.require('phone');
+    phone.allowedApps = ['app.other'];
+
+    await expect(
+      host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'phone' }),
+    ).rejects.toMatchObject({ code: 'APP_APPROVAL_REQUIRED' });
+
+    // Approving on the phone does not unlock the app on Windows…
+    host.approveApp({ ...baseCtx, deviceId: 'phone' }, 'app.notes', 'session');
+    await expect(
+      host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'win' }),
+    ).resolves.toMatchObject({ deviceId: 'win' });
+    // …and the phone still requires approval.
+    await expect(
+      host.createLease(baseCtx, { appName: 'app.notes', deviceId: 'phone' }),
+    ).resolves.toMatchObject({ deviceId: 'phone' });
+  });
+
+  it('lists devices with platform, protocol and availability', async () => {
+    const { host } = createMultiDeviceHost({ defaultDeviceId: 'win' });
+    const list = await host.listDevices(baseCtx);
+    expect(list).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          deviceId: 'win',
+          platform: 'windows',
+          providerId: 'win-provider',
+          available: true,
+        }),
+        expect.objectContaining({ deviceId: 'phone', platform: 'android', available: true }),
+      ]),
+    );
+    const status = await host.getStatus(baseCtx);
+    expect(status.devices.map((d) => d.deviceId)).toEqual(['win', 'phone']);
+  });
+
+  it('resolves a device id for approval keying', () => {
+    const { host } = createMultiDeviceHost({ defaultDeviceId: 'win' });
+    expect(host.resolveDeviceId(baseCtx, { platform: 'android' })).toBe('phone');
+    expect(host.resolveDeviceId(baseCtx)).toBe('win');
   });
 });

@@ -2,16 +2,19 @@
  * Computer Use services composer.
  *
  * Extracted from bootstrap.ts (Phase 9c). Detects the runtime platform (WSL,
- * Termux, native), registers the appropriate provider chain, and creates the
- * ComputerUseHost.
+ * Termux, native), builds the device registry — one entry per machine, with
+ * its provider protocol — and creates the ComputerUseHost.
  */
 
 import { existsSync } from 'node:fs';
-import { normalizeComputerUseSettings } from '../../computer-use/settings.js';
 import {
-  ComputerProviderRegistry,
-  resolveComputerProviderId,
-} from '../../computer-use/provider-registry.js';
+  normalizeComputerUseSettings,
+  type ComputerUseDeviceSettings,
+} from '../../computer-use/settings.js';
+import {
+  ComputerDeviceRegistry,
+  normalizeComputerUsePlatform,
+} from '../../computer-use/device-registry.js';
 import { ComputerLeaseRegistry } from '../../computer-use/lease-registry.js';
 import { ComputerUseHost } from '../../computer-use/computer-host.js';
 import { SSHComputerUseProvider } from '../../computer-use/providers/ssh-provider.js';
@@ -20,8 +23,8 @@ import { WindowsHelperProvider } from '../../computer-use/providers/windows-help
 import { LocalDarwinProvider } from '../../computer-use/providers/local-darwin.js';
 import { LocalLinuxProvider } from '../../computer-use/providers/local-linux.js';
 import { NodeComputerUseProvider } from '../../computer-use/providers/node-provider.js';
-import { createMockComputerProvider } from '../../computer-use/providers/mock-provider.js';
 import { SSHPool } from '../../computer-use/transports/ssh-pool.js';
+import type { ComputerUseProvider } from '../../computer-use/provider-contract.js';
 import type { AgentManager } from '../../agent/agent-manager.js';
 import type { AppConfig } from '../types.js';
 import type { Logger } from 'pino';
@@ -52,180 +55,105 @@ export async function createComputerUseServices(
     return { computerUseHost: undefined, agentManagerRef, cuaSettingsRef };
   }
 
-  const providerRegistry = new ComputerProviderRegistry();
+  const devices = new ComputerDeviceRegistry();
 
-  // Always register mock provider for testing
-  providerRegistry.register(createMockComputerProvider());
-
-  // Windows host control via the resident UIA helper — registered both when
-  // running in WSL (platform is linux, control the Windows host via interop)
-  // and natively on Windows (platform is win32). No SSH needed either way.
-  if (isWSL || process.platform === 'win32') {
-    providerRegistry.register(new LocalWindowsProvider({ logger }));
+  // ── Local machine provider (the gateway's own OS) ────────────────────────
+  // Registered as the implicit "local" device. On Termux there is no local
+  // desktop, so only remote devices apply.
+  let localProvider: ComputerUseProvider | undefined;
+  let localPlatform: string | undefined;
+  const registerLocalDevice = (provider: ComputerUseProvider, platform: string): void => {
+    localProvider = provider;
+    localPlatform = normalizeComputerUsePlatform(platform);
+    devices.register({
+      deviceId: 'local',
+      platform,
+      providerId: provider.providerId,
+      label: 'This machine',
+      aliases: ['local', 'this machine', '本机'],
+      provider,
+    });
     logger.info(
-      'Computer Use: registered Windows local provider (windows:local, UIA)%s',
-      isWSL ? ' (WSL → Windows host)' : '',
+      { deviceId: 'local', providerId: provider.providerId, platform },
+      'Computer Use: registered local device',
     );
-  }
+  };
 
-  // Native accessibility-first providers (no SSH, no input injection):
-  // macOS → JXA AX (darwin:local); Linux → AT-SPI (linux:local). Both reuse
-  // the SSH action layer over a local child_process runner.
-  if (process.platform === 'darwin' && !isTermux) {
-    providerRegistry.register(new LocalDarwinProvider({ logger }));
-    logger.info('Computer Use: registered macOS local provider (darwin:local, JXA AX)');
+  if (isWSL || process.platform === 'win32') {
+    registerLocalDevice(new LocalWindowsProvider({ logger }), 'windows');
+  } else if (process.platform === 'darwin' && !isTermux) {
+    registerLocalDevice(new LocalDarwinProvider({ logger }), 'darwin');
   } else if (process.platform === 'linux' && !isWSL && !isTermux) {
-    providerRegistry.register(new LocalLinuxProvider({ logger }));
-    logger.info('Computer Use: registered Linux local provider (linux:local, AT-SPI)');
+    registerLocalDevice(new LocalLinuxProvider({ logger }), 'linux');
   } else if (isTermux) {
     logger.info('Computer Use: Termux detected, skipping native local providers');
   }
 
-  // Note: NutJSProvider (local-nutjs.ts) is no longer registered on any
-  // platform — macOS/Linux native use the accessibility local providers and
-  // Windows native uses the resident UIA provider. The file stays exported
-  // for backward compatibility.
-
-  // Node provider (Android via an accessibility-service APK, e.g. mimic):
-  // registered when computer_use.node.url is configured. This is the primary
-  // computer-use path on Termux (the phone itself) or for remote devices.
-  if (cuaSettings.node.url) {
-    providerRegistry.register(new NodeComputerUseProvider({ settings: cuaSettings, logger }));
-    logger.info('Computer Use: node provider registered (url=%s)', cuaSettings.node.url);
-  }
-
-  // Windows helper (Session 1) — works from Termux/Linux where local Windows
-  // providers are not registered. The helper owns the UIA server on Windows.
-  if (cuaSettings.windowsHelper.url) {
-    if (!cuaSettings.windowsHelper.token) {
-      logger.warn(
-        'Computer Use: windows_helper.url is set without a token; the helper will reject requests',
-      );
-    }
-    providerRegistry.register(
-      new WindowsHelperProvider({
-        url: cuaSettings.windowsHelper.url,
-        token: cuaSettings.windowsHelper.token,
-        logger,
-      }),
-    );
-    logger.info('Computer Use: Windows helper provider registered (windows:helper)');
-  }
-
-  // Register SSH provider if configured
-  if (cuaSettings.ssh.host && cuaSettings.ssh.user && cuaSettings.ssh.keyPath) {
-    const sshPool = new SSHPool({
-      host: cuaSettings.ssh.host,
-      user: cuaSettings.ssh.user,
-      keyPath: cuaSettings.ssh.keyPath,
-      port: cuaSettings.ssh.port,
-      jumpHost: cuaSettings.ssh.jumpHost || undefined,
-      display: cuaSettings.ssh.display,
-      hostKeyChecking: cuaSettings.ssh.hostKeyChecking,
-      knownHostsPath: cuaSettings.ssh.knownHostsPath || undefined,
-    });
-    providerRegistry.register(
-      new SSHComputerUseProvider({
-        sshPool,
-        settings: cuaSettings,
-        logger,
-      }),
-    );
-    logger.info('Computer Use: SSH provider registered');
-  }
-
-  // Resolve default provider with the same precedence the host uses per call:
-  // explicit provider > per-platform override > provider mode > platform default.
-  let platformDefaultId: string;
-  if (isWSL || process.platform === 'win32') {
-    platformDefaultId = 'windows:local';
-  } else if (process.platform === 'darwin' && providerRegistry.has('darwin:local')) {
-    platformDefaultId = 'darwin:local';
-  } else if (process.platform === 'linux' && providerRegistry.has('linux:local')) {
-    platformDefaultId = 'linux:local';
-  } else if (providerRegistry.has('node')) {
-    // Termux or headless: prefer the Android/remote node provider when
-    // configured; mock remains the last-resort fallback.
-    platformDefaultId = 'node';
-  } else if (providerRegistry.has('windows:helper')) {
-    // Termux/headless with only a Windows helper: that is the configured desktop.
-    platformDefaultId = 'windows:helper';
-  } else {
-    platformDefaultId = 'mock';
-    if (isTermux) {
-      logger.info('Computer Use: using mock provider on Termux');
-    } else {
-      logger.warn('Computer Use: NutJS unavailable, falling back to mock provider');
-    }
-  }
-
-  let defaultProviderId = resolveComputerProviderId({
-    explicitProviderId: null,
-    settings: cuaSettings,
-    platform: process.platform,
-    defaultProviderId: platformDefaultId,
-    hasProvider: (id) => providerRegistry.has(id),
-  });
-
-  // `per_platform_provider` outranks `provider:` by design, so a leftover entry
-  // silently routes every call elsewhere (e.g. Termux reports
-  // `process.platform === 'android'`, where an inherited `android: node` beats
-  // `provider: windows-helper`). Say so: the alternative is a log that looks
-  // healthy while the agent talks to the wrong machine.
-  const platformOverride = cuaSettings.perPlatformProvider[process.platform];
-  if (platformOverride && cuaSettings.provider !== 'auto') {
-    const configured =
-      cuaSettings.provider === 'windows-helper'
-        ? 'windows:helper'
-        : cuaSettings.provider === 'local'
-          ? platformDefaultId
-          : cuaSettings.provider;
-    if (platformOverride !== configured) {
-      logger.warn(
-        {
-          platform: process.platform,
-          platformOverride,
-          provider: cuaSettings.provider,
-          resolved: defaultProviderId,
-        },
-        `Computer Use: per_platform_provider.${process.platform}='${platformOverride}' overrides provider '${cuaSettings.provider}'`,
-      );
-    }
-  }
-
-  // Verify the resolved default provider is actually available at startup.
-  // A remote helper stays selected when down so the failure is visible; other
-  // providers keep the historical mock fallback.
-  const resolvedProvider = providerRegistry.get(defaultProviderId);
-  if (resolvedProvider) {
+  // ── Configured devices ───────────────────────────────────────────────────
+  for (const device of cuaSettings.devices) {
     try {
-      const status = await resolvedProvider.getStatus({ sessionPath: '', agentId: '' });
-      if (!status.available) {
-        logger.warn(
-          { defaultProviderId, reason: status.message },
-          `Computer Use: default provider '${defaultProviderId}' reports unavailable`,
-        );
-        if (providerRegistry.has('mock') && defaultProviderId !== 'windows:helper') {
-          logger.warn(`Computer Use: falling back to mock provider`);
-          defaultProviderId = 'mock';
+      // A configured `local` device reuses the implicit local provider (one
+      // UIA/AT-SPI runtime per process) but keeps the operator's device id.
+      if (device.provider === 'local') {
+        if (!localProvider || normalizeComputerUsePlatform(device.platform) !== localPlatform) {
+          logger.warn(
+            { deviceId: device.deviceId, platform: device.platform },
+            'Computer Use: local device does not match this machine — skipping',
+          );
+          continue;
         }
+        devices.register({
+          deviceId: device.deviceId,
+          platform: device.platform,
+          providerId: localProvider.providerId,
+          label: device.label,
+          aliases: device.aliases,
+          allowedApps: device.allowedApps,
+          provider: localProvider,
+        });
+        continue;
       }
-    } catch {
-      logger.warn(
-        { defaultProviderId },
-        `Computer Use: default provider '${defaultProviderId}' threw during status check`,
+
+      const provider = createDeviceProvider(device, logger);
+      if (!provider) continue;
+      devices.register({
+        deviceId: device.deviceId,
+        platform: device.platform,
+        providerId: provider.providerId,
+        label: device.label,
+        aliases: device.aliases,
+        allowedApps: device.allowedApps,
+        provider,
+      });
+      logger.info(
+        {
+          deviceId: device.deviceId,
+          platform: device.platform,
+          providerId: provider.providerId,
+          label: device.label,
+        },
+        'Computer Use: registered device',
       );
-      if (providerRegistry.has('mock') && defaultProviderId !== 'windows:helper') {
-        logger.warn(`Computer Use: falling back to mock provider`);
-        defaultProviderId = 'mock';
-      }
+    } catch (err) {
+      logger.warn(
+        { err, deviceId: device.deviceId, provider: device.provider },
+        'Computer Use: failed to register device',
+      );
     }
+  }
+
+  const defaultDeviceId = resolveDefaultDeviceId(cuaSettings, devices, logger);
+
+  if (devices.size === 0) {
+    logger.warn(
+      'Computer Use is enabled but no devices are configured — every computer_use call will fail with DEVICE_REQUIRED. Configure computer_use.devices (or the legacy node/windows_helper/ssh blocks).',
+    );
   }
 
   const leaseRegistry = new ComputerLeaseRegistry();
   const computerUseHost = new ComputerUseHost({
-    providers: providerRegistry,
-    defaultProviderId,
+    devices,
+    defaultDeviceId,
     leases: leaseRegistry,
     platform: process.platform,
     getSettings: () => cuaSettingsRef.current,
@@ -234,10 +162,133 @@ export async function createComputerUseServices(
     logger,
   });
 
-  logger.info(
-    { defaultProviderId, providerCount: providerRegistry.list().length },
-    'Computer Use initialized',
-  );
+  logger.info({ defaultDeviceId, deviceCount: devices.size }, 'Computer Use initialized');
 
   return { computerUseHost, agentManagerRef, cuaSettingsRef };
+}
+
+// ---------------------------------------------------------------------------
+// Device → provider
+// ---------------------------------------------------------------------------
+
+function createDeviceProvider(
+  device: ComputerUseDeviceSettings,
+  logger: Logger,
+): ComputerUseProvider | undefined {
+  switch (device.provider) {
+    case 'windows-helper':
+      if (!device.windowsHelper.url) {
+        logger.warn(
+          { deviceId: device.deviceId },
+          'Computer Use: windows-helper device has no url — skipping',
+        );
+        return undefined;
+      }
+      return new WindowsHelperProvider({
+        url: device.windowsHelper.url,
+        token: device.windowsHelper.token,
+        logger,
+      });
+
+    case 'node':
+      if (!device.node.url) {
+        logger.warn(
+          { deviceId: device.deviceId },
+          'Computer Use: node device has no url — skipping',
+        );
+        return undefined;
+      }
+      return new NodeComputerUseProvider({ settings: settingsFor(device), logger });
+
+    case 'ssh': {
+      const ssh = device.ssh;
+      if (!ssh.host || !ssh.user || !ssh.keyPath) {
+        logger.warn(
+          { deviceId: device.deviceId },
+          'Computer Use: ssh device requires host, user and key_path — skipping',
+        );
+        return undefined;
+      }
+      const sshPool = new SSHPool({
+        host: ssh.host,
+        user: ssh.user,
+        keyPath: ssh.keyPath,
+        port: ssh.port,
+        jumpHost: ssh.jumpHost || undefined,
+        display: ssh.display,
+        hostKeyChecking: ssh.hostKeyChecking,
+        knownHostsPath: ssh.knownHostsPath || undefined,
+      });
+      return new SSHComputerUseProvider({ sshPool, settings: settingsFor(device), logger });
+    }
+
+    default:
+      logger.warn(
+        { deviceId: device.deviceId, provider: device.provider },
+        'Computer Use: unknown device provider — skipping',
+      );
+      return undefined;
+  }
+}
+
+/** Build a ComputerUseSettings-shaped object for a provider bound to one device. */
+function settingsFor(device: ComputerUseDeviceSettings) {
+  return {
+    enabled: true,
+    provider: 'auto' as const,
+    ssh: device.ssh,
+    node: device.node,
+    windowsHelper: device.windowsHelper,
+    allowedApps: device.allowedApps ?? [],
+    allowedAgents: [],
+    approvalWhitelist: [],
+    perPlatformProvider: {},
+    devices: [device],
+    defaultDevice: device.deviceId,
+  };
+}
+
+function resolveDefaultDeviceId(
+  settings: ReturnType<typeof normalizeComputerUseSettings>,
+  devices: ComputerDeviceRegistry,
+  logger: Logger,
+): string | undefined {
+  if (settings.defaultDevice) {
+    if (devices.has(settings.defaultDevice)) return settings.defaultDevice;
+    logger.warn(
+      { defaultDevice: settings.defaultDevice },
+      'Computer Use: default_device is not a registered device',
+    );
+  }
+
+  // Legacy `provider:` mode still picks a device, so existing configs keep
+  // working after the device refactor.
+  if (settings.provider !== 'auto') {
+    const wanted =
+      settings.provider === 'windows-helper' ? 'windows:helper' : String(settings.provider);
+    const match = devices
+      .list()
+      .find(
+        (d) => d.providerId === wanted || (wanted === 'local' && d.providerId.endsWith(':local')),
+      );
+    if (match) return match.deviceId;
+  }
+
+  // Legacy per-platform override, keyed by the gateway platform (not the
+  // target): retained for backwards compatibility only.
+  const override = settings.perPlatformProvider[process.platform];
+  if (override) {
+    const match = devices.list().find((d) => d.providerId === override || d.deviceId === override);
+    if (match) return match.deviceId;
+  }
+
+  if (devices.size === 1) return devices.list()[0].deviceId;
+
+  if (devices.size > 1) {
+    logger.warn(
+      { devices: devices.list().map((d) => d.deviceId) },
+      'Computer Use: multiple devices configured but no default_device — tool calls must pass device (or platform)',
+    );
+  }
+  return undefined;
 }

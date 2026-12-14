@@ -31,6 +31,8 @@ function makeSettings(overrides?: Partial<ComputerUseSettings>): ComputerUseSett
     allowedAgents: [],
     approvalWhitelist: [],
     perPlatformProvider: { linux: '', win32: '', darwin: '' },
+    devices: [],
+    defaultDevice: undefined,
     ...overrides,
   };
 }

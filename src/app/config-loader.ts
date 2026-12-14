@@ -1272,6 +1272,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const cuSSH = cuCfg?.ssh as YamlNode;
   const cuNode = cuCfg?.node as YamlNode;
   const cuHelper = (cuCfg?.windows_helper ?? cuCfg?.windowsHelper) as YamlNode;
+  const cuDevices = cuCfg?.devices;
 
   const raw: Record<string, unknown> = {
     setupWizardDone: root.setup_wizard_done === true,
@@ -1561,10 +1562,24 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
             ? {
                 host: str(cuSSH.host, '', 'cuSSH.host'),
                 user: str(cuSSH.user, '', 'cuSSH.user'),
-                keyPath: str(cuSSH.key_path, '', 'cuSSH.key_path'),
+                keyPath: str(cuSSH.key_path ?? cuSSH.keyPath, '', 'cuSSH.key_path'),
                 port: num(cuSSH.port, 22, 'cuSSH.port'),
-                jumpHost: str(cuSSH.jump_host, '', 'cuSSH.jump_host'),
+                jumpHost: str(cuSSH.jump_host ?? cuSSH.jumpHost, '', 'cuSSH.jump_host'),
                 display: str(cuSSH.display, ':0', 'cuSSH.display'),
+                hostKeyChecking:
+                  str(
+                    cuSSH.host_key_checking ?? cuSSH.hostKeyChecking,
+                    'accept-new',
+                    'cuSSH.host_key_checking',
+                  ) === 'strict'
+                    ? 'strict'
+                    : 'accept-new',
+                knownHostsPath: str(
+                  cuSSH.known_hosts_path ?? cuSSH.knownHostsPath,
+                  '',
+                  'cuSSH.known_hosts_path',
+                ),
+                platform: cuSSH.platform ? str(cuSSH.platform, '', 'cuSSH.platform') : undefined,
               }
             : undefined,
           windowsHelper: cuHelper
@@ -1596,6 +1611,10 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
             : undefined,
           perPlatformProvider: cuCfg.per_platform_provider
             ? (cuCfg.per_platform_provider as Record<string, unknown> as Record<string, string>)
+            : undefined,
+          devices: cuDevices ? mapComputerUseDevices(cuDevices) : undefined,
+          defaultDevice: cuCfg.default_device
+            ? str(cuCfg.default_device, '', 'cuCfg.default_device')
             : undefined,
         }
       : undefined,
@@ -1813,6 +1832,200 @@ function mapCompat(yamlVal: unknown): Record<string, unknown> | undefined {
   return Object.keys(mapped).length > 0 ? mapped : undefined;
 }
 
+/** Parse the `computer_use.devices` map (camelCase in, camelCase out). */
+function mapComputerUseDevices(
+  raw: unknown,
+): Record<string, import('./types.js').ComputerUseDeviceConfig> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, import('./types.js').ComputerUseDeviceConfig> = {};
+  for (const [deviceId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const d = value as Record<string, unknown>;
+    const sshRaw = d.ssh;
+    const nodeRaw = d.node;
+    const helperRaw = d.windows_helper ?? d.windowsHelper;
+    out[deviceId] = {
+      platform:
+        d.platform !== undefined ? str(d.platform, '', `devices.${deviceId}.platform`) : undefined,
+      provider:
+        d.provider !== undefined
+          ? (str(d.provider, '', `devices.${deviceId}.provider`) as
+              'auto' | 'ssh' | 'local' | 'node' | 'windows-helper' | 'windows:helper')
+          : undefined,
+      label: d.label !== undefined ? str(d.label, '', `devices.${deviceId}.label`) : undefined,
+      aliases:
+        d.aliases !== undefined ? strList(d.aliases, '', `devices.${deviceId}.aliases`) : undefined,
+      allowedApps:
+        d.allowed_apps !== undefined
+          ? strList(d.allowed_apps, '', `devices.${deviceId}.allowed_apps`)
+          : d.allowedApps !== undefined
+            ? strList(d.allowedApps, '', `devices.${deviceId}.allowedApps`)
+            : undefined,
+      enabled: d.enabled !== undefined ? Boolean(d.enabled) : undefined,
+      url: d.url !== undefined ? str(d.url, '', `devices.${deviceId}.url`) : undefined,
+      token: d.token !== undefined ? str(d.token, '', `devices.${deviceId}.token`) : undefined,
+      host: d.host !== undefined ? str(d.host, '', `devices.${deviceId}.host`) : undefined,
+      user: d.user !== undefined ? str(d.user, '', `devices.${deviceId}.user`) : undefined,
+      keyPath:
+        d.key_path !== undefined
+          ? str(d.key_path, '', `devices.${deviceId}.key_path`)
+          : d.keyPath !== undefined
+            ? str(d.keyPath, '', `devices.${deviceId}.keyPath`)
+            : undefined,
+      port: d.port !== undefined ? num(d.port, 22, `devices.${deviceId}.port`) : undefined,
+      jumpHost:
+        d.jump_host !== undefined
+          ? str(d.jump_host, '', `devices.${deviceId}.jump_host`)
+          : d.jumpHost !== undefined
+            ? str(d.jumpHost, '', `devices.${deviceId}.jumpHost`)
+            : undefined,
+      display:
+        d.display !== undefined ? str(d.display, ':0', `devices.${deviceId}.display`) : undefined,
+      adb:
+        d.adb && typeof d.adb === 'object'
+          ? (() => {
+              const adb = d.adb as Record<string, unknown>;
+              return {
+                path: str(adb.path, 'adb', `devices.${deviceId}.adb.path`),
+                serial:
+                  adb.serial !== undefined
+                    ? str(adb.serial, '', `devices.${deviceId}.adb.serial`)
+                    : undefined,
+                manageScreen:
+                  adb.manageScreen !== undefined
+                    ? Boolean(adb.manageScreen)
+                    : adb.manage_screen !== undefined
+                      ? Boolean(adb.manage_screen)
+                      : false,
+              };
+            })()
+          : undefined,
+      ssh:
+        sshRaw && typeof sshRaw === 'object'
+          ? (() => {
+              const s = sshRaw as Record<string, unknown>;
+              return {
+                host: str(s.host, '', `devices.${deviceId}.ssh.host`),
+                user: str(s.user, '', `devices.${deviceId}.ssh.user`),
+                keyPath: str(s.key_path ?? s.keyPath, '', `devices.${deviceId}.ssh.key_path`),
+                port: num(s.port, 22, `devices.${deviceId}.ssh.port`),
+                jumpHost: str(s.jump_host ?? s.jumpHost, '', `devices.${deviceId}.ssh.jump_host`),
+                display: str(s.display, ':0', `devices.${deviceId}.ssh.display`),
+                hostKeyChecking:
+                  str(s.host_key_checking ?? s.hostKeyChecking, 'accept-new') === 'strict'
+                    ? ('strict' as const)
+                    : ('accept-new' as const),
+                knownHostsPath: str(
+                  s.known_hosts_path ?? s.knownHostsPath,
+                  '',
+                  `devices.${deviceId}.ssh.known_hosts_path`,
+                ),
+                platform: s.platform
+                  ? str(s.platform, '', `devices.${deviceId}.ssh.platform`)
+                  : undefined,
+              };
+            })()
+          : undefined,
+      node:
+        nodeRaw && typeof nodeRaw === 'object'
+          ? (() => {
+              const n = nodeRaw as Record<string, unknown>;
+              return {
+                url: str(n.url, '', `devices.${deviceId}.node.url`),
+                token:
+                  n.token !== undefined
+                    ? str(n.token, '', `devices.${deviceId}.node.token`)
+                    : undefined,
+                adb:
+                  n.adb && typeof n.adb === 'object'
+                    ? (() => {
+                        const adb = n.adb as Record<string, unknown>;
+                        return {
+                          path: str(adb.path, 'adb', `devices.${deviceId}.node.adb.path`),
+                          serial:
+                            adb.serial !== undefined
+                              ? str(adb.serial, '', `devices.${deviceId}.node.adb.serial`)
+                              : undefined,
+                          manageScreen:
+                            adb.manageScreen !== undefined
+                              ? Boolean(adb.manageScreen)
+                              : adb.manage_screen !== undefined
+                                ? Boolean(adb.manage_screen)
+                                : false,
+                        };
+                      })()
+                    : undefined,
+              };
+            })()
+          : undefined,
+      windowsHelper:
+        helperRaw && typeof helperRaw === 'object'
+          ? {
+              url: str(
+                (helperRaw as Record<string, unknown>).url,
+                '',
+                `devices.${deviceId}.windows_helper.url`,
+              ),
+              token:
+                (helperRaw as Record<string, unknown>).token !== undefined
+                  ? str(
+                      (helperRaw as Record<string, unknown>).token,
+                      '',
+                      `devices.${deviceId}.windows_helper.token`,
+                    )
+                  : undefined,
+            }
+          : undefined,
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Computer Use devices: camelCase (JS config) → snake_case (config.yaml). */
+function toYamlComputerUseDevices(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const d = value as Record<string, unknown>;
+    const device: Record<string, unknown> = {};
+    const copy = (from: string, to: string) => {
+      if (d[from] !== undefined) device[to] = d[from];
+    };
+    copy('platform', 'platform');
+    copy('provider', 'provider');
+    copy('label', 'label');
+    copy('aliases', 'aliases');
+    copy('allowedApps', 'allowed_apps');
+    copy('enabled', 'enabled');
+    copy('url', 'url');
+    copy('token', 'token');
+    copy('host', 'host');
+    copy('user', 'user');
+    copy('keyPath', 'key_path');
+    copy('port', 'port');
+    copy('jumpHost', 'jump_host');
+    copy('display', 'display');
+    copy('adb', 'adb');
+    if (d.ssh && typeof d.ssh === 'object') {
+      const s = d.ssh as Record<string, unknown>;
+      const ssh: Record<string, unknown> = {};
+      for (const key of ['host', 'user', 'port', 'display', 'platform']) {
+        if (s[key] !== undefined) ssh[key] = s[key];
+      }
+      if (s.keyPath !== undefined) ssh.key_path = s.keyPath;
+      if (s.jumpHost !== undefined) ssh.jump_host = s.jumpHost;
+      if (s.hostKeyChecking !== undefined) ssh.host_key_checking = s.hostKeyChecking;
+      if (s.knownHostsPath !== undefined) ssh.known_hosts_path = s.knownHostsPath;
+      device.ssh = ssh;
+    }
+    if (d.node !== undefined) device.node = d.node;
+    if (d.windowsHelper !== undefined) device.windows_helper = d.windowsHelper;
+    out[id] = device;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function mapAgents(yamlVal: unknown): AgentConfig[] | undefined {
   if (!yamlVal || typeof yamlVal !== 'object') return undefined;
   const agents: AgentConfig[] = [];
@@ -1867,6 +2080,12 @@ function mapAgents(yamlVal: unknown): AgentConfig[] | undefined {
           }
         : undefined,
       channels: o.channels ? strList(o.channels, '', 'o.channels') : undefined,
+      computer_use_device:
+        o.computer_use_device !== undefined
+          ? str(o.computer_use_device, '', 'o.computer_use_device')
+          : o.computerUseDevice !== undefined
+            ? str(o.computerUseDevice, '', 'o.computerUseDevice')
+            : undefined,
     });
   }
   return agents.length > 0 ? agents : undefined;
@@ -2031,6 +2250,10 @@ export function jsConfigToYaml(
           if (ssh.jumpHost !== undefined) s.jump_host = ssh.jumpHost;
         }
         if (cu.node) c.node = cu.node;
+        if (cu.devices !== undefined) {
+          c.devices = toYamlComputerUseDevices(cu.devices);
+        }
+        if (cu.defaultDevice !== undefined) c.default_device = cu.defaultDevice;
         if (cu.windowsHelper) {
           const helper = cu.windowsHelper as Record<string, unknown>;
           c.windows_helper = { ...((c.windows_helper as Record<string, unknown>) || {}) };

@@ -134,7 +134,7 @@ function resolveApprovalSession(
 
 async function handleComputerUseApproval(
   deps: BeforeToolCallDeps,
-  args: { action?: string; target?: string },
+  args: { action?: string; target?: string; device?: string; platform?: string },
   activeChatId: string,
   activeDispatcher?: ReplyDispatcher,
 ): Promise<BeforeToolCallResult | undefined> {
@@ -158,12 +158,28 @@ async function handleComputerUseApproval(
     return undefined;
   }
 
+  // Resolve the machine now: approvals and the in-memory allowlist are
+  // per-device. If selection is ambiguous/unknown, let the tool return the
+  // DEVICE_* error instead of showing an approval card for a doomed call.
+  let deviceId: string | undefined;
+  if (typeof computerUseHost.resolveDeviceId === 'function') {
+    try {
+      deviceId = computerUseHost.resolveDeviceId(
+        { sessionPath: sessionId, agentId: agentConfig?.id },
+        { deviceId: args.device, platform: args.platform },
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
   const computerCtx = {
     sessionPath: sessionId,
     agentId: agentConfig?.id,
+    deviceId,
   };
   if (computerUseHost.isAppApproved(computerCtx, appId)) {
-    cuLog('handleComputerUseApproval: app already approved', { appId, allowedApps: 'checking' });
+    cuLog('handleComputerUseApproval: app already approved', { appId, deviceId });
     return undefined;
   }
 
@@ -201,7 +217,7 @@ async function handleComputerUseApproval(
   cuLog('handleComputerUseApproval: sending approval card', { appId, requestId: 'generating...' });
 
   const requestId = generateId();
-  const approvalCommand = `computer_use open_app ${appId}`;
+  const approvalCommand = `computer_use open_app ${deviceId ? `${deviceId}:` : ''}${appId}`;
   const reason = i18n.t('feishu-cards:computerUse.notInAllowedApps', { appId });
 
   const cardMessageId = await session.present({
@@ -254,7 +270,11 @@ async function handleComputerUseApproval(
       requestId,
       decision: decisionType,
       kind: 'tool',
-      subject: computerUseApprovalSubject(args.action, appId),
+      subject: computerUseApprovalSubject(
+        args.action,
+        appId,
+        args.device ?? (args.platform ? `platform:${args.platform}` : undefined),
+      ),
     });
     computerUseHost.approveApp(computerCtx, appId, 'global');
   } else if (decisionType === 'approve_session') {
@@ -262,7 +282,11 @@ async function handleComputerUseApproval(
       requestId,
       decision: decisionType,
       kind: 'tool',
-      subject: computerUseApprovalSubject(args.action, appId),
+      subject: computerUseApprovalSubject(
+        args.action,
+        appId,
+        args.device ?? (args.platform ? `platform:${args.platform}` : undefined),
+      ),
     });
     computerUseHost.approveApp(computerCtx, appId, 'session');
   } else {

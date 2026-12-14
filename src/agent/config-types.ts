@@ -29,6 +29,11 @@ export interface AgentConfig {
     disable?: string[];
   };
   channels?: string[];
+  /**
+   * Pin this agent to one Computer Use device id (see computer_use.devices).
+   * Tool calls that do not name a device use this one.
+   */
+  computer_use_device?: string;
   /** Whether Self-Harness auto-optimization is enabled for this agent. Default true. */
   harness?: {
     enabled: boolean;
@@ -60,6 +65,8 @@ export interface ResolvedAgentConfig {
     disable: string[];
   };
   channels: string[];
+  /** Pinned Computer Use device (undefined = host default). */
+  computer_use_device?: string;
   /** Whether Self-Harness auto-optimization is enabled for this agent. Default true. */
   harness?: {
     enabled: boolean;

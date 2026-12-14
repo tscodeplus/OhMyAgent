@@ -26,6 +26,8 @@ const BASE_SETTINGS: ComputerUseSettings = {
   allowedAgents: [],
   approvalWhitelist: [],
   perPlatformProvider: { linux: '', win32: '', darwin: '' },
+  devices: [],
+  defaultDevice: undefined,
 };
 
 const DEFAULT_CTX: Ctx = { sessionPath: '/test', agentId: 'test-agent' };

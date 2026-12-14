@@ -613,12 +613,42 @@ export interface AgentRuntimeConfig {
 // Computer Use configuration
 // ---------------------------------------------------------------------------
 
+export interface ComputerUseDeviceConfig {
+  platform?: string;
+  provider?: 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper' | 'windows:helper';
+  label?: string;
+  aliases?: string[];
+  allowedApps?: string[];
+  allowed_apps?: string[];
+  enabled?: boolean;
+  /** Flat connection fields, used by the single-protocol device shape. */
+  url?: string;
+  token?: string;
+  host?: string;
+  user?: string;
+  keyPath?: string;
+  key_path?: string;
+  port?: number;
+  jumpHost?: string;
+  jump_host?: string;
+  display?: string;
+  adb?: { path: string; serial?: string; manageScreen: boolean };
+  ssh?: ComputerUseConfig['ssh'];
+  node?: ComputerUseConfig['node'];
+  windowsHelper?: ComputerUseConfig['windowsHelper'];
+  windows_helper?: ComputerUseConfig['windowsHelper'];
+}
+
 export interface ComputerUseConfig {
   enabled: boolean;
   provider?: 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper';
   allowedApps: string[];
   allowedAgents?: string[];
   approvalWhitelist: string[];
+  /** Named machines; protocol is a per-device implementation detail. */
+  devices?: Record<string, ComputerUseDeviceConfig>;
+  /** Device used when a tool call does not name one. */
+  defaultDevice?: string;
   ssh?: {
     host: string;
     user: string;
@@ -628,6 +658,8 @@ export interface ComputerUseConfig {
     display: string;
     hostKeyChecking?: 'accept-new' | 'strict';
     knownHostsPath?: string;
+    /** Target OS of the SSH host (linux | darwin | windows). */
+    platform?: string;
   };
   windowsHelper?: {
     /** HTTP base URL of the Session-1 Windows helper. */

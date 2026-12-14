@@ -20,8 +20,14 @@ import type {
 } from './types.js';
 import type { ComputerUseProvider } from './provider-contract.js';
 import type { ComputerProviderRegistry } from './provider-registry.js';
-import { resolveComputerProviderId } from './provider-registry.js';
 import type { ComputerLeaseRegistry } from './lease-registry.js';
+import {
+  ComputerDeviceRegistry,
+  normalizeComputerUsePlatform,
+  type ComputerUseDevice,
+  type DeviceInfo,
+  type DeviceSelection,
+} from './device-registry.js';
 import { computerUseError, COMPUTER_USE_ERRORS } from './errors.js';
 import type { ComputerUseSettings } from './settings.js';
 import { canonicalComputerUseAppTarget } from './app-approval-subject.js';
@@ -32,7 +38,10 @@ import { canonicalComputerUseAppTarget } from './app-approval-subject.js';
 
 export interface ComputerUseStatus {
   enabled: boolean;
+  /** Provider status, deduplicated by providerId (legacy shape). */
   providers: ProviderStatus[];
+  /** Device status, one entry per machine. */
+  devices: DeviceInfo[];
   activeLease?: Lease;
 }
 
@@ -85,8 +94,12 @@ function cuDebugLog(msg: string): void {
 }
 
 export class ComputerUseHost {
-  private readonly _providers: ComputerProviderRegistry;
-  private readonly _defaultProviderId: string;
+  private readonly _devices: ComputerDeviceRegistry;
+  /** Set only for the legacy `providers` constructor path (tests, old callers). */
+  private readonly _legacyProviders?: ComputerProviderRegistry;
+  private readonly _defaultDeviceId?: string;
+  private readonly _deviceStatusCache = new Map<string, { at: number; info: DeviceInfo }>();
+  private static readonly DEVICE_STATUS_TTL_MS = 5_000;
   private readonly _leases: ComputerLeaseRegistry;
   private readonly _platform: string;
   private readonly _getSettings: () => ComputerUseSettings;
@@ -99,8 +112,12 @@ export class ComputerUseHost {
   private readonly _approvedAppsOnce = new Map<string, Set<string>>();
 
   constructor(options: {
-    providers: ComputerProviderRegistry;
-    defaultProviderId: string;
+    /** Device registry (preferred). */
+    devices?: ComputerDeviceRegistry;
+    /** Legacy provider registry; adapted into one device per provider. */
+    providers?: ComputerProviderRegistry;
+    defaultDeviceId?: string;
+    defaultProviderId?: string;
     leases: ComputerLeaseRegistry;
     platform?: string;
     getSettings: () => ComputerUseSettings;
@@ -108,9 +125,29 @@ export class ComputerUseHost {
     getPrimaryAgentId?: () => string | null;
     logger?: Logger;
   }) {
-    this._providers = options.providers;
-    this._defaultProviderId = options.defaultProviderId;
     this._leases = options.leases;
+
+    if (options.devices) {
+      this._devices = options.devices;
+      this._defaultDeviceId = options.defaultDeviceId;
+    } else if (options.providers) {
+      // Backward compatibility for tests and callers that still pass a flat
+      // provider registry: each provider becomes a device keyed by its id.
+      this._devices = new ComputerDeviceRegistry();
+      this._legacyProviders = options.providers;
+      for (const provider of options.providers.list()) {
+        this._devices.register({
+          deviceId: provider.providerId,
+          platform: normalizeComputerUsePlatform(provider.capabilities.platform),
+          providerId: provider.providerId,
+          aliases: [],
+          provider,
+        });
+      }
+      this._defaultDeviceId = options.defaultProviderId;
+    } else {
+      throw new Error('ComputerUseHost requires a device registry');
+    }
     this._platform = options.platform ?? process.platform;
     this._getSettings = options.getSettings;
     this._getAccessMode = options.getAccessMode ?? (() => 'operate');
@@ -151,14 +188,193 @@ export class ComputerUseHost {
   // Provider resolution
   // -----------------------------------------------------------------------
 
-  private _resolveProviderId(ctx: Ctx, target: Target): string {
-    return resolveComputerProviderId({
-      explicitProviderId: target.providerId ?? ctx.providerId ?? null,
-      settings: this._getSettings(),
-      platform: this._platform,
-      defaultProviderId: this._defaultProviderId,
-      hasProvider: (id) => this._providers.has(id),
-    });
+  /**
+   * Resolve the machine for a call. Order is deterministic:
+   * explicit device → explicit platform (must be unique) → active lease (only
+   * when continuing an operation) → default_device → the only device.
+   */
+  private _resolveDevice(
+    ctx: Ctx,
+    selection?: DeviceSelection,
+    preferActiveLease = false,
+  ): ComputerUseDevice {
+    const sel = selection ?? {};
+
+    if (sel.deviceId) {
+      const device = this._lookupDevice(sel.deviceId);
+      if (device) return device;
+      throw computerUseError('DEVICE_NOT_FOUND', `Computer Use device not found: ${sel.deviceId}`, {
+        deviceId: sel.deviceId,
+        devices: this._deviceIds(),
+      });
+    }
+
+    if (sel.platform) {
+      const matches = this._devices.byPlatform(sel.platform);
+      if (matches.length === 1) return matches[0];
+      if (matches.length === 0) {
+        throw computerUseError(
+          'DEVICE_NOT_FOUND',
+          `No Computer Use device with platform "${sel.platform}"`,
+          { platform: sel.platform, devices: this._deviceIds() },
+        );
+      }
+      throw computerUseError(
+        'DEVICE_AMBIGUOUS',
+        `Platform "${sel.platform}" matches ${matches.length} devices; pass device:"<id>"`,
+        { platform: sel.platform, devices: matches.map((d) => d.deviceId) },
+      );
+    }
+
+    if (preferActiveLease) {
+      const active = this._leases.getActiveLeaseFor(ctx);
+      if (active) return this._deviceForLease(active);
+    }
+
+    if (this._defaultDeviceId && this._devices.has(this._defaultDeviceId)) {
+      return this._devices.require(this._defaultDeviceId);
+    }
+
+    const all = this._devices.list();
+    if (all.length === 1) return all[0];
+    throw computerUseError(
+      'DEVICE_REQUIRED',
+      'No Computer Use device selected; pass device:"<id>" (see list_devices)',
+      { devices: all.map((d) => d.deviceId) },
+    );
+  }
+
+  private _deviceIds(): string[] {
+    const ids = new Set(this._devices.list().map((d) => d.deviceId));
+    for (const provider of this._legacyProviders?.list() ?? []) ids.add(provider.providerId);
+    return Array.from(ids);
+  }
+
+  /**
+   * Resolve a device id, materializing a device for a legacy provider that was
+   * registered after the host was constructed (tests keep the live registry).
+   */
+  private _lookupDevice(id: string): ComputerUseDevice | undefined {
+    const existing = this._devices.get(id);
+    if (existing) return existing;
+    const provider = this._legacyProviders?.get(id);
+    if (!provider) return undefined;
+    const device: ComputerUseDevice = {
+      deviceId: provider.providerId,
+      platform: normalizeComputerUsePlatform(provider.capabilities.platform),
+      providerId: provider.providerId,
+      aliases: [],
+      provider,
+    };
+    this._devices.register(device);
+    return device;
+  }
+
+  private _deviceForLease(lease: Lease): ComputerUseDevice {
+    if (lease.deviceId) {
+      const device = this._lookupDevice(lease.deviceId);
+      if (device) return device;
+    }
+    // Legacy lease created before the device refactor.
+    const match =
+      this._devices.list().find((d) => d.providerId === lease.providerId) ??
+      (this._legacyProviders?.get(lease.providerId)
+        ? this._lookupDevice(lease.providerId)
+        : undefined);
+    if (match) return match;
+    throw computerUseError(
+      'DEVICE_NOT_FOUND',
+      `Lease ${lease.leaseId} references unknown device "${lease.deviceId ?? lease.providerId}"`,
+      { leaseId: lease.leaseId, devices: this._deviceIds() },
+    );
+  }
+
+  private _assertLeaseDevice(lease: Lease, ctx: Ctx, selection?: DeviceSelection): void {
+    const wantedDeviceId = selection?.deviceId ?? ctx.deviceId;
+    const wantedPlatform = selection?.platform;
+    if (!wantedDeviceId && !wantedPlatform) return;
+
+    const expected = this._resolveDevice(
+      ctx,
+      { deviceId: wantedDeviceId, platform: wantedPlatform },
+      false,
+    );
+    const actual = this._deviceForLease(lease);
+    if (expected.deviceId !== actual.deviceId) {
+      throw computerUseError(
+        'DEVICE_MISMATCH',
+        `Lease ${lease.leaseId} controls "${actual.deviceId}", not "${expected.deviceId}"`,
+        { leaseId: lease.leaseId, leaseDevice: actual.deviceId, requested: expected.deviceId },
+      );
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Device discovery
+  // -----------------------------------------------------------------------
+
+  /** Static device descriptors (no health probe) for tool descriptions. */
+  describeDevices(): Array<{
+    deviceId: string;
+    platform: string;
+    providerId: string;
+    label?: string;
+    aliases: string[];
+  }> {
+    return this._devices.list().map((d) => ({
+      deviceId: d.deviceId,
+      platform: d.platform,
+      providerId: d.providerId,
+      label: d.label,
+      aliases: d.aliases,
+    }));
+  }
+
+  /** Live device list with a short health cache (list_devices action). */
+  async listDevices(ctx: Ctx): Promise<DeviceInfo[]> {
+    const now = Date.now();
+    return Promise.all(
+      this._devices.list().map(async (device) => {
+        const cached = this._deviceStatusCache.get(device.deviceId);
+        if (cached && now - cached.at < ComputerUseHost.DEVICE_STATUS_TTL_MS) {
+          return cached.info;
+        }
+        let info: DeviceInfo;
+        try {
+          const status = await device.provider.getStatus(ctx);
+          info = {
+            deviceId: device.deviceId,
+            platform: device.platform,
+            providerId: device.providerId,
+            label: device.label,
+            aliases: device.aliases,
+            available: status.available,
+            message: status.message,
+          };
+        } catch (err) {
+          info = {
+            deviceId: device.deviceId,
+            platform: device.platform,
+            providerId: device.providerId,
+            label: device.label,
+            aliases: device.aliases,
+            available: false,
+            message: err instanceof Error ? err.message : 'Provider error',
+          };
+        }
+        this._deviceStatusCache.set(device.deviceId, { at: now, info });
+        return info;
+      }),
+    );
+  }
+
+  /** Resolve a device id for approval keying (no active-lease fallback). */
+  resolveDeviceId(ctx: Ctx, selection?: DeviceSelection): string {
+    return this._resolveDevice(
+      ctx,
+      { deviceId: selection?.deviceId ?? ctx.deviceId, platform: selection?.platform },
+      false,
+    ).deviceId;
   }
 
   // -----------------------------------------------------------------------
@@ -193,6 +409,7 @@ export class ComputerUseHost {
     _providerId: string,
     target: Target,
     ctx?: Ctx,
+    deviceId?: string,
   ): void {
     // Isolated (mock/sandbox) providers skip app approval
     if (provider.capabilities.isolated) return;
@@ -203,25 +420,34 @@ export class ComputerUseHost {
       (target.pid != null ? `pid:${target.pid}` : undefined) ??
       (target.processId != null ? `pid:${target.processId}` : undefined);
 
-    if (appId && !this.isAppApproved(ctx ?? {}, appId)) {
+    if (appId && !this.isAppApproved(ctx ?? {}, appId, deviceId)) {
       throw computerUseError('APP_APPROVAL_REQUIRED', COMPUTER_USE_ERRORS.APP_APPROVAL_REQUIRED, {
         appId,
       });
     }
   }
 
-  isAppApproved(ctx: Ctx, appId: string): boolean {
+  isAppApproved(ctx: Ctx, appId: string, deviceId?: string): boolean {
     const canonicalAppId = canonicalComputerUseAppTarget(appId);
-    const allowedApps = this._getSettings().allowedApps;
+    const device = deviceId ? this._devices.get(deviceId) : undefined;
+    // A per-device allowlist replaces the global one; approvals stay scoped to
+    // the device so approving an app on the phone cannot unlock it on Windows.
+    const allowedApps = device?.allowedApps ?? this._getSettings().allowedApps;
     const canonicalAllowedApps = allowedApps.map((app) => canonicalComputerUseAppTarget(app));
+    const approvalKey = this._approvalKey(deviceId, canonicalAppId);
+    // `approveApp` called without a device stores a wildcard (legacy global
+    // approval); a device-scoped call still prefers its own key.
+    const wildcardKey = this._approvalKey(undefined, canonicalAppId);
     if (allowedApps.includes('*') || canonicalAllowedApps.includes(canonicalAppId)) {
       cuDebugLog(
-        `isAppApproved: ${appId} -> ${canonicalAppId} ALLOWED by allowedApps [${allowedApps.join(',')}]`,
+        `isAppApproved: ${appId} -> ${canonicalAppId} [${deviceId ?? 'global'}] ALLOWED by allowedApps [${allowedApps.join(',')}]`,
       );
       return true;
     }
-    if (this._approvedAppsGlobal.has(canonicalAppId)) {
-      cuDebugLog(`isAppApproved: ${appId} -> ${canonicalAppId} ALLOWED by global set`);
+    if (this._approvedAppsGlobal.has(approvalKey) || this._approvedAppsGlobal.has(wildcardKey)) {
+      cuDebugLog(
+        `isAppApproved: ${appId} -> ${canonicalAppId} [${deviceId ?? 'global'}] ALLOWED by global set`,
+      );
       return true;
     }
 
@@ -229,42 +455,56 @@ export class ComputerUseHost {
 
     // Check one-shot approvals (consumed on use)
     const onceSet = this._approvedAppsOnce.get(sessionKey);
-    if (onceSet?.has(canonicalAppId)) {
+    if (onceSet?.has(approvalKey) || onceSet?.has(wildcardKey)) {
       cuDebugLog(`isAppApproved: ${appId} -> ${canonicalAppId} ALLOWED by once`);
       return true;
     }
 
-    const result = this._approvedAppsBySession.get(sessionKey)?.has(canonicalAppId) === true;
+    const sessionSet = this._approvedAppsBySession.get(sessionKey);
+    const result = sessionSet?.has(approvalKey) === true || sessionSet?.has(wildcardKey) === true;
     cuDebugLog(
-      `isAppApproved: ${appId} -> ${canonicalAppId} result=${result} allowedApps=[${allowedApps.join(',')}] sessionKey="${sessionKey}" globalSize=${this._approvedAppsGlobal.size} sessionSize=${this._approvedAppsBySession.get(sessionKey)?.size ?? 0} onceSize=${onceSet?.size ?? 0}`,
+      `isAppApproved: ${appId} -> ${canonicalAppId} [${deviceId ?? 'global'}] result=${result} allowedApps=[${allowedApps.join(',')}] sessionKey="${sessionKey}" globalSize=${this._approvedAppsGlobal.size} sessionSize=${this._approvedAppsBySession.get(sessionKey)?.size ?? 0} onceSize=${onceSet?.size ?? 0}`,
     );
     return result;
   }
 
-  /** Consume the one-shot approval for an app (called after successful createLease). */
-  private _consumeApproveOnce(ctx: Ctx, appId: string): void {
-    const canonicalAppId = canonicalComputerUseAppTarget(appId);
-    const sessionKey = ctx.sessionPath ?? '';
-    this._approvedAppsOnce.get(sessionKey)?.delete(canonicalAppId);
+  private _approvalKey(deviceId: string | undefined, canonicalAppId: string): string {
+    return `${deviceId ?? '*'}\u0000${canonicalAppId}`;
   }
 
-  approveApp(ctx: Ctx, appId: string, scope: 'session' | 'global' | 'once' = 'session'): void {
+  /** Consume the one-shot approval for an app (called after successful createLease). */
+  private _consumeApproveOnce(ctx: Ctx, appId: string, deviceId?: string): void {
     const canonicalAppId = canonicalComputerUseAppTarget(appId);
+    const sessionKey = ctx.sessionPath ?? '';
+    const onceSet = this._approvedAppsOnce.get(sessionKey);
+    onceSet?.delete(this._approvalKey(deviceId, canonicalAppId));
+    // Also clear a legacy/wildcard approval so it cannot authorize twice.
+    onceSet?.delete(this._approvalKey(undefined, canonicalAppId));
+  }
+
+  approveApp(
+    ctx: Ctx,
+    appId: string,
+    scope: 'session' | 'global' | 'once' = 'session',
+    deviceId?: string,
+  ): void {
+    const canonicalAppId = canonicalComputerUseAppTarget(appId);
+    const approvalKey = this._approvalKey(deviceId ?? ctx.deviceId, canonicalAppId);
     if (scope === 'global') {
-      this._approvedAppsGlobal.add(canonicalAppId);
+      this._approvedAppsGlobal.add(approvalKey);
       return;
     }
     if (scope === 'once') {
       const sessionKey = ctx.sessionPath ?? '';
       const apps = this._approvedAppsOnce.get(sessionKey) ?? new Set<string>();
-      apps.add(canonicalAppId);
+      apps.add(approvalKey);
       this._approvedAppsOnce.set(sessionKey, apps);
       return;
     }
 
     const sessionKey = ctx.sessionPath ?? '';
     const apps = this._approvedAppsBySession.get(sessionKey) ?? new Set<string>();
-    apps.add(canonicalAppId);
+    apps.add(approvalKey);
     this._approvedAppsBySession.set(sessionKey, apps);
   }
 
@@ -324,15 +564,20 @@ export class ComputerUseHost {
    * Check whether an already-active lease can be reused, or release it for
    * takeover by a different app.
    */
-  private _reuseOrReplaceActiveLease(ctx: Ctx, providerId: string, target: Target): Lease | null {
+  private _reuseOrReplaceActiveLease(
+    ctx: Ctx,
+    device: ComputerUseDevice,
+    target: Target,
+  ): Lease | null {
     const active = this._leases.getActiveLease();
     if (!active) return null;
 
+    const activeDeviceId = active.deviceId ?? active.providerId;
     // Same owner and same target → reuse
     const sameOwner =
       active.sessionPath === (ctx.sessionPath ?? '') && active.agentId === (ctx.agentId ?? '');
     const sameTarget =
-      active.providerId === providerId && active.appId === (target.appId ?? target.appName ?? '');
+      activeDeviceId === device.deviceId && active.appId === (target.appId ?? target.appName ?? '');
 
     if (sameOwner && sameTarget) {
       return active;
@@ -351,7 +596,7 @@ export class ComputerUseHost {
     this._leases.releaseLeaseRecord(lease);
 
     try {
-      const provider = this._providers.require(lease.providerId);
+      const provider = this._deviceForLease(lease).provider;
       // Fire-and-forget: provider errors should never block takeover
       provider.stop(ctx, lease).catch(() => {});
       provider.releaseLease(ctx, lease).catch(() => {});
@@ -367,49 +612,68 @@ export class ComputerUseHost {
   // Public API
   // -----------------------------------------------------------------------
 
-  /** Get overall status of all providers. */
+  /** Get overall status of all devices/providers. */
   async getStatus(ctx: Ctx): Promise<ComputerUseStatus> {
-    const providerStatuses = await Promise.all(
-      this._providers.list().map(async (p) => {
-        try {
-          return await p.getStatus(ctx);
-        } catch {
-          return {
-            providerId: p.providerId,
-            available: false,
-            permissions: [],
-            message: 'Provider error',
-          } satisfies ProviderStatus;
-        }
-      }),
-    );
+    const devices = await this.listDevices(ctx);
+
+    // Legacy shape: one provider status per protocol (devices using the same
+    // protocol collapse into the first one).
+    const byProvider = new Map<string, ProviderStatus>();
+    for (const device of devices) {
+      if (byProvider.has(device.providerId)) continue;
+      byProvider.set(device.providerId, {
+        providerId: device.providerId,
+        available: device.available,
+        permissions: [],
+        message: device.message,
+      });
+    }
 
     const activeLease = this._leases.getActiveLease() ?? undefined;
 
     return {
       enabled: this._getSettings().enabled,
-      providers: providerStatuses,
+      providers: Array.from(byProvider.values()),
+      devices,
       activeLease,
     };
   }
 
   /** List available apps on the target machine. */
-  async listApps(ctx: Ctx, providerId?: string | null): Promise<AppInfo[]> {
+  async listApps(ctx: Ctx, selection?: DeviceSelection | string | null): Promise<AppInfo[]> {
     this._assertRuntimeAllowed(ctx);
 
-    const pid = providerId ?? this._resolveProviderId(ctx, {});
-    const provider = this._providers.require(pid);
-    return provider.listApps(ctx);
+    const sel: DeviceSelection =
+      typeof selection === 'string'
+        ? { deviceId: selection }
+        : (selection ?? { deviceId: ctx.deviceId });
+    const device = this._resolveDevice(ctx, sel, false);
+    return device.provider.listApps(ctx);
   }
 
   /** Create a lease to control an app. */
   async createLease(ctx: Ctx, target: Target): Promise<Lease> {
     this._assertRuntimeAllowed(ctx);
 
-    const providerId = this._resolveProviderId(ctx, target);
-    const provider = this._providers.require(providerId);
+    // Legacy callers may still pass a provider protocol id in `providerId`;
+    // resolve it to the first device using that protocol.
+    const legacyDevice = target.providerId
+      ? (this._lookupDevice(target.providerId) ??
+        this._devices.list().find((d) => d.providerId === target.providerId))
+      : undefined;
+    const device = this._resolveDevice(
+      ctx,
+      {
+        deviceId: target.deviceId ?? legacyDevice?.deviceId ?? ctx.deviceId,
+        platform: target.platform,
+      },
+      false,
+    );
+    const provider = device.provider;
+    const providerId = device.providerId;
     this._logger?.debug(
       {
+        deviceId: device.deviceId,
         providerId,
         target,
         sessionPath: ctx.sessionPath,
@@ -420,22 +684,25 @@ export class ComputerUseHost {
 
     // activateOnly skips app approval and launch — just focuses an existing window
     if (!target.activateOnly) {
-      this._assertAppApproved(provider, providerId, target, ctx);
+      this._assertAppApproved(provider, providerId, target, ctx, device.deviceId);
     }
 
     // Only reuse for activateOnly (focus_app). For open_app, always create a
     // fresh lease so the provider can re-launch the app if it was closed.
     if (target.activateOnly) {
-      const existing = this._reuseOrReplaceActiveLease(ctx, providerId, target);
+      const existing = this._reuseOrReplaceActiveLease(ctx, device, target);
       if (existing) return existing;
     }
 
-    // Release any stale lease for the same target before creating a new one
+    // One active lease at a time: switching device always takes over, and a
+    // stale lease for the same app on the same device is replaced.
     const active = this._leases.getActiveLease();
+    const activeDeviceId = active?.deviceId ?? active?.providerId;
     if (
       active &&
-      active.providerId === providerId &&
-      active.appId === (target.appId ?? target.appName ?? '')
+      (activeDeviceId !== device.deviceId ||
+        (active.providerId === providerId &&
+          active.appId === (target.appId ?? target.appName ?? '')))
     ) {
       this._releaseLeaseForTakeover(ctx, active);
     }
@@ -443,43 +710,59 @@ export class ComputerUseHost {
     // Create a new lease through the provider
     const providerStart = Date.now();
     this._logger?.debug(
-      { providerId, appId: target.appId ?? target.appName, target },
+      { deviceId: device.deviceId, providerId, appId: target.appId ?? target.appName, target },
       'Computer Use calling provider.createLease',
     );
     const providerLease = await provider.createLease(ctx, target);
     this._logger?.info(
-      { providerId, appId: providerLease.appId, elapsedMs: Date.now() - providerStart },
+      {
+        deviceId: device.deviceId,
+        providerId,
+        appId: providerLease.appId,
+        elapsedMs: Date.now() - providerStart,
+      },
       'Computer Use provider.createLease completed',
     );
 
     // Consume one-shot approval for this app (approve_once)
     const approveOnceAppId = target.appId ?? target.appName;
     if (approveOnceAppId) {
-      this._consumeApproveOnce(ctx, approveOnceAppId);
+      this._consumeApproveOnce(ctx, approveOnceAppId, device.deviceId);
     }
 
     const lease = this._leases.createLease(ctx, {
       ...providerLease,
       providerId,
+      deviceId: device.deviceId,
       appId: providerLease.appId || target.appId || '',
     });
 
     this._logger?.info(
-      { leaseId: lease.leaseId, providerId, appId: lease.appId, target },
+      {
+        leaseId: lease.leaseId,
+        deviceId: device.deviceId,
+        providerId,
+        appId: lease.appId,
+        target,
+      },
       'Computer Use lease created',
     );
 
     return lease;
   }
 
-  /** Close an app by name. Delegates to the current provider. */
-  async closeApp(ctx: Ctx, target: string): Promise<void> {
-    const providerId = this._resolveProviderId(ctx, { appName: target });
-    const provider = this._providers.require(providerId);
+  /** Close an app by name. Delegates to the selected device's provider. */
+  async closeApp(ctx: Ctx, target: string, selection?: DeviceSelection): Promise<void> {
+    const device = this._resolveDevice(
+      ctx,
+      { deviceId: selection?.deviceId ?? ctx.deviceId, platform: selection?.platform },
+      true,
+    );
+    const provider = device.provider;
     if (!provider.closeApp) {
       throw computerUseError(
         'CAPABILITY_UNSUPPORTED',
-        `close_app is not supported by provider "${providerId}"`,
+        `close_app is not supported by provider "${device.providerId}"`,
       );
     }
     await provider.closeApp(ctx, target);
@@ -489,37 +772,45 @@ export class ComputerUseHost {
   async getAppState(
     ctx: Ctx,
     leaseId?: string | null,
-    options?: { fullscreen?: boolean },
+    options?: { fullscreen?: boolean; deviceId?: string; platform?: string },
   ): Promise<
     AppState & {
       snapshotId: string;
       leaseId: string;
       providerId: string;
+      deviceId: string;
       allowedActions: ActionType[];
     }
   > {
     this._assertRuntimeAllowed(ctx);
 
     const lease = this._resolveActiveLease(ctx, leaseId);
+    this._assertLeaseDevice(lease, ctx, {
+      deviceId: options?.deviceId,
+      platform: options?.platform,
+    });
+    const device = this._deviceForLease(lease);
     this._logger?.debug(
       {
         leaseId: lease.leaseId,
         requestedLeaseId: leaseId,
-        providerId: lease.providerId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
         appId: lease.appId,
         sessionPath: ctx.sessionPath,
         agentId: ctx.agentId,
       },
       'Computer Use getAppState requested',
     );
-    const provider = this._providers.require(lease.providerId);
+    const provider = device.provider;
 
     const stateStart = Date.now();
     const state = await provider.getAppState(ctx, lease, options);
     this._logger?.info(
       {
         leaseId: lease.leaseId,
-        providerId: lease.providerId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
         elementCount: state.elements.length,
         elapsedMs: Date.now() - stateStart,
       },
@@ -531,7 +822,8 @@ export class ComputerUseHost {
       ...state,
       snapshotId: recorded.snapshotId,
       leaseId: lease.leaseId,
-      providerId: lease.providerId,
+      providerId: device.providerId,
+      deviceId: device.deviceId,
       allowedActions: [...lease.allowedActions],
     };
   }
@@ -541,11 +833,14 @@ export class ComputerUseHost {
     this._assertRuntimeAllowed(ctx);
 
     const lease = this._resolveActiveLease(ctx, leaseId);
+    this._assertLeaseDevice(lease, ctx);
+    const device = this._deviceForLease(lease);
     this._logger?.debug(
       {
         leaseId: lease.leaseId,
         requestedLeaseId: leaseId,
-        providerId: lease.providerId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
         appId: lease.appId,
         actionType: action.type,
         sessionPath: ctx.sessionPath,
@@ -569,7 +864,7 @@ export class ComputerUseHost {
       validatedSnapshot = this._leases.validateSnapshot(ctx, lease.leaseId, action.snapshotId);
     }
 
-    const provider = this._providers.require(lease.providerId);
+    const provider = device.provider;
 
     // Capability check
     this._assertCapability(provider.capabilities, action);
@@ -613,14 +908,20 @@ export class ComputerUseHost {
 
     const actionStart = Date.now();
     this._logger?.debug(
-      { leaseId: lease.leaseId, providerId: lease.providerId, actionType: action.type },
+      {
+        leaseId: lease.leaseId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
+        actionType: action.type,
+      },
       'Computer Use calling provider.performAction',
     );
     const result = await provider.performAction(ctx, lease, actionForProvider);
     this._logger?.info(
       {
         leaseId: lease.leaseId,
-        providerId: lease.providerId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
         actionType: action.type,
         ok: result.ok,
         elapsedMs: Date.now() - actionStart,
@@ -642,7 +943,7 @@ export class ComputerUseHost {
     if (!lease) return false;
 
     try {
-      const provider = this._providers.require(lease.providerId);
+      const provider = this._deviceForLease(lease).provider;
       await provider.releaseLease(ctx, lease);
     } catch (err) {
       this._logger?.debug({ err, leaseId }, 'Error releasing lease from provider');
@@ -655,7 +956,7 @@ export class ComputerUseHost {
   /** Stop controlling and release. */
   async stop(ctx: Ctx, leaseId?: string | null): Promise<boolean> {
     const lease = this._resolveActiveLease(ctx, leaseId);
-    const provider = this._providers.require(lease.providerId);
+    const provider = this._deviceForLease(lease).provider;
 
     try {
       await provider.stop(ctx, lease);
@@ -676,7 +977,7 @@ export class ComputerUseHost {
     for (const lease of this._leases.listBySession(sessionPath)) {
       if (lease.status !== 'active') continue;
       try {
-        const provider = this._providers.require(lease.providerId);
+        const provider = this._deviceForLease(lease).provider;
         const ctx: Ctx = { sessionPath: lease.sessionPath, agentId: lease.agentId };
         provider.releaseLease(ctx, lease).catch(() => {});
       } catch (err) {

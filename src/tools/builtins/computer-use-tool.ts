@@ -32,17 +32,34 @@ export interface ComputerUseToolOptions {
   logger?: Logger;
 }
 
+interface DeviceSelection {
+  deviceId?: string;
+  platform?: string;
+}
+
 async function getStateOrCreateDesktopLease(
   computerUseHost: ComputerUseHost,
   ctx: Ctx,
   log?: { error: (...args: any[]) => void },
   options?: { fullscreen?: boolean },
+  selection?: DeviceSelection,
 ): Promise<ScreenState> {
+  const stateOptions: { fullscreen?: boolean; deviceId?: string; platform?: string } = {
+    ...options,
+  };
+  if (selection?.deviceId) stateOptions.deviceId = selection.deviceId;
+  if (selection?.platform) stateOptions.platform = selection.platform;
   try {
-    return await computerUseHost.getAppState(ctx, null, options);
+    return await computerUseHost.getAppState(ctx, null, stateOptions);
   } catch (err: unknown) {
     const typedErr = err as { code?: string; message?: string; stack?: string };
-    if (typedErr?.code !== 'LEASE_NOT_FOUND') {
+    // No lease yet, a released lease, or a lease that belongs to another
+    // device: create a desktop lease on the requested device and retry once.
+    const recoverable =
+      typedErr?.code === 'LEASE_NOT_FOUND' ||
+      typedErr?.code === 'LEASE_RELEASED' ||
+      typedErr?.code === 'DEVICE_MISMATCH';
+    if (!recoverable) {
       log?.error(
         {
           code: typedErr?.code,
@@ -53,15 +70,19 @@ async function getStateOrCreateDesktopLease(
       );
       throw err;
     }
-    await computerUseHost.createLease(ctx, { appId: 'desktop' });
-    return computerUseHost.getAppState(ctx, null, options);
+    await computerUseHost.createLease(ctx, {
+      appId: 'desktop',
+      deviceId: selection?.deviceId,
+      platform: selection?.platform,
+    });
+    return computerUseHost.getAppState(ctx, null, stateOptions);
   }
 }
 
 function formatScreenState(state: ScreenState): string {
   const lines: string[] = [
     `Screen: ${state.display.width}x${state.display.height}`,
-    `Lease: ${state.leaseId} | Provider: ${state.providerId}`,
+    `Device: ${state.deviceId} | Lease: ${state.leaseId} | Provider: ${state.providerId}`,
   ];
   if (state.windowTitle) {
     lines.push(`Window: ${state.windowTitle}`);
@@ -139,6 +160,17 @@ export function createComputerUseTool(
    - press_key: send one key, e.g. Enter, Tab, BackSpace, Escape (no element_id needed). While the user is actively typing/moving the mouse, real-key injection may be rejected (USER_ACTIVE) - wait a moment and retry; the foreground is handed back after the key is sent.
 4. send_screenshot: capture the screen and DELIVER the image directly to the user in chat. The image is NOT saved as a file on disk - never search the filesystem for screenshot files. Use it when the user asks for a screenshot or to show what is on screen. Pass fullscreen: true whenever the user asks for the whole screen / desktop / taskbar: without it the capture is limited to the leased app window (a minimized window yields a tiny strip).
 5. focus_app / close_app / scroll / release_control: focus an app window, close an app, scroll an element, or release control.
+6. list_devices: list the machines this gateway can control (id, platform, protocol, availability). Call it when the user names a machine you are unsure about.
+
+${
+  (computerUseHost.describeDevices?.() ?? [])
+    .map(
+      (d) => `  - ${d.deviceId} (${d.platform}, ${d.providerId})${d.label ? ` — ${d.label}` : ''}`,
+    )
+    .join('\n') || '  (no devices configured)'
+}
+
+Pass device:"<id>" on open_app / focus_app / close_app / view_screen / send_screenshot / list_devices when the user names a machine (e.g. "Windows 台式机", "我的手机"). Without it the default device or the active lease is used. Use platform:"windows"|"android"|"darwin"|"linux" only when it identifies a single device.
 
 Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen - use send_screenshot or view_screen instead. For example, to type text in Notepad: open_app notepad -> view_screen -> click the editor element -> type_text (element_id + text) -> press_key Enter if needed.`,
     parameters: Type.Object({
@@ -156,8 +188,21 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           Type.Literal('press_key'),
           Type.Literal('scroll'),
           Type.Literal('release_control'),
+          Type.Literal('list_devices'),
         ],
         { description: 'Action to perform' },
+      ),
+      device: Type.Optional(
+        Type.String({
+          description:
+            'Target machine id from list_devices (e.g. "windows-desktop", "phone"). Omit to use the default device / active lease.',
+        }),
+      ),
+      platform: Type.Optional(
+        Type.String({
+          description:
+            'Target platform (windows | android | darwin | linux). Use only when exactly one device has that platform.',
+        }),
       ),
       target: Type.Optional(
         Type.String({
@@ -195,6 +240,8 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
       params: {
         action: string;
         target?: string;
+        device?: string;
+        platform?: string;
         lease_id?: string;
         refresh?: boolean;
         element_id?: string;
@@ -210,6 +257,10 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
     ) => {
       try {
         const ctx: Ctx = getCtx?.() ?? {};
+        const selection: DeviceSelection = {
+          deviceId: params.device,
+          platform: params.platform,
+        };
         options.logger?.debug(
           {
             action: params.action,
@@ -218,6 +269,8 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               ? canonicalComputerUseAppTarget(params.target)
               : undefined,
             activeLeaseId,
+            device: params.device,
+            platform: params.platform,
             sessionPath: ctx.sessionPath,
             agentId: ctx.agentId,
           },
@@ -281,6 +334,31 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         const resolvedLeaseId = params.lease_id ?? activeLeaseId;
 
         switch (params.action) {
+          case 'list_devices': {
+            const devices = await computerUseHost.listDevices(ctx);
+            if (devices.length === 0) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'No Computer Use devices are configured. Add computer_use.devices in config.yaml.',
+                  },
+                ],
+                details: { devices },
+              };
+            }
+            const text = devices
+              .map(
+                (d) =>
+                  `${d.deviceId} | platform=${d.platform} | provider=${d.providerId} | ${d.available ? 'available' : `unavailable${d.message ? ` (${d.message})` : ''}`}${d.label ? ` | ${d.label}` : ''}${d.aliases.length ? ` | aliases: ${d.aliases.join(', ')}` : ''}`,
+              )
+              .join('\n');
+            return {
+              content: [{ type: 'text', text: `Devices:\n${text}` }],
+              details: { devices },
+            };
+          }
+
           case 'open_app': {
             if (!params.target) {
               return {
@@ -299,7 +377,11 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               },
               'computer_use open_app creating lease',
             );
-            const lease = await computerUseHost.createLease(ctx, { appName });
+            const lease = await computerUseHost.createLease(ctx, {
+              appName,
+              deviceId: params.device,
+              platform: params.platform,
+            });
             activeLeaseId = lease.leaseId;
             options.logger?.info(
               {
@@ -314,6 +396,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             );
             const contextParts: string[] = [
               `Connected to app "${lease.appId}"`,
+              `Device: ${lease.deviceId ?? lease.providerId}`,
               `Lease: ${lease.leaseId}`,
             ];
             if (lease.windowId) {
@@ -334,6 +417,8 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             const focusLease = await computerUseHost.createLease(ctx, {
               appName,
               activateOnly: true,
+              deviceId: params.device,
+              platform: params.platform,
             });
             activeLeaseId = focusLease.leaseId;
             options.logger?.info(
@@ -350,7 +435,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               content: [
                 {
                   type: 'text',
-                  text: `Focused app "${focusLease.appId}" | Lease: ${focusLease.leaseId}`,
+                  text: `Focused app "${focusLease.appId}" | Device: ${focusLease.deviceId ?? focusLease.providerId} | Lease: ${focusLease.leaseId}`,
                 },
               ],
             };
@@ -368,7 +453,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               };
             }
             const appName = canonicalComputerUseAppTarget(params.target);
-            await computerUseHost.closeApp(ctx, appName);
+            await computerUseHost.closeApp(ctx, appName, selection);
             if (activeLeaseId) {
               await computerUseHost.releaseLease(ctx, activeLeaseId).catch(() => {});
               activeLeaseId = null;
@@ -378,13 +463,18 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
 
           case 'view_screen': {
             const viewStart = Date.now();
-            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger, {
-              fullscreen: params.fullscreen,
-            });
+            const state = await getStateOrCreateDesktopLease(
+              computerUseHost,
+              ctx,
+              options.logger,
+              { fullscreen: params.fullscreen },
+              selection,
+            );
             activeLeaseId = state.leaseId;
             options.logger?.info(
               {
                 leaseId: state.leaseId,
+                deviceId: state.deviceId,
                 providerId: state.providerId,
                 elementCount: state.elements.length,
                 hasScreenshot: !!state.screenshot,
@@ -416,6 +506,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               details: {
                 snapshotId: state.snapshotId,
                 leaseId: state.leaseId,
+                deviceId: state.deviceId,
                 providerId: state.providerId,
                 elementCount: state.elements.length,
                 fullscreen: Boolean(params.fullscreen),
@@ -425,13 +516,18 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
 
           case 'send_screenshot': {
             const ssStart = Date.now();
-            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger, {
-              fullscreen: params.fullscreen,
-            });
+            const state = await getStateOrCreateDesktopLease(
+              computerUseHost,
+              ctx,
+              options.logger,
+              { fullscreen: params.fullscreen },
+              selection,
+            );
             activeLeaseId = state.leaseId;
             options.logger?.info(
               {
                 leaseId: state.leaseId,
+                deviceId: state.deviceId,
                 providerId: state.providerId,
                 hasScreenshot: !!state.screenshot,
                 elapsedMs: Date.now() - ssStart,
@@ -480,6 +576,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                   type: 'text',
                   text: [
                     `Screenshot sent. ${delivery}`,
+                    `Device: ${state.deviceId}`,
                     `${params.fullscreen ? 'Full desktop' : 'App window'}: ${state.display.width}x${state.display.height}`,
                     `Lease: ${state.leaseId} | Provider: ${state.providerId}`,
                     `Snapshot: ${state.snapshotId}`,

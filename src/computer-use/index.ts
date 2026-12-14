@@ -5,6 +5,8 @@
 // Classes
 export { ComputerUseHost } from './computer-host.js';
 export { ComputerLeaseRegistry } from './lease-registry.js';
+export { ComputerDeviceRegistry, normalizeComputerUsePlatform } from './device-registry.js';
+export type { ComputerUseDevice, DeviceInfo, DeviceSelection } from './device-registry.js';
 export {
   ComputerProviderRegistry,
   resolveComputerProviderId,
@@ -40,6 +42,8 @@ export type {
   ComputerUseNodeSettings,
   ComputerUseWindowsHelperSettings,
   ComputerUseProviderMode,
+  ComputerUseDeviceSettings,
+  ComputerUseDeviceProvider,
 } from './settings.js';
 
 // Provider contract

@@ -1021,8 +1021,12 @@ export const configSchema = z.object({
           display: z.string().default(':0'),
           hostKeyChecking: z.enum(['accept-new', 'strict']).default('accept-new'),
           knownHostsPath: z.string().default(''),
+          platform: z.string().optional(),
         })
         .optional(),
+      /** Named machines; values are normalized by the loader. */
+      devices: z.record(z.any()).optional(),
+      defaultDevice: z.string().optional(),
       windowsHelper: z
         .object({
           url: z.string().default(''),

@@ -15,19 +15,33 @@ export function canonicalComputerUseAppTarget(target: string): string {
   return COMPUTER_USE_APP_CANONICAL.get(normalizeAliasKey(trimmed)) ?? trimmed;
 }
 
-export function computerUseApprovalSubject(action: string, target: string): string {
-  return `computer_use ${action} ${canonicalComputerUseAppTarget(target)}`;
+export function computerUseApprovalSubject(
+  action: string,
+  target: string,
+  deviceId?: string,
+): string {
+  return `computer_use ${action} ${devicePrefix(deviceId)}${canonicalComputerUseAppTarget(target)}`;
 }
 
-export function computerUseApprovalSubjectCandidates(action: string, target: string): string[] {
+export function computerUseApprovalSubjectCandidates(
+  action: string,
+  target: string,
+  deviceId?: string,
+): string[] {
   const trimmed = target.trim();
   const canonical = canonicalComputerUseAppTarget(trimmed);
   const aliases = COMPUTER_USE_APP_ALIASES[canonical] ?? [canonical];
+  const prefix = devicePrefix(deviceId);
   const candidates = [trimmed, canonical, ...aliases]
-    .map((alias) => `computer_use ${action} ${alias}`)
+    .map((alias) => `computer_use ${action} ${prefix}${alias}`)
     .filter((subject, index, all) => all.indexOf(subject) === index);
 
   return candidates;
+}
+
+function devicePrefix(deviceId: string | undefined): string {
+  const trimmed = deviceId?.trim();
+  return trimmed ? `${trimmed}:` : '';
 }
 
 function normalizeAliasKey(value: string): string {

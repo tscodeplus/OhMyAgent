@@ -67,6 +67,8 @@ function baseConfig(overrides?: Record<string, unknown>): AppConfig {
       allowedAgents: ['*'],
       approvalWhitelist: [],
       perPlatformProvider: {},
+      devices: [],
+      defaultDevice: undefined,
       ...overrides,
     },
   } as unknown as AppConfig;
@@ -122,13 +124,14 @@ describe('createComputerUseServices (Termux)', () => {
     );
   });
 
-  it('falls back to mock on Termux when node.url is not configured', async () => {
+  it('does not silently fall back to mock when no device is configured', async () => {
     const services = await createComputerUseServices(baseConfig(), noopLogger);
     expect(services.computerUseHost).toBeDefined();
     const status = await services.computerUseHost!.getStatus({ sessionPath: '', agentId: '' });
     const ids = status.providers.map((p) => p.providerId);
     expect(ids).not.toContain('node');
-    expect(ids).toContain('mock');
+    // A missing device must surface as DEVICE_REQUIRED, not a fake desktop.
+    expect(ids).not.toContain('mock');
   });
 
   it('returns no host when computer use is disabled', async () => {

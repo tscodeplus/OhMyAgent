@@ -22,6 +22,7 @@ describe('createBeforeToolCall computer_use approval', () => {
     const computerUseHost = {
       isAppApproved: vi.fn(() => false),
       approveApp: vi.fn(),
+      resolveDeviceId: vi.fn(() => 'windows'),
     };
 
     const sendApprovalCard = vi.fn(async (_chatId: string, _request: unknown) => 'msg-approval');
@@ -86,7 +87,7 @@ describe('createBeforeToolCall computer_use approval', () => {
       }),
     );
     expect(computerUseHost.approveApp).toHaveBeenCalledWith(
-      { sessionPath: 'session-1', agentId: 'agent-1' },
+      { sessionPath: 'session-1', agentId: 'agent-1', deviceId: 'windows' },
       '记事本',
       'global',
     );

@@ -8,6 +8,20 @@ import { computerUseError } from '../../src/computer-use/errors.js';
 
 function createMockHost() {
   return {
+    describeDevices: vi
+      .fn()
+      .mockReturnValue([
+        { deviceId: 'test-device', platform: 'linux', providerId: 'ssh', aliases: [] },
+      ]),
+    listDevices: vi.fn().mockResolvedValue([
+      {
+        deviceId: 'test-device',
+        platform: 'linux',
+        providerId: 'ssh',
+        aliases: [],
+        available: true,
+      },
+    ]),
     createLease: vi.fn().mockResolvedValue({
       leaseId: 'test-1',
       appId: 'firefox',
@@ -22,6 +36,7 @@ function createMockHost() {
       windowTitle: 'Test Window',
       leaseId: 'test-1',
       providerId: 'ssh',
+      deviceId: 'test-device',
       allowedActions: ['click_element', 'type_text', 'press_key', 'scroll', 'stop'],
       snapshotId: 'snap-1',
     }),
@@ -89,6 +104,7 @@ describe('createComputerUseTool', () => {
 
     expect(host.getAppState).toHaveBeenCalled();
     expect(extractText(result)).toContain('1024x768');
+    expect(extractText(result)).toContain('Device: test-device');
     expect(extractText(result)).toContain('Test Window');
     expect(extractText(result)).toContain('Snapshot: snap-1');
     expect(extractText(result)).not.toContain('data:image/png;base64');
@@ -135,6 +151,7 @@ describe('createComputerUseTool', () => {
         elements: [],
         leaseId: 'desktop-1',
         providerId: 'local',
+        deviceId: 'test-device',
         allowedActions: [],
         snapshotId: 'snap-desktop',
       });
@@ -308,5 +325,70 @@ describe('createComputerUseTool — double_click coordinates', () => {
 
     expect(extractText(result)).toContain('"element_id" or both "x" and "y"');
     expect(host.performAction).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Device selection
+// ---------------------------------------------------------------------------
+
+describe('createComputerUseTool — devices', () => {
+  it('passes device and platform to createLease', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    await tool.execute('call-1', {
+      action: 'open_app',
+      target: 'notepad',
+      device: 'windows-desktop',
+      platform: 'windows',
+    });
+
+    expect(host.createLease).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionPath: '/test', agentId: 'test-agent' }),
+      { appName: 'notepad', deviceId: 'windows-desktop', platform: 'windows' },
+    );
+  });
+
+  it('passes the device into getAppState options', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    await tool.execute('call-1', { action: 'view_screen', device: 'windows-desktop' });
+
+    expect(host.getAppState).toHaveBeenCalledWith(expect.anything(), null, {
+      deviceId: 'windows-desktop',
+    });
+  });
+
+  it('list_devices returns the host device list', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'list_devices' });
+
+    expect(host.listDevices).toHaveBeenCalled();
+    expect(extractText(result)).toContain('test-device');
+    expect(extractText(result)).toContain('platform=linux');
+    expect(result.details).toMatchObject({ devices: [{ deviceId: 'test-device' }] });
+  });
+
+  it('surfaces DEVICE_AMBIGUOUS with candidates', async () => {
+    const host = createMockHost();
+    host.createLease.mockRejectedValue(
+      computerUseError('DEVICE_AMBIGUOUS', 'Platform "windows" matches 2 devices', {
+        devices: ['win-1', 'win-2'],
+      }),
+    );
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', {
+      action: 'open_app',
+      target: 'notepad',
+      platform: 'windows',
+    });
+
+    expect(extractText(result)).toContain('DEVICE_AMBIGUOUS');
+    expect(extractText(result)).toContain('win-1');
   });
 });
