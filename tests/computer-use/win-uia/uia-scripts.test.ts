@@ -90,6 +90,42 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(launch).toContain('RestoreFg $prevFg $hwnd');
   });
 
+  it('launch-app accepts an absolute path and resolves Start Menu / Desktop shortcuts', () => {
+    const start = script.indexOf("'launch-app'");
+    const end = script.indexOf("'focus-app'");
+    const launch = script.slice(start, end);
+
+    // The agent often knows the install path but not the process name.
+    expect(launch).toContain('Test-Path -LiteralPath $name -PathType Leaf');
+    expect(launch).toContain("$name -match '^[A-Za-z]:\\\\'");
+    // Friendly names ("Clash Verge") are not on PATH: resolve the shortcut.
+    expect(launch).toContain('Start Menu');
+    expect(launch).toContain('-Filter "$stem.lnk"');
+    // Process lookups must use the shortcut target's stem, not the raw path
+    // (a .lnk is a display name; the running process is named after the target).
+    expect(launch).toContain('CreateShortcut($appExe).TargetPath');
+    expect(launch).toContain(
+      '$procName=[System.IO.Path]::GetFileNameWithoutExtension($targetPath)',
+    );
+    expect(launch).toContain('Get-Process -Name $procName');
+  });
+
+  it('InputEventsIn does not shadow the CuaNative alias with its counter', () => {
+    // PowerShell variable names are case-insensitive: a local `$n` counter and
+    // the `$N` type alias are the SAME variable, so `$n=0` made every later
+    // `$N::GetLastInputInfo` fail with "[System.Int32] does not contain a
+    // method named GetLastInputInfo" and disabled real key injection.
+    const start = script.indexOf('function InputEventsIn($ms)');
+    const end = script.indexOf('# Return the foreground');
+    expect(start).toBeGreaterThan(-1);
+    const fn = script.slice(start, end);
+    expect(fn).toContain('$inputCount=0');
+    expect(fn).toContain('$inputCount++');
+    expect(fn).toContain('return $inputCount');
+    expect(fn).not.toContain('$n=');
+    expect(fn).not.toContain('$n++');
+  });
+
   it('click-point uses the PostMessage chain — never SetCursorPos/mouse_event', () => {
     const start = script.indexOf("'click-point'");
     const end = script.indexOf("'quit'");
@@ -201,9 +237,10 @@ describe('win-uia server script (PowerShell template)', () => {
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
   // Raised from 20KB when the foreground-steal shield + PostMessage click
-  // chain (+~5KB of helpers) landed.
-  it('stays under the 30KB length budget', () => {
-    expect(script.length).toBeLessThan(30_000);
+  // chain (+~5KB of helpers) landed, and to 34KB when launch-app/focus-app
+  // gained path and shortcut resolution (+~2.5KB).
+  it('stays under the 34KB length budget', () => {
+    expect(script.length).toBeLessThan(34_000);
   });
 
   it('guards against Rect.Empty bounds (Width/Height = -Infinity would throw [int])', () => {

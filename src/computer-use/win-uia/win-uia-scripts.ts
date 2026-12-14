@@ -190,14 +190,14 @@ function UipiBlocked($h) {
 function InputEventsIn($ms) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
-  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $n=0
+  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $inputCount=0
   $sw=[Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
     $N::GetLastInputInfo([ref]$li)
-    if ($li.dwTime -ne $last) { $n++; $last=$li.dwTime }
+    if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
   }
-  return $n
+  return $inputCount
 }
 # Return the foreground to the window that held it before an agent-initiated
 # activation. Only restores when the current foreground is exactly the window
@@ -551,9 +551,45 @@ OK $id @{apps=$lines}
 }
 'launch-app' {
 $name=$req.name
-if ($name -notmatch '^[A-Za-z0-9._+-]+(?: [A-Za-z0-9._+-]+)*$') { OE $id 'SERVER_ERROR' 'Bad app name' }
+$appExe=$null
+# Two accepted forms: an absolute path to an .exe/.lnk (the caller may know
+# the install location) or a friendly process name (resolved below).
+if ($name -match '[\\/]') {
+if ($name -match '^[A-Za-z]:\\' -and $name -match '\.(exe|lnk)$') {
+if (Test-Path -LiteralPath $name -PathType Leaf) { $appExe=$name } else { OE $id 'TARGET_NOT_FOUND' "Not found: $name" }
+}
+else { OE $id 'SERVER_ERROR' 'Bad app path' }
+}
+elseif ($name -notmatch '^[A-Za-z0-9._+-]+(?: [A-Za-z0-9._+-]+)*$') { OE $id 'SERVER_ERROR' 'Bad app name' }
 else {
 $appExe=$name; if ($appExe -notmatch $rx) { $appExe="$name.exe" }
+# Friendly names are not on PATH for most desktop apps. Resolve through the
+# Start Menu / Desktop shortcuts before launching: open_app "Clash Verge"
+# then works without knowing the install directory.
+$cmd=Get-Command $appExe -EA SilentlyContinue
+if ($cmd -and $cmd.Source) { $appExe=$cmd.Source }
+else {
+$stem=[System.IO.Path]::GetFileNameWithoutExtension($name)
+$alt=$stem -replace '[-_]+',' '
+$hit=$null
+foreach ($root in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs","$env:ProgramData\Microsoft\Windows\Start Menu\Programs","$env:USERPROFILE\Desktop","$env:PUBLIC\Desktop")) {
+if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+$hit=Get-ChildItem -LiteralPath $root -Recurse -Filter "$stem.lnk" -EA SilentlyContinue | Select-Object -First 1
+if (-not $hit) { $hit=Get-ChildItem -LiteralPath $root -Recurse -Filter "*$stem*.lnk" -EA SilentlyContinue | Select-Object -First 1 }
+if (-not $hit -and $alt -ne $stem) { $hit=Get-ChildItem -LiteralPath $root -Recurse -Filter "*$alt*.lnk" -EA SilentlyContinue | Select-Object -First 1 }
+if ($hit) { $hit=$hit.FullName; break }
+}
+if ($hit) { $appExe=$hit }
+}
+}
+if ($appExe) {
+# A shortcut's stem is a display name, not the process name: resolve the
+# target so a running instance is reused instead of launched twice.
+$targetPath=$appExe
+if ($appExe -match '\.lnk$') {
+try { $ws=New-Object -ComObject WScript.Shell; $tp=$ws.CreateShortcut($appExe).TargetPath; if ($tp) { $targetPath=$tp } } catch {}
+}
+$procName=[System.IO.Path]::GetFileNameWithoutExtension($targetPath)
 # Visible instance: reuse it WITHOUT Start-Process - Start-Process on an
 # already-running app activates its window and steals the foreground, so a
 # visible instance is NEVER launched again.
@@ -564,7 +600,7 @@ $appExe=$name; if ($appExe -notmatch $rx) { $appExe="$name.exe" }
 # PID). If NONE does - not even one - those are preloaded windowless
 # instances (never "running apps"): launch a fresh one, or the caller gets
 # hwnd=0 and reads the wrong (foreground) window forever.
-$all=@(Get-Process -Name ($appExe -replace $rx,'') -EA SilentlyContinue)
+$all=@(Get-Process -Name $procName -EA SilentlyContinue)
 $p=$null; $hwnd=$z
 foreach ($pr in $all) { $h=$N::FirstWindow([IntPtr]$pr.Id); if ($h -ne $z) { $p=$pr; $hwnd=[int64]$h } }
 if (-not $p) { $p=@($all | select -Last 1)[0]; if ($p) { $h=$p.MainWindowHandle; if ($h) { $hwnd=[int64]$h } } }
@@ -582,7 +618,7 @@ if ($hwnd -eq $z) {
   $sw=[System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt 10000 -and $hwnd -eq $z) {
     Start-Sleep -m 500
-    $fp=Get-Process -Name ($appExe -replace $rx,'') -EA SilentlyContinue | select -Last 1
+    $fp=Get-Process -Name $procName -EA SilentlyContinue | select -Last 1
     if ($fp) { $h=$N::FirstWindow([IntPtr]$fp.Id); if ($h -ne $z) { $hwnd=[int64]$h } }
   }
 }
@@ -603,7 +639,22 @@ OK $id @{pid=$p.Id;hwnd=[int64]$hwnd}
 $name=$req.name
 if ($name -notmatch '^[A-Za-z0-9._+-]+(?: [A-Za-z0-9._+-]+)*$') { OE $id 'SERVER_ERROR' 'Bad app name' }
 else {
-$procs=@(Get-Process -Name ($name -replace $rx,'') -EA SilentlyContinue)
+$procName=$name -replace $rx,''
+$procs=@(Get-Process -Name $procName -EA SilentlyContinue)
+if ($procs.Count -eq 0) {
+# Friendly name (same resolution as launch-app): a shortcut's stem is a
+# display name, the process is named after its target.
+$stem=[System.IO.Path]::GetFileNameWithoutExtension($name)
+foreach ($root in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs","$env:ProgramData\Microsoft\Windows\Start Menu\Programs","$env:USERPROFILE\Desktop","$env:PUBLIC\Desktop")) {
+if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+$hit=Get-ChildItem -LiteralPath $root -Recurse -Filter "$stem.lnk" -EA SilentlyContinue | Select-Object -First 1
+if ($hit) {
+try { $ws=New-Object -ComObject WScript.Shell; $tp=$ws.CreateShortcut($hit.FullName).TargetPath; if ($tp) { $procName=[System.IO.Path]::GetFileNameWithoutExtension($tp) } } catch {}
+break
+}
+}
+$procs=@(Get-Process -Name $procName -EA SilentlyContinue)
+}
 if ($procs.Count -eq 0) { OE $id 'TARGET_NOT_FOUND' "Not found: $name" }
 else {
 $p=$procs[0]; $hwnd=WaitHwnd $p 10000
@@ -976,14 +1027,14 @@ function UipiBlocked($h) {
 function InputEventsIn($ms) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
-  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $n=0
+  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $inputCount=0
   $sw=[Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
     $N::GetLastInputInfo([ref]$li)
-    if ($li.dwTime -ne $last) { $n++; $last=$li.dwTime }
+    if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
   }
-  return $n
+  return $inputCount
 }
 # Return the foreground to the window that held it before an agent-initiated
 # activation. Only restores when the current foreground is exactly the window

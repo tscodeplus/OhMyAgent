@@ -273,7 +273,13 @@ export class ComputerUseHost {
   // -----------------------------------------------------------------------
 
   private _assertCapability(capabilities: ComputerUseCapabilities, action: Action): void {
-    const capKey = ACTION_TO_CAPABILITY[action.type];
+    // A coordinate double-click is a point action, not an element action: the
+    // Windows desktop exposes icons only as pixels (no UIA element), so gating
+    // it on `elementDoubleClick` would reject the one way to open an icon.
+    const capKey =
+      action.type === 'double_click' && action.elementId === undefined
+        ? 'pointClick'
+        : ACTION_TO_CAPABILITY[action.type];
     if (!capKey) {
       // No capability mapping for this action type (e.g. stop) — allow through
       return;

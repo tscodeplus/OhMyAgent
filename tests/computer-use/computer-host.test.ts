@@ -281,6 +281,41 @@ describe('ComputerUseHost', () => {
         }),
       ).rejects.toThrow('Provider does not support this action');
     });
+
+    it('treats a coordinate double_click as a point action when there is no element', async () => {
+      // The Windows desktop exposes icons only as pixels: elementDoubleClick is
+      // false there, but pointClick is allowed, so opening an icon with x/y
+      // must not be rejected by the element-double-click capability.
+      const { host, providerRegistry } = createTestHost();
+
+      const limited = createMockComputerProvider({ providerId: 'point-capable' });
+      const origCreateLease = limited.createLease;
+      providerRegistry.register({
+        ...limited,
+        capabilities: {
+          ...limited.capabilities,
+          elementDoubleClick: false,
+          pointClick: 'allowed',
+        },
+        async createLease(ctx, target) {
+          const base = await origCreateLease(ctx, target);
+          return { ...base, allowedActions: [...base.allowedActions, 'double_click'] };
+        },
+      } as ComputerUseProvider);
+
+      const lease = await host.createLease(baseCtx, {
+        appName: 'app.notes',
+        providerId: 'point-capable',
+      });
+
+      await expect(
+        host.performAction(baseCtx, lease.leaseId, {
+          type: 'double_click',
+          x: 343,
+          y: 660,
+        }),
+      ).resolves.toMatchObject({ ok: true, action: 'double_click' });
+    });
   });
 
   // -----------------------------------------------------------------------

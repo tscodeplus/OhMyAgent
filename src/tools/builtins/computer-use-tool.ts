@@ -521,27 +521,45 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           }
 
           case 'double_click': {
-            if (!params.element_id) {
+            // Desktop icons are not UIA elements (the desktop exposes only panes),
+            // so a coordinate double-click is the only way to open one.
+            const hasPoint = params.x !== undefined && params.y !== undefined;
+            if (!params.element_id && !hasPoint) {
               return {
                 content: [
-                  { type: 'text', text: 'Error: "element_id" is required for double_click action' },
+                  {
+                    type: 'text',
+                    text: 'Error: "element_id" or both "x" and "y" are required for double_click action',
+                  },
                 ],
               };
             }
-            const dblResult = await computerUseHost.performAction(ctx, resolvedLeaseId, {
-              type: 'double_click',
-              elementId: params.element_id,
-            });
+            const dblResult = await computerUseHost.performAction(
+              ctx,
+              resolvedLeaseId,
+              params.element_id
+                ? { type: 'double_click', elementId: params.element_id }
+                : { type: 'double_click', x: params.x, y: params.y },
+            );
             if (dblResult.ok) {
               return {
-                content: [{ type: 'text', text: `Double-clicked element "${params.element_id}"` }],
+                content: [
+                  {
+                    type: 'text',
+                    text: params.element_id
+                      ? `Double-clicked element "${params.element_id}"`
+                      : `Double-clicked at (${params.x}, ${params.y})`,
+                  },
+                ],
               };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to double-click element "${params.element_id}": ${dblResult.error ?? 'unknown error'}`,
+                  text: params.element_id
+                    ? `Failed to double-click element "${params.element_id}": ${dblResult.error ?? 'unknown error'}`
+                    : `Failed to double-click at (${params.x}, ${params.y}): ${dblResult.error ?? 'unknown error'}`,
                 },
               ],
             };

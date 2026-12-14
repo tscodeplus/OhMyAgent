@@ -258,3 +258,29 @@ describe('createComputerUseTool', () => {
     expect(text).toContain('Computer Use is globally disabled');
   });
 });
+
+describe('createComputerUseTool — double_click coordinates', () => {
+  it('double_click with x/y dispatches a coordinate action (desktop icons have no element id)', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'double_click', x: 343, y: 660 });
+
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'double_click',
+      x: 343,
+      y: 660,
+    });
+    expect(extractText(result)).toContain('Double-clicked at (343, 660)');
+  });
+
+  it('double_click without element_id and without coordinates returns an error', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'double_click' } as any);
+
+    expect(extractText(result)).toContain('"element_id" or both "x" and "y"');
+    expect(host.performAction).not.toHaveBeenCalled();
+  });
+});
