@@ -1,18 +1,223 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfigDirty, type SettingsTabHandle } from '../useConfigDirty';
-import { apiRequest } from '../../../utils/api';
-import { useToast } from '../../ui/Toast';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import Toggle from '../../ui/Toggle';
 import Spinner from '../../ui/Spinner';
-import { COMPUTER_REQUIRED_RULES } from '../requiredFields';
+import type { RequiredFieldRule } from '../requiredFields';
 
 interface ComputerUseSettingsProps {
   tabId?: string;
   registerHandle?: (tabId: string, handle: SettingsTabHandle | null) => void;
   onDirtyChange?: (tabId: string, dirty: boolean) => void;
+}
+
+type DeviceProvider = 'node' | 'windows-helper' | 'ssh' | 'local';
+
+/**
+ * One machine as the editor sees it. The gateway selects a device and the
+ * provider decides how to reach it, so the form edits both on the same card.
+ * There is no gateway-wide provider setting anymore.
+ */
+interface DeviceDraft {
+  id: string;
+  platform: string;
+  provider: DeviceProvider;
+  label: string;
+  aliases: string;
+  allowedApps: string;
+  enabled: boolean;
+  url: string;
+  token: string;
+  host: string;
+  user: string;
+  port: string;
+  keyPath: string;
+  jumpHost: string;
+  display: string;
+  hostKeyChecking: 'accept-new' | 'strict';
+  knownHostsPath: string;
+  /** Fields the editor does not model (adb), preserved on save. */
+  adb?: unknown;
+}
+
+const PROVIDERS: Array<{ value: DeviceProvider; label: string }> = [
+  { value: 'node', label: 'Node (Android mimic)' },
+  { value: 'windows-helper', label: 'Windows Helper (Session 1)' },
+  { value: 'ssh', label: 'SSH (Linux / macOS)' },
+  { value: 'local', label: 'Local (this gateway)' },
+];
+
+const PLATFORMS = ['android', 'windows', 'darwin', 'linux'];
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number') return String(value);
+  return '';
+}
+
+function firstString(...values: unknown[]): string {
+  for (const value of values) {
+    const text = asString(value);
+    if (text !== '') return text;
+  }
+  return '';
+}
+
+function normalizePlatform(value: unknown): string {
+  const platform = asString(value).trim().toLowerCase();
+  if (platform === 'win32' || platform === 'win') return 'windows';
+  if (platform === 'macos' || platform === 'osx' || platform === 'mac') return 'darwin';
+  return platform || 'windows';
+}
+
+function normalizeProvider(value: unknown, raw: Record<string, unknown>): DeviceProvider {
+  const provider = asString(value).trim().toLowerCase();
+  if (
+    provider === 'windows-helper' ||
+    provider === 'windows_helper' ||
+    provider === 'windows:helper'
+  ) {
+    return 'windows-helper';
+  }
+  if (provider === 'node' || provider === 'android') return 'node';
+  if (provider === 'ssh') return 'ssh';
+  if (provider === 'local') return 'local';
+
+  if (raw.windows_helper || raw.windowsHelper) return 'windows-helper';
+  if (raw.ssh) return 'ssh';
+  if (raw.node) return 'node';
+  const platform = normalizePlatform(raw.platform);
+  if (platform === 'android') return 'node';
+  if (platform === 'linux' || platform === 'darwin') return 'ssh';
+  return 'windows-helper';
+}
+
+function parseList(value: string): string[] {
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function joinList(value: unknown): string {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string').join(', ')
+    : '';
+}
+
+function deviceFromConfig(id: string, value: unknown): DeviceDraft {
+  const raw = asRecord(value);
+  const node = asRecord(raw.node);
+  const helper = asRecord(raw.windows_helper ?? raw.windowsHelper);
+  const ssh = asRecord(raw.ssh);
+  const provider = normalizeProvider(raw.provider, raw);
+  const isNode = provider === 'node';
+  const isHelper = provider === 'windows-helper';
+  const port = firstString(raw.port, ssh.port);
+
+  return {
+    id,
+    platform: normalizePlatform(raw.platform),
+    provider,
+    label: asString(raw.label),
+    aliases: joinList(raw.aliases),
+    allowedApps: joinList(raw.allowed_apps ?? raw.allowedApps),
+    enabled: raw.enabled !== false,
+    url: firstString(raw.url, isNode ? node.url : isHelper ? helper.url : ''),
+    token: firstString(raw.token, isNode ? node.token : isHelper ? helper.token : ''),
+    host: firstString(raw.host, ssh.host),
+    user: firstString(raw.user, ssh.user),
+    port: port || (provider === 'ssh' ? '22' : ''),
+    keyPath: firstString(raw.key_path, raw.keyPath, ssh.key_path, ssh.keyPath),
+    jumpHost: firstString(raw.jump_host, raw.jumpHost, ssh.jump_host, ssh.jumpHost),
+    display: firstString(raw.display, ssh.display),
+    hostKeyChecking:
+      firstString(
+        raw.host_key_checking,
+        raw.hostKeyChecking,
+        ssh.host_key_checking,
+        ssh.hostKeyChecking,
+      ) === 'strict'
+        ? 'strict'
+        : 'accept-new',
+    knownHostsPath: firstString(
+      raw.known_hosts_path,
+      raw.knownHostsPath,
+      ssh.known_hosts_path,
+      ssh.knownHostsPath,
+    ),
+    adb: raw.adb ?? node.adb,
+  };
+}
+
+/**
+ * Editor shape → the camelCase device config `jsConfigToYaml()` maps back to
+ * snake_case. Only the fields of the selected provider are written, so
+ * switching protocol does not leave a stale URL on an SSH device.
+ */
+function deviceToConfig(device: DeviceDraft): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    platform: device.platform,
+    provider: device.provider,
+    enabled: device.enabled,
+  };
+  if (device.label.trim()) config.label = device.label.trim();
+  const aliases = parseList(device.aliases);
+  if (aliases.length > 0) config.aliases = aliases;
+  const allowedApps = parseList(device.allowedApps);
+  if (allowedApps.length > 0) config.allowedApps = allowedApps;
+  if (device.adb !== undefined) config.adb = device.adb;
+
+  switch (device.provider) {
+    case 'node':
+    case 'windows-helper':
+      config.url = device.url.trim();
+      if (device.token.trim()) config.token = device.token.trim();
+      break;
+    case 'ssh':
+      config.host = device.host.trim();
+      config.user = device.user.trim();
+      config.port = Number(device.port) || 22;
+      if (device.keyPath.trim()) config.keyPath = device.keyPath.trim();
+      if (device.jumpHost.trim()) config.jumpHost = device.jumpHost.trim();
+      if (device.display.trim()) config.display = device.display.trim();
+      config.hostKeyChecking = device.hostKeyChecking;
+      if (device.knownHostsPath.trim()) config.knownHostsPath = device.knownHostsPath.trim();
+      break;
+    case 'local':
+      break;
+  }
+  return config;
+}
+
+function blankDevice(id: string): DeviceDraft {
+  return {
+    id,
+    platform: 'windows',
+    provider: 'windows-helper',
+    label: '',
+    aliases: '',
+    allowedApps: '',
+    enabled: true,
+    url: '',
+    token: '',
+    host: '',
+    user: '',
+    port: '22',
+    keyPath: '',
+    jumpHost: '',
+    display: ':0',
+    hostKeyChecking: 'accept-new',
+    knownHostsPath: '',
+  };
 }
 
 export default function ComputerUseSettings({
@@ -21,58 +226,17 @@ export default function ComputerUseSettings({
   onDirtyChange,
 }: ComputerUseSettingsProps) {
   const { t } = useTranslation('common');
-  const { showToast } = useToast();
+
+  // Device rules are derived from the draft list, which itself depends on the
+  // hook's config. The hook evaluates this ref lazily at validation time.
+  const requiredRulesRef = useRef<RequiredFieldRule[]>([]);
   const { config, loading, dirtyCount, getField, setField, requiredError } = useConfigDirty(
     tabId,
     registerHandle,
     onDirtyChange,
     undefined,
-    COMPUTER_REQUIRED_RULES,
+    () => requiredRulesRef.current,
   );
-
-  // The helper token lives in `.env` (`CUA_HELPER_TOKEN`), not `config.yaml`:
-  // the config keeps only the `${CUA_HELPER_TOKEN}` reference. The input is
-  // deliberately local state — binding it to the config field would make the
-  // form save a copy of the secret into `config.yaml`.
-  const [helperToken, setHelperToken] = useState('');
-  const [helperTokenConfigured, setHelperTokenConfigured] = useState(false);
-  const [savingHelperToken, setSavingHelperToken] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    apiRequest<{ vars?: Record<string, { configured?: boolean }> }>('/api/config/env')
-      .then((res) => {
-        if (!cancelled) setHelperTokenConfigured(!!res.vars?.CUA_HELPER_TOKEN?.configured);
-      })
-      .catch(() => {
-        // Status is advisory; the Save button still works without it.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const saveHelperToken = async () => {
-    const token = helperToken.trim();
-    if (!token || savingHelperToken) return;
-    setSavingHelperToken(true);
-    try {
-      await apiRequest('/api/config/env', {
-        method: 'PUT',
-        body: JSON.stringify({ CUA_HELPER_TOKEN: token }),
-      });
-      setHelperToken('');
-      setHelperTokenConfigured(true);
-      // Have the pending config save write the reference (the server already
-      // updated config.yaml, so this is idempotent).
-      setField('computerUse.windowsHelper.token', '${CUA_HELPER_TOKEN}');
-      showToast(t('settings.saved'), 'success');
-    } catch {
-      showToast(t('settings.saveError'), 'error');
-    } finally {
-      setSavingHelperToken(false);
-    }
-  };
 
   // Warn before leaving the page if there are unsaved changes
   useEffect(() => {
@@ -93,23 +257,80 @@ export default function ComputerUseSettings({
   if (!config)
     return <p className="text-sm text-neutral-500 dark:text-neutral-400">{t('common.error')}</p>;
 
-  const cu = (config.computerUse as Record<string, unknown>) || {};
-  const cuSsh = (cu.ssh as Record<string, unknown>) || {};
-  const cuNode = (cu.node as Record<string, unknown>) || {};
-  const cuHelper = (cu.windowsHelper as Record<string, unknown>) || {};
+  const cu = asRecord(config.computerUse);
+  const enabled = getField('computerUse.enabled', !!cu.enabled) as boolean;
 
-  // Required markers only apply to the fields of the selected provider
-  // (mirrors COMPUTER_REQUIRED_RULES gating; 'auto'/'local' need nothing).
-  const sshSelected =
-    (getField('computerUse.enabled', !!cu.enabled) as boolean) &&
-    (getField('computerUse.provider', String(cu.provider || 'auto')) as string) === 'ssh';
-  const nodeSelected =
-    (getField('computerUse.enabled', !!cu.enabled) as boolean) &&
-    (getField('computerUse.provider', String(cu.provider || 'auto')) as string) === 'node';
-  const helperSelected =
-    (getField('computerUse.enabled', !!cu.enabled) as boolean) &&
-    (getField('computerUse.provider', String(cu.provider || 'auto')) as string) ===
-      'windows-helper';
+  // The dirty value (if any) is the whole devices block, so reading it first
+  // keeps in-progress edits — including emptied fields — stable across renders.
+  const storedDevices = getField<Record<string, unknown> | undefined>(
+    'computerUse.devices',
+    undefined,
+  );
+  const rawDevices = asRecord(storedDevices ?? cu.devices);
+  const devices = Object.entries(rawDevices)
+    .filter(([, value]) => typeof value === 'object' && value !== null)
+    .map(([id, value]) => deviceFromConfig(id, value));
+  const hasDevices = devices.length > 0;
+
+  const commitDevices = (next: DeviceDraft[]) => {
+    const configDevices: Record<string, unknown> = {};
+    for (const device of next) configDevices[device.id] = deviceToConfig(device);
+    setField('computerUse.devices', configDevices);
+  };
+
+  const patchDevice = (id: string, patch: Partial<DeviceDraft>) => {
+    commitDevices(devices.map((device) => (device.id === id ? { ...device, ...patch } : device)));
+  };
+
+  const addDevice = () => {
+    let index = devices.length + 1;
+    while (devices.some((device) => device.id === `device-${index}`)) index += 1;
+    commitDevices([...devices, blankDevice(`device-${index}`)]);
+  };
+
+  const removeDevice = (id: string) => {
+    commitDevices(devices.filter((device) => device.id !== id));
+    if (getField('computerUse.defaultDevice', asString(cu.defaultDevice)) === id) {
+      setField('computerUse.defaultDevice', '');
+    }
+  };
+
+  const renameDevice = (oldId: string, nextId: string) => {
+    const id = nextId.trim().replace(/[^A-Za-z0-9_-]/g, '-');
+    if (!id || id === oldId || devices.some((device) => device.id === id)) return;
+    commitDevices(devices.map((device) => (device.id === oldId ? { ...device, id } : device)));
+    if (getField('computerUse.defaultDevice', asString(cu.defaultDevice)) === oldId) {
+      setField('computerUse.defaultDevice', id);
+    }
+  };
+
+  const defaultDevice = getField('computerUse.defaultDevice', asString(cu.defaultDevice)) as string;
+  const defaultOptions = [
+    { value: '', label: t('settings.computer.defaultDeviceAuto') },
+    ...devices.map((device) => ({
+      value: device.id,
+      label: device.label.trim() ? `${device.id} — ${device.label.trim()}` : device.id,
+    })),
+  ];
+  if (defaultDevice && !defaultOptions.some((option) => option.value === defaultDevice)) {
+    defaultOptions.push({ value: defaultDevice, label: defaultDevice });
+  }
+
+  const rules: RequiredFieldRule[] = [];
+  if (enabled) {
+    for (const device of devices) {
+      if (!device.enabled) continue;
+      const base = `computerUse.devices.${device.id}`;
+      if (device.provider === 'node' || device.provider === 'windows-helper') {
+        rules.push({ path: `${base}.url`, label: 'URL' });
+      }
+      if (device.provider === 'ssh') {
+        rules.push({ path: `${base}.host`, label: 'Host' });
+        rules.push({ path: `${base}.user`, label: 'User' });
+      }
+    }
+  }
+  requiredRulesRef.current = rules;
 
   return (
     <div className="space-y-6">
@@ -122,128 +343,248 @@ export default function ComputerUseSettings({
             <label className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
               {t('settings.computer.enabled')}
             </label>
-            <Toggle
-              checked={getField('computerUse.enabled', !!cu.enabled) as boolean}
-              onChange={(v) => setField('computerUse.enabled', v)}
-            />
+            <Toggle checked={enabled} onChange={(v) => setField('computerUse.enabled', v)} />
           </div>
+          {hasDevices && (
+            <Select
+              label={t('settings.computer.defaultDevice')}
+              value={defaultDevice}
+              onChange={(e) => setField('computerUse.defaultDevice', e.target.value)}
+              options={defaultOptions}
+            />
+          )}
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.devicesHint')}
+          </p>
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {t('settings.computer.devices')}
+          </h3>
+          <button
+            type="button"
+            onClick={addDevice}
+            className="px-3 py-1.5 text-xs font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors"
+          >
+            + {t('settings.computer.addDevice')}
+          </button>
+        </div>
+
+        {!hasDevices ? (
+          <p className="text-sm text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.noDevices')}
+          </p>
+        ) : (
+          <div className="space-y-4">
+            {devices.map((device) => (
+              <DeviceCard
+                key={device.id}
+                device={device}
+                requiredError={requiredError}
+                onChange={(patch) => patchDevice(device.id, patch)}
+                onRename={(nextId) => renameDevice(device.id, nextId)}
+                onRemove={() => removeDevice(device.id)}
+              />
+            ))}
+          </div>
+        )}
+        <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+          {t('settings.computer.deviceRestartHint')}
+        </p>
+      </section>
+    </div>
+  );
+}
+
+interface DeviceCardProps {
+  device: DeviceDraft;
+  requiredError: (path: string) => string | undefined;
+  onChange: (patch: Partial<DeviceDraft>) => void;
+  onRename: (nextId: string) => void;
+  onRemove: () => void;
+}
+
+function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: DeviceCardProps) {
+  const { t } = useTranslation('common');
+  // Renaming rebuilds the devices object key, which remounts this card. Keep
+  // the id in local state and commit it on blur so typing does not lose focus.
+  const [idDraft, setIdDraft] = useState(device.id);
+  useEffect(() => setIdDraft(device.id), [device.id]);
+
+  return (
+    <div
+      className={`rounded-lg border bg-white dark:bg-neutral-900 ${
+        device.enabled
+          ? 'border-neutral-200 dark:border-neutral-800'
+          : 'border-dashed border-neutral-300 dark:border-neutral-700 opacity-70'
+      }`}
+    >
+      <div className="flex flex-wrap items-end gap-3 border-b border-neutral-200 p-4 dark:border-neutral-800">
+        <div className="min-w-[10rem] flex-1">
+          <Input
+            label={t('settings.computer.deviceId')}
+            value={idDraft}
+            onChange={(e) => setIdDraft(e.target.value)}
+            onBlur={() => onRename(idDraft)}
+          />
+        </div>
+        <div className="flex items-center gap-2 pb-2.5">
+          <Toggle
+            checked={device.enabled}
+            onChange={(checked) => onChange({ enabled: checked })}
+            ariaLabel={t('settings.computer.enabledDevice')}
+          />
+          <span className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.enabledDevice')}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onRemove}
+          className="mb-0.5 px-2.5 py-1.5 text-xs font-medium rounded-md text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+        >
+          {t('settings.computer.removeDevice')}
+        </button>
+      </div>
+
+      <div className="space-y-4 p-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Select
-            label="Provider"
-            value={getField('computerUse.provider', String(cu.provider || 'auto')) as string}
-            onChange={(e) => setField('computerUse.provider', e.target.value)}
-            options={['auto', 'local', 'node', 'ssh', 'windows-helper'].map((v) => ({
-              value: v,
-              label: v,
-            }))}
+            label={t('settings.computer.platform')}
+            value={device.platform}
+            onChange={(e) => onChange({ platform: e.target.value })}
+            options={PLATFORMS.map((platform) => ({ value: platform, label: platform }))}
+          />
+          <Select
+            label={t('settings.computer.protocol')}
+            value={device.provider}
+            onChange={(e) => onChange({ provider: e.target.value as DeviceProvider })}
+            options={PROVIDERS}
           />
         </div>
-      </section>
 
-      <section>
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3">
-          {t('settings.computer.ssh')}
-        </h3>
-        <div className="space-y-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Input
-            label="Host"
-            required={sshSelected}
-            error={requiredError('computerUse.ssh.host')}
-            value={getField('computerUse.ssh.host', String(cuSsh.host || '')) as string}
-            onChange={(e) => setField('computerUse.ssh.host', e.target.value)}
+            label={t('settings.computer.label')}
+            value={device.label}
+            placeholder="主力 Windows 台式机"
+            onChange={(e) => onChange({ label: e.target.value })}
           />
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <Input
+            label={t('settings.computer.aliases')}
+            value={device.aliases}
+            placeholder="desktop, 台式机, 电脑"
+            onChange={(e) => onChange({ aliases: e.target.value })}
+          />
+        </div>
+
+        <Input
+          label={t('settings.computer.allowedApps')}
+          value={device.allowedApps}
+          placeholder="*"
+          onChange={(e) => onChange({ allowedApps: e.target.value })}
+        />
+
+        {(device.provider === 'node' || device.provider === 'windows-helper') && (
+          <>
             <Input
-              label="User"
-              required={sshSelected}
-              error={requiredError('computerUse.ssh.user')}
-              value={getField('computerUse.ssh.user', String(cuSsh.user || '')) as string}
-              onChange={(e) => setField('computerUse.ssh.user', e.target.value)}
+              label="URL"
+              required
+              error={requiredError(`computerUse.devices.${device.id}.url`)}
+              value={device.url}
+              placeholder="http://192.168.1.203:8765"
+              onChange={(e) => onChange({ url: e.target.value })}
             />
-            <Input
-              label="Port"
-              type="number"
-              value={getField('computerUse.ssh.port', String(cuSsh.port || 22)) as string}
-              onChange={(e) => setField('computerUse.ssh.port', e.target.value)}
-            />
-          </div>
-          <Input
-            label="Key Path"
-            required={sshSelected}
-            error={requiredError('computerUse.ssh.keyPath')}
-            value={getField('computerUse.ssh.keyPath', String(cuSsh.keyPath || '')) as string}
-            onChange={(e) => setField('computerUse.ssh.keyPath', e.target.value)}
-          />
-          <Input
-            label="Jump Host"
-            value={getField('computerUse.ssh.jumpHost', String(cuSsh.jumpHost || '')) as string}
-            onChange={(e) => setField('computerUse.ssh.jumpHost', e.target.value)}
-          />
-        </div>
-      </section>
+            <div>
+              <Input
+                label={t('settings.computer.token')}
+                type="password"
+                value={device.token}
+                placeholder="${CUA_HELPER_TOKEN}"
+                onChange={(e) => onChange({ token: e.target.value })}
+              />
+              <p className="mt-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                {t('settings.computer.deviceTokenHint')}
+              </p>
+            </div>
+          </>
+        )}
 
-      <section>
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3">
-          {t('settings.computer.windowsHelper')}
-        </h3>
-        <div className="space-y-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
-          <Input
-            label="URL"
-            required={helperSelected}
-            error={requiredError('computerUse.windowsHelper.url')}
-            value={getField('computerUse.windowsHelper.url', String(cuHelper.url || '')) as string}
-            onChange={(e) => setField('computerUse.windowsHelper.url', e.target.value)}
-          />
-          <Input
-            label={t('settings.computer.token')}
-            type="password"
-            required={helperSelected}
-            error={requiredError('computerUse.windowsHelper.token')}
-            value={helperToken}
-            onChange={(e) => setHelperToken(e.target.value)}
-            placeholder={
-              helperTokenConfigured
-                ? t('settings.computer.tokenConfigured')
-                : t('settings.computer.tokenPlaceholder')
-            }
-          />
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                void saveHelperToken();
-              }}
-              disabled={!helperToken.trim() || savingHelperToken}
-              className="px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            >
-              {t('settings.computer.saveToEnv')}
-            </button>
-            {helperTokenConfigured && (
-              <span className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400">
-                <span aria-hidden>●</span>
-                CUA_HELPER_TOKEN
-              </span>
-            )}
-            <span className="text-xs text-neutral-500 dark:text-neutral-400">
-              {t('settings.computer.tokenEnvHint')}
-            </span>
-          </div>
-        </div>
-      </section>
+        {device.provider === 'ssh' && (
+          <>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Input
+                label="Host"
+                required
+                error={requiredError(`computerUse.devices.${device.id}.host`)}
+                value={device.host}
+                onChange={(e) => onChange({ host: e.target.value })}
+              />
+              <Input
+                label="User"
+                required
+                error={requiredError(`computerUse.devices.${device.id}.user`)}
+                value={device.user}
+                onChange={(e) => onChange({ user: e.target.value })}
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Input
+                label="Port"
+                type="number"
+                value={device.port}
+                onChange={(e) => onChange({ port: e.target.value })}
+              />
+              <Input
+                label="Key Path"
+                value={device.keyPath}
+                placeholder="~/.ssh/id_ed25519"
+                onChange={(e) => onChange({ keyPath: e.target.value })}
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Input
+                label="Jump Host"
+                value={device.jumpHost}
+                onChange={(e) => onChange({ jumpHost: e.target.value })}
+              />
+              <Input
+                label={t('settings.computer.display')}
+                value={device.display}
+                placeholder=":0"
+                onChange={(e) => onChange({ display: e.target.value })}
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Select
+                label={t('settings.computer.hostKeyChecking')}
+                value={device.hostKeyChecking}
+                onChange={(e) =>
+                  onChange({ hostKeyChecking: e.target.value as 'accept-new' | 'strict' })
+                }
+                options={[
+                  { value: 'accept-new', label: 'accept-new' },
+                  { value: 'strict', label: 'strict' },
+                ]}
+              />
+              <Input
+                label={t('settings.computer.knownHostsPath')}
+                value={device.knownHostsPath}
+                onChange={(e) => onChange({ knownHostsPath: e.target.value })}
+              />
+            </div>
+          </>
+        )}
 
-      <section>
-        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3">
-          {t('settings.computer.node')}
-        </h3>
-        <div className="space-y-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
-          <Input
-            label="URL"
-            required={nodeSelected}
-            error={requiredError('computerUse.node.url')}
-            value={getField('computerUse.node.url', String(cuNode.url || '')) as string}
-            onChange={(e) => setField('computerUse.node.url', e.target.value)}
-          />
-        </div>
-      </section>
+        {device.provider === 'local' && (
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.localProviderHint')}
+          </p>
+        )}
+      </div>
     </div>
   );
 }

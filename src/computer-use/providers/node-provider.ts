@@ -19,7 +19,7 @@ import type {
   Action,
   ActionResult,
 } from '../types.js';
-import type { ComputerUseSettings } from '../settings.js';
+import type { ComputerUseNodeSettings } from '../settings.js';
 import { computerUseError } from '../errors.js';
 import { MimicClient, MimicError, type MimicNode } from '../mimic-client.js';
 import { AndroidAdb } from '../android-adb.js';
@@ -149,17 +149,17 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
     supportsCloseApp: false,
   });
 
-  private readonly settings: ComputerUseSettings;
+  private readonly node: ComputerUseNodeSettings;
   private readonly logger?: Logger;
   private readonly client: MimicClient;
   private readonly adb: AndroidAdb;
   /** getAppState 推断的显示尺寸,供 scroll 的 swipe 兜底使用。 */
   private _display = DEFAULT_DISPLAY;
 
-  constructor(options: { settings: ComputerUseSettings; logger?: Logger }) {
-    this.settings = options.settings;
+  constructor(options: { node: ComputerUseNodeSettings; logger?: Logger }) {
+    this.node = options.node;
     this.logger = options.logger;
-    const node = this.settings.node;
+    const node = this.node;
     this.client = new MimicClient({
       baseUrl: node.url,
       token: node.token || undefined,
@@ -173,11 +173,11 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
   }
 
   private get _url(): string {
-    return this.settings.node.url;
+    return this.node.url;
   }
 
   private get _manageScreen(): boolean {
-    return this.settings.node.adb?.manageScreen === true;
+    return this.node.adb?.manageScreen === true;
   }
 
   private _assertConfigured(): void {

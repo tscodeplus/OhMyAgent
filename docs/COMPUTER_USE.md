@@ -85,28 +85,10 @@ Device fields:
 | `label`, `aliases`                | Human names the model matches user wording against                                               |
 | `allowed_apps`                    | Per-device app allowlist; when set it **replaces** the global `allowed_apps`                     |
 | `enabled: false`                  | Skips the device without deleting its config                                                     |
-| `ssh` / `node` / `windows_helper` | Provider connection block (same shape as the legacy top-level sections)                          |
+| `ssh` / `node` / `windows_helper` | Provider connection block (or write the same fields flat on the device)                          |
 
-`computer_use.devices` is the only shape that supports multiple machines per
-protocol. `platform` is required for routing by platform and should be set for
-SSH devices.
-
-### Legacy configuration
-
-Existing configs keep working. When `devices:` is absent, the legacy blocks are
-folded into devices with these ids:
-
-| Legacy block                                | Device id | Platform                  |
-| ------------------------------------------- | --------- | ------------------------- |
-| `computer_use.node.url`                     | `phone`   | `android`                 |
-| `computer_use.windows_helper.url`           | `windows` | `windows`                 |
-| `computer_use.ssh` (host + user + key_path) | `ssh`     | `ssh.platform` or `linux` |
-| gateway's own OS (non-Termux)               | `local`   | its platform              |
-
-`provider:` and `per_platform_provider:` are retained for compatibility:
-`provider: windows-helper` selects the `windows` device as the default.
-`per_platform_provider` keys off the **gateway** platform (`android` on Termux),
-not the target machine — prefer `default_device` and `device:`.
+`computer_use.devices` is the only configuration shape. `platform` is required
+for routing by platform and should be set for SSH devices.
 
 ## Tool usage
 

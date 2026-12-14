@@ -617,99 +617,121 @@ describe('yamlToAppConfigRaw', () => {
     expect(raw.database.path).toBe('~/.ohmyagent/data/app.db');
   });
 
-  it('maps computer_use.node token/adb from snake_case yaml', () => {
+  it('device adb manageScreen(camelCase) 优先于 manage_screen', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,
       computer_use: {
         enabled: true,
-        node: {
-          url: 'http://192.168.1.201:8080',
-          token: 'secret-token',
-          adb: { path: '/custom/adb', serial: 'emulator-5554', manage_screen: true },
+        devices: {
+          phone: {
+            platform: 'android',
+            provider: 'node',
+            url: 'http://x',
+            adb: { manage_screen: true, manageScreen: false },
+          },
         },
       },
     });
-    expect(raw.computerUse?.node).toEqual({
-      url: 'http://192.168.1.201:8080',
-      token: 'secret-token',
-      adb: { path: '/custom/adb', serial: 'emulator-5554', manageScreen: true },
-    });
+    expect(raw.computerUse?.devices?.phone?.adb?.manageScreen).toBe(false);
   });
 
-  it('maps computer_use.windows_helper from snake_case yaml', () => {
+  it('maps computer_use.devices flat fields from snake_case yaml', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,
       computer_use: {
         enabled: true,
-        provider: 'windows-helper',
-        windows_helper: {
-          url: 'http://100.64.0.2:8765',
-          token: 'helper-token',
+        default_device: 'desktop',
+        devices: {
+          desktop: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            url: 'http://100.64.0.2:8765',
+            token: '${CUA_HELPER_TOKEN}',
+            allowed_apps: ['notepad'],
+          },
+          box: {
+            platform: 'linux',
+            provider: 'ssh',
+            host: '10.0.0.5',
+            user: 'me',
+            key_path: '~/.ssh/id_ed25519',
+            port: 2222,
+            host_key_checking: 'strict',
+            known_hosts_path: '/home/me/known_hosts',
+          },
         },
       },
     });
-    expect(raw.computerUse?.windowsHelper).toEqual({
+
+    expect(raw.computerUse?.defaultDevice).toBe('desktop');
+    expect(raw.computerUse?.devices?.desktop).toMatchObject({
+      platform: 'windows',
+      provider: 'windows-helper',
       url: 'http://100.64.0.2:8765',
-      token: 'helper-token',
+      token: '${CUA_HELPER_TOKEN}',
+      allowedApps: ['notepad'],
     });
-    expect(raw.computerUse?.provider).toBe('windows-helper');
+    expect(raw.computerUse?.devices?.box).toMatchObject({
+      platform: 'linux',
+      provider: 'ssh',
+      host: '10.0.0.5',
+      user: 'me',
+      keyPath: '~/.ssh/id_ed25519',
+      port: 2222,
+      hostKeyChecking: 'strict',
+      knownHostsPath: '/home/me/known_hosts',
+    });
   });
 
-  it('writes computer_use.windows_helper back in snake_case (WebUI save)', () => {
+  it('writes computer_use.devices back as snake_case (WebUI save)', () => {
     const yaml = jsConfigToYaml(
       {
         computerUse: {
-          enabled: true,
-          provider: 'windows-helper',
-          windowsHelper: { url: 'http://100.64.0.2:8765', token: '${CUA_HELPER_TOKEN}' },
+          devices: {
+            desktop: {
+              platform: 'windows',
+              provider: 'windows-helper',
+              enabled: true,
+              url: 'http://100.64.0.2:8765',
+              token: '${CUA_HELPER_TOKEN}',
+            },
+            box: {
+              platform: 'linux',
+              provider: 'ssh',
+              enabled: true,
+              host: '10.0.0.5',
+              user: 'me',
+              port: 2222,
+              keyPath: '~/.ssh/id_ed25519',
+              hostKeyChecking: 'strict',
+              knownHostsPath: '/home/me/known_hosts',
+            },
+          },
+          defaultDevice: 'desktop',
         },
       },
       {},
     ) as Record<string, any>;
 
-    expect(yaml.computer_use).toEqual(
-      expect.objectContaining({
-        provider: 'windows-helper',
-        windows_helper: {
-          url: 'http://100.64.0.2:8765',
-          token: '${CUA_HELPER_TOKEN}',
-        },
-      }),
-    );
-  });
-
-  it('keeps the stored helper token when the form submits an empty one', () => {
-    const yaml = jsConfigToYaml(
-      { computerUse: { windowsHelper: { url: 'http://new:8765', token: '' } } },
-      {
-        computer_use: { windows_helper: { url: 'http://old:8765', token: '${CUA_HELPER_TOKEN}' } },
-      },
-    ) as Record<string, any>;
-
-    // The URL is updated; an empty token means "unchanged", not "delete".
-    expect(yaml.computer_use.windows_helper).toEqual({
-      url: 'http://new:8765',
+    expect(yaml.computer_use.default_device).toBe('desktop');
+    expect(yaml.computer_use.devices.desktop).toEqual({
+      platform: 'windows',
+      provider: 'windows-helper',
+      enabled: true,
+      url: 'http://100.64.0.2:8765',
       token: '${CUA_HELPER_TOKEN}',
     });
-  });
-
-  it('computer_use.node.adb manageScreen(camelCase)优先于 manage_screen', () => {
-    const raw = yamlToAppConfigRaw({
-      ...minimalYaml,
-      computer_use: {
-        enabled: true,
-        node: { url: 'http://x', adb: { manage_screen: true, manageScreen: false } },
-      },
+    expect(yaml.computer_use.devices.box).toEqual({
+      platform: 'linux',
+      provider: 'ssh',
+      enabled: true,
+      host: '10.0.0.5',
+      user: 'me',
+      port: 2222,
+      key_path: '~/.ssh/id_ed25519',
+      host_key_checking: 'strict',
+      known_hosts_path: '/home/me/known_hosts',
     });
-    expect(raw.computerUse?.node?.adb?.manageScreen).toBe(false);
-  });
-
-  it('computer_use.node 缺省 adb/token → 不产出 undefined 字段', () => {
-    const raw = yamlToAppConfigRaw({
-      ...minimalYaml,
-      computer_use: { enabled: true, node: { url: 'http://x' } },
-    });
-    expect(raw.computerUse?.node).toEqual({ url: 'http://x' });
   });
 });
 

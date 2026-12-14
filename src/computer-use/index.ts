@@ -7,11 +7,7 @@ export { ComputerUseHost } from './computer-host.js';
 export { ComputerLeaseRegistry } from './lease-registry.js';
 export { ComputerDeviceRegistry, normalizeComputerUsePlatform } from './device-registry.js';
 export type { ComputerUseDevice, DeviceInfo, DeviceSelection } from './device-registry.js';
-export {
-  ComputerProviderRegistry,
-  resolveComputerProviderId,
-  DEFAULT_PROVIDER_BY_PLATFORM,
-} from './provider-registry.js';
+export { ComputerProviderRegistry } from './provider-registry.js';
 
 // Providers
 export { SSHComputerUseProvider } from './providers/ssh-provider.js';
@@ -41,7 +37,6 @@ export type {
   ComputerUseSSHSettings,
   ComputerUseNodeSettings,
   ComputerUseWindowsHelperSettings,
-  ComputerUseProviderMode,
   ComputerUseDeviceSettings,
   ComputerUseDeviceProvider,
 } from './settings.js';

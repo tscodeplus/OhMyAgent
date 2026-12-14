@@ -19,7 +19,7 @@ import type {
   Action,
   ActionResult,
 } from '../types.js';
-import type { ComputerUseSettings } from '../settings.js';
+import type { ComputerUseSSHSettings } from '../settings.js';
 import type { SSHPool } from '../transports/ssh-pool.js';
 import type { Logger } from 'pino';
 import { psListWindows, wrapPowerShell } from '../powershell-scripts.js';
@@ -73,7 +73,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   });
 
   private readonly sshPool: SSHPool;
-  private readonly settings: ComputerUseSettings;
+  private readonly ssh: ComputerUseSSHSettings;
   private readonly logger?: Logger;
 
   /** Cache for remote OS detection (null = not yet detected). */
@@ -83,9 +83,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   /** Re-detect remote OS after this many ms (default: 5 minutes). */
   private static readonly OS_CACHE_TTL_MS = 5 * 60 * 1000;
 
-  constructor(options: { sshPool: SSHPool; settings: ComputerUseSettings; logger?: Logger }) {
+  constructor(options: { sshPool: SSHPool; ssh: ComputerUseSSHSettings; logger?: Logger }) {
     this.sshPool = options.sshPool;
-    this.settings = options.settings;
+    this.ssh = options.ssh;
     this.logger = options.logger;
   }
 
@@ -250,7 +250,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       providerState: {
         pid,
         windowId,
-        display: this.settings.ssh.display,
+        display: this.ssh.display,
       },
     };
   }

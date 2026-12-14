@@ -111,22 +111,8 @@ Restart the gateway. The agent can now pass `device: "windows-desktop"` (or
 `platform: "windows"`) to `computer_use`, and `list_devices` shows the machine
 with its availability.
 
-The legacy shape still works as a single-device setup (it is folded into a
-device with id `windows`):
-
-```yaml
-computer_use:
-  enabled: true
-  provider: windows-helper
-  windows_helper:
-    url: http://100.125.47.56:8765
-    token: ${CUA_HELPER_TOKEN}
-```
-
-When the gateway also controls a phone/Linux host, prefer `devices:` and
-`default_device:` — see `docs/COMPUTER_USE.md`. `per_platform_provider` keys off
-the **gateway** platform (`android` on Termux), not the target, so it is kept
-only for backward compatibility.
+When the gateway also controls a phone/Linux host, add more entries under
+`devices:` and pick one with `default_device:` — see `docs/COMPUTER_USE.md`.
 
 ## 4. Verify
 

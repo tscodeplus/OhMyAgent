@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NodeComputerUseProvider } from '../../src/computer-use/providers/node-provider.js';
 import { MimicClient } from '../../src/computer-use/mimic-client.js';
-import type { ComputerUseSettings } from '../../src/computer-use/settings.js';
+import type { ComputerUseNodeSettings } from '../../src/computer-use/settings.js';
 import type { Ctx, Lease } from '../../src/computer-use/types.js';
 
 // ---------------------------------------------------------------------------
@@ -52,37 +52,16 @@ vi.mock('node:child_process', () => ({
 // Helpers
 // ---------------------------------------------------------------------------
 
-const BASE_SETTINGS: ComputerUseSettings = {
-  enabled: true,
-  provider: 'node',
-  ssh: {
-    host: '',
-    user: '',
-    keyPath: '',
-    port: 22,
-    jumpHost: '',
-    display: ':0',
-    hostKeyChecking: 'accept-new',
-    knownHostsPath: '',
-  },
-  node: {
-    url: 'http://127.0.0.1:8473',
-    token: 'test-token',
-    adb: { path: 'adb', manageScreen: false },
-  },
-  windowsHelper: { url: '', token: undefined },
-  allowedApps: [],
-  allowedAgents: [],
-  approvalWhitelist: [],
-  perPlatformProvider: {},
-  devices: [],
-  defaultDevice: undefined,
+const BASE_NODE: ComputerUseNodeSettings = {
+  url: 'http://127.0.0.1:8473',
+  token: 'test-token',
+  adb: { path: 'adb', manageScreen: false },
 };
 
 const DEFAULT_CTX: Ctx = { sessionPath: '/test', agentId: 'test-agent' };
 
-function createProvider(settings: ComputerUseSettings = BASE_SETTINGS): NodeComputerUseProvider {
-  return new NodeComputerUseProvider({ settings });
+function createProvider(node: ComputerUseNodeSettings = BASE_NODE): NodeComputerUseProvider {
+  return new NodeComputerUseProvider({ node });
 }
 
 function makeLease(overrides?: Partial<Lease>): Lease {
@@ -188,11 +167,7 @@ describe('NodeComputerUseProvider', () => {
 
   describe('getStatus', () => {
     it('url 为空 → unavailable,不发请求', async () => {
-      const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: { url: '', adb: { path: 'adb', manageScreen: false } },
-        windowsHelper: { url: '', token: undefined },
-      });
+      const provider = createProvider({ url: '', adb: { path: 'adb', manageScreen: false } });
 
       const status = await provider.getStatus(DEFAULT_CTX);
 
@@ -368,8 +343,8 @@ describe('NodeComputerUseProvider', () => {
     it('manageScreen 时 getAppState 先确保常亮(再次 wakeAndUnlock)', async () => {
       mockFetch({ ok: true, data: { nodes: [] } });
       const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: { url: BASE_SETTINGS.node.url, adb: { path: 'adb', manageScreen: true } },
+        url: BASE_NODE.url,
+        adb: { path: 'adb', manageScreen: true },
       });
 
       await provider.getAppState(DEFAULT_CTX, makeLease());
@@ -1035,11 +1010,8 @@ describe('NodeComputerUseProvider', () => {
   describe('lease lifecycle + adb 电源/锁屏管理', () => {
     it('manageScreen:createLease 顺序 唤醒→解锁→常亮;releaseLease 逆序 解除常亮→熄屏', async () => {
       const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: {
-          url: BASE_SETTINGS.node.url,
-          adb: { path: '/custom/adb', serial: 'emulator-5554', manageScreen: true },
-        },
+        url: BASE_NODE.url,
+        adb: { path: '/custom/adb', serial: 'emulator-5554', manageScreen: true },
       });
 
       const lease = await provider.createLease(DEFAULT_CTX, { appId: 'com.test.app' });
@@ -1121,8 +1093,8 @@ describe('NodeComputerUseProvider', () => {
 
     it('wakeAndUnlock 失败 → createLease throw 提示锁屏需手动解锁', async () => {
       const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: { url: BASE_SETTINGS.node.url, adb: { path: 'adb', manageScreen: true } },
+        url: BASE_NODE.url,
+        adb: { path: 'adb', manageScreen: true },
       });
       adbExecMock.mockImplementation((_cmd, _args, _opts, cb) => {
         cb?.(new Error('device offline'), '', '');
@@ -1135,8 +1107,8 @@ describe('NodeComputerUseProvider', () => {
 
     it('dismiss-keyguard 失败(密码/图案锁屏)→ createLease throw 可读提示且不重复', async () => {
       const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: { url: BASE_SETTINGS.node.url, adb: { path: 'adb', manageScreen: true } },
+        url: BASE_NODE.url,
+        adb: { path: 'adb', manageScreen: true },
       });
       // 第 1 次(KEYCODE_WAKEUP)成功,第 2 次(dismiss-keyguard)失败
       let callIndex = 0;
@@ -1155,8 +1127,8 @@ describe('NodeComputerUseProvider', () => {
       // 真机形态:密码/图案锁屏时 wm dismiss-keyguard 退出码 0 但不解锁,
       // wakeAndUnlock 必须校验 dumpsys keyguard 实际状态,否则会假装成功
       const provider = createProvider({
-        ...BASE_SETTINGS,
-        node: { url: BASE_SETTINGS.node.url, adb: { path: 'adb', manageScreen: true } },
+        url: BASE_NODE.url,
+        adb: { path: 'adb', manageScreen: true },
       });
       adbExecMock.mockImplementation((_cmd, args, _opts, cb) => {
         const out = args.includes('keyguard') ? 'isKeyguardShowing=true\n' : '';

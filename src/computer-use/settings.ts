@@ -61,19 +61,13 @@ export interface ComputerUseDeviceSettings {
   windowsHelper: ComputerUseWindowsHelperSettings;
 }
 
-export type ComputerUseProviderMode = 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper';
-
 export interface ComputerUseSettings {
   enabled: boolean;
-  provider: ComputerUseProviderMode;
-  ssh: ComputerUseSSHSettings;
-  node: ComputerUseNodeSettings;
-  windowsHelper: ComputerUseWindowsHelperSettings;
   allowedApps: string[];
   allowedAgents: string[];
   approvalWhitelist: string[];
-  perPlatformProvider: Record<string, string>;
-  /** First-class device list (legacy provider blocks are folded into this). */
+  /** Devices are the only way to configure Computer Use; there is no global
+   *  provider anymore. */
   devices: ComputerUseDeviceSettings[];
   /** Device used when the tool call does not name one. */
   defaultDevice?: string;
@@ -106,34 +100,20 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
   if (!cfg || cfg.enabled !== true) {
     return {
       enabled: false,
-      provider: 'auto',
-      ssh: { ...EMPTY_SSH },
-      node: cloneNode(EMPTY_NODE),
-      windowsHelper: { ...EMPTY_HELPER },
       allowedApps: [],
       allowedAgents: [],
       approvalWhitelist: [],
-      perPlatformProvider: {},
       devices: [],
       defaultDevice: undefined,
     };
   }
 
-  const ssh = normalizeSshSettings(cfg.ssh);
-  const node = normalizeNodeSettings(cfg.node);
-  const windowsHelper = normalizeWindowsHelperSettings(cfg.windowsHelper);
-
   return {
     enabled: true,
-    provider: (cfg.provider as ComputerUseProviderMode) || 'auto',
-    ssh,
-    node,
-    windowsHelper,
     allowedApps: cfg.allowedApps ?? [],
     allowedAgents: cfg.allowedAgents ?? [],
     approvalWhitelist: cfg.approvalWhitelist || [],
-    perPlatformProvider: cfg.perPlatformProvider || {},
-    devices: normalizeDevices(cfg, { ssh, node, windowsHelper }),
+    devices: normalizeDevices(cfg),
     defaultDevice: cfg.defaultDevice?.trim() || undefined,
   };
 }
@@ -142,77 +122,23 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
 // Devices
 // ---------------------------------------------------------------------------
 
-function normalizeDevices(
-  cfg: ComputerUseConfig,
-  globals: {
-    ssh: ComputerUseSSHSettings;
-    node: ComputerUseNodeSettings;
-    windowsHelper: ComputerUseWindowsHelperSettings;
-  },
-): ComputerUseDeviceSettings[] {
+function normalizeDevices(cfg: ComputerUseConfig): ComputerUseDeviceSettings[] {
   const out: ComputerUseDeviceSettings[] = [];
-  const explicit = cfg.devices;
-
-  if (explicit && Object.keys(explicit).length > 0) {
-    for (const [deviceId, raw] of Object.entries(explicit)) {
-      if (!raw || raw.enabled === false) continue;
-      const provider = inferDeviceProvider(deviceId, raw);
-      out.push({
-        deviceId,
-        platform: normalizeComputerUsePlatform(
-          raw.platform ?? defaultPlatformForProvider(provider),
-        ),
-        provider,
-        label: raw.label?.trim() || undefined,
-        aliases: normalizeAliases(raw.aliases),
-        allowedApps: normalizeAllowedApps(raw),
-        ssh: buildDeviceSsh(raw, provider, globals.ssh),
-        node: buildDeviceNode(raw, provider, globals.node),
-        windowsHelper: buildDeviceHelper(raw, provider, globals.windowsHelper),
-      });
-    }
-    return out;
-  }
-
-  // Legacy top-level blocks become implicit devices with stable ids, so an
-  // existing config works unchanged.
-  if (globals.node.url) {
+  for (const [deviceId, raw] of Object.entries(cfg.devices ?? {})) {
+    if (!raw || raw.enabled === false) continue;
+    const provider = inferDeviceProvider(deviceId, raw);
     out.push({
-      deviceId: 'phone',
-      platform: 'android',
-      provider: 'node',
-      label: 'Phone (mimic)',
-      aliases: ['phone', 'android', '手机'],
-      ssh: { ...EMPTY_SSH },
-      node: cloneNode(globals.node),
-      windowsHelper: { ...EMPTY_HELPER },
+      deviceId,
+      platform: normalizeComputerUsePlatform(raw.platform ?? defaultPlatformForProvider(provider)),
+      provider,
+      label: raw.label?.trim() || undefined,
+      aliases: normalizeAliases(raw.aliases),
+      allowedApps: normalizeAllowedApps(raw),
+      ssh: buildDeviceSsh(raw, provider),
+      node: buildDeviceNode(raw, provider),
+      windowsHelper: buildDeviceHelper(raw, provider),
     });
   }
-  if (globals.windowsHelper.url) {
-    out.push({
-      deviceId: 'windows',
-      platform: 'windows',
-      provider: 'windows-helper',
-      label: 'Windows desktop',
-      aliases: ['windows', 'desktop', 'pc', '电脑', '台式机'],
-      ssh: { ...EMPTY_SSH },
-      node: cloneNode(EMPTY_NODE),
-      windowsHelper: { ...globals.windowsHelper },
-    });
-  }
-  if (globals.ssh.host && globals.ssh.user && globals.ssh.keyPath) {
-    out.push({
-      deviceId: 'ssh',
-      platform: normalizeComputerUsePlatform(globals.ssh.platform ?? 'linux'),
-      provider: 'ssh',
-      label: 'SSH desktop',
-      aliases: ['ssh', 'remote', '远程'],
-      ssh: { ...globals.ssh },
-      node: cloneNode(EMPTY_NODE),
-      windowsHelper: { ...EMPTY_HELPER },
-    });
-  }
-
   return out;
 }
 
@@ -223,7 +149,7 @@ function inferDeviceProvider(
   const explicit = normalizeProviderName(raw.provider);
   if (explicit) return explicit;
 
-  if (raw.windowsHelper || raw.windows_helper) return 'windows-helper';
+  if (raw.windowsHelper) return 'windows-helper';
   if (raw.ssh || raw.host) return 'ssh';
   if (raw.node) return 'node';
   if (raw.platform && normalizeComputerUsePlatform(raw.platform) === 'android') return 'node';
@@ -287,7 +213,6 @@ function normalizeAllowedApps(raw: ComputerUseDeviceConfig): string[] | undefine
 function buildDeviceSsh(
   raw: ComputerUseDeviceConfig,
   provider: ComputerUseDeviceProvider,
-  globalSsh: ComputerUseSSHSettings,
 ): ComputerUseSSHSettings {
   if (raw.ssh) {
     return normalizeSshSettings({
@@ -296,7 +221,7 @@ function buildDeviceSsh(
       host: raw.ssh.host || raw.host || '',
       user: raw.ssh.user || raw.user || '',
       keyPath: raw.ssh.keyPath || raw.keyPath || '',
-    } as ComputerUseConfig['ssh']);
+    } as ComputerUseDeviceConfig['ssh']);
   }
   if (raw.host || raw.user || raw.keyPath) {
     return normalizeSshSettings({
@@ -304,18 +229,19 @@ function buildDeviceSsh(
       user: raw.user ?? '',
       keyPath: raw.keyPath ?? '',
       port: raw.port,
-      jumpHost: raw.jumpHost,
+      jumpHost: raw.jumpHost ?? raw.jump_host,
       display: raw.display,
-    } as ComputerUseConfig['ssh']);
+      hostKeyChecking: raw.hostKeyChecking,
+      knownHostsPath: raw.knownHostsPath,
+    } as ComputerUseDeviceConfig['ssh']);
   }
-  if (provider === 'ssh') return { ...globalSsh };
+  void provider;
   return { ...EMPTY_SSH };
 }
 
 function buildDeviceNode(
   raw: ComputerUseDeviceConfig,
   provider: ComputerUseDeviceProvider,
-  globalNode: ComputerUseNodeSettings,
 ): ComputerUseNodeSettings {
   if (raw.node) return normalizeNodeSettings(raw.node);
   if (raw.url || raw.token) {
@@ -325,16 +251,15 @@ function buildDeviceNode(
       adb: raw.adb,
     });
   }
-  if (provider === 'node') return cloneNode(globalNode);
+  void provider;
   return cloneNode(EMPTY_NODE);
 }
 
 function buildDeviceHelper(
   raw: ComputerUseDeviceConfig,
   provider: ComputerUseDeviceProvider,
-  globalHelper: ComputerUseWindowsHelperSettings,
 ): ComputerUseWindowsHelperSettings {
-  const nested = raw.windowsHelper ?? raw.windows_helper;
+  const nested = raw.windowsHelper;
   if (nested) {
     return {
       url: nested.url || raw.url || '',
@@ -344,16 +269,16 @@ function buildDeviceHelper(
   if (provider === 'windows-helper' && (raw.url || raw.token)) {
     return { url: raw.url ?? '', token: raw.token };
   }
-  if (provider === 'windows-helper') return { ...globalHelper };
+  void provider;
   return { ...EMPTY_HELPER };
 }
 
 // ---------------------------------------------------------------------------
-// Legacy provider blocks
+// Provider blocks
 // ---------------------------------------------------------------------------
 
 /** Normalize the SSH section; all fields default to safe values. */
-export function normalizeSshSettings(cfg?: ComputerUseConfig['ssh']): ComputerUseSSHSettings {
+export function normalizeSshSettings(cfg?: ComputerUseDeviceConfig['ssh']): ComputerUseSSHSettings {
   return {
     host: cfg?.host || '',
     user: cfg?.user || '',
@@ -368,7 +293,9 @@ export function normalizeSshSettings(cfg?: ComputerUseConfig['ssh']): ComputerUs
 }
 
 /** Normalize the node (mimic) section; all fields default to safe values. */
-export function normalizeNodeSettings(cfg?: ComputerUseConfig['node']): ComputerUseNodeSettings {
+export function normalizeNodeSettings(
+  cfg?: ComputerUseDeviceConfig['node'],
+): ComputerUseNodeSettings {
   return {
     url: cfg?.url || '',
     token: cfg?.token || undefined,
@@ -381,7 +308,7 @@ export function normalizeNodeSettings(cfg?: ComputerUseConfig['node']): Computer
 }
 
 export function normalizeWindowsHelperSettings(
-  cfg?: ComputerUseConfig['windowsHelper'],
+  cfg?: ComputerUseDeviceConfig['windowsHelper'],
 ): ComputerUseWindowsHelperSettings {
   return {
     url: cfg?.url || '',

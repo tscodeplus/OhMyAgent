@@ -613,6 +613,41 @@ export interface AgentRuntimeConfig {
 // Computer Use configuration
 // ---------------------------------------------------------------------------
 
+export interface ComputerUseSshConfig {
+  host: string;
+  user: string;
+  keyPath: string;
+  port: number;
+  jumpHost: string;
+  display: string;
+  hostKeyChecking?: 'accept-new' | 'strict';
+  knownHostsPath?: string;
+  /** Target OS of the SSH host (linux | darwin | windows). */
+  platform?: string;
+}
+
+export interface ComputerUseWindowsHelperConfig {
+  /** HTTP base URL of the Session-1 Windows helper. */
+  url: string;
+  /** Bearer token configured on the helper. */
+  token?: string;
+}
+
+export interface ComputerUseNodeConfig {
+  url: string;
+  /** mimic 认证 token(经 x-mimic-token 头发送)。可选。 */
+  token?: string;
+  /** adb 电源/锁屏管理(唤醒/常亮/恢复)。可选,默认不启用。 */
+  adb?: {
+    /** adb 命令或绝对路径,默认 'adb' */
+    path: string;
+    /** 多设备时的序列号 */
+    serial?: string;
+    /** 操作前唤醒/常亮,完成后恢复。默认 false。 */
+    manageScreen: boolean;
+  };
+}
+
 export interface ComputerUseDeviceConfig {
   platform?: string;
   provider?: 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper' | 'windows:helper';
@@ -632,16 +667,16 @@ export interface ComputerUseDeviceConfig {
   jumpHost?: string;
   jump_host?: string;
   display?: string;
+  hostKeyChecking?: 'accept-new' | 'strict';
+  knownHostsPath?: string;
   adb?: { path: string; serial?: string; manageScreen: boolean };
-  ssh?: ComputerUseConfig['ssh'];
-  node?: ComputerUseConfig['node'];
-  windowsHelper?: ComputerUseConfig['windowsHelper'];
-  windows_helper?: ComputerUseConfig['windowsHelper'];
+  ssh?: ComputerUseSshConfig;
+  node?: ComputerUseNodeConfig;
+  windowsHelper?: ComputerUseWindowsHelperConfig;
 }
 
 export interface ComputerUseConfig {
   enabled: boolean;
-  provider?: 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper';
   allowedApps: string[];
   allowedAgents?: string[];
   approvalWhitelist: string[];
@@ -649,39 +684,6 @@ export interface ComputerUseConfig {
   devices?: Record<string, ComputerUseDeviceConfig>;
   /** Device used when a tool call does not name one. */
   defaultDevice?: string;
-  ssh?: {
-    host: string;
-    user: string;
-    keyPath: string;
-    port: number;
-    jumpHost: string;
-    display: string;
-    hostKeyChecking?: 'accept-new' | 'strict';
-    knownHostsPath?: string;
-    /** Target OS of the SSH host (linux | darwin | windows). */
-    platform?: string;
-  };
-  windowsHelper?: {
-    /** HTTP base URL of the Session-1 Windows helper. */
-    url: string;
-    /** Bearer token configured on the helper. */
-    token?: string;
-  };
-  node?: {
-    url: string;
-    /** mimic 认证 token(经 x-mimic-token 头发送)。可选。 */
-    token?: string;
-    /** adb 电源/锁屏管理(唤醒/常亮/恢复)。可选,默认不启用。 */
-    adb?: {
-      /** adb 命令或绝对路径,默认 'adb' */
-      path: string;
-      /** 多设备时的序列号 */
-      serial?: string;
-      /** 操作前唤醒/常亮,完成后恢复。默认 false。 */
-      manageScreen: boolean;
-    };
-  };
-  perPlatformProvider?: Record<string, string>;
 }
 
 // ---------------------------------------------------------------------------

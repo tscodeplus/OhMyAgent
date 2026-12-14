@@ -102,15 +102,28 @@ describe('config mapping completeness', () => {
   });
 });
 
-describe('computer_use.windows_helper round trip', () => {
-  it('keeps the `${CUA_HELPER_TOKEN}` reference across a WebUI save', () => {
+describe('computer_use.devices round trip', () => {
+  it('keeps `${...}` tokens and snake_case fields across a WebUI save', () => {
     const raw = yamlToAppConfigRaw({
       computer_use: {
         enabled: true,
-        provider: 'windows-helper',
-        windows_helper: {
-          url: 'http://100.64.0.2:8765',
-          token: '${CUA_HELPER_TOKEN}',
+        devices: {
+          desktop: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            allowed_apps: ['notepad'],
+            url: 'http://100.64.0.2:8765',
+            token: '${CUA_HELPER_TOKEN}',
+          },
+          box: {
+            platform: 'linux',
+            provider: 'ssh',
+            host: '10.0.0.5',
+            user: 'me',
+            key_path: '~/.ssh/id_ed25519',
+            port: 22,
+            display: ':0',
+          },
         },
       },
     }) as Record<string, any>;
@@ -118,9 +131,21 @@ describe('computer_use.windows_helper round trip', () => {
     // `yamlToAppConfigRaw` reads the un-interpolated YAML; the write side must
     // reproduce the same snake_case shape or the settings form silently drops it.
     const yaml = jsConfigToYaml(raw, {}) as Record<string, any>;
-    expect(yaml.computer_use.windows_helper).toEqual({
+    expect(yaml.computer_use.devices.desktop).toEqual({
+      platform: 'windows',
+      provider: 'windows-helper',
+      allowed_apps: ['notepad'],
       url: 'http://100.64.0.2:8765',
       token: '${CUA_HELPER_TOKEN}',
+    });
+    expect(yaml.computer_use.devices.box).toEqual({
+      platform: 'linux',
+      provider: 'ssh',
+      host: '10.0.0.5',
+      user: 'me',
+      key_path: '~/.ssh/id_ed25519',
+      port: 22,
+      display: ':0',
     });
   });
 });

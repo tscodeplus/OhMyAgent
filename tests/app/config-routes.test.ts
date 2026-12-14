@@ -512,9 +512,9 @@ describe('GET /api/config — mcp credential masking', () => {
   });
 });
 
-// ─── Windows CUA helper: raw config + .env-backed token ───
+// ─── .env-backed secrets ───
 
-describe('GET /api/config / PUT /api/config/env — windows helper token', () => {
+describe('PUT /api/config/env', () => {
   let app: ReturnType<typeof Fastify>;
   let dir: string;
   let configPath: string;
@@ -526,9 +526,14 @@ describe('GET /api/config / PUT /api/config/env — windows helper token', () =>
     piAi: { provider: 'openai', model: 'gpt-4' },
     computerUse: {
       enabled: true,
-      provider: 'windows-helper',
-      // What loadConfig() returns: the ${...} placeholder already expanded.
-      windowsHelper: { url: 'http://100.64.0.2:8765', token: 'real-secret' },
+      devices: {
+        desktop: {
+          platform: 'windows',
+          provider: 'windows-helper',
+          url: 'http://100.64.0.2:8765',
+          token: 'real-secret',
+        },
+      },
     },
   };
 
@@ -547,10 +552,12 @@ describe('GET /api/config / PUT /api/config/env — windows helper token', () =>
       [
         'computer_use:',
         '  enabled: true',
-        '  provider: windows-helper',
-        '  windows_helper:',
-        '    url: http://100.64.0.2:8765',
-        '    token: ${CUA_HELPER_TOKEN}',
+        '  devices:',
+        '    desktop:',
+        '      platform: windows',
+        '      provider: windows-helper',
+        '      url: http://100.64.0.2:8765',
+        '      token: ${CUA_HELPER_TOKEN}',
         '',
       ].join('\n'),
       'utf-8',
@@ -578,18 +585,7 @@ describe('GET /api/config / PUT /api/config/env — windows helper token', () =>
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('serves the raw `${CUA_HELPER_TOKEN}` placeholder, not the expanded secret', async () => {
-    const res = await app.inject({ method: 'GET', url: '/api/config' });
-    expect(res.statusCode).toBe(200);
-
-    expect(res.json().computerUse.windowsHelper).toEqual({
-      url: 'http://100.64.0.2:8765',
-      token: '${CUA_HELPER_TOKEN}',
-    });
-    expect(res.body).not.toContain('real-secret');
-  });
-
-  it('writes the token to .env and references it from config.yaml', async () => {
+  it('writes the token to .env without touching config.yaml', async () => {
     const res = await app.inject({
       method: 'PUT',
       url: '/api/config/env',
@@ -604,7 +600,8 @@ describe('GET /api/config / PUT /api/config/env — windows helper token', () =>
     const env = readFileSync(envPath, 'utf-8');
     expect(env).toContain('CUA_HELPER_TOKEN=new-token');
     expect(process.env.CUA_HELPER_TOKEN).toBe('new-token');
-    expect(readConfig().computer_use.windows_helper.token).toBe('${CUA_HELPER_TOKEN}');
+    // The device keeps its ${CUA_HELPER_TOKEN} reference.
+    expect(readConfig().computer_use.devices.desktop.token).toBe('${CUA_HELPER_TOKEN}');
   });
 
   it('rejects env keys that are not on the write allow-list', async () => {
@@ -627,5 +624,165 @@ describe('GET /api/config / PUT /api/config/env — windows helper token', () =>
 
     expect(res.statusCode).toBe(400);
     expect(existsSync(envPath)).toBe(false);
+  });
+});
+
+// ─── Computer Use devices: raw read + camelCase write ───
+
+describe('GET/PUT /api/config — computer_use.devices', () => {
+  let app: ReturnType<typeof Fastify>;
+  let dir: string;
+  let configPath: string;
+  let previousConfigFile: string | undefined;
+
+  // What loadConfig() returns: the ${...} placeholders already expanded.
+  const liveConfig = {
+    piAi: { provider: 'openai', model: 'gpt-4' },
+    computerUse: {
+      enabled: true,
+      defaultDevice: 'desktop',
+      devices: {
+        desktop: {
+          platform: 'windows',
+          provider: 'windows-helper',
+          enabled: true,
+          url: 'http://100.64.0.2:8765',
+          token: 'real-secret',
+        },
+      },
+    },
+  };
+
+  function readConfig(): Record<string, any> {
+    return (parseYaml(readFileSync(configPath, 'utf-8')) ?? {}) as Record<string, any>;
+  }
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    dir = mkdtempSync(join(tmpdir(), 'oma-config-devices-'));
+    configPath = join(dir, 'config.yaml');
+    writeFileSync(
+      configPath,
+      [
+        'computer_use:',
+        '  enabled: true',
+        '  default_device: desktop',
+        '  devices:',
+        '    desktop:',
+        '      platform: windows',
+        '      provider: windows-helper',
+        '      url: http://100.64.0.2:8765',
+        '      token: ${CUA_HELPER_TOKEN}',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    previousConfigFile = process.env.CONFIG_FILE;
+    process.env.CONFIG_FILE = configPath;
+
+    app = Fastify({ logger: false });
+    registerConfigRoutes(app, {
+      getConfig: () => liveConfig as any,
+      configPath,
+    });
+    await app.ready();
+  });
+
+  afterEach(async () => {
+    await app.close();
+    if (previousConfigFile === undefined) delete process.env.CONFIG_FILE;
+    else process.env.CONFIG_FILE = previousConfigFile;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('serves the raw device block so a ${ENV} token is not expanded', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/config' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().computerUse.devices).toEqual({
+      desktop: {
+        platform: 'windows',
+        provider: 'windows-helper',
+        url: 'http://100.64.0.2:8765',
+        token: '${CUA_HELPER_TOKEN}',
+      },
+    });
+    expect(res.body).not.toContain('real-secret');
+  });
+
+  it('writes the editor shape as snake_case YAML and keeps the device token', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config',
+      payload: {
+        computerUse: {
+          devices: {
+            desktop: {
+              platform: 'windows',
+              provider: 'windows-helper',
+              enabled: true,
+              label: 'Desktop',
+              aliases: ['pc', '台式机'],
+              allowedApps: ['*'],
+              url: 'http://100.64.0.2:8765',
+              token: '${CUA_HELPER_TOKEN}',
+            },
+            'linux-box': {
+              platform: 'linux',
+              provider: 'ssh',
+              enabled: true,
+              host: '10.0.0.5',
+              user: 'me',
+              port: 2222,
+              keyPath: '~/.ssh/id_ed25519',
+              display: ':0',
+              hostKeyChecking: 'strict',
+              knownHostsPath: '/home/me/known_hosts',
+            },
+          },
+          defaultDevice: 'desktop',
+        },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const saved = readConfig().computer_use;
+    expect(saved.default_device).toBe('desktop');
+    expect(saved.devices.desktop).toEqual({
+      platform: 'windows',
+      provider: 'windows-helper',
+      enabled: true,
+      label: 'Desktop',
+      aliases: ['pc', '台式机'],
+      allowed_apps: ['*'],
+      url: 'http://100.64.0.2:8765',
+      token: '${CUA_HELPER_TOKEN}',
+    });
+    expect(saved.devices['linux-box']).toEqual({
+      platform: 'linux',
+      provider: 'ssh',
+      enabled: true,
+      host: '10.0.0.5',
+      user: 'me',
+      port: 2222,
+      key_path: '~/.ssh/id_ed25519',
+      display: ':0',
+      host_key_checking: 'strict',
+      known_hosts_path: '/home/me/known_hosts',
+    });
+  });
+
+  it('deletes the devices block and default_device when the editor clears them', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config',
+      payload: { computerUse: { devices: {}, defaultDevice: '' } },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const saved = readConfig().computer_use;
+    expect(saved.devices).toBeUndefined();
+    expect(saved.default_device).toBeUndefined();
   });
 });

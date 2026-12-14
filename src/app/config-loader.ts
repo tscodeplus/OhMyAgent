@@ -1269,9 +1269,6 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const memAuxCfg = root.memory_aux_models as YamlNode;
   const cuCfg = root.computer_use as YamlNode;
   const mcpCfg = root.mcp as YamlNode;
-  const cuSSH = cuCfg?.ssh as YamlNode;
-  const cuNode = cuCfg?.node as YamlNode;
-  const cuHelper = (cuCfg?.windows_helper ?? cuCfg?.windowsHelper) as YamlNode;
   const cuDevices = cuCfg?.devices;
 
   const raw: Record<string, unknown> = {
@@ -1551,67 +1548,12 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     computerUse: cuCfg
       ? {
           enabled: yamlBool(cuCfg?.enabled, false, 'cuCfg?.enabled'),
-          provider: cuCfg.provider ? str(cuCfg.provider, 'auto', 'cuCfg.provider') : undefined,
           allowedApps:
             cuCfg.allowed_apps != null
               ? strList(cuCfg.allowed_apps, '', 'cuCfg.allowed_apps')
               : undefined,
           allowedAgents: strList(cuCfg.allowed_agents, '', 'cuCfg.allowed_agents'),
           approvalWhitelist: strList(cuCfg.approval_whitelist, '', 'cuCfg.approval_whitelist'),
-          ssh: cuSSH
-            ? {
-                host: str(cuSSH.host, '', 'cuSSH.host'),
-                user: str(cuSSH.user, '', 'cuSSH.user'),
-                keyPath: str(cuSSH.key_path ?? cuSSH.keyPath, '', 'cuSSH.key_path'),
-                port: num(cuSSH.port, 22, 'cuSSH.port'),
-                jumpHost: str(cuSSH.jump_host ?? cuSSH.jumpHost, '', 'cuSSH.jump_host'),
-                display: str(cuSSH.display, ':0', 'cuSSH.display'),
-                hostKeyChecking:
-                  str(
-                    cuSSH.host_key_checking ?? cuSSH.hostKeyChecking,
-                    'accept-new',
-                    'cuSSH.host_key_checking',
-                  ) === 'strict'
-                    ? 'strict'
-                    : 'accept-new',
-                knownHostsPath: str(
-                  cuSSH.known_hosts_path ?? cuSSH.knownHostsPath,
-                  '',
-                  'cuSSH.known_hosts_path',
-                ),
-                platform: cuSSH.platform ? str(cuSSH.platform, '', 'cuSSH.platform') : undefined,
-              }
-            : undefined,
-          windowsHelper: cuHelper
-            ? {
-                url: str(cuHelper.url, '', 'cuHelper.url'),
-                token: cuHelper.token ? str(cuHelper.token, '', 'cuHelper.token') : undefined,
-              }
-            : undefined,
-          node: cuNode
-            ? {
-                url: str(cuNode.url, '', 'cuNode.url'),
-                token: cuNode.token ? str(cuNode.token, '', 'cuNode.token') : undefined,
-                adb: cuNode.adb
-                  ? {
-                      path: str(cuNode.adb.path, 'adb', 'cuNode.adb.path'),
-                      serial: cuNode.adb.serial
-                        ? str(cuNode.adb.serial, '', 'cuNode.adb.serial')
-                        : undefined,
-                      // 兼容 snake_case(手写 YAML)与 camelCase(WebUI 保存),camelCase 优先
-                      manageScreen:
-                        cuNode.adb.manageScreen !== undefined
-                          ? Boolean(cuNode.adb.manageScreen)
-                          : cuNode.adb.manage_screen !== undefined
-                            ? Boolean(cuNode.adb.manage_screen)
-                            : false,
-                    }
-                  : undefined,
-              }
-            : undefined,
-          perPlatformProvider: cuCfg.per_platform_provider
-            ? (cuCfg.per_platform_provider as Record<string, unknown> as Record<string, string>)
-            : undefined,
           devices: cuDevices ? mapComputerUseDevices(cuDevices) : undefined,
           defaultDevice: cuCfg.default_device
             ? str(cuCfg.default_device, '', 'cuCfg.default_device')
@@ -1862,6 +1804,8 @@ function mapComputerUseDevices(
             ? strList(d.allowedApps, '', `devices.${deviceId}.allowedApps`)
             : undefined,
       enabled: d.enabled !== undefined ? Boolean(d.enabled) : undefined,
+      // Flat connection fields: the device editor writes them, and
+      // `normalizeComputerUseSettings()` reads them when no nested block exists.
       url: d.url !== undefined ? str(d.url, '', `devices.${deviceId}.url`) : undefined,
       token: d.token !== undefined ? str(d.token, '', `devices.${deviceId}.token`) : undefined,
       host: d.host !== undefined ? str(d.host, '', `devices.${deviceId}.host`) : undefined,
@@ -1881,6 +1825,20 @@ function mapComputerUseDevices(
             : undefined,
       display:
         d.display !== undefined ? str(d.display, ':0', `devices.${deviceId}.display`) : undefined,
+      hostKeyChecking:
+        d.host_key_checking !== undefined || d.hostKeyChecking !== undefined
+          ? str(
+              d.host_key_checking ?? d.hostKeyChecking,
+              'accept-new',
+              `devices.${deviceId}.host_key_checking`,
+            ) === 'strict'
+            ? ('strict' as const)
+            : ('accept-new' as const)
+          : undefined,
+      knownHostsPath:
+        d.known_hosts_path !== undefined || d.knownHostsPath !== undefined
+          ? str(d.known_hosts_path ?? d.knownHostsPath, '', `devices.${deviceId}.known_hosts_path`)
+          : undefined,
       adb:
         d.adb && typeof d.adb === 'object'
           ? (() => {
@@ -2006,6 +1964,8 @@ function toYamlComputerUseDevices(raw: unknown): Record<string, unknown> | undef
     copy('port', 'port');
     copy('jumpHost', 'jump_host');
     copy('display', 'display');
+    copy('hostKeyChecking', 'host_key_checking');
+    copy('knownHostsPath', 'known_hosts_path');
     copy('adb', 'adb');
     if (d.ssh && typeof d.ssh === 'object') {
       const s = d.ssh as Record<string, unknown>;
@@ -2238,31 +2198,18 @@ export function jsConfigToYaml(
         };
         const c = yaml.computer_use as Record<string, unknown>;
         if (cu.enabled !== undefined) c.enabled = cu.enabled;
-        if (cu.provider !== undefined) c.provider = cu.provider;
-        if (cu.ssh) {
-          const ssh = cu.ssh as Record<string, unknown>;
-          c.ssh = { ...((c.ssh as Record<string, unknown>) || {}) };
-          const s = c.ssh as Record<string, unknown>;
-          if (ssh.host !== undefined) s.host = ssh.host;
-          if (ssh.user !== undefined) s.user = ssh.user;
-          if (ssh.port !== undefined) s.port = ssh.port;
-          if (ssh.keyPath !== undefined) s.key_path = ssh.keyPath;
-          if (ssh.jumpHost !== undefined) s.jump_host = ssh.jumpHost;
-        }
-        if (cu.node) c.node = cu.node;
+        if (cu.allowedApps !== undefined) c.allowed_apps = cu.allowedApps;
+        if (cu.allowedAgents !== undefined) c.allowed_agents = cu.allowedAgents;
+        if (cu.approvalWhitelist !== undefined) c.approval_whitelist = cu.approvalWhitelist;
         if (cu.devices !== undefined) {
-          c.devices = toYamlComputerUseDevices(cu.devices);
+          const devices = toYamlComputerUseDevices(cu.devices);
+          if (devices) c.devices = devices;
+          else delete c.devices;
         }
-        if (cu.defaultDevice !== undefined) c.default_device = cu.defaultDevice;
-        if (cu.windowsHelper) {
-          const helper = cu.windowsHelper as Record<string, unknown>;
-          c.windows_helper = { ...((c.windows_helper as Record<string, unknown>) || {}) };
-          const w = c.windows_helper as Record<string, unknown>;
-          if (helper.url !== undefined) w.url = helper.url;
-          // An empty token means "unchanged": the settings form never submits
-          // the placeholder it was shown, and clearing a working token would
-          // take the desktop offline for no reason.
-          if (typeof helper.token === 'string' && helper.token !== '') w.token = helper.token;
+        if (cu.defaultDevice !== undefined) {
+          // An empty selection removes the key instead of persisting "".
+          if (cu.defaultDevice === '') delete c.default_device;
+          else c.default_device = cu.defaultDevice;
         }
         break;
       }

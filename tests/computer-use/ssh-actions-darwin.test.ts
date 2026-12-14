@@ -1,34 +1,22 @@
 import { describe, it, expect, vi } from 'vitest';
 import { SSHComputerUseProvider } from '../../src/computer-use/providers/ssh-provider.js';
 import { runSwiftAx, SWIFT_AX_TOOL_SOURCE } from '../../src/computer-use/ssh-actions-darwin.js';
-import type { ComputerUseSettings } from '../../src/computer-use/settings.js';
+import type { ComputerUseSSHSettings } from '../../src/computer-use/settings.js';
 import type { Ctx, Lease, UIElement } from '../../src/computer-use/types.js';
 
 // ---------------------------------------------------------------------------
 // Helpers (mirror of ssh-provider.test.ts)
 // ---------------------------------------------------------------------------
 
-const BASE_SETTINGS: ComputerUseSettings = {
-  enabled: true,
-  provider: 'ssh',
-  ssh: {
-    host: 'test-host',
-    user: 'test-user',
-    keyPath: '/tmp/test-key',
-    port: 22,
-    jumpHost: '',
-    display: ':0',
-    hostKeyChecking: 'accept-new',
-    knownHostsPath: '',
-  },
-  node: { url: '' },
-  windowsHelper: { url: '', token: undefined },
-  allowedApps: [],
-  allowedAgents: [],
-  approvalWhitelist: [],
-  perPlatformProvider: { linux: '', win32: '', darwin: '' },
-  devices: [],
-  defaultDevice: undefined,
+const BASE_SSH: ComputerUseSSHSettings = {
+  host: 'test-host',
+  user: 'test-user',
+  keyPath: '/tmp/test-key',
+  port: 22,
+  jumpHost: '',
+  display: ':0',
+  hostKeyChecking: 'accept-new',
+  knownHostsPath: '',
 };
 
 const DEFAULT_CTX: Ctx = { sessionPath: '/test', agentId: 'test-agent' };
@@ -55,12 +43,12 @@ function createMockSSHPool(
 
 function createProvider(options?: {
   responses?: Record<string, { stdout: string; stderr: string; exitCode: number }>;
-  settings?: ComputerUseSettings;
+  ssh?: ComputerUseSSHSettings;
 }) {
   const mockPool = createMockSSHPool(options?.responses ?? {});
   const provider = new SSHComputerUseProvider({
     sshPool: mockPool as any,
-    settings: options?.settings ?? BASE_SETTINGS,
+    ssh: options?.ssh ?? BASE_SSH,
   });
 
   return { provider, mockPool };
@@ -139,7 +127,7 @@ describe('SSHComputerUseProvider macOS support', () => {
         }),
         destroy: vi.fn(),
       } as any,
-      settings: BASE_SETTINGS,
+      ssh: BASE_SSH,
     });
     // Force remote OS detection to darwin.
     await provider.listApps(DEFAULT_CTX);
@@ -585,7 +573,7 @@ describe('SSHComputerUseProvider macOS support', () => {
         }),
         destroy: vi.fn(),
       } as any,
-      settings: BASE_SETTINGS,
+      ssh: BASE_SSH,
     });
     await provider.listApps(DEFAULT_CTX);
     const lease = makeLease({
@@ -696,7 +684,7 @@ describe('SSHComputerUseProvider macOS support', () => {
         }),
         destroy: vi.fn(),
       } as any,
-      settings: BASE_SETTINGS,
+      ssh: BASE_SSH,
     });
     await provider.listApps(DEFAULT_CTX);
     const lease = makeLease({
@@ -748,7 +736,7 @@ describe('SSHComputerUseProvider macOS support', () => {
         }),
         destroy: vi.fn(),
       } as any,
-      settings: BASE_SETTINGS,
+      ssh: BASE_SSH,
     });
     await provider.listApps(DEFAULT_CTX);
     const lease = makeLease({
@@ -1126,7 +1114,7 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
         }),
         destroy: vi.fn(),
       } as any,
-      settings: BASE_SETTINGS,
+      ssh: BASE_SSH,
     });
     await provider.listApps(DEFAULT_CTX);
     const lease = makeLease({

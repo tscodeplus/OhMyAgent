@@ -19,32 +19,6 @@ describe('normalizeComputerUseSettings — devices', () => {
     expect(settings.defaultDevice).toBeUndefined();
   });
 
-  it('folds legacy node/windows_helper/ssh blocks into named devices', () => {
-    const settings = normalizeComputerUseSettings(
-      base({
-        node: { url: 'http://127.0.0.1:8473' },
-        windowsHelper: { url: 'http://192.168.1.10:8765', token: 't' },
-        ssh: {
-          host: '192.168.1.20',
-          user: 'me',
-          keyPath: '~/.ssh/id_ed25519',
-          port: 22,
-          jumpHost: '',
-          display: ':0',
-          platform: 'darwin',
-        },
-      }),
-    );
-
-    const byId = new Map(settings.devices.map((d) => [d.deviceId, d]));
-    expect(byId.get('phone')).toMatchObject({ platform: 'android', provider: 'node' });
-    expect(byId.get('windows')).toMatchObject({
-      platform: 'windows',
-      provider: 'windows-helper',
-    });
-    expect(byId.get('ssh')).toMatchObject({ platform: 'darwin', provider: 'ssh' });
-  });
-
   it('parses explicit devices with flat connection fields', () => {
     const settings = normalizeComputerUseSettings(
       base({

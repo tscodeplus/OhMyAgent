@@ -39,9 +39,6 @@ function isMapping(value: unknown): value is Record<string, unknown> {
  */
 export const WRITABLE_ENV_KEYS = ['CUA_HELPER_TOKEN'] as const;
 
-/** How `config.yaml` references the helper token (`${VAR}` interpolation). */
-export const CUA_HELPER_TOKEN_REF = '${CUA_HELPER_TOKEN}';
-
 type WritableEnvKey = (typeof WRITABLE_ENV_KEYS)[number];
 
 function isWritableEnvKey(key: string): key is WritableEnvKey {
@@ -146,53 +143,29 @@ function rawMaskedServers(
 }
 
 /**
- * Raw `computer_use.windows_helper` as written in `config.yaml`.
+ * Raw `computer_use.devices` as written in `config.yaml` (un-interpolated).
  *
- * The loaded config is env-interpolated, so `token: ${CUA_HELPER_TOKEN}` comes
- * back as the real secret. Echoing that to the settings form and saving it
- * would bake the token into the file and silently drop the indirection — the
- * same round-trip trap the raw MCP servers avoid. Unknown/unreadable YAML keeps
- * the normalised section instead of failing the whole settings page.
+ * The device editor writes the whole block back, so every `${ENV}` placeholder
+ * inside it (node/helper tokens) must survive the read. Serving the normalised
+ * devices would expand them and bake the secret into `config.yaml` on save.
  *
- * `undefined` means "nothing raw to prefer" (no file, no section, no helper).
+ * `undefined` keeps the normalised section (no file, no devices, unreadable).
  */
-function rawWindowsHelper(): Record<string, unknown> | undefined {
+function rawComputerUseDevices(): Record<string, Record<string, unknown>> | undefined {
   try {
     const root = readRawConfigFile();
     const cu = root.computer_use ?? root.computerUse;
     if (!isMapping(cu)) return undefined;
-    const helper = cu.windows_helper ?? cu.windowsHelper;
-    if (!isMapping(helper)) return undefined;
-    return {
-      url: typeof helper.url === 'string' ? helper.url : '',
-      ...(typeof helper.token === 'string' ? { token: helper.token } : {}),
-    };
+    const devices = cu.devices;
+    if (!isMapping(devices)) return undefined;
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [id, entry] of Object.entries(devices)) {
+      if (isMapping(entry)) out[id] = entry;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
   } catch {
     return undefined;
   }
-}
-
-/**
- * Make `config.yaml` reference `CUA_HELPER_TOKEN` after the value was written
- * to `.env`. Without the reference the loader never reads the variable and the
- * saved token has no effect.
- */
-async function ensureHelperTokenReference(): Promise<void> {
-  await mutateConfigYaml((doc) => {
-    const root = readConfigObject(doc);
-    const cu = isMapping(root.computer_use) ? root.computer_use : {};
-    const helper = isMapping(cu.windows_helper)
-      ? cu.windows_helper
-      : isMapping(cu.windowsHelper)
-        ? cu.windowsHelper
-        : {};
-    if (helper.token === CUA_HELPER_TOKEN_REF) return;
-    helper.token = CUA_HELPER_TOKEN_REF;
-    cu.windows_helper = helper;
-    delete cu.windowsHelper;
-    root.computer_use = cu;
-    applyConfigObject(doc, root);
-  });
 }
 
 interface ConfigRouteConfig {
@@ -250,13 +223,13 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
       if (rawServers) mcp.servers = rawServers;
       body = { ...body, mcp };
     }
-    const helper = rawWindowsHelper();
-    if (helper) {
+    const rawDevices = rawComputerUseDevices();
+    if (rawDevices) {
       body = {
         ...body,
         computerUse: {
           ...(isMapping(config.computerUse) ? config.computerUse : {}),
-          windowsHelper: helper,
+          devices: rawDevices,
         },
       };
     }
@@ -302,18 +275,6 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(400).send({ error: `Could not write .env: ${message}` });
-    }
-
-    // The CUA token only reaches the provider through the `${VAR}` reference.
-    if (values.CUA_HELPER_TOKEN) {
-      try {
-        await ensureHelperTokenReference();
-      } catch (err) {
-        app.log.warn({ err }, '[config] Failed to reference CUA_HELPER_TOKEN in config.yaml');
-        return reply
-          .status(500)
-          .send({ error: 'Saved to .env, but config.yaml could not be updated' });
-      }
     }
 
     // Reload now rather than relying on the watcher: it is not armed when
@@ -647,6 +608,20 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
 
         // 5. Convert JS config shape → YAML shape (inverse of yamlToAppConfigRaw)
         const yamlBody = jsConfigToYaml(expanded, existing);
+
+        // Computer Use devices are a replacement set: `jsConfigToYaml()` drops
+        // the key when the editor removed every device, but `deepMerge()`
+        // would then keep the old block. The whole-object writers (the device
+        // editor) replace the section; a dotted sub-path still merges.
+        const replacesCuSection =
+          // Nested object form, or the dot-notation keys the settings page uses.
+          typeof updates.computerUse === 'object' ||
+          Object.prototype.hasOwnProperty.call(updates, 'computerUse.devices') ||
+          Object.prototype.hasOwnProperty.call(updates, 'computerUse.defaultDevice');
+        if (replacesCuSection && isMapping(yamlBody.computer_use)) {
+          existing.computer_use = yamlBody.computer_use;
+          delete yamlBody.computer_use;
+        }
 
         // Merge updates into existing YAML
         deepMerge(existing, yamlBody);

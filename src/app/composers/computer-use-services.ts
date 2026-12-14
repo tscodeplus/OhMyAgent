@@ -4,6 +4,9 @@
  * Extracted from bootstrap.ts (Phase 9c). Detects the runtime platform (WSL,
  * Termux, native), builds the device registry — one entry per machine, with
  * its provider protocol — and creates the ComputerUseHost.
+ *
+ * Devices are the only configuration shape: there is no gateway-wide
+ * `provider:` mode anymore, so `local` is a device protocol like any other.
  */
 
 import { existsSync } from 'node:fs';
@@ -58,33 +61,19 @@ export async function createComputerUseServices(
   const devices = new ComputerDeviceRegistry();
 
   // ── Local machine provider (the gateway's own OS) ────────────────────────
-  // Registered as the implicit "local" device. On Termux there is no local
-  // desktop, so only remote devices apply.
+  // Constructed only when a configured device uses `provider: local`; it is
+  // never registered under an implicit id.
   let localProvider: ComputerUseProvider | undefined;
   let localPlatform: string | undefined;
-  const registerLocalDevice = (provider: ComputerUseProvider, platform: string): void => {
-    localProvider = provider;
-    localPlatform = normalizeComputerUsePlatform(platform);
-    devices.register({
-      deviceId: 'local',
-      platform,
-      providerId: provider.providerId,
-      label: 'This machine',
-      aliases: ['local', 'this machine', '本机'],
-      provider,
-    });
-    logger.info(
-      { deviceId: 'local', providerId: provider.providerId, platform },
-      'Computer Use: registered local device',
-    );
-  };
-
   if (isWSL || process.platform === 'win32') {
-    registerLocalDevice(new LocalWindowsProvider({ logger }), 'windows');
+    localProvider = new LocalWindowsProvider({ logger });
+    localPlatform = 'windows';
   } else if (process.platform === 'darwin' && !isTermux) {
-    registerLocalDevice(new LocalDarwinProvider({ logger }), 'darwin');
+    localProvider = new LocalDarwinProvider({ logger });
+    localPlatform = 'darwin';
   } else if (process.platform === 'linux' && !isWSL && !isTermux) {
-    registerLocalDevice(new LocalLinuxProvider({ logger }), 'linux');
+    localProvider = new LocalLinuxProvider({ logger });
+    localPlatform = 'linux';
   } else if (isTermux) {
     logger.info('Computer Use: Termux detected, skipping native local providers');
   }
@@ -92,8 +81,6 @@ export async function createComputerUseServices(
   // ── Configured devices ───────────────────────────────────────────────────
   for (const device of cuaSettings.devices) {
     try {
-      // A configured `local` device reuses the implicit local provider (one
-      // UIA/AT-SPI runtime per process) but keeps the operator's device id.
       if (device.provider === 'local') {
         if (!localProvider || normalizeComputerUsePlatform(device.platform) !== localPlatform) {
           logger.warn(
@@ -111,6 +98,10 @@ export async function createComputerUseServices(
           allowedApps: device.allowedApps,
           provider: localProvider,
         });
+        logger.info(
+          { deviceId: device.deviceId, providerId: localProvider.providerId },
+          'Computer Use: registered local device',
+        );
         continue;
       }
 
@@ -146,7 +137,7 @@ export async function createComputerUseServices(
 
   if (devices.size === 0) {
     logger.warn(
-      'Computer Use is enabled but no devices are configured — every computer_use call will fail with DEVICE_REQUIRED. Configure computer_use.devices (or the legacy node/windows_helper/ssh blocks).',
+      'Computer Use is enabled but no devices are configured — every computer_use call will fail with DEVICE_REQUIRED. Configure computer_use.devices.',
     );
   }
 
@@ -198,7 +189,7 @@ function createDeviceProvider(
         );
         return undefined;
       }
-      return new NodeComputerUseProvider({ settings: settingsFor(device), logger });
+      return new NodeComputerUseProvider({ node: device.node, logger });
 
     case 'ssh': {
       const ssh = device.ssh;
@@ -219,7 +210,7 @@ function createDeviceProvider(
         hostKeyChecking: ssh.hostKeyChecking,
         knownHostsPath: ssh.knownHostsPath || undefined,
       });
-      return new SSHComputerUseProvider({ sshPool, settings: settingsFor(device), logger });
+      return new SSHComputerUseProvider({ sshPool, ssh, logger });
     }
 
     default:
@@ -229,23 +220,6 @@ function createDeviceProvider(
       );
       return undefined;
   }
-}
-
-/** Build a ComputerUseSettings-shaped object for a provider bound to one device. */
-function settingsFor(device: ComputerUseDeviceSettings) {
-  return {
-    enabled: true,
-    provider: 'auto' as const,
-    ssh: device.ssh,
-    node: device.node,
-    windowsHelper: device.windowsHelper,
-    allowedApps: device.allowedApps ?? [],
-    allowedAgents: [],
-    approvalWhitelist: [],
-    perPlatformProvider: {},
-    devices: [device],
-    defaultDevice: device.deviceId,
-  };
 }
 
 function resolveDefaultDeviceId(
@@ -259,27 +233,6 @@ function resolveDefaultDeviceId(
       { defaultDevice: settings.defaultDevice },
       'Computer Use: default_device is not a registered device',
     );
-  }
-
-  // Legacy `provider:` mode still picks a device, so existing configs keep
-  // working after the device refactor.
-  if (settings.provider !== 'auto') {
-    const wanted =
-      settings.provider === 'windows-helper' ? 'windows:helper' : String(settings.provider);
-    const match = devices
-      .list()
-      .find(
-        (d) => d.providerId === wanted || (wanted === 'local' && d.providerId.endsWith(':local')),
-      );
-    if (match) return match.deviceId;
-  }
-
-  // Legacy per-platform override, keyed by the gateway platform (not the
-  // target): retained for backwards compatibility only.
-  const override = settings.perPlatformProvider[process.platform];
-  if (override) {
-    const match = devices.list().find((d) => d.providerId === override || d.deviceId === override);
-    if (match) return match.deviceId;
   }
 
   if (devices.size === 1) return devices.list()[0].deviceId;

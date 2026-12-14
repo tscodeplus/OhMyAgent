@@ -181,7 +181,7 @@ describe('loadConfig', () => {
     );
   });
 
-  it('yaml → loadConfig → settings normalize:computer_use.node token/adb 链路生效', () => {
+  it('yaml → loadConfig → settings normalize: device node token/adb 链路生效', () => {
     const dir = mkdtempSync(join(tmpdir(), 'oma-cu-'));
     const yamlPath = join(dir, 'config.yaml');
     writeFileSync(
@@ -191,14 +191,16 @@ describe('loadConfig', () => {
   api_key: sk-test
 computer_use:
   enabled: true
-  provider: node
-  node:
-    url: http://192.168.1.201:8080
-    token: secret-token
-    adb:
-      path: /custom/adb
-      serial: emulator-5554
-      manage_screen: true
+  devices:
+    phone:
+      platform: android
+      provider: node
+      url: http://192.168.1.201:8080
+      token: secret-token
+      adb:
+        path: /custom/adb
+        serial: emulator-5554
+        manage_screen: true
 `,
       'utf-8',
     );
@@ -208,12 +210,15 @@ computer_use:
     const settings = normalizeComputerUseSettings(config.computerUse);
 
     expect(settings.enabled).toBe(true);
-    expect(settings.provider).toBe('node');
-    expect(settings.node.url).toBe('http://192.168.1.201:8080');
-    expect(settings.node.token).toBe('secret-token');
-    expect(settings.node.adb?.path).toBe('/custom/adb');
-    expect(settings.node.adb?.serial).toBe('emulator-5554');
-    expect(settings.node.adb?.manageScreen).toBe(true);
+    expect(settings.devices).toHaveLength(1);
+    const phone = settings.devices[0];
+    expect(phone.deviceId).toBe('phone');
+    expect(phone.provider).toBe('node');
+    expect(phone.node.url).toBe('http://192.168.1.201:8080');
+    expect(phone.node.token).toBe('secret-token');
+    expect(phone.node.adb?.path).toBe('/custom/adb');
+    expect(phone.node.adb?.serial).toBe('emulator-5554');
+    expect(phone.node.adb?.manageScreen).toBe(true);
   });
 
   it('yaml → computer_use.devices + default_device', () => {

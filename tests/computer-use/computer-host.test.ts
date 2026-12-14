@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { ComputerUseHost } from '../../src/computer-use/computer-host';
-import { ComputerProviderRegistry } from '../../src/computer-use/provider-registry';
+
 import { ComputerLeaseRegistry } from '../../src/computer-use/lease-registry';
-import { ComputerDeviceRegistry } from '../../src/computer-use/device-registry';
+import {
+  ComputerDeviceRegistry,
+  normalizeComputerUsePlatform,
+} from '../../src/computer-use/device-registry';
 import { createMockComputerProvider } from '../../src/computer-use/providers/mock-provider';
 import { normalizeComputerUseSettings } from '../../src/computer-use/settings';
 import type { Ctx } from '../../src/computer-use/types';
@@ -20,7 +23,9 @@ const baseCtx: Ctx = {
 
 interface TestHarness {
   host: ComputerUseHost;
-  providerRegistry: ComputerProviderRegistry;
+  deviceRegistry: ComputerDeviceRegistry;
+  /** Registers a provider as a device keyed by its provider id. */
+  registerProvider: (provider: ComputerUseProvider) => void;
   leaseRegistry: ComputerLeaseRegistry;
   mockProvider: ReturnType<typeof createMockComputerProvider>;
 }
@@ -30,16 +35,25 @@ function createTestHost(overrides?: {
   allowedApps?: string[];
   allowedAgents?: string[];
 }): TestHarness {
-  const providerRegistry = new ComputerProviderRegistry();
+  const deviceRegistry = new ComputerDeviceRegistry();
+  const registerProvider = (provider: ComputerUseProvider): void => {
+    deviceRegistry.register({
+      deviceId: provider.providerId,
+      platform: normalizeComputerUsePlatform(provider.capabilities.platform),
+      providerId: provider.providerId,
+      aliases: [],
+      provider,
+    });
+  };
   const mockProvider = createMockComputerProvider();
-  providerRegistry.register(mockProvider);
+  registerProvider(mockProvider);
 
   const leaseRegistry = new ComputerLeaseRegistry();
   const settings = normalizeComputerUseSettings();
 
   const host = new ComputerUseHost({
-    providers: providerRegistry,
-    defaultProviderId: 'mock',
+    devices: deviceRegistry,
+    defaultDeviceId: 'mock',
     leases: leaseRegistry,
     platform: 'linux',
     getSettings: () => ({
@@ -50,7 +64,7 @@ function createTestHost(overrides?: {
     }),
   });
 
-  return { host, providerRegistry, leaseRegistry, mockProvider };
+  return { host, deviceRegistry, registerProvider, leaseRegistry, mockProvider };
 }
 
 // ---------------------------------------------------------------------------
@@ -174,7 +188,7 @@ describe('ComputerUseHost', () => {
 
   describe('app not in whitelist', () => {
     it('matches localized app approval aliases against canonical app ids', async () => {
-      const { host, providerRegistry } = createTestHost({
+      const { host, registerProvider } = createTestHost({
         allowedApps: [],
       });
       const nonIsolatedMock = createMockComputerProvider({
@@ -184,20 +198,20 @@ describe('ComputerUseHost', () => {
         ...nonIsolatedMock.capabilities,
         isolated: false,
       };
-      providerRegistry.register(nonIsolatedMock as ComputerUseProvider);
+      registerProvider(nonIsolatedMock as ComputerUseProvider);
 
       host.approveApp(baseCtx, '记事本');
 
       await expect(
         host.createLease(baseCtx, {
           appName: 'notepad',
-          providerId: 'non-isolated',
+          deviceId: 'non-isolated',
         }),
       ).resolves.toMatchObject({ providerId: 'non-isolated' });
     });
 
     it('throws APP_APPROVAL_REQUIRED for a non-isolated provider', async () => {
-      const { host, providerRegistry } = createTestHost({
+      const { host, registerProvider } = createTestHost({
         allowedApps: ['app.notes'],
       });
 
@@ -210,12 +224,12 @@ describe('ComputerUseHost', () => {
         ...nonIsolatedMock.capabilities,
         isolated: false,
       };
-      providerRegistry.register(nonIsolatedMock as ComputerUseProvider);
+      registerProvider(nonIsolatedMock as ComputerUseProvider);
 
       await expect(
         host.createLease(baseCtx, {
           appName: 'forbidden-app',
-          providerId: 'non-isolated',
+          deviceId: 'non-isolated',
         }),
       ).rejects.toThrow('App requires approval before control');
     });
@@ -227,9 +241,9 @@ describe('ComputerUseHost', () => {
 
   describe('capability unsupported', () => {
     it('allows foreground input capabilities after the app lease is approved', async () => {
-      const { host, providerRegistry } = createTestHost();
+      const { host, registerProvider } = createTestHost();
       const foregroundProvider = createMockComputerProvider({ providerId: 'foreground' });
-      providerRegistry.register({
+      registerProvider({
         ...foregroundProvider,
         capabilities: {
           ...foregroundProvider.capabilities,
@@ -242,7 +256,7 @@ describe('ComputerUseHost', () => {
       host.approveApp(baseCtx, 'app.notes');
       const lease = await host.createLease(baseCtx, {
         appName: 'app.notes',
-        providerId: 'foreground',
+        deviceId: 'foreground',
       });
 
       await expect(
@@ -254,7 +268,7 @@ describe('ComputerUseHost', () => {
     });
 
     it('throws CAPABILITY_UNSUPPORTED for an unsupported action type', async () => {
-      const { host, providerRegistry } = createTestHost();
+      const { host, registerProvider } = createTestHost();
 
       // Create a provider that allows double_click in the lease policy but
       // has elementDoubleClick: false so the capability check fails.
@@ -268,11 +282,11 @@ describe('ComputerUseHost', () => {
           return { ...base, allowedActions: [...base.allowedActions, 'double_click'] };
         },
       };
-      providerRegistry.register(limitedProvider);
+      registerProvider(limitedProvider);
 
       const lease = await host.createLease(baseCtx, {
         appName: 'app.notes',
-        providerId: 'limited',
+        deviceId: 'limited',
       });
 
       await expect(
@@ -287,11 +301,11 @@ describe('ComputerUseHost', () => {
       // The Windows desktop exposes icons only as pixels: elementDoubleClick is
       // false there, but pointClick is allowed, so opening an icon with x/y
       // must not be rejected by the element-double-click capability.
-      const { host, providerRegistry } = createTestHost();
+      const { host, registerProvider } = createTestHost();
 
       const limited = createMockComputerProvider({ providerId: 'point-capable' });
       const origCreateLease = limited.createLease;
-      providerRegistry.register({
+      registerProvider({
         ...limited,
         capabilities: {
           ...limited.capabilities,
@@ -306,7 +320,7 @@ describe('ComputerUseHost', () => {
 
       const lease = await host.createLease(baseCtx, {
         appName: 'app.notes',
-        providerId: 'point-capable',
+        deviceId: 'point-capable',
       });
 
       await expect(

@@ -19,14 +19,12 @@ import type {
   ComputerUseCapabilities,
 } from './types.js';
 import type { ComputerUseProvider } from './provider-contract.js';
-import type { ComputerProviderRegistry } from './provider-registry.js';
 import type { ComputerLeaseRegistry } from './lease-registry.js';
-import {
+import type {
   ComputerDeviceRegistry,
-  normalizeComputerUsePlatform,
-  type ComputerUseDevice,
-  type DeviceInfo,
-  type DeviceSelection,
+  ComputerUseDevice,
+  DeviceInfo,
+  DeviceSelection,
 } from './device-registry.js';
 import { computerUseError, COMPUTER_USE_ERRORS } from './errors.js';
 import type { ComputerUseSettings } from './settings.js';
@@ -95,8 +93,6 @@ function cuDebugLog(msg: string): void {
 
 export class ComputerUseHost {
   private readonly _devices: ComputerDeviceRegistry;
-  /** Set only for the legacy `providers` constructor path (tests, old callers). */
-  private readonly _legacyProviders?: ComputerProviderRegistry;
   private readonly _defaultDeviceId?: string;
   private readonly _deviceStatusCache = new Map<string, { at: number; info: DeviceInfo }>();
   private static readonly DEVICE_STATUS_TTL_MS = 5_000;
@@ -112,12 +108,8 @@ export class ComputerUseHost {
   private readonly _approvedAppsOnce = new Map<string, Set<string>>();
 
   constructor(options: {
-    /** Device registry (preferred). */
-    devices?: ComputerDeviceRegistry;
-    /** Legacy provider registry; adapted into one device per provider. */
-    providers?: ComputerProviderRegistry;
+    devices: ComputerDeviceRegistry;
     defaultDeviceId?: string;
-    defaultProviderId?: string;
     leases: ComputerLeaseRegistry;
     platform?: string;
     getSettings: () => ComputerUseSettings;
@@ -126,28 +118,8 @@ export class ComputerUseHost {
     logger?: Logger;
   }) {
     this._leases = options.leases;
-
-    if (options.devices) {
-      this._devices = options.devices;
-      this._defaultDeviceId = options.defaultDeviceId;
-    } else if (options.providers) {
-      // Backward compatibility for tests and callers that still pass a flat
-      // provider registry: each provider becomes a device keyed by its id.
-      this._devices = new ComputerDeviceRegistry();
-      this._legacyProviders = options.providers;
-      for (const provider of options.providers.list()) {
-        this._devices.register({
-          deviceId: provider.providerId,
-          platform: normalizeComputerUsePlatform(provider.capabilities.platform),
-          providerId: provider.providerId,
-          aliases: [],
-          provider,
-        });
-      }
-      this._defaultDeviceId = options.defaultProviderId;
-    } else {
-      throw new Error('ComputerUseHost requires a device registry');
-    }
+    this._devices = options.devices;
+    this._defaultDeviceId = options.defaultDeviceId;
     this._platform = options.platform ?? process.platform;
     this._getSettings = options.getSettings;
     this._getAccessMode = options.getAccessMode ?? (() => 'operate');
@@ -201,7 +173,7 @@ export class ComputerUseHost {
     const sel = selection ?? {};
 
     if (sel.deviceId) {
-      const device = this._lookupDevice(sel.deviceId);
+      const device = this._devices.get(sel.deviceId);
       if (device) return device;
       throw computerUseError('DEVICE_NOT_FOUND', `Computer Use device not found: ${sel.deviceId}`, {
         deviceId: sel.deviceId,
@@ -245,42 +217,15 @@ export class ComputerUseHost {
   }
 
   private _deviceIds(): string[] {
-    const ids = new Set(this._devices.list().map((d) => d.deviceId));
-    for (const provider of this._legacyProviders?.list() ?? []) ids.add(provider.providerId);
-    return Array.from(ids);
-  }
-
-  /**
-   * Resolve a device id, materializing a device for a legacy provider that was
-   * registered after the host was constructed (tests keep the live registry).
-   */
-  private _lookupDevice(id: string): ComputerUseDevice | undefined {
-    const existing = this._devices.get(id);
-    if (existing) return existing;
-    const provider = this._legacyProviders?.get(id);
-    if (!provider) return undefined;
-    const device: ComputerUseDevice = {
-      deviceId: provider.providerId,
-      platform: normalizeComputerUsePlatform(provider.capabilities.platform),
-      providerId: provider.providerId,
-      aliases: [],
-      provider,
-    };
-    this._devices.register(device);
-    return device;
+    return this._devices.list().map((d) => d.deviceId);
   }
 
   private _deviceForLease(lease: Lease): ComputerUseDevice {
     if (lease.deviceId) {
-      const device = this._lookupDevice(lease.deviceId);
+      const device = this._devices.get(lease.deviceId);
       if (device) return device;
     }
-    // Legacy lease created before the device refactor.
-    const match =
-      this._devices.list().find((d) => d.providerId === lease.providerId) ??
-      (this._legacyProviders?.get(lease.providerId)
-        ? this._lookupDevice(lease.providerId)
-        : undefined);
+    const match = this._devices.list().find((d) => d.providerId === lease.providerId);
     if (match) return match;
     throw computerUseError(
       'DEVICE_NOT_FOUND',
@@ -655,16 +600,10 @@ export class ComputerUseHost {
   async createLease(ctx: Ctx, target: Target): Promise<Lease> {
     this._assertRuntimeAllowed(ctx);
 
-    // Legacy callers may still pass a provider protocol id in `providerId`;
-    // resolve it to the first device using that protocol.
-    const legacyDevice = target.providerId
-      ? (this._lookupDevice(target.providerId) ??
-        this._devices.list().find((d) => d.providerId === target.providerId))
-      : undefined;
     const device = this._resolveDevice(
       ctx,
       {
-        deviceId: target.deviceId ?? legacyDevice?.deviceId ?? ctx.deviceId,
+        deviceId: target.deviceId ?? ctx.deviceId,
         platform: target.platform,
       },
       false,
