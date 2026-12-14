@@ -3,7 +3,12 @@
 // live under "@earendil-works/pi-ai/providers/*", API implementations under
 // "@earendil-works/pi-ai/api/*", the old global API under
 // "@earendil-works/pi-ai/compat".
-export type { AnthropicEffort, AnthropicOptions, AnthropicThinkingDisplay } from "./api/anthropic-messages.js";
+export type {
+	AnthropicEffort,
+	AnthropicMessagesSettings,
+	AnthropicOptions,
+	AnthropicThinkingDisplay,
+} from "./api/anthropic-messages.js";
 export type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.js";
 export type { BedrockOptions, BedrockThinkingDisplay } from "./api/bedrock-converse-stream.js";
 export type { GoogleOptions } from "./api/google-generative-ai.js";

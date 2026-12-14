@@ -170,7 +170,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.9.0: 5 files / 40 markers).
+   — the file list must match the inventory above (v1.10.0: 5 files / 43 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent
@@ -185,6 +185,17 @@ rewrites `.ts` import specifiers to `.js`. Normalize both sides first (strip the
 leaves the handful of files with real local edits.
 
 ## Version-specific notes
+
+- **v1.10.0** — `ai` adds the optional `AnthropicMessagesSettings` /
+  `claudeCodeToolNames` switch (default `true` for OAuth: tool names are mapped to Claude
+  Code's `Bash` / `Read` and mapped back in replies). `anthropicProvider(settings?)` and
+  `anthropicMessagesApi(settings?)` accept it; the app does not pass it. GPT-6.3 Astra is
+  data-only, so re-sync `providers/data` from `@earendil-works/pi-ai@1.10.0` (19 provider
+  JSONs changed; the dot-file `.manifest.json` must be copied explicitly). `pi-mcp`
+  improves Windows stdio child cleanup (`taskkill /T` on host exit, destroy pipes after the
+  final kill); no new exports or subpaths. Import normalization must also cover
+  `importNodeOnlyApi("./x.ts")` and side-effect `import "./x.ts"`, or the vendored tree
+  falsely diffs `bedrock-converse-stream.lazy.ts` / `images.ts`.
 
 - **v1.9.0** — `ai` added the `google-ai-ultra` provider, the `google-interactions` API and
   `rank`/`label` on `BaseModel`; `data/google-ai-ultra.json` arrives with the npm package, so
