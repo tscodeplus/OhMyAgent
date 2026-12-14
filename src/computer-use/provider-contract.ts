@@ -24,7 +24,12 @@ export interface ComputerUseProvider {
   releaseLease(ctx: Ctx, lease: Lease): Promise<void>;
 
   // Operations
-  getAppState(ctx: Ctx, lease: Lease): Promise<AppState>;
+  /**
+   * `fullscreen` asks for the whole desktop instead of the leased window. The
+   * Windows providers honour it natively; providers that only capture a window
+   * may ignore it and return their normal state.
+   */
+  getAppState(ctx: Ctx, lease: Lease, options?: { fullscreen?: boolean }): Promise<AppState>;
   performAction(ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult>;
   stop(ctx: Ctx, lease: Lease): Promise<void>;
 

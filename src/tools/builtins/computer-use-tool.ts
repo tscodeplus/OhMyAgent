@@ -36,9 +36,10 @@ async function getStateOrCreateDesktopLease(
   computerUseHost: ComputerUseHost,
   ctx: Ctx,
   log?: { error: (...args: any[]) => void },
+  options?: { fullscreen?: boolean },
 ): Promise<ScreenState> {
   try {
-    return await computerUseHost.getAppState(ctx, null);
+    return await computerUseHost.getAppState(ctx, null, options);
   } catch (err: unknown) {
     const typedErr = err as { code?: string; message?: string; stack?: string };
     if (typedErr?.code !== 'LEASE_NOT_FOUND') {
@@ -53,7 +54,7 @@ async function getStateOrCreateDesktopLease(
       throw err;
     }
     await computerUseHost.createLease(ctx, { appId: 'desktop' });
-    return computerUseHost.getAppState(ctx, null);
+    return computerUseHost.getAppState(ctx, null, options);
   }
 }
 
@@ -131,12 +132,12 @@ export function createComputerUseTool(
     label: 'Computer Use',
     description: `GUI automation on the user's desktop. Workflow:
 1. open_app: launch or reuse an app (pass target with its process name, e.g. notepad, firefox, msedge.exe). Launches without stealing the user's foreground window.
-2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id>: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#') plus a screenshot you can analyze. Call it after open_app and after every action that changes the screen.
+2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id>: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#') plus a screenshot you can analyze. Call it after open_app and after every action that changes the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
 3. Interact using element_ids from the view_screen result:
    - click / click_point / double_click: click an element (element_id) or a coordinate (x, y).
    - type_text: type into an input element (pass element_id + text). If you need to type into a text field, first click it, then type_text.
    - press_key: send one key, e.g. Enter, Tab, BackSpace, Escape (no element_id needed). While the user is actively typing/moving the mouse, real-key injection may be rejected (USER_ACTIVE) - wait a moment and retry; the foreground is handed back after the key is sent.
-4. send_screenshot: capture the screen and DELIVER the image directly to the user in chat. The image is NOT saved as a file on disk - never search the filesystem for screenshot files. Use it when the user asks for a screenshot or to show what is on screen.
+4. send_screenshot: capture the screen and DELIVER the image directly to the user in chat. The image is NOT saved as a file on disk - never search the filesystem for screenshot files. Use it when the user asks for a screenshot or to show what is on screen. Pass fullscreen: true whenever the user asks for the whole screen / desktop / taskbar: without it the capture is limited to the leased app window (a minimized window yields a tiny strip).
 5. focus_app / close_app / scroll / release_control: focus an app window, close an app, scroll an element, or release control.
 
 Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen - use send_screenshot or view_screen instead. For example, to type text in Notepad: open_app notepad -> view_screen -> click the editor element -> type_text (element_id + text) -> press_key Enter if needed.`,
@@ -181,6 +182,12 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           { description: 'Scroll direction' },
         ),
       ),
+      fullscreen: Type.Optional(
+        Type.Boolean({
+          description:
+            'view_screen/send_screenshot: capture the entire desktop (all windows + taskbar) instead of the leased app window. Providers that cannot capture the desktop fall back to the window.',
+        }),
+      ),
       amount: Type.Optional(Type.Number({ description: 'Scroll pixels' })),
     }),
     execute: async (
@@ -197,6 +204,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         key?: string;
         direction?: 'up' | 'down' | 'left' | 'right';
         amount?: number;
+        fullscreen?: boolean;
       },
       _signal?: AbortSignal,
     ) => {
@@ -370,7 +378,9 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
 
           case 'view_screen': {
             const viewStart = Date.now();
-            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger);
+            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger, {
+              fullscreen: params.fullscreen,
+            });
             activeLeaseId = state.leaseId;
             options.logger?.info(
               {
@@ -382,20 +392,42 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               },
               'computer_use view_screen done',
             );
+            const viewContent: Array<
+              { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+            > = [
+              {
+                type: 'text',
+                text: params.fullscreen
+                  ? `Full desktop capture (taskbar included).\n${formatScreenState(state)}`
+                  : formatScreenState(state),
+              },
+            ];
+            // A full-desktop capture has no element list, so attach the image
+            // itself — otherwise the model cannot see what it just captured.
+            if (params.fullscreen && state.screenshot) {
+              viewContent.push({
+                type: 'image',
+                data: state.screenshot.data,
+                mimeType: state.screenshot.mimeType,
+              });
+            }
             return {
-              content: [{ type: 'text', text: formatScreenState(state) }],
+              content: viewContent,
               details: {
                 snapshotId: state.snapshotId,
                 leaseId: state.leaseId,
                 providerId: state.providerId,
                 elementCount: state.elements.length,
+                fullscreen: Boolean(params.fullscreen),
               },
             };
           }
 
           case 'send_screenshot': {
             const ssStart = Date.now();
-            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger);
+            const state = await getStateOrCreateDesktopLease(computerUseHost, ctx, options.logger, {
+              fullscreen: params.fullscreen,
+            });
             activeLeaseId = state.leaseId;
             options.logger?.info(
               {
@@ -448,7 +480,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                   type: 'text',
                   text: [
                     `Screenshot sent. ${delivery}`,
-                    `Screen: ${state.display.width}x${state.display.height}`,
+                    `${params.fullscreen ? 'Full desktop' : 'App window'}: ${state.display.width}x${state.display.height}`,
                     `Lease: ${state.leaseId} | Provider: ${state.providerId}`,
                     `Snapshot: ${state.snapshotId}`,
                   ].join('\n'),
@@ -459,6 +491,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                 leaseId: state.leaseId,
                 providerId: state.providerId,
                 elementCount: state.elements.length,
+                fullscreen: Boolean(params.fullscreen),
                 sent: true,
               },
             };

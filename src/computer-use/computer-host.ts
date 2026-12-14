@@ -489,6 +489,7 @@ export class ComputerUseHost {
   async getAppState(
     ctx: Ctx,
     leaseId?: string | null,
+    options?: { fullscreen?: boolean },
   ): Promise<
     AppState & {
       snapshotId: string;
@@ -514,7 +515,7 @@ export class ComputerUseHost {
     const provider = this._providers.require(lease.providerId);
 
     const stateStart = Date.now();
-    const state = await provider.getAppState(ctx, lease);
+    const state = await provider.getAppState(ctx, lease, options);
     this._logger?.info(
       {
         leaseId: lease.leaseId,

@@ -36,6 +36,21 @@ export interface LocalWindowsProviderOptions {
   capabilities?: ComputerUseCapabilities;
 }
 
+/**
+ * PNG IHDR dimensions. The helper's `screenshot` command returns pixels but no
+ * bounds, and the desktop capture must report the real screen size (the lease's
+ * window rect would be wrong).
+ */
+function pngDimensions(base64: string): { width: number; height: number } | undefined {
+  try {
+    const buf = Buffer.from(base64, 'base64');
+    if (buf.length < 24 || buf.readUInt32BE(12) !== 0x49484452) return undefined;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  } catch {
+    return undefined;
+  }
+}
+
 interface UiaAppStateResult {
   hwnd?: number;
   gen?: number;
@@ -221,9 +236,37 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     // The resident server is shared; nothing to release per lease.
   }
 
-  async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+  async getAppState(
+    _ctx: Ctx,
+    lease: Lease,
+    options?: { fullscreen?: boolean },
+  ): Promise<AppState> {
     const providerState = lease.providerState as
       { hwnd?: number; windowTitle?: string } | undefined;
+
+    if (options?.fullscreen) {
+      // The UIA server's `screenshot` without a target window uses
+      // CopyFromScreen over the primary display: the taskbar and every
+      // window are included even when the leased window is minimized.
+      const shot = await this.client().request('screenshot', {});
+      if (!shot.ok) {
+        throw new Error(`Failed to capture the desktop: ${shot.error.message}`);
+      }
+      const data = (shot.result as { screenshot?: string }).screenshot;
+      if (!data) {
+        throw new Error('Failed to capture the desktop: the helper returned no image');
+      }
+      return {
+        mode: 'vision-native',
+        screenshot: { type: 'image', mimeType: 'image/png', data },
+        display: pngDimensions(data) ?? { width: 1920, height: 1080 },
+        elements: [],
+        windowTitle: 'Desktop',
+        notice:
+          'Full desktop capture (taskbar included). Element actions still target the leased app window; use click_point for screen coordinates.',
+      };
+    }
+
     const res = await this.client().request('get-app-state', {
       hwnd: providerState?.hwnd ?? lease.windowId,
     });

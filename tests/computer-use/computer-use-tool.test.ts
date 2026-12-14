@@ -97,6 +97,32 @@ describe('createComputerUseTool', () => {
     expect(result.content.some((c: { type: string }) => c.type === 'image')).toBe(false);
   });
 
+  it('view_screen fullscreen asks for the desktop and returns the image', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'view_screen', fullscreen: true });
+
+    expect(host.getAppState).toHaveBeenCalledWith(expect.anything(), null, { fullscreen: true });
+    expect(extractText(result)).toContain('Full desktop capture');
+    // A desktop capture has no element list, so the image itself must be
+    // returned for the model to see what it captured.
+    expect(result.content.some((c: { type: string }) => c.type === 'image')).toBe(true);
+    expect(result.details).toMatchObject({ fullscreen: true });
+  });
+
+  it('view_screen without fullscreen still returns text only', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'view_screen' });
+
+    expect(host.getAppState).toHaveBeenCalledWith(expect.anything(), null, {
+      fullscreen: undefined,
+    });
+    expect(result.content.some((c: { type: string }) => c.type === 'image')).toBe(false);
+  });
+
   it('view_screen creates a desktop lease when no active lease exists', async () => {
     const host = createMockHost();
     host.getAppState = vi

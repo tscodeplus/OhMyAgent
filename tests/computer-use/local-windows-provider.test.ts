@@ -113,6 +113,27 @@ describe('LocalWindowsProvider', () => {
     expect(state.screenshot).toBeDefined();
   });
 
+  it('fullscreen captures the desktop (no hwnd) and reports the real screen size', async () => {
+    // IHDR width/height only: enough for the provider's PNG size probe.
+    const png = (() => {
+      const buf = Buffer.alloc(24);
+      buf.writeUInt32BE(0x49484452, 12);
+      buf.writeUInt32BE(2560, 16);
+      buf.writeUInt32BE(1440, 20);
+      return buf.toString('base64');
+    })();
+    MOCK_RESPONSES['screenshot'] = { ok: true, result: { screenshot: png } };
+
+    const provider = new LocalWindowsProvider();
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease(), { fullscreen: true });
+
+    expect(requests).toEqual([{ cmd: 'screenshot', payload: {} }]);
+    expect(state.display).toEqual({ width: 2560, height: 1440 });
+    expect(state.elements).toEqual([]);
+    expect(state.windowTitle).toBe('Desktop');
+    expect(state.screenshot?.data).toBe(png);
+  });
+
   it('click_element sends only the elementId — never coordinates', async () => {
     MOCK_RESPONSES['click-element'] = { ok: true, result: { clicked: true } };
     const provider = new LocalWindowsProvider();
