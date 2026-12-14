@@ -82,6 +82,12 @@ The installer prints the token. Put it in the Termux `.env`:
 CUA_HELPER_TOKEN=<printed token>
 ```
 
+From the WebUI you can do the same without editing files: **Settings → Computer
+Use → Windows Helper** — enter the token and click **Save to .env**. The token is
+written to `.env`, `config.yaml` gets `token: ${CUA_HELPER_TOKEN}`, and the
+response never echoes the value back. A restart is still required, because the
+provider captures the URL and token when it is constructed.
+
 ## 3. Configure the Termux gateway
 
 `config.yaml`:

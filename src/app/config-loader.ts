@@ -2031,6 +2031,16 @@ export function jsConfigToYaml(
           if (ssh.jumpHost !== undefined) s.jump_host = ssh.jumpHost;
         }
         if (cu.node) c.node = cu.node;
+        if (cu.windowsHelper) {
+          const helper = cu.windowsHelper as Record<string, unknown>;
+          c.windows_helper = { ...((c.windows_helper as Record<string, unknown>) || {}) };
+          const w = c.windows_helper as Record<string, unknown>;
+          if (helper.url !== undefined) w.url = helper.url;
+          // An empty token means "unchanged": the settings form never submits
+          // the placeholder it was shown, and clearing a working token would
+          // take the desktop offline for no reason.
+          if (typeof helper.token === 'string' && helper.token !== '') w.token = helper.token;
+        }
         break;
       }
 

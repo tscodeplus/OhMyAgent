@@ -1,6 +1,8 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfigDirty, type SettingsTabHandle } from '../useConfigDirty';
+import { apiRequest } from '../../../utils/api';
+import { useToast } from '../../ui/Toast';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import Toggle from '../../ui/Toggle';
@@ -19,6 +21,7 @@ export default function ComputerUseSettings({
   onDirtyChange,
 }: ComputerUseSettingsProps) {
   const { t } = useTranslation('common');
+  const { showToast } = useToast();
   const { config, loading, dirtyCount, getField, setField, requiredError } = useConfigDirty(
     tabId,
     registerHandle,
@@ -26,6 +29,50 @@ export default function ComputerUseSettings({
     undefined,
     COMPUTER_REQUIRED_RULES,
   );
+
+  // The helper token lives in `.env` (`CUA_HELPER_TOKEN`), not `config.yaml`:
+  // the config keeps only the `${CUA_HELPER_TOKEN}` reference. The input is
+  // deliberately local state — binding it to the config field would make the
+  // form save a copy of the secret into `config.yaml`.
+  const [helperToken, setHelperToken] = useState('');
+  const [helperTokenConfigured, setHelperTokenConfigured] = useState(false);
+  const [savingHelperToken, setSavingHelperToken] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiRequest<{ vars?: Record<string, { configured?: boolean }> }>('/api/config/env')
+      .then((res) => {
+        if (!cancelled) setHelperTokenConfigured(!!res.vars?.CUA_HELPER_TOKEN?.configured);
+      })
+      .catch(() => {
+        // Status is advisory; the Save button still works without it.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const saveHelperToken = async () => {
+    const token = helperToken.trim();
+    if (!token || savingHelperToken) return;
+    setSavingHelperToken(true);
+    try {
+      await apiRequest('/api/config/env', {
+        method: 'PUT',
+        body: JSON.stringify({ CUA_HELPER_TOKEN: token }),
+      });
+      setHelperToken('');
+      setHelperTokenConfigured(true);
+      // Have the pending config save write the reference (the server already
+      // updated config.yaml, so this is idempotent).
+      setField('computerUse.windowsHelper.token', '${CUA_HELPER_TOKEN}');
+      showToast(t('settings.saved'), 'success');
+    } catch {
+      showToast(t('settings.saveError'), 'error');
+    } finally {
+      setSavingHelperToken(false);
+    }
+  };
 
   // Warn before leaving the page if there are unsaved changes
   useEffect(() => {
@@ -151,11 +198,35 @@ export default function ComputerUseSettings({
             type="password"
             required={helperSelected}
             error={requiredError('computerUse.windowsHelper.token')}
-            value={
-              getField('computerUse.windowsHelper.token', String(cuHelper.token || '')) as string
+            value={helperToken}
+            onChange={(e) => setHelperToken(e.target.value)}
+            placeholder={
+              helperTokenConfigured
+                ? t('settings.computer.tokenConfigured')
+                : t('settings.computer.tokenPlaceholder')
             }
-            onChange={(e) => setField('computerUse.windowsHelper.token', e.target.value)}
           />
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                void saveHelperToken();
+              }}
+              disabled={!helperToken.trim() || savingHelperToken}
+              className="px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              {t('settings.computer.saveToEnv')}
+            </button>
+            {helperTokenConfigured && (
+              <span className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400">
+                <span aria-hidden>●</span>
+                CUA_HELPER_TOKEN
+              </span>
+            )}
+            <span className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.computer.tokenEnvHint')}
+            </span>
+          </div>
         </div>
       </section>
 

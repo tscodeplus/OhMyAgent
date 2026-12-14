@@ -655,6 +655,44 @@ describe('yamlToAppConfigRaw', () => {
     expect(raw.computerUse?.provider).toBe('windows-helper');
   });
 
+  it('writes computer_use.windows_helper back in snake_case (WebUI save)', () => {
+    const yaml = jsConfigToYaml(
+      {
+        computerUse: {
+          enabled: true,
+          provider: 'windows-helper',
+          windowsHelper: { url: 'http://100.64.0.2:8765', token: '${CUA_HELPER_TOKEN}' },
+        },
+      },
+      {},
+    ) as Record<string, any>;
+
+    expect(yaml.computer_use).toEqual(
+      expect.objectContaining({
+        provider: 'windows-helper',
+        windows_helper: {
+          url: 'http://100.64.0.2:8765',
+          token: '${CUA_HELPER_TOKEN}',
+        },
+      }),
+    );
+  });
+
+  it('keeps the stored helper token when the form submits an empty one', () => {
+    const yaml = jsConfigToYaml(
+      { computerUse: { windowsHelper: { url: 'http://new:8765', token: '' } } },
+      {
+        computer_use: { windows_helper: { url: 'http://old:8765', token: '${CUA_HELPER_TOKEN}' } },
+      },
+    ) as Record<string, any>;
+
+    // The URL is updated; an empty token means "unchanged", not "delete".
+    expect(yaml.computer_use.windows_helper).toEqual({
+      url: 'http://new:8765',
+      token: '${CUA_HELPER_TOKEN}',
+    });
+  });
+
   it('computer_use.node.adb manageScreen(camelCase)优先于 manage_screen', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,

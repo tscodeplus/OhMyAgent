@@ -790,7 +790,11 @@
       "node": "Node 配置",
       "url": "URL",
       "windowsHelper": "Windows 助手（Session 1）",
-      "token": "Token"
+      "token": "Token",
+      "tokenConfigured": "已配置，留空保持不变",
+      "tokenPlaceholder": "粘贴 helper token",
+      "saveToEnv": "保存到 .env",
+      "tokenEnvHint": "以 CUA_HELPER_TOKEN 写入 .env，config.yaml 只保留引用；重启网关后生效。"
     },
     "mcp": {
       "subtitle": "接入外部 MCP（Model Context Protocol）服务器，把它的工具交给智能体使用",

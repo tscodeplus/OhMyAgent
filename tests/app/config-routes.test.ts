@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -509,5 +509,123 @@ describe('GET /api/config — mcp credential masking', () => {
     // for the running process, so this is a correctness guarantee, not style.
     expect(liveConfig.mcp.servers.filesystem.env.GITHUB_TOKEN).toBe('ghp_realtoken');
     expect(liveConfig.mcp.servers.docs.headers.Authorization).toBe('Bearer realtoken');
+  });
+});
+
+// ─── Windows CUA helper: raw config + .env-backed token ───
+
+describe('GET /api/config / PUT /api/config/env — windows helper token', () => {
+  let app: ReturnType<typeof Fastify>;
+  let dir: string;
+  let configPath: string;
+  let envPath: string;
+  let previousConfigFile: string | undefined;
+  let previousToken: string | undefined;
+
+  const liveConfig = {
+    piAi: { provider: 'openai', model: 'gpt-4' },
+    computerUse: {
+      enabled: true,
+      provider: 'windows-helper',
+      // What loadConfig() returns: the ${...} placeholder already expanded.
+      windowsHelper: { url: 'http://100.64.0.2:8765', token: 'real-secret' },
+    },
+  };
+
+  function readConfig(): Record<string, any> {
+    return (parseYaml(readFileSync(configPath, 'utf-8')) ?? {}) as Record<string, any>;
+  }
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+
+    dir = mkdtempSync(join(tmpdir(), 'oma-config-env-'));
+    configPath = join(dir, 'config.yaml');
+    envPath = join(dir, '.env');
+    writeFileSync(
+      configPath,
+      [
+        'computer_use:',
+        '  enabled: true',
+        '  provider: windows-helper',
+        '  windows_helper:',
+        '    url: http://100.64.0.2:8765',
+        '    token: ${CUA_HELPER_TOKEN}',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    previousConfigFile = process.env.CONFIG_FILE;
+    previousToken = process.env.CUA_HELPER_TOKEN;
+    process.env.CONFIG_FILE = configPath;
+    delete process.env.CUA_HELPER_TOKEN;
+
+    app = Fastify({ logger: false });
+    registerConfigRoutes(app, {
+      getConfig: () => liveConfig as any,
+      configPath,
+      envPath,
+    });
+    await app.ready();
+  });
+
+  afterEach(async () => {
+    await app.close();
+    if (previousConfigFile === undefined) delete process.env.CONFIG_FILE;
+    else process.env.CONFIG_FILE = previousConfigFile;
+    if (previousToken === undefined) delete process.env.CUA_HELPER_TOKEN;
+    else process.env.CUA_HELPER_TOKEN = previousToken;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('serves the raw `${CUA_HELPER_TOKEN}` placeholder, not the expanded secret', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/config' });
+    expect(res.statusCode).toBe(200);
+
+    expect(res.json().computerUse.windowsHelper).toEqual({
+      url: 'http://100.64.0.2:8765',
+      token: '${CUA_HELPER_TOKEN}',
+    });
+    expect(res.body).not.toContain('real-secret');
+  });
+
+  it('writes the token to .env and references it from config.yaml', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config/env',
+      payload: { CUA_HELPER_TOKEN: 'new-token' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    // The value is never echoed back.
+    expect(res.body).not.toContain('new-token');
+    expect(res.json().vars.CUA_HELPER_TOKEN).toEqual({ configured: true });
+
+    const env = readFileSync(envPath, 'utf-8');
+    expect(env).toContain('CUA_HELPER_TOKEN=new-token');
+    expect(process.env.CUA_HELPER_TOKEN).toBe('new-token');
+    expect(readConfig().computer_use.windows_helper.token).toBe('${CUA_HELPER_TOKEN}');
+  });
+
+  it('rejects env keys that are not on the write allow-list', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config/env',
+      payload: { NODE_OPTIONS: '--require ./evil.js' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(existsSync(envPath)).toBe(false);
+  });
+
+  it('rejects an empty token instead of writing a blank env line', async () => {
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config/env',
+      payload: { CUA_HELPER_TOKEN: '   ' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(existsSync(envPath)).toBe(false);
   });
 });

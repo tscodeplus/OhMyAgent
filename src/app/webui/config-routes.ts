@@ -4,21 +4,57 @@
  * GET /api/config — return current config (with secret fields redacted)
  * PUT /api/config — update config.yaml via the YAML file
  * POST /api/config/reload — trigger hot reload
+ * GET/PUT /api/config/env — status of / write to `.env`-backed settings
  */
 
+import { resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import type { AppConfig } from '../types.js';
 import { getModels, getProviders, getBuiltinProviders } from '@earendil-works/pi-ai';
 import { ensureV1BaseUrl } from '../../utils/base-url.js';
-import { loadConfig, startConfigWatcher } from '../config.js';
+import { loadConfig, resetConfig, startConfigWatcher } from '../config.js';
 import { jsConfigToYaml } from '../config-loader.js';
 import { maskMcpSection } from '../../mcp/masking.js';
+import { upsertEnvFile } from '../subscription/env-file.js';
 import { maskRawServerEntry, readRawMcpServers } from './mcp-routes.js';
-import { applyConfigObject, mutateConfigYaml, readConfigObject } from './yaml-mutation.js';
+import {
+  applyConfigObject,
+  mutateConfigYaml,
+  readConfigObject,
+  readRawConfigFile,
+} from './yaml-mutation.js';
 
 /** True for a plain object (a YAML mapping), not an array or a scalar. */
 function isMapping(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Environment variables the WebUI may write.
+ *
+ * Deliberately an allow-list rather than "any key": an unrestricted writer
+ * would let a settings request set `NODE_OPTIONS`, `LD_PRELOAD` or `PATH`, i.e.
+ * run code on the next start. Add a key here (and a UI field) when a setting
+ * genuinely has to live in `.env`.
+ */
+export const WRITABLE_ENV_KEYS = ['CUA_HELPER_TOKEN'] as const;
+
+/** How `config.yaml` references the helper token (`${VAR}` interpolation). */
+export const CUA_HELPER_TOKEN_REF = '${CUA_HELPER_TOKEN}';
+
+type WritableEnvKey = (typeof WRITABLE_ENV_KEYS)[number];
+
+function isWritableEnvKey(key: string): key is WritableEnvKey {
+  return (WRITABLE_ENV_KEYS as readonly string[]).includes(key);
+}
+
+/** Which writable variables are currently non-empty. Never returns values. */
+function writableEnvStatus(): Record<string, { configured: boolean }> {
+  const vars: Record<string, { configured: boolean }> = {};
+  for (const key of WRITABLE_ENV_KEYS) {
+    vars[key] = { configured: Boolean(process.env[key]?.trim()) };
+  }
+  return vars;
 }
 
 const SECRET_FIELDS = [
@@ -109,9 +145,64 @@ function rawMaskedServers(
   return Object.keys(servers).length > 0 ? servers : undefined;
 }
 
+/**
+ * Raw `computer_use.windows_helper` as written in `config.yaml`.
+ *
+ * The loaded config is env-interpolated, so `token: ${CUA_HELPER_TOKEN}` comes
+ * back as the real secret. Echoing that to the settings form and saving it
+ * would bake the token into the file and silently drop the indirection — the
+ * same round-trip trap the raw MCP servers avoid. Unknown/unreadable YAML keeps
+ * the normalised section instead of failing the whole settings page.
+ *
+ * `undefined` means "nothing raw to prefer" (no file, no section, no helper).
+ */
+function rawWindowsHelper(): Record<string, unknown> | undefined {
+  try {
+    const root = readRawConfigFile();
+    const cu = root.computer_use ?? root.computerUse;
+    if (!isMapping(cu)) return undefined;
+    const helper = cu.windows_helper ?? cu.windowsHelper;
+    if (!isMapping(helper)) return undefined;
+    return {
+      url: typeof helper.url === 'string' ? helper.url : '',
+      ...(typeof helper.token === 'string' ? { token: helper.token } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Make `config.yaml` reference `CUA_HELPER_TOKEN` after the value was written
+ * to `.env`. Without the reference the loader never reads the variable and the
+ * saved token has no effect.
+ */
+async function ensureHelperTokenReference(): Promise<void> {
+  await mutateConfigYaml((doc) => {
+    const root = readConfigObject(doc);
+    const cu = isMapping(root.computer_use) ? root.computer_use : {};
+    const helper = isMapping(cu.windows_helper)
+      ? cu.windows_helper
+      : isMapping(cu.windowsHelper)
+        ? cu.windowsHelper
+        : {};
+    if (helper.token === CUA_HELPER_TOKEN_REF) return;
+    helper.token = CUA_HELPER_TOKEN_REF;
+    cu.windows_helper = helper;
+    delete cu.windowsHelper;
+    root.computer_use = cu;
+    applyConfigObject(doc, root);
+  });
+}
+
 interface ConfigRouteConfig {
   getConfig: () => AppConfig;
   configPath: string;
+  /**
+   * `.env` written by `PUT /api/config/env`. Defaults to `cwd/.env`, the same
+   * file bootstrap's env watcher reads. Tests point this at a temp file.
+   */
+  envPath?: string;
   /** Called after config is saved via PUT — triggers hot-reload of services. */
   onConfigSaved?: (newConfig: AppConfig) => void;
 }
@@ -148,15 +239,93 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
     // `X-Team: acme` and the placeholder would be gone for good (§13.7). The
     // source and the masking are shared with `GET /api/mcp/servers/:name/raw`,
     // so the two surfaces cannot drift.
-    let body: unknown = config;
+    //
+    // `computer_use.windows_helper` is served raw for the same reason: its
+    // `token` is normally `${CUA_HELPER_TOKEN}`, and the interpolated value
+    // would be written back as a literal secret on the next save.
+    let body: Record<string, unknown> = { ...config } as Record<string, unknown>;
     if (config.mcp) {
       const mcp: Record<string, unknown> = { ...(maskMcpSection(config.mcp) ?? {}) };
       const rawServers = rawMaskedServers(app);
       if (rawServers) mcp.servers = rawServers;
-      body = { ...config, mcp };
+      body = { ...body, mcp };
+    }
+    const helper = rawWindowsHelper();
+    if (helper) {
+      body = {
+        ...body,
+        computerUse: {
+          ...(isMapping(config.computerUse) ? config.computerUse : {}),
+          windowsHelper: helper,
+        },
+      };
     }
 
     return reply.send(body);
+  });
+
+  // ── .env-backed settings ────────────────────────────────────────────
+  // The Session-1 helper token belongs in `.env`, not `config.yaml`:
+  // `config.yaml` keeps only the `${CUA_HELPER_TOKEN}` reference. These two
+  // routes are the write/status pair for that indirection; unknown commands and
+  // unsupported keys are rejected rather than guessed.
+
+  app.get('/api/config/env', async (_request, reply) => {
+    return reply.send({ vars: writableEnvStatus() });
+  });
+
+  app.put('/api/config/env', async (request, reply) => {
+    const updates = request.body;
+    if (!isMapping(updates)) {
+      return reply.status(400).send({ error: 'Body must be a JSON object of name -> value' });
+    }
+    const entries = Object.entries(updates);
+    if (entries.length === 0) {
+      return reply.status(400).send({ error: 'At least one environment variable is required' });
+    }
+
+    const values: Record<string, string> = {};
+    for (const [key, value] of entries) {
+      if (!isWritableEnvKey(key)) {
+        return reply.status(400).send({ error: `Cannot set ${key} from the WebUI` });
+      }
+      if (typeof value !== 'string' || value.trim() === '') {
+        return reply.status(400).send({ error: `${key} must be a non-empty string` });
+      }
+      values[key] = value.trim();
+    }
+
+    try {
+      // Atomic, comment-preserving write; also updates process.env so an
+      // immediate reload sees the value without waiting for the file watcher.
+      upsertEnvFile(cfg.envPath ?? resolve(process.cwd(), '.env'), values);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.status(400).send({ error: `Could not write .env: ${message}` });
+    }
+
+    // The CUA token only reaches the provider through the `${VAR}` reference.
+    if (values.CUA_HELPER_TOKEN) {
+      try {
+        await ensureHelperTokenReference();
+      } catch (err) {
+        app.log.warn({ err }, '[config] Failed to reference CUA_HELPER_TOKEN in config.yaml');
+        return reply
+          .status(500)
+          .send({ error: 'Saved to .env, but config.yaml could not be updated' });
+      }
+    }
+
+    // Reload now rather than relying on the watcher: it is not armed when
+    // `.env` did not exist at bootstrap (the first save creates it).
+    try {
+      resetConfig();
+      cfg.onConfigSaved?.(loadConfig());
+    } catch (err) {
+      app.log.warn({ err }, '[config] Reload after .env update failed');
+    }
+
+    return reply.send({ ok: true, vars: writableEnvStatus() });
   });
 
   // Return the list of built-in pi-mono providers so the frontend never

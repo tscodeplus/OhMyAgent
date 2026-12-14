@@ -101,3 +101,26 @@ describe('config mapping completeness', () => {
     expect(twice).toEqual(once);
   });
 });
+
+describe('computer_use.windows_helper round trip', () => {
+  it('keeps the `${CUA_HELPER_TOKEN}` reference across a WebUI save', () => {
+    const raw = yamlToAppConfigRaw({
+      computer_use: {
+        enabled: true,
+        provider: 'windows-helper',
+        windows_helper: {
+          url: 'http://100.64.0.2:8765',
+          token: '${CUA_HELPER_TOKEN}',
+        },
+      },
+    }) as Record<string, any>;
+
+    // `yamlToAppConfigRaw` reads the un-interpolated YAML; the write side must
+    // reproduce the same snake_case shape or the settings form silently drops it.
+    const yaml = jsConfigToYaml(raw, {}) as Record<string, any>;
+    expect(yaml.computer_use.windows_helper).toEqual({
+      url: 'http://100.64.0.2:8765',
+      token: '${CUA_HELPER_TOKEN}',
+    });
+  });
+});

@@ -262,7 +262,8 @@ channels:
 #   # per_platform_provider:
 #   #   linux: windows:helper            # Termux → Session-1 helper
 #   # Windows helper running in the logged-in session (Session 1).
-#   # See docs/WINDOWS_CUA_HELPER.md.
+#   # See docs/WINDOWS_CUA_HELPER.md. The token can be set from
+#   # Settings → Computer Use, which writes CUA_HELPER_TOKEN to .env.
 #   windows_helper:
 #     url: http://100.64.0.2:8765
 #     token: ${CUA_HELPER_TOKEN}
