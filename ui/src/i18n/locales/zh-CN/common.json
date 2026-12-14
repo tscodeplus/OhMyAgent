@@ -788,7 +788,9 @@
       "keyPath": "Key Path",
       "jumpHost": "Jump Host",
       "node": "Node 配置",
-      "url": "URL"
+      "url": "URL",
+      "windowsHelper": "Windows 助手（Session 1）",
+      "token": "Token"
     },
     "mcp": {
       "subtitle": "接入外部 MCP（Model Context Protocol）服务器，把它的工具交给智能体使用",
@@ -2072,7 +2074,7 @@
     "repeat_failure": "同一工具反复失败，已提醒模型换方法",
     "repeat_success": "同一调用反复成功，已提醒模型换方法",
     "job_result": "后台作业已结束，模型被唤醒答复",
-"job_resultDone": "后台作业已结束，耗时 {{duration}}",
+    "job_resultDone": "后台作业已结束，耗时 {{duration}}",
     "unknown": "已向模型注入引导提示"
   },
   "jobNotice": {

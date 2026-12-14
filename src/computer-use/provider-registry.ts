@@ -67,12 +67,23 @@ export function resolveComputerProviderId(options: ResolveProviderOptions): stri
     return platformOverride;
   }
 
-  // 3. Default provider for this platform
+  // 3. Explicit `provider:` mode (per-platform overrides above win)
+  if (settings.provider !== 'auto') {
+    const candidate =
+      settings.provider === 'windows-helper'
+        ? 'windows:helper'
+        : settings.provider === 'local'
+          ? (DEFAULT_PROVIDER_BY_PLATFORM[platform] ?? defaultProviderId)
+          : settings.provider;
+    if (hasProvider(candidate)) return candidate;
+  }
+
+  // 4. Default provider for this platform
   const platformDefault = DEFAULT_PROVIDER_BY_PLATFORM[platform];
   if (platformDefault && hasProvider(platformDefault)) {
     return platformDefault;
   }
 
-  // 4. Fallback
+  // 5. Fallback
   return defaultProviderId;
 }

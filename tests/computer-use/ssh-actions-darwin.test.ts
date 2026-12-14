@@ -22,6 +22,7 @@ const BASE_SETTINGS: ComputerUseSettings = {
     knownHostsPath: '',
   },
   node: { url: '' },
+  windowsHelper: { url: '', token: undefined },
   allowedApps: [],
   allowedAgents: [],
   approvalWhitelist: [],

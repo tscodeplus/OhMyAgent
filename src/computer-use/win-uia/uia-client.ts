@@ -31,6 +31,15 @@ export interface UiaRequestOptions {
   timeoutMs?: number;
 }
 
+/** The request surface shared by the local UIA child and the remote Windows helper. */
+export interface UiaRequester {
+  request(
+    cmd: string,
+    payload?: Record<string, unknown>,
+    opts?: UiaRequestOptions,
+  ): Promise<UiaResult>;
+}
+
 const MAX_RESTART_DELAY_MS = 10_000;
 const INITIAL_RESTART_DELAY_MS = 500;
 
@@ -81,7 +90,7 @@ interface PendingRequest {
   resolve: (r: UiaResult) => void;
 }
 
-export class UiaClient {
+export class UiaClient implements UiaRequester {
   private readonly logger?: Logger;
   private readonly handshakeTimeoutMs: number;
   private readonly idleTimeoutMs: number;

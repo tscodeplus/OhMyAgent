@@ -70,6 +70,7 @@ const BASE_SETTINGS: ComputerUseSettings = {
     token: 'test-token',
     adb: { path: 'adb', manageScreen: false },
   },
+  windowsHelper: { url: '', token: undefined },
   allowedApps: [],
   allowedAgents: [],
   approvalWhitelist: [],
@@ -188,6 +189,7 @@ describe('NodeComputerUseProvider', () => {
       const provider = createProvider({
         ...BASE_SETTINGS,
         node: { url: '', adb: { path: 'adb', manageScreen: false } },
+        windowsHelper: { url: '', token: undefined },
       });
 
       const status = await provider.getStatus(DEFAULT_CTX);

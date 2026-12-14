@@ -1271,6 +1271,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const mcpCfg = root.mcp as YamlNode;
   const cuSSH = cuCfg?.ssh as YamlNode;
   const cuNode = cuCfg?.node as YamlNode;
+  const cuHelper = (cuCfg?.windows_helper ?? cuCfg?.windowsHelper) as YamlNode;
 
   const raw: Record<string, unknown> = {
     setupWizardDone: root.setup_wizard_done === true,
@@ -1564,6 +1565,12 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
                 port: num(cuSSH.port, 22, 'cuSSH.port'),
                 jumpHost: str(cuSSH.jump_host, '', 'cuSSH.jump_host'),
                 display: str(cuSSH.display, ':0', 'cuSSH.display'),
+              }
+            : undefined,
+          windowsHelper: cuHelper
+            ? {
+                url: str(cuHelper.url, '', 'cuHelper.url'),
+                token: cuHelper.token ? str(cuHelper.token, '', 'cuHelper.token') : undefined,
               }
             : undefined,
           node: cuNode

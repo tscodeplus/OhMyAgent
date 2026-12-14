@@ -49,6 +49,7 @@ export default function ComputerUseSettings({
   const cu = (config.computerUse as Record<string, unknown>) || {};
   const cuSsh = (cu.ssh as Record<string, unknown>) || {};
   const cuNode = (cu.node as Record<string, unknown>) || {};
+  const cuHelper = (cu.windowsHelper as Record<string, unknown>) || {};
 
   // Required markers only apply to the fields of the selected provider
   // (mirrors COMPUTER_REQUIRED_RULES gating; 'auto'/'local' need nothing).
@@ -58,6 +59,10 @@ export default function ComputerUseSettings({
   const nodeSelected =
     (getField('computerUse.enabled', !!cu.enabled) as boolean) &&
     (getField('computerUse.provider', String(cu.provider || 'auto')) as string) === 'node';
+  const helperSelected =
+    (getField('computerUse.enabled', !!cu.enabled) as boolean) &&
+    (getField('computerUse.provider', String(cu.provider || 'auto')) as string) ===
+      'windows-helper';
 
   return (
     <div className="space-y-6">
@@ -79,7 +84,10 @@ export default function ComputerUseSettings({
             label="Provider"
             value={getField('computerUse.provider', String(cu.provider || 'auto')) as string}
             onChange={(e) => setField('computerUse.provider', e.target.value)}
-            options={['auto', 'local', 'node', 'ssh'].map((v) => ({ value: v, label: v }))}
+            options={['auto', 'local', 'node', 'ssh', 'windows-helper'].map((v) => ({
+              value: v,
+              label: v,
+            }))}
           />
         </div>
       </section>
@@ -122,6 +130,31 @@ export default function ComputerUseSettings({
             label="Jump Host"
             value={getField('computerUse.ssh.jumpHost', String(cuSsh.jumpHost || '')) as string}
             onChange={(e) => setField('computerUse.ssh.jumpHost', e.target.value)}
+          />
+        </div>
+      </section>
+
+      <section>
+        <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 mb-3">
+          {t('settings.computer.windowsHelper')}
+        </h3>
+        <div className="space-y-4 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4">
+          <Input
+            label="URL"
+            required={helperSelected}
+            error={requiredError('computerUse.windowsHelper.url')}
+            value={getField('computerUse.windowsHelper.url', String(cuHelper.url || '')) as string}
+            onChange={(e) => setField('computerUse.windowsHelper.url', e.target.value)}
+          />
+          <Input
+            label={t('settings.computer.token')}
+            type="password"
+            required={helperSelected}
+            error={requiredError('computerUse.windowsHelper.token')}
+            value={
+              getField('computerUse.windowsHelper.token', String(cuHelper.token || '')) as string
+            }
+            onChange={(e) => setField('computerUse.windowsHelper.token', e.target.value)}
           />
         </div>
       </section>

@@ -32,13 +32,21 @@ export interface ComputerUseNodeSettings {
   };
 }
 
-export type ComputerUseProviderMode = 'auto' | 'ssh' | 'local' | 'node';
+export interface ComputerUseWindowsHelperSettings {
+  /** HTTP base URL of the Session-1 helper, e.g. http://100.64.0.2:8765. */
+  url: string;
+  /** Bearer token configured on the helper. */
+  token?: string;
+}
+
+export type ComputerUseProviderMode = 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper';
 
 export interface ComputerUseSettings {
   enabled: boolean;
   provider: ComputerUseProviderMode;
   ssh: ComputerUseSSHSettings;
   node: ComputerUseNodeSettings;
+  windowsHelper: ComputerUseWindowsHelperSettings;
   allowedApps: string[];
   allowedAgents: string[];
   approvalWhitelist: string[];
@@ -65,6 +73,7 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
         knownHostsPath: '',
       },
       node: normalizeNodeSettings(),
+      windowsHelper: { url: '', token: undefined },
       allowedApps: [],
       allowedAgents: [],
       approvalWhitelist: [],
@@ -97,6 +106,10 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
           knownHostsPath: '',
         },
     node: normalizeNodeSettings(cfg.node),
+    windowsHelper: {
+      url: cfg.windowsHelper?.url || '',
+      token: cfg.windowsHelper?.token || undefined,
+    },
     allowedApps: cfg.allowedApps,
     allowedAgents: cfg.allowedAgents ?? [],
     approvalWhitelist: cfg.approvalWhitelist || [],

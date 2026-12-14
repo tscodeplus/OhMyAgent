@@ -100,6 +100,28 @@ describe('createComputerUseServices (Termux)', () => {
     expect(status.providers.find((p) => p.providerId === 'node')?.available).toBe(true);
   });
 
+  it('registers and selects the Windows Session-1 helper', async () => {
+    const services = await createComputerUseServices(
+      baseConfig({
+        provider: 'windows-helper',
+        windowsHelper: { url: 'http://127.0.0.1:8765', token: 'test-token' },
+      }),
+      noopLogger,
+    );
+    expect(services.computerUseHost).toBeDefined();
+
+    const status = await services.computerUseHost!.getStatus({ sessionPath: '', agentId: '' });
+    expect(status.providers.map((p) => p.providerId)).toContain('windows:helper');
+
+    const fetchMock = global.fetch as unknown as ReturnType<typeof vi.fn>;
+    fetchMock.mockClear();
+    await services.computerUseHost!.listApps({ sessionPath: '', agentId: '' });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/v1/request'),
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
+
   it('falls back to mock on Termux when node.url is not configured', async () => {
     const services = await createComputerUseServices(baseConfig(), noopLogger);
     expect(services.computerUseHost).toBeDefined();

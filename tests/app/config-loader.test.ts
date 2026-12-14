@@ -636,6 +636,25 @@ describe('yamlToAppConfigRaw', () => {
     });
   });
 
+  it('maps computer_use.windows_helper from snake_case yaml', () => {
+    const raw = yamlToAppConfigRaw({
+      ...minimalYaml,
+      computer_use: {
+        enabled: true,
+        provider: 'windows-helper',
+        windows_helper: {
+          url: 'http://100.64.0.2:8765',
+          token: 'helper-token',
+        },
+      },
+    });
+    expect(raw.computerUse?.windowsHelper).toEqual({
+      url: 'http://100.64.0.2:8765',
+      token: 'helper-token',
+    });
+    expect(raw.computerUse?.provider).toBe('windows-helper');
+  });
+
   it('computer_use.node.adb manageScreen(camelCase)优先于 manage_screen', () => {
     const raw = yamlToAppConfigRaw({
       ...minimalYaml,

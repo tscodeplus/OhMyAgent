@@ -788,7 +788,9 @@
       "keyPath": "Key Path",
       "jumpHost": "Jump Host",
       "node": "Node Config",
-      "url": "URL"
+      "url": "URL",
+      "windowsHelper": "Windows Helper (Session 1)",
+      "token": "Token"
     },
     "mcp": {
       "subtitle": "Connect external Model Context Protocol servers and expose their tools to the agent",
@@ -2072,7 +2074,7 @@
     "repeat_failure": "A tool kept failing — the model was told to change approach",
     "repeat_success": "The same call kept succeeding — the model was told to change approach",
     "job_result": "A background job settled; the model was woken to answer",
-"job_resultDone": "Background job finished in {{duration}}",
+    "job_resultDone": "Background job finished in {{duration}}",
     "unknown": "A steering notice was injected"
   },
   "jobNotice": {

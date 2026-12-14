@@ -118,6 +118,20 @@ export const COMPUTER_REQUIRED_RULES: RequiredFieldRule[] = [
     when: (get) =>
       !!get('computerUse.enabled', false) && get('computerUse.provider', 'auto') === 'node',
   },
+  {
+    path: 'computerUse.windowsHelper.url',
+    label: 'URL',
+    when: (get) =>
+      !!get('computerUse.enabled', false) &&
+      get('computerUse.provider', 'auto') === 'windows-helper',
+  },
+  {
+    path: 'computerUse.windowsHelper.token',
+    label: 'Token',
+    when: (get) =>
+      !!get('computerUse.enabled', false) &&
+      get('computerUse.provider', 'auto') === 'windows-helper',
+  },
 ];
 
 /**

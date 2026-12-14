@@ -26,6 +26,7 @@ function makeSettings(overrides?: Partial<ComputerUseSettings>): ComputerUseSett
       knownHostsPath: '',
     },
     node: { url: '' },
+    windowsHelper: { url: '', token: undefined },
     allowedApps: [],
     allowedAgents: [],
     approvalWhitelist: [],
@@ -81,6 +82,39 @@ describe('resolveComputerProviderId', () => {
       hasProvider: (id: string) => id === 'ssh',
     });
     expect(result).toBe('ssh');
+  });
+
+  it('honours the configured provider mode (windows-helper)', () => {
+    const result = resolveComputerProviderId({
+      explicitProviderId: null,
+      settings: makeSettings({ provider: 'windows-helper' }),
+      platform: 'linux',
+      defaultProviderId: 'mock',
+      hasProvider: (id: string) => id === 'windows:helper' || id === 'mock',
+    });
+    expect(result).toBe('windows:helper');
+  });
+
+  it('maps provider: local to the platform default', () => {
+    const result = resolveComputerProviderId({
+      explicitProviderId: null,
+      settings: makeSettings({ provider: 'local' }),
+      platform: 'win32',
+      defaultProviderId: 'mock',
+      hasProvider: (id: string) => id === 'windows:local' || id === 'mock',
+    });
+    expect(result).toBe('windows:local');
+  });
+
+  it('skips a configured provider that is not registered', () => {
+    const result = resolveComputerProviderId({
+      explicitProviderId: null,
+      settings: makeSettings({ provider: 'ssh' }),
+      platform: 'linux',
+      defaultProviderId: 'mock',
+      hasProvider: (id: string) => id === 'mock',
+    });
+    expect(result).toBe('mock');
   });
 
   it('falls back to defaultProviderId when no provider matches', () => {

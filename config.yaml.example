@@ -251,16 +251,21 @@ channels:
 
 # --- Computer Use (optional) ---
 # Desktop/phone automation. `provider: auto` picks local Windows UIA, an SSH
-# X11 host, or a remote node. Only section with nested transport config.
+# X11 host, a configured Windows Session-1 helper, or a remote node. Only
+# section with nested transport config.
 # computer_use:
 #   enabled: true
-#   # provider: auto                    # auto | windows | ssh | node
+#   # provider: auto                    # auto | local | node | ssh | windows-helper
 #   # allowed_apps: []                  # empty = no app restriction
 #   # allowed_agents: []
 #   # approval_whitelist: []
 #   # per_platform_provider:
-#   #   android: node
-#   #   windows: windows
+#   #   linux: windows:helper            # Termux → Session-1 helper
+#   # Windows helper running in the logged-in session (Session 1).
+#   # See docs/WINDOWS_CUA_HELPER.md.
+#   windows_helper:
+#     url: http://100.64.0.2:8765
+#     token: ${CUA_HELPER_TOKEN}
 #   ssh:
 #     host: 192.168.1.10
 #     user: me

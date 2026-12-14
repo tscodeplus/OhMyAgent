@@ -8,11 +8,15 @@
 
 import { existsSync } from 'node:fs';
 import { normalizeComputerUseSettings } from '../../computer-use/settings.js';
-import { ComputerProviderRegistry } from '../../computer-use/provider-registry.js';
+import {
+  ComputerProviderRegistry,
+  resolveComputerProviderId,
+} from '../../computer-use/provider-registry.js';
 import { ComputerLeaseRegistry } from '../../computer-use/lease-registry.js';
 import { ComputerUseHost } from '../../computer-use/computer-host.js';
 import { SSHComputerUseProvider } from '../../computer-use/providers/ssh-provider.js';
 import { LocalWindowsProvider } from '../../computer-use/providers/local-windows.js';
+import { WindowsHelperProvider } from '../../computer-use/providers/windows-helper.js';
 import { LocalDarwinProvider } from '../../computer-use/providers/local-darwin.js';
 import { LocalLinuxProvider } from '../../computer-use/providers/local-linux.js';
 import { NodeComputerUseProvider } from '../../computer-use/providers/node-provider.js';
@@ -90,6 +94,24 @@ export async function createComputerUseServices(
     logger.info('Computer Use: node provider registered (url=%s)', cuaSettings.node.url);
   }
 
+  // Windows helper (Session 1) — works from Termux/Linux where local Windows
+  // providers are not registered. The helper owns the UIA server on Windows.
+  if (cuaSettings.windowsHelper.url) {
+    if (!cuaSettings.windowsHelper.token) {
+      logger.warn(
+        'Computer Use: windows_helper.url is set without a token; the helper will reject requests',
+      );
+    }
+    providerRegistry.register(
+      new WindowsHelperProvider({
+        url: cuaSettings.windowsHelper.url,
+        token: cuaSettings.windowsHelper.token,
+        logger,
+      }),
+    );
+    logger.info('Computer Use: Windows helper provider registered (windows:helper)');
+  }
+
   // Register SSH provider if configured
   if (cuaSettings.ssh.host && cuaSettings.ssh.user && cuaSettings.ssh.keyPath) {
     const sshPool = new SSHPool({
@@ -112,20 +134,24 @@ export async function createComputerUseServices(
     logger.info('Computer Use: SSH provider registered');
   }
 
-  // Resolve default provider with fallback chain
-  let defaultProviderId: string;
+  // Resolve default provider with the same precedence the host uses per call:
+  // explicit provider > per-platform override > provider mode > platform default.
+  let platformDefaultId: string;
   if (isWSL || process.platform === 'win32') {
-    defaultProviderId = 'windows:local';
+    platformDefaultId = 'windows:local';
   } else if (process.platform === 'darwin' && providerRegistry.has('darwin:local')) {
-    defaultProviderId = 'darwin:local';
+    platformDefaultId = 'darwin:local';
   } else if (process.platform === 'linux' && providerRegistry.has('linux:local')) {
-    defaultProviderId = 'linux:local';
+    platformDefaultId = 'linux:local';
   } else if (providerRegistry.has('node')) {
     // Termux or headless: prefer the Android/remote node provider when
     // configured; mock remains the last-resort fallback.
-    defaultProviderId = 'node';
+    platformDefaultId = 'node';
+  } else if (providerRegistry.has('windows:helper')) {
+    // Termux/headless with only a Windows helper: that is the configured desktop.
+    platformDefaultId = 'windows:helper';
   } else {
-    defaultProviderId = 'mock';
+    platformDefaultId = 'mock';
     if (isTermux) {
       logger.info('Computer Use: using mock provider on Termux');
     } else {
@@ -133,7 +159,17 @@ export async function createComputerUseServices(
     }
   }
 
-  // Verify the resolved default provider is actually available at startup
+  let defaultProviderId = resolveComputerProviderId({
+    explicitProviderId: null,
+    settings: cuaSettings,
+    platform: process.platform,
+    defaultProviderId: platformDefaultId,
+    hasProvider: (id) => providerRegistry.has(id),
+  });
+
+  // Verify the resolved default provider is actually available at startup.
+  // A remote helper stays selected when down so the failure is visible; other
+  // providers keep the historical mock fallback.
   const resolvedProvider = providerRegistry.get(defaultProviderId);
   if (resolvedProvider) {
     try {
@@ -141,18 +177,20 @@ export async function createComputerUseServices(
       if (!status.available) {
         logger.warn(
           { defaultProviderId, reason: status.message },
-          `Computer Use: default provider '${defaultProviderId}' reports unavailable, falling back to mock`,
+          `Computer Use: default provider '${defaultProviderId}' reports unavailable`,
         );
-        if (providerRegistry.has('mock')) {
+        if (providerRegistry.has('mock') && defaultProviderId !== 'windows:helper') {
+          logger.warn(`Computer Use: falling back to mock provider`);
           defaultProviderId = 'mock';
         }
       }
     } catch {
       logger.warn(
         { defaultProviderId },
-        `Computer Use: default provider '${defaultProviderId}' threw during status check, falling back to mock`,
+        `Computer Use: default provider '${defaultProviderId}' threw during status check`,
       );
-      if (providerRegistry.has('mock')) {
+      if (providerRegistry.has('mock') && defaultProviderId !== 'windows:helper') {
+        logger.warn(`Computer Use: falling back to mock provider`);
         defaultProviderId = 'mock';
       }
     }

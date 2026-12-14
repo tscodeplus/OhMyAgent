@@ -615,7 +615,7 @@ export interface AgentRuntimeConfig {
 
 export interface ComputerUseConfig {
   enabled: boolean;
-  provider?: 'auto' | 'ssh' | 'local' | 'node';
+  provider?: 'auto' | 'ssh' | 'local' | 'node' | 'windows-helper';
   allowedApps: string[];
   allowedAgents?: string[];
   approvalWhitelist: string[];
@@ -628,6 +628,12 @@ export interface ComputerUseConfig {
     display: string;
     hostKeyChecking?: 'accept-new' | 'strict';
     knownHostsPath?: string;
+  };
+  windowsHelper?: {
+    /** HTTP base URL of the Session-1 Windows helper. */
+    url: string;
+    /** Bearer token configured on the helper. */
+    token?: string;
   };
   node?: {
     url: string;

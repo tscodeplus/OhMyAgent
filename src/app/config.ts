@@ -1007,7 +1007,7 @@ export const configSchema = z.object({
   computerUse: z
     .object({
       enabled: z.boolean().default(false),
-      provider: z.enum(['auto', 'ssh', 'local', 'node']).optional(),
+      provider: z.enum(['auto', 'ssh', 'local', 'node', 'windows-helper']).optional(),
       allowedApps: z.array(z.string()).default([]),
       allowedAgents: z.array(z.string()).default([]),
       approvalWhitelist: z.array(z.string()).default([]),
@@ -1021,6 +1021,12 @@ export const configSchema = z.object({
           display: z.string().default(':0'),
           hostKeyChecking: z.enum(['accept-new', 'strict']).default('accept-new'),
           knownHostsPath: z.string().default(''),
+        })
+        .optional(),
+      windowsHelper: z
+        .object({
+          url: z.string().default(''),
+          token: z.string().optional(),
         })
         .optional(),
       node: z

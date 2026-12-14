@@ -23,9 +23,18 @@ import type {
   UIElement,
   Action,
   ActionResult,
+  ComputerUseCapabilities,
 } from '../types.js';
 import type { Logger } from 'pino';
-import { UiaClient } from '../win-uia/uia-client.js';
+import { UiaClient, type UiaRequester } from '../win-uia/uia-client.js';
+
+export interface LocalWindowsProviderOptions {
+  logger?: Logger;
+  /** Alternate transport (e.g. the remote Session-1 helper). */
+  client?: UiaRequester;
+  providerId?: string;
+  capabilities?: ComputerUseCapabilities;
+}
 
 interface UiaAppStateResult {
   hwnd?: number;
@@ -50,34 +59,41 @@ interface UiaElementResult {
 }
 
 export class LocalWindowsProvider implements ComputerUseProvider {
-  readonly providerId = 'windows:local';
-  readonly capabilities = normalizeComputerProviderCapabilities({
-    platform: 'win32',
-    observationModes: ['vision-native'],
-    screenshot: true,
-    accessibilityTree: true,
-    elementActions: 'semantic',
-    elementDoubleClick: false,
-    backgroundControl: 'full',
-    pointClick: 'allowed',
-    drag: 'unsupported',
-    textInput: 'semantic',
-    keyboardInput: 'pidScoped',
-    requiresForegroundForInput: false,
-    nativeCursor: false,
-    isolated: false,
-    supportsFocusApp: true,
-    supportsCloseApp: true,
-  });
+  readonly providerId: string;
+  readonly capabilities: ComputerUseCapabilities;
 
   private readonly _logger?: Logger;
-  private _client?: UiaClient;
+  private readonly _providedClient?: UiaRequester;
+  private _client?: UiaRequester;
 
-  constructor(options?: { logger?: Logger }) {
+  constructor(options?: LocalWindowsProviderOptions) {
     this._logger = options?.logger;
+    this._providedClient = options?.client;
+    this.providerId = options?.providerId ?? 'windows:local';
+    this.capabilities =
+      options?.capabilities ??
+      normalizeComputerProviderCapabilities({
+        platform: 'win32',
+        observationModes: ['vision-native'],
+        screenshot: true,
+        accessibilityTree: true,
+        elementActions: 'semantic',
+        elementDoubleClick: false,
+        backgroundControl: 'full',
+        pointClick: 'allowed',
+        drag: 'unsupported',
+        textInput: 'semantic',
+        keyboardInput: 'pidScoped',
+        requiresForegroundForInput: false,
+        nativeCursor: false,
+        isolated: false,
+        supportsFocusApp: true,
+        supportsCloseApp: true,
+      });
   }
 
-  private client(): UiaClient {
+  private client(): UiaRequester {
+    if (this._providedClient) return this._providedClient;
     if (!this._client) {
       this._client = new UiaClient({ logger: this._logger });
     }

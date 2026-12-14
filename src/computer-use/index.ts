@@ -14,6 +14,13 @@ export {
 // Providers
 export { SSHComputerUseProvider } from './providers/ssh-provider.js';
 export { LocalWindowsProvider } from './providers/local-windows.js';
+export { WindowsHelperProvider, WINDOWS_HELPER_PROVIDER_ID } from './providers/windows-helper.js';
+export { RemoteUiaClient } from './win-uia/remote-uia-client.js';
+export {
+  createWindowsHelperServer,
+  WINDOWS_HELPER_SERVICE,
+  WINDOWS_HELPER_COMMANDS,
+} from './windows-helper/server.js';
 export { LocalDarwinProvider } from './providers/local-darwin.js';
 export { LocalLinuxProvider } from './providers/local-linux.js';
 export { NutJSProvider } from './providers/local-nutjs.js';
@@ -31,6 +38,7 @@ export type {
   ComputerUseSettings,
   ComputerUseSSHSettings,
   ComputerUseNodeSettings,
+  ComputerUseWindowsHelperSettings,
   ComputerUseProviderMode,
 } from './settings.js';
 
