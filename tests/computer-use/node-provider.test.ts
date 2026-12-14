@@ -156,6 +156,12 @@ let fetchMock: FetchMock;
 describe('NodeComputerUseProvider', () => {
   beforeEach(() => {
     fetchMock = vi.fn();
+    // open_app 会先查 PACKAGES 再 LAUNCH;未显式配置的用例拿到空列表即可。
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, data: [] }),
+    });
     vi.stubGlobal('fetch', fetchMock);
     adbExecMock.mockImplementation(defaultAdbImpl);
     adbExecMock.mockClear();
@@ -1004,6 +1010,88 @@ describe('NodeComputerUseProvider', () => {
 
       expect(result.ok).toBe(false);
       expect(result.error).toContain('token 无效');
+    });
+  });
+
+  describe('open_app launch', () => {
+    function mockLaunchBackend(packages: Array<Record<string, unknown>>, launchError?: string) {
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        const cmd = String(url).split('/').pop() ?? '';
+        if (cmd === 'PACKAGES') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ ok: true, data: packages }),
+          };
+        }
+        if (cmd === 'LAUNCH') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify(
+                launchError
+                  ? { ok: false, error: launchError }
+                  : { ok: true, data: { launched: true } },
+              ),
+          };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, data: {} }) };
+      });
+    }
+
+    it('按应用名解析包名后发送 LAUNCH', async () => {
+      mockLaunchBackend([
+        {
+          package: 'com.android.settings',
+          label: '设置',
+          component: 'com.android.settings/.Settings',
+        },
+      ]);
+      const provider = createProvider();
+
+      const lease = await provider.createLease(DEFAULT_CTX, { appName: '设置' });
+
+      const reqs = fetchMock.mock.calls.map((call) => {
+        const [url, init] = call as [string, RequestInit];
+        return {
+          cmd: String(url).split('/').pop(),
+          body: JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>,
+        };
+      });
+      expect(reqs).toEqual([
+        { cmd: 'PACKAGES', body: {} },
+        { cmd: 'LAUNCH', body: { package: 'com.android.settings' } },
+      ]);
+      expect(lease.appId).toBe('设置');
+    });
+
+    it('包名可直接启动,label 大小写不敏感', async () => {
+      mockLaunchBackend([{ package: 'com.android.settings', label: 'Settings' }]);
+      const provider = createProvider();
+
+      await provider.createLease(DEFAULT_CTX, { appName: 'com.android.settings' });
+      expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body ?? '{}'))).toEqual({
+        package: 'com.android.settings',
+      });
+    });
+
+    it('activateOnly / desktop 占位 lease 不触发 LAUNCH', async () => {
+      const provider = createProvider();
+
+      await provider.createLease(DEFAULT_CTX, { appId: 'com.test.app', activateOnly: true });
+      await provider.createLease(DEFAULT_CTX, { appId: 'desktop' });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('启动失败 → createLease 抛出可读错误', async () => {
+      mockLaunchBackend([], 'no launch intent for package: nope');
+      const provider = createProvider();
+
+      await expect(provider.createLease(DEFAULT_CTX, { appName: 'nope' })).rejects.toThrow(
+        /无法启动 App "nope"/,
+      );
     });
   });
 

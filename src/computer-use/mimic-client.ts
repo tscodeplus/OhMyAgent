@@ -45,6 +45,13 @@ export interface MimicTree {
   raw?: unknown;
 }
 
+/** PACKAGES 返回的可启动应用条目。 */
+export interface MimicAppPackage {
+  package: string;
+  label: string;
+  component: string;
+}
+
 export interface MimicClientOptions {
   baseUrl: string;
   token?: string;
@@ -435,6 +442,48 @@ export class MimicClient {
     };
     if (durationMs != null) args.duration = durationMs;
     await this._request('SWIPE', args);
+  }
+
+  /**
+   * 列出可启动的应用(package/label/component)。mimic 的 PACKAGES 不需要
+   * 无障碍服务,但要求 token 具备 packages 授权(默认 allow-all)。
+   */
+  async packages(query?: string): Promise<MimicAppPackage[]> {
+    const args: Record<string, unknown> = {};
+    if (query) args.query = query;
+    const env = await this._request('PACKAGES', args);
+    if (!Array.isArray(env.data)) return [];
+    return env.data
+      .map((row) => asRecord(row))
+      .map((row) => ({
+        package: typeof row.package === 'string' ? row.package : '',
+        label: typeof row.label === 'string' ? row.label : '',
+        component: typeof row.component === 'string' ? row.component : '',
+      }))
+      .filter((row) => row.package !== '');
+  }
+
+  /**
+   * 启动应用。至少提供 package / component / action / uri 之一;
+   * package 走 Launcher intent,mimic 侧要求屏幕已解锁(后台启动限制)。
+   */
+  async launch(opts: {
+    package?: string;
+    component?: string;
+    action?: string;
+    uri?: string;
+    wait?: boolean;
+  }): Promise<void> {
+    const args: Record<string, unknown> = {};
+    if (opts.package) args.package = opts.package;
+    if (opts.component) args.component = opts.component;
+    if (opts.action) args.action = opts.action;
+    if (opts.uri) args.uri = opts.uri;
+    if (opts.wait) args.wait = true;
+    if (Object.keys(args).length === 0) {
+      throw new MimicError('api', 'launch 需要 package / component / action / uri 之一');
+    }
+    await this._request('LAUNCH', args);
   }
 
   /** 全局导航(back/home/recents/notifications 经 GLOBAL + nav 实现)。 */

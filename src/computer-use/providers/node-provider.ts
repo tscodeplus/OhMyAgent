@@ -268,6 +268,9 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
 
   async createLease(ctx: Ctx, target: Target): Promise<Lease> {
     this._assertConfigured();
+    if (!target.activateOnly) {
+      await this._launchTarget(target);
+    }
     if (this._manageScreen) {
       try {
         await this.adb.wakeAndUnlock();
@@ -292,6 +295,39 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
       allowedActions: ['click_element', 'click_point', 'type_text', 'scroll', 'stop'],
       providerState: { manageScreen: this._manageScreen, url: this._url },
     };
+  }
+
+  /**
+   * 启动 open_app 的目标。Android 没有"聚焦窗口"的概念,open_app 必须真的
+   * 拉起 Launcher intent;否则只是建了一个空 lease(SKILL 曾因此要求 am start)。
+   * `desktop` 是 view_screen 的占位 lease,不能当应用启动。
+   */
+  private async _launchTarget(target: Target): Promise<void> {
+    const wanted = (target.appId ?? target.appName ?? '').trim();
+    if (!wanted || wanted === 'desktop') return;
+
+    let pkg = wanted;
+    try {
+      const apps = await this.client.packages();
+      const key = wanted.toLowerCase();
+      const match =
+        apps.find((app) => app.package.toLowerCase() === key) ??
+        apps.find((app) => app.label.toLowerCase() === key) ??
+        apps.find(
+          (app) => app.label.toLowerCase().includes(key) || app.package.toLowerCase().includes(key),
+        );
+      if (match) pkg = match.package;
+    } catch (err) {
+      // PACKAGES 失败(旧版 mimic / 权限)不阻塞:仍按包名直启。
+      this.logger?.warn({ err }, 'node provider packages lookup failed, launch by raw target');
+    }
+
+    try {
+      await this.client.launch({ package: pkg });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`无法启动 App "${wanted}"(package: ${pkg}):${detail}`);
+    }
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {

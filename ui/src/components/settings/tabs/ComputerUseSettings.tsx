@@ -457,7 +457,7 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
         <button
           type="button"
           onClick={onRemove}
-          className="mb-0.5 px-2.5 py-1.5 text-xs font-medium rounded-md text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+          className="mb-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
         >
           {t('settings.computer.removeDevice')}
         </button>
