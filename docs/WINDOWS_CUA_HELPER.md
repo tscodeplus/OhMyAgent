@@ -102,11 +102,16 @@ computer_use:
 ```
 
 Restart the gateway. Explicit `provider: windows-helper` makes the helper the
-default. Alternatively use `per_platform_provider.linux: windows:helper`
-(Termux reports `process.platform = "linux"`, not `"android"`).
+default. Alternatively use `per_platform_provider.android: windows:helper`
+(Termux reports `process.platform = "android"`).
+
+`per_platform_provider` outranks `provider:`, so a leftover
+`per_platform_provider.android: node` from a phone-control setup silently wins
+over `provider: windows-helper`. Remove that entry — the gateway logs a warning
+when the two disagree.
 
 If the gateway also controls the phone through `node.url`, keep `provider:
-auto` and use `per_platform_provider.linux: windows:helper` only when the
+auto` and use `per_platform_provider.android: windows:helper` only when the
 Windows desktop should win on Termux.
 
 ## 4. Verify

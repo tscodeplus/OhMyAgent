@@ -167,6 +167,32 @@ export async function createComputerUseServices(
     hasProvider: (id) => providerRegistry.has(id),
   });
 
+  // `per_platform_provider` outranks `provider:` by design, so a leftover entry
+  // silently routes every call elsewhere (e.g. Termux reports
+  // `process.platform === 'android'`, where an inherited `android: node` beats
+  // `provider: windows-helper`). Say so: the alternative is a log that looks
+  // healthy while the agent talks to the wrong machine.
+  const platformOverride = cuaSettings.perPlatformProvider[process.platform];
+  if (platformOverride && cuaSettings.provider !== 'auto') {
+    const configured =
+      cuaSettings.provider === 'windows-helper'
+        ? 'windows:helper'
+        : cuaSettings.provider === 'local'
+          ? platformDefaultId
+          : cuaSettings.provider;
+    if (platformOverride !== configured) {
+      logger.warn(
+        {
+          platform: process.platform,
+          platformOverride,
+          provider: cuaSettings.provider,
+          resolved: defaultProviderId,
+        },
+        `Computer Use: per_platform_provider.${process.platform}='${platformOverride}' overrides provider '${cuaSettings.provider}'`,
+      );
+    }
+  }
+
   // Verify the resolved default provider is actually available at startup.
   // A remote helper stays selected when down so the failure is visible; other
   // providers keep the historical mock fallback.

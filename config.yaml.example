@@ -260,7 +260,9 @@ channels:
 #   # allowed_agents: []
 #   # approval_whitelist: []
 #   # per_platform_provider:
-#   #   linux: windows:helper            # Termux → Session-1 helper
+#   #   android: windows:helper          # Termux reports platform "android"
+#   #   # NOTE: this map outranks `provider:`; a leftover `android: node`
+#   #   # silently routes Computer Use to the phone instead of the helper.
 #   # Windows helper running in the logged-in session (Session 1).
 #   # See docs/WINDOWS_CUA_HELPER.md. The token can be set from
 #   # Settings → Computer Use, which writes CUA_HELPER_TOKEN to .env.
