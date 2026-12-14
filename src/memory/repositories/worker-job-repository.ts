@@ -218,13 +218,18 @@ export class WorkerJobRepository {
     this.db.prepare(`UPDATE worker_jobs SET ${assignments.join(', ')} WHERE id = @id`).run(params);
   }
 
-  /** One chat's jobs, newest first — the result card and `/bot job` (§16.4). */
+  /**
+   * One chat's jobs, newest first — the result card and `/bot job` (§16.4).
+   *
+   * `rowid` is the tiebreaker: two jobs admitted in the same millisecond have
+   * equal `started_at`, and without it SQLite may return the older one first.
+   */
   listByChat(channel: string, chatId: string, limit = 20): WorkerJobRow[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM worker_jobs
          WHERE channel = ? AND chat_id = ?
-         ORDER BY started_at DESC
+         ORDER BY started_at DESC, rowid DESC
          LIMIT ?`,
       )
       .all(channel, chatId, limit) as Array<Record<string, unknown>>;
@@ -238,7 +243,8 @@ export class WorkerJobRepository {
    * `before` is an exclusive `started_at` cursor, which is all a reverse-
    * chronological list needs: rows are never re-sorted, so a timestamp alone
    * cannot lose one at a page boundary (unlike the inbox's `(updated_at, id)`
-   * cursor, where a rename moves a row).
+   * cursor, where a rename moves a row). Equal timestamps fall back to
+   * `rowid` so the order is insertion order, not whatever the sorter emits.
    */
   listByBot(botId: string, limit = 20, before?: number): WorkerJobRow[] {
     const rows =
@@ -247,7 +253,7 @@ export class WorkerJobRepository {
             .prepare(
               `SELECT * FROM worker_jobs
                WHERE bot_id = ?
-               ORDER BY started_at DESC
+               ORDER BY started_at DESC, rowid DESC
                LIMIT ?`,
             )
             .all(botId, limit) as Array<Record<string, unknown>>)
@@ -255,7 +261,7 @@ export class WorkerJobRepository {
             .prepare(
               `SELECT * FROM worker_jobs
                WHERE bot_id = ? AND started_at < ?
-               ORDER BY started_at DESC
+               ORDER BY started_at DESC, rowid DESC
                LIMIT ?`,
             )
             .all(botId, before, limit) as Array<Record<string, unknown>>);
@@ -268,7 +274,7 @@ export class WorkerJobRepository {
       .prepare(
         `SELECT * FROM worker_jobs
          WHERE status IN ('queued','running')
-         ORDER BY started_at ASC`,
+         ORDER BY started_at ASC, rowid ASC`,
       )
       .all() as Array<Record<string, unknown>>;
     return rows.map(toWorkerJobRow);
@@ -339,7 +345,7 @@ export class WorkerJobRepository {
              AND session_id IS NOT NULL
              AND ended_at IS NOT NULL
              AND ended_at >= ?
-           ORDER BY ended_at ASC`,
+           ORDER BY ended_at ASC, rowid ASC`,
         )
         .all(since) as Record<string, unknown>[]
     ).map(toWorkerJobRow);
