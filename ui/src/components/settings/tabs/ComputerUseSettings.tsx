@@ -51,6 +51,19 @@ const PROVIDERS: Array<{ value: DeviceProvider; label: string }> = [
 
 const PLATFORMS = ['android', 'windows', 'darwin', 'linux'];
 
+/**
+ * The transport that actually fits each platform: phones are reached through
+ * the mimic node, Windows desktops through the Session-1 helper, and a
+ * macOS/Linux machine runs the gateway locally. Picking a platform resets the
+ * protocol to this; any other protocol stays one click away.
+ */
+const RECOMMENDED_PROVIDER: Record<string, DeviceProvider> = {
+  android: 'node',
+  windows: 'windows-helper',
+  darwin: 'local',
+  linux: 'local',
+};
+
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -455,7 +468,10 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
           <Select
             label={t('settings.computer.platform')}
             value={device.platform}
-            onChange={(e) => onChange({ platform: e.target.value })}
+            onChange={(e) => {
+              const platform = e.target.value;
+              onChange({ platform, provider: RECOMMENDED_PROVIDER[platform] ?? device.provider });
+            }}
             options={PLATFORMS.map((platform) => ({ value: platform, label: platform }))}
           />
           <Select
