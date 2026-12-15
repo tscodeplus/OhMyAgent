@@ -212,6 +212,8 @@ public static class CuaUia {
  }
  public static object FromHandle(IntPtr hwnd) { Init(); return _uia.ElementFromHandle(hwnd); }
  public static object Focused(object root) { Init(); return FindFocused(AsElement(root), 0); }
+ [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+ public static bool WindowIsIconic(IntPtr hwnd) { try { return IsIconic(hwnd); } catch { return false; } }
  public static object Document(object root) { Init(); int nodes=0; return FindControlType(AsElement(root), DocumentTypeId, 0, ref nodes); }
  public static object Parent(object input) { return ParentElement(AsElement(input)); }
  public static object[] Children(object input, int max, out bool truncated) {
@@ -287,14 +289,15 @@ public static class CuaUia {
  public static Hashtable Describe(object input) {
   IUiaElement el=AsElement(input);
   if (el==null) return null;
-  try { if (el.get_CurrentIsOffscreen()) return null; } catch { return null; }
+  bool offscreen=false;
+  try { offscreen=el.get_CurrentIsOffscreen(); } catch { offscreen=false; }
   UiaRect r=SafeRect(() => el.get_CurrentBoundingRectangle());
   int width=r.R-r.L; int height=r.B-r.T;
   if (width < 0 || height < 0) { width=0; height=0; }
   string name=SafeString(() => el.get_CurrentName());
   if (string.IsNullOrEmpty(name)) name=LegacyName(el);
   var d=new Hashtable();
-  d["role"]=Role(el); d["label"]=name ?? "";
+  d["role"]=Role(el); d["label"]=name ?? ""; d["offscreen"]=offscreen;
   d["x"]=r.L; d["y"]=r.T; d["width"]=width; d["height"]=height; d["area"]=width*height;
   d["enabled"]=SafeBool(() => el.get_CurrentIsEnabled());
   d["focused"]=SafeBool(() => el.get_CurrentHasKeyboardFocus());
@@ -715,8 +718,21 @@ $hwnd=HW $req.hwnd
 if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
 $S.Hwnd=$hwnd; $S.Gen++; $S.Cache=@{}; $S.N=0; $S.Trunc=$false; $S.List=@(); $S.MaxD=20; $S.MaxE=300
 if ($req.depth) { $S.MaxD=$req.depth }; if ($req.maxElements) { $S.MaxE=$req.maxElements }
+$restoreInfo=@{attempted=$false;restored=$false;iconic=$false}
+if ([CuaUia]::WindowIsIconic($hwnd)) {
+  $prevFg=$N::GetForegroundWindow()
+  $restoreInfo.iconic=$true; $restoreInfo.attempted=$true; $restoreInfo.foregroundBefore=[int64]$prevFg
+  $N::ShowWindow([IntPtr]$hwnd,4) > $null; $N::ShowWindow([IntPtr]$hwnd,4) > $null
+  Start-Sleep -m 180
+  $stillIconic=[CuaUia]::WindowIsIconic($hwnd)
+  $restoreInfo.restored=(-not $stillIconic)
+  RestoreFg $prevFg $hwnd
+  $nowFg=$N::GetForegroundWindow()
+  $restoreInfo.foregroundAfter=[int64]$nowFg
+  $restoreInfo.foregroundStolen=($nowFg -eq $hwnd -and $prevFg -ne $hwnd)
+}
 Walk (FH $hwnd) 0 ([ref]0)
-OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=(Shot $hwnd);truncated=$S.Trunc}
+OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=(Shot $hwnd);truncated=$S.Trunc;windowRestored=$restoreInfo}
 }
 'click-element' {
 $el=GE $req
@@ -1557,10 +1573,23 @@ const WIN_UIA_ONCE_BRANCHES: Record<WinUiaOnceCommand, string> = {
   $MaxD=20; $MaxE=300
   if ($R.depth) { $MaxD=$R.depth }; if ($R.maxElements) { $MaxE=$R.maxElements }
   $script:List=@(); $script:Trunc=$false
-  Walk (FH $HWND) 0 ([ref]0)
+  $restoreInfo=@{attempted=$false;restored=$false;iconic=$false}
+if ([CuaUia]::WindowIsIconic($HWND)) {
+  $prevFg=$N::GetForegroundWindow()
+  $restoreInfo.iconic=$true; $restoreInfo.attempted=$true; $restoreInfo.foregroundBefore=[int64]$prevFg
+  $N::ShowWindow([IntPtr]$HWND,4) > $null; $N::ShowWindow([IntPtr]$HWND,4) > $null
+  Start-Sleep -m 180
+  $stillIconic=[CuaUia]::WindowIsIconic($HWND)
+  $restoreInfo.restored=(-not $stillIconic)
+  RestoreFg $prevFg $HWND
+  $nowFg=$N::GetForegroundWindow()
+  $restoreInfo.foregroundAfter=[int64]$nowFg
+  $restoreInfo.foregroundStolen=($nowFg -eq $HWND -and $prevFg -ne $HWND)
+}
+Walk (FH $HWND) 0 ([ref]0)
   $shot=''
   if ($R.screenshot) { $shot=Shot $HWND }
-  OK @{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc}
+  OK @{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc;windowRestored=$restoreInfo}
 }`,
   'click-element': `'click-element' {
   if (-not $R.elementId) { OE 'SERVER_ERROR' 'elementId required'; break }

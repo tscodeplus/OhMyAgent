@@ -237,6 +237,24 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(semanticClick).not.toContain('SetForegroundWindow');
   });
 
+  it('restores minimized windows without activation and keeps offscreen UIA nodes', () => {
+    expect(script).toContain('public static bool WindowIsIconic(IntPtr hwnd)');
+    expect(script).toContain('private static extern bool IsIconic(IntPtr h);');
+    expect(script).toContain('d["offscreen"]=offscreen;');
+    expect(script).not.toContain('if (el.get_CurrentIsOffscreen()) return null;');
+
+    const stateStart = script.indexOf("'get-app-state'");
+    const stateEnd = script.indexOf("'click-element'", stateStart);
+    expect(stateStart).toBeGreaterThan(-1);
+    expect(stateEnd).toBeGreaterThan(stateStart);
+    const state = script.slice(stateStart, stateEnd);
+    expect(state).toContain('[CuaUia]::WindowIsIconic($hwnd)');
+    expect(state).toContain('$N::ShowWindow([IntPtr]$hwnd,4)');
+    expect(state).toContain('RestoreFg $prevFg $hwnd');
+    expect(state).toContain('Walk (FH $hwnd) 0 ([ref]0)');
+    expect(state).toContain('windowRestored=$restoreInfo');
+  });
+
   it('focus-app and press-key SendKeys fallback may foreground the target', () => {
     const start = script.indexOf("'focus-app'");
     const end = script.indexOf("'close-app'");

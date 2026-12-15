@@ -101,6 +101,12 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     expect(script).not.toContain('while ($true)');
     expect(script).toContain('[Console]::OutputEncoding');
     expect(script).toContain("OE 'SERVER_ERROR' $_.Exception.Message");
+    expect(script).toContain('public static bool WindowIsIconic(IntPtr hwnd)');
+    expect(script).toContain('d["offscreen"]=offscreen;');
+    expect(script).toContain('[CuaUia]::WindowIsIconic($HWND)');
+    expect(script).toContain('$N::ShowWindow([IntPtr]$HWND,4)');
+    expect(script).toContain('RestoreFg $prevFg $HWND');
+    expect(script).toContain('windowRestored=$restoreInfo');
   });
 
   it('emits a single JSON line protocol (OK / OE with error code+message)', () => {
