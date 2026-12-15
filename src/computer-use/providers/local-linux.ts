@@ -84,7 +84,8 @@ export class LocalLinuxProvider implements ComputerUseProvider {
   async getStatus(_ctx: Ctx): Promise<ProviderStatus> {
     try {
       const session = await this.ensureSession();
-      const atspi = session.tools.python3;
+      // python3 alone is not enough: pyatspi must import and the bus be expected.
+      const atspi = session.atspi === 'expected';
       const input = session.physicalInput !== 'unavailable';
       return {
         providerId: this.providerId,
@@ -111,7 +112,14 @@ export class LocalLinuxProvider implements ComputerUseProvider {
 
   /** Probe the session once and reuse it for capabilities and actions. */
   private async ensureSession(): Promise<LinuxSessionCapabilities> {
-    if (!this.session) this.session = await detectLinuxSession(this.runner);
+    if (!this.session) {
+      // The action runner injects DISPLAY=:0 when the environment has none;
+      // report the real process DISPLAY so a Wayland session is not
+      // misclassified as X11.
+      this.session = await detectLinuxSession(this.runner, {
+        display: process.env.DISPLAY ?? '',
+      });
+    }
     return this.session;
   }
 
@@ -120,6 +128,8 @@ export class LocalLinuxProvider implements ComputerUseProvider {
   }
 
   async createLease(ctx: Ctx, target: Target): Promise<Lease> {
+    // A new lease gets a fresh helper crash budget.
+    this.helper.resetRestartBudget();
     const session = await this.ensureSession();
     let windowId: string | undefined;
     let pid: number | undefined;

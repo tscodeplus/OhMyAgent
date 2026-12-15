@@ -5,6 +5,7 @@ import {
   performLinuxAction,
   detectLinuxSession,
   linuxProviderCapabilities,
+  normalizeWindowId,
 } from '../../src/computer-use/ssh-actions-linux.js';
 import {
   LinuxAtspiHelper,
@@ -46,8 +47,17 @@ function createFocusRunner(options?: {
   initialActive?: string;
   idleMs?: string;
   python?: string;
+  /** false simulates a window manager that refuses the activation. */
+  activationWorks?: boolean;
+  /** false simulates a window manager that refuses the hand-back. */
+  restoreWorks?: boolean;
+  /** true simulates xdotool rejecting the XSendEvent (BadWindow). */
+  xsendFails?: boolean;
+  /** Window that grabs the focus while the key is injected (user/OS switch). */
+  thirdWindowAfterInject?: string;
 }): { runner: ExecRunner; commands: string[]; active: () => string } {
-  let active = options?.initialActive ?? '0x111';
+  // xdotool reports decimal ids; the initial value may be given as hex.
+  let active = normalizeWindowId(options?.initialActive ?? '0x111')!;
   const commands: string[] = [];
   const response = (stdout: string): Response => ({ stdout, stderr: '', exitCode: 0 });
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
@@ -55,16 +65,22 @@ function createFocusRunner(options?: {
     // Restore: conditional on the target still holding the foreground.
     const restore = cmd.match(/= "([^"]+)" \]; then if \( xdotool windowactivate (\S+)/);
     if (restore) {
-      if (active === restore[1]) {
-        active = restore[2];
+      if (active === normalizeWindowId(restore[1]) && options?.restoreWorks !== false) {
+        active = normalizeWindowId(restore[2])!;
         return response('@@OMA_RESTORED:1');
       }
       return response('@@OMA_RESTORED:0');
     }
     const sync = cmd.match(/xdotool windowactivate --sync (\S+)/);
     if (sync) {
-      active = sync[1];
+      if (options?.activationWorks !== false) active = normalizeWindowId(sync[1])!;
       return response([section('activate', ''), section('active', active)].join('\n'));
+    }
+    if (cmd.includes('xdotool key --window') && options?.xsendFails) {
+      throw new Error('xdotool: BadWindow');
+    }
+    if (/^xdotool key "/.test(cmd) && options?.thirdWindowAfterInject) {
+      active = normalizeWindowId(options.thirdWindowAfterInject)!;
     }
     if (cmd.includes('xdotool getactivewindow') && cmd.includes('xprintidle')) {
       return response(section('active', active) + section('idle', options?.idleMs ?? '60000'));
@@ -199,6 +215,7 @@ class FakeHelperProcess implements AtspiHelperProcess {
 
   kill(): void {
     this.killed = true;
+    for (const handler of this.exitHandlers) handler(0, 'SIGTERM');
   }
 
   stderrTail(): string {
@@ -483,6 +500,41 @@ describe('detectLinuxSession', () => {
     expect(linuxProviderCapabilities(session).pointClick).toBe('unsupported');
   });
 
+  it('declares Wayland+XWayland input unavailable when xdotool is missing', async () => {
+    const { runner } = createMockRunner({
+      XDG_SESSION_TYPE: {
+        stdout: [
+          'SESSION=wayland',
+          'WAYLAND=wayland-0',
+          'DISPLAY=:0',
+          'python3=/usr/bin/python3',
+        ].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const session = await detectLinuxSession(runner);
+    expect(session.sessionType).toBe('wayland');
+    expect(session.xwayland).toBe(true);
+    expect(session.physicalInput).toBe('unavailable');
+    expect(linuxProviderCapabilities(session).keyboardInput).toBe('unsupported');
+    expect(linuxProviderCapabilities(session).textInput).toBe('semantic');
+  });
+
+  it('detects Wayland from the socket even without session environment variables', async () => {
+    const { runner } = createMockRunner({
+      XDG_SESSION_TYPE: {
+        stdout: ['DISPLAY=:0', 'WAYLANDSOCK=/run/user/1000/wayland-1'].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const session = await detectLinuxSession(runner);
+    expect(session.sessionType).toBe('wayland');
+  });
+
   it('never throws when the probe fails', async () => {
     const runner: ExecRunner = { exec: vi.fn().mockRejectedValue(new Error('boom')) };
     const session = await detectLinuxSession(runner);
@@ -660,9 +712,10 @@ describe('performLinuxAction', () => {
       foregroundRestored: true,
     });
     expect(commands.some((c) => c.includes('xdotool type --delay 50 "hi"'))).toBe(true);
-    expect(commands.some((c) => c.includes('xdotool windowactivate --sync 0x222'))).toBe(true);
-    expect(commands.some((c) => c.includes('xdotool windowactivate 0x111'))).toBe(true);
-    expect(active()).toBe('0x111');
+    // Lease id 0x222 and previous 0x111 are normalized to decimal for xdotool.
+    expect(commands.some((c) => c.includes('xdotool windowactivate --sync 546'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool windowactivate 273'))).toBe(true);
+    expect(active()).toBe('273');
   });
 
   it('focus swap reads active+idle once, verifies activation once and restores once', async () => {
@@ -742,7 +795,7 @@ describe('performLinuxAction', () => {
     const result = await performLinuxAction(
       runner,
       { type: 'press_key', key: 'a' },
-      { windowId: '0x222', helper },
+      { windowId: '0x222', pid: 1234, helper },
     );
 
     expect(result).toMatchObject({
@@ -754,7 +807,7 @@ describe('performLinuxAction', () => {
     expect(result.observedChanges).toEqual({ focusedValue: 'ab' });
     const commands = execMock.mock.calls.map((c) => c[0] as string);
     expect(commands[0]).toContain('xdotool getactivewindow');
-    expect(commands[1]).toBe('xdotool key --window 0x222 "a"');
+    expect(commands[1]).toBe('xdotool key --window 546 "a"');
     expect(commands.some((c) => c.includes('windowactivate'))).toBe(false);
   });
 
@@ -804,7 +857,7 @@ describe('performLinuxAction', () => {
     const result = await performLinuxAction(
       runner,
       { type: 'press_key', key: 'a' },
-      { windowId: '0x222', helper },
+      { windowId: '0x222', pid: 1234, helper },
     );
 
     expect(result).toMatchObject({
@@ -820,8 +873,8 @@ describe('performLinuxAction', () => {
     expect(combined[0]).toContain('__OMA_SECTION_BEGIN__witness');
   });
 
-  it('press_key falls back to focus + inject + restore when the witness does not change', async () => {
-    const { runner, commands, active } = createFocusRunner();
+  it('press_key does not re-inject the key when XSendEvent is unverified', async () => {
+    const { runner, commands } = createFocusRunner();
     const { spawner } = createFakeSpawner((req) => {
       if (req.op !== 'witness') return { ok: true };
       return { ok: true, witness: { focusedValue: 'unchanged', focusedPath: '/0/1' } };
@@ -831,7 +884,29 @@ describe('performLinuxAction', () => {
     const result = await performLinuxAction(
       runner,
       { type: 'press_key', key: 'Return' },
-      { windowId: '0x222', helper },
+      { windowId: '0x222', pid: 1234, helper },
+    );
+
+    expect(result).toMatchObject({
+      ok: false,
+      mechanism: 'xdotool:xsend-event',
+      focusStolen: false,
+      verified: false,
+      retryable: true,
+    });
+    const keyCommands = commands.filter((c) => c.includes('xdotool key'));
+    expect(keyCommands).toEqual(['xdotool key --window 546 "Return"']);
+    expect(commands.some((c) => c.includes('windowactivate'))).toBe(false);
+  });
+
+  it('press_key focuses, injects and restores when no witness baseline exists', async () => {
+    const { runner, commands, active } = createFocusRunner();
+    // No pid: no scoped witness, so XSendEvent is skipped and the guarded
+    // focus path runs instead.
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222' },
     );
 
     expect(result).toMatchObject({
@@ -839,12 +914,10 @@ describe('performLinuxAction', () => {
       mechanism: 'xdotool:foreground',
       focusStolen: true,
       foregroundRestored: true,
-      verified: false,
     });
-    expect(commands).toContain('xdotool key --window 0x222 "Return"');
+    expect(commands.some((c) => c.includes('xdotool key --window'))).toBe(false);
     expect(commands.some((c) => c.includes('xdotool key "Return"'))).toBe(true);
-    expect(commands.some((c) => c.includes('xdotool windowactivate 0x111'))).toBe(true);
-    expect(active()).toBe('0x111');
+    expect(active()).toBe('273');
   });
 
   it('press_key refuses to steal the foreground while the user is active', async () => {
@@ -930,6 +1003,164 @@ describe('performLinuxAction', () => {
     expect(result.suggestion).toContain('xdotool');
   });
 
+  it('normalizes a hex lease id against decimal xdotool output for focus and restore', async () => {
+    // wmctrl leases are hex; xdotool getactivewindow prints decimal.
+    expect(normalizeWindowId('0x04000007')).toBe('67108871');
+    expect(normalizeWindowId('67108871')).toBe('67108871');
+    expect(normalizeWindowId('0xZZ')).toBeUndefined();
+
+    const { runner, commands, active } = createFocusRunner({ initialActive: '0x111' });
+    const result = await performLinuxAction(
+      runner,
+      { type: 'type_text', text: 'ok', snapshotElement: snapshotElement({ role: 'textbox' }) },
+      { windowId: '0x222' },
+    );
+
+    expect(result).toMatchObject({ ok: true, focusStolen: true, foregroundRestored: true });
+    expect(commands.some((c) => c.includes('xdotool windowactivate --sync 546'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool windowactivate 273'))).toBe(true);
+    expect(active()).toBe('273');
+  });
+
+  it('scopes the key witness request to the leased pid (never the window id)', async () => {
+    const { runner } = createMockRunner({
+      'xdotool getactivewindow': { stdout: '0x111', stderr: '', exitCode: 0 },
+    });
+    const { spawner, processes } = createFakeSpawner(() => ({
+      ok: true,
+      witness: { focusedValue: 'unchanged' },
+    }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', pid: 4321, helper },
+    );
+
+    const witnessRequests = processes[0].written.filter((r) => r.op === 'witness');
+    expect(witnessRequests.length).toBeGreaterThan(0);
+    for (const req of witnessRequests) {
+      expect((req.args as Record<string, unknown>).target).toBe(4321);
+    }
+  });
+
+  it('does not attempt a witness or XSendEvent without a leased pid', async () => {
+    const { runner, commands } = createFocusRunner();
+    const { spawner, processes } = createFakeSpawner(() => ({
+      ok: true,
+      witness: { focusedValue: 'changed' },
+    }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', helper },
+    );
+
+    expect(processes).toHaveLength(0);
+    expect(commands.some((c) => c.includes('xdotool key --window'))).toBe(false);
+  });
+
+  it('reports foregroundRestored=false when the window manager refuses the hand-back', async () => {
+    const { runner } = createFocusRunner({ restoreWorks: false });
+    const result = await performLinuxAction(
+      runner,
+      { type: 'type_text', text: 'ok', snapshotElement: snapshotElement({ role: 'textbox' }) },
+      { windowId: '0x222' },
+    );
+
+    expect(result).toMatchObject({ ok: true, focusStolen: true, foregroundRestored: false });
+  });
+
+  it('reads the post-injection witness before handing the foreground back', async () => {
+    const { runner, active } = createFocusRunner();
+    // The target app only exposes a focused descendant while it is active, so
+    // a witness read after the hand-back would look like a delivery.
+    let witnessCalls = 0;
+    const { spawner } = createFakeSpawner((req) => {
+      if (req.op !== 'witness') return { ok: true };
+      witnessCalls += 1;
+      // First read happens before the swap: no baseline, so XSendEvent is skipped.
+      if (witnessCalls === 1) return { ok: true, witness: {} };
+      return {
+        ok: true,
+        witness: { focusedValue: active() === '546' ? 'baseline' : 'left-target' },
+      };
+    });
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', pid: 1234, helper },
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      mechanism: 'xdotool:foreground',
+      focusStolen: true,
+      foregroundRestored: true,
+      verified: false,
+    });
+    expect(witnessCalls).toBe(3);
+  });
+
+  it('does not yank the foreground back from a third window', async () => {
+    const { runner, active } = createFocusRunner({ thirdWindowAfterInject: '0x999' });
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222' },
+    );
+
+    expect(result).toMatchObject({ ok: true, focusStolen: true, foregroundRestored: false });
+    // The restore command is guarded on the target still holding the focus, so
+    // the user's third window keeps it.
+    expect(active()).toBe(normalizeWindowId('0x999'));
+  });
+
+  it('returns FOCUS_FAILED without injecting when activation is refused', async () => {
+    const { runner, commands, active } = createFocusRunner({ activationWorks: false });
+    const result = await performLinuxAction(
+      runner,
+      { type: 'type_text', text: 'ok', snapshotElement: snapshotElement({ role: 'textbox' }) },
+      { windowId: '0x222' },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('FOCUS_FAILED');
+    expect(commands.some((c) => c.includes('xdotool type'))).toBe(false);
+    expect(active()).toBe('273');
+  });
+
+  it('falls through to the focus path when xdotool rejects XSendEvent', async () => {
+    const { runner, commands } = createFocusRunner({ xsendFails: true });
+    const { spawner } = createFakeSpawner((req) => {
+      if (req.op !== 'witness') return { ok: true };
+      return { ok: true, witness: { focusedValue: 'baseline', focusedPath: '/0/1' } };
+    });
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', pid: 1234, helper },
+    );
+
+    expect(result).toMatchObject({ ok: true, mechanism: 'xdotool:foreground' });
+    expect(commands.some((c) => c.includes('xdotool key --window 546'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool key "Return"'))).toBe(true);
+  });
+
+  it('click_point without coordinates returns an error', async () => {
+    const { runner } = createMockRunner();
+    const result = await performLinuxAction(runner, { type: 'click_point' });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('No coordinates');
+  });
+
   it('scroll without an element keeps the xdotool wheel click (physical input)', async () => {
     const { runner, execMock } = createMockRunner();
 
@@ -988,8 +1219,8 @@ describe('performLinuxAction', () => {
       ok: true,
       action: 'double_click',
       mechanism: 'atspi:action',
-      verified: true,
     });
+    expect(result.verified).toBeUndefined();
     expect(execMock).toHaveBeenCalledTimes(2);
     expect(execMock.mock.calls[0][0] as string).not.toContain('xdotool');
   });
@@ -1095,5 +1326,63 @@ describe('LinuxAtspiHelper', () => {
     expect(response.error).toBe('NO_DBUS');
     expect(response.diagnostic).toContain('AT-SPI bus');
     await helper.close();
+  });
+
+  it('resets the crash budget on lease start', async () => {
+    const { runner } = createMockRunner();
+    let mode: 'ok' | 'crash' = 'ok';
+    const { spawner, processes } = createFakeSpawner(() =>
+      mode === 'ok' ? { ok: true } : undefined,
+    );
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    await expect(helper.request('state')).resolves.toMatchObject({ ok: true });
+    // Three consecutive crashes exhaust the budget.
+    for (let i = 0; i < 3; i++) {
+      mode = 'crash';
+      const pending = helper.request('state');
+      processes[processes.length - 1].crash();
+      await expect(pending).rejects.toThrow();
+    }
+    await expect(helper.request('state')).resolves.toMatchObject({
+      ok: false,
+      error: 'HELPER_UNAVAILABLE',
+    });
+
+    helper.resetRestartBudget();
+    mode = 'ok';
+    await expect(helper.request('state')).resolves.toMatchObject({ ok: true });
+    await helper.close();
+  });
+
+  it('close rejects pending work, kills the process and is idempotent', async () => {
+    const { runner } = createMockRunner();
+    const { spawner, processes } = createFakeSpawner(() => undefined);
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const pending = helper.request('state');
+    await helper.close();
+    await expect(pending).rejects.toThrow(/closed/);
+    expect(processes[0].killed).toBe(true);
+    await expect(helper.close()).resolves.toBeUndefined();
+  });
+
+  it('one-shot fallback parses multi-line output and ignores trailing noise', async () => {
+    const execFn = vi
+      .fn()
+      .mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 })
+      .mockResolvedValueOnce({
+        stdout: 'banner line\n{"ok":true,"elements":[]}\ntrailing noise',
+        stderr: '',
+        exitCode: 0,
+      });
+    const runner: ExecRunner = { exec: execFn };
+    const helper = new LinuxAtspiHelper({ runner });
+
+    await expect(helper.request('state')).resolves.toMatchObject({
+      ok: false,
+      error: 'HELPER_EMPTY_OUTPUT',
+    });
+    await expect(helper.request('state')).resolves.toMatchObject({ ok: true });
   });
 });
