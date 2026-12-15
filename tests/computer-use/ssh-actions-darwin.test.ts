@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { SSHComputerUseProvider } from '../../src/computer-use/providers/ssh-provider.js';
-import { runSwiftAx, SWIFT_AX_TOOL_SOURCE } from '../../src/computer-use/ssh-actions-darwin.js';
+import {
+  runSwiftAx,
+  runSwiftAxOnce,
+  SWIFT_AX_TOOL_SOURCE,
+} from '../../src/computer-use/ssh-actions-darwin.js';
 import type { ComputerUseSSHSettings } from '../../src/computer-use/settings.js';
 import type { Ctx, Lease, UIElement } from '../../src/computer-use/types.js';
 
@@ -21,12 +25,33 @@ const BASE_SSH: ComputerUseSSHSettings = {
 
 const DEFAULT_CTX: Ctx = { sessionPath: '/test', agentId: 'test-agent' };
 
-function createMockSSHPool(
-  responses: Record<string, { stdout: string; stderr: string; exitCode: number }>,
-) {
+type MockExecResponse =
+  | { stdout: string; stderr: string; exitCode: number }
+  | ((cmd: string) => { stdout: string; stderr: string; exitCode: number });
+
+/** Extract the helper op lines from a resident-helper request command. */
+function axOpsFromCommand(cmd: string): string[] {
+  const m = /printf '%s\\n' '(.*)' >> /.exec(cmd);
+  if (!m) return [];
+  try {
+    const req = JSON.parse(m[1]) as { ops?: Array<{ line?: string }> };
+    return (req.ops ?? []).map((op) => op.line ?? '');
+  } catch {
+    return [];
+  }
+}
+
+/** Batch-shaped helper response for the given per-op results. */
+function axBatch(results: Array<Record<string, unknown>>): string {
+  return JSON.stringify({ id: 1, results });
+}
+
+function createMockSSHPool(responses: Record<string, MockExecResponse>) {
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
     for (const [pattern, response] of Object.entries(responses)) {
-      if (cmd.includes(pattern)) return response;
+      if (cmd.includes(pattern)) {
+        return typeof response === 'function' ? response(cmd) : response;
+      }
     }
     return { stdout: '', stderr: '', exitCode: 0 };
   });
@@ -42,7 +67,7 @@ function createMockSSHPool(
 }
 
 function createProvider(options?: {
-  responses?: Record<string, { stdout: string; stderr: string; exitCode: number }>;
+  responses?: Record<string, MockExecResponse>;
   ssh?: ComputerUseSSHSettings;
 }) {
   const mockPool = createMockSSHPool(options?.responses ?? {});
@@ -112,9 +137,13 @@ describe('SSHComputerUseProvider macOS support', () => {
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
-      if (cmd.includes('get frontmost of')) {
+      if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
-        return { stdout: frontmostChecks >= 2 ? 'true' : 'false', stderr: '', exitCode: 0 };
+        return {
+          stdout: JSON.stringify({ pid: frontmostChecks >= 2 ? 12345 : 0 }),
+          stderr: '',
+          exitCode: 0,
+        };
       }
       return { stdout: '', stderr: '', exitCode: 0 };
     });
@@ -177,15 +206,22 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(screencaptureCall![0]).toContain('screencapture -x -T0');
   });
 
-  it('getAppState captures the leased app window via screencapture -l when JXA resolves a window id', async () => {
+  it('getAppState captures the leased app window via screencapture -l when the helper resolves a window id', async () => {
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        // Order matters: the window-id JXA query also contains 'osascript'.
-        'windowid ': { stdout: '{"id": 42}', stderr: '', exitCode: 0 },
-        'screencapture -x -l': { stdout: '', stderr: '', exitCode: 0 },
-        'base64 -i': { stdout: 'iVBOR', stderr: '', exitCode: 0 },
-        osascript: { stdout: 'Finder', stderr: '', exitCode: 0 },
+        // The merged state request carries every op; answer the whole batch.
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 12345, name: 'Finder' },
+            { ok: true, elements: [] },
+            { ok: true, name: 'Safari' },
+            { ok: true, id: 42 },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+        'screencapture -x -l': { stdout: 'iVBOR', stderr: '', exitCode: 0 },
       },
     });
     const lease = makeLease({ leaseId: 'test-lease-1' });
@@ -202,13 +238,18 @@ describe('SSHComputerUseProvider macOS support', () => {
     const { provider } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'frontmost is true': { stdout: 'loginwindow', stderr: '', exitCode: 0 },
-        screencapture: { stdout: '', stderr: '', exitCode: 0 },
-        'base64 -i': { stdout: 'iVBOR', stderr: '', exitCode: 0 },
-        osascript: { stdout: 'Finder', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 100, name: 'loginwindow' },
+            { ok: true, elements: [] },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+        screencapture: { stdout: 'iVBOR', stderr: '', exitCode: 0 },
       },
     });
-    const lease = makeLease({ leaseId: 'test-lease-1' });
+    const lease = makeLease({ leaseId: 'test-lease-1', providerState: { display: ':0' } });
     const state = await provider.getAppState(DEFAULT_CTX, lease);
     expect(state.notice).toContain('loginwindow');
   });
@@ -321,7 +362,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
       },
     });
     const lease = makeLease();
@@ -500,7 +541,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
         'postkey ': {
           stdout: '{"ok":false,"error":"PERFORM_FAILED"}',
           stderr: '',
@@ -525,7 +566,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
         'confirmfocused ': {
           stdout: '{"ok":false,"error":"NO_CONFIRM"}',
           stderr: '',
@@ -558,9 +599,13 @@ describe('SSHComputerUseProvider macOS support', () => {
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
       }
-      if (cmd.includes('get frontmost of')) {
+      if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
-        return { stdout: frontmostChecks >= 2 ? 'true' : 'false', stderr: '', exitCode: 0 };
+        return {
+          stdout: JSON.stringify({ pid: frontmostChecks >= 2 ? 4242 : 0 }),
+          stderr: '',
+          exitCode: 0,
+        };
       }
       return { stdout: '', stderr: '', exitCode: 0 };
     });
@@ -602,7 +647,7 @@ describe('SSHComputerUseProvider macOS support', () => {
           stderr: '',
           exitCode: 0,
         },
-        'get frontmost of': { stdout: 'false', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 0 }), stderr: '', exitCode: 0 },
       },
     });
     await provider.listApps(DEFAULT_CTX);
@@ -628,8 +673,11 @@ describe('SSHComputerUseProvider macOS support', () => {
           stderr: '',
           exitCode: 0,
         },
-        'get frontmost of': { stdout: 'false', stderr: '', exitCode: 0 },
-        HIDIdleTime: { stdout: '1.2', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: JSON.stringify({ results: [{ pid: 0 }, { idleSeconds: 1.2 }] }),
+          stderr: '',
+          exitCode: 0,
+        },
       },
     });
     await provider.listApps(DEFAULT_CTX);
@@ -662,17 +710,20 @@ describe('SSHComputerUseProvider macOS support', () => {
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
       }
-      if (cmd.includes('get frontmost of')) {
+      if (cmd.includes('postkey ')) {
+        return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
+      }
+      if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
-        return { stdout: frontmostChecks >= 2 ? 'true' : 'false', stderr: '', exitCode: 0 };
+        // 1: the user's app before the swap; 2: the leased app after the
+        // activation; 3: the leased app still holds it, so the restore runs.
+        const pid = frontmostChecks === 1 ? 7777 : 4242;
+        return {
+          stdout: JSON.stringify({ results: [{ pid }, { idleSeconds: 99 }] }),
+          stderr: '',
+          exitCode: 0,
+        };
       }
-      if (cmd.includes('whose frontmost is true')) {
-        // First query: the user's app (7777) before the swap; second: the
-        // leased app still holds the foreground, so the restore proceeds.
-        frontmostPidQueries++;
-        return { stdout: frontmostPidQueries >= 2 ? '4242' : '7777', stderr: '', exitCode: 0 };
-      }
-      if (cmd.includes('HIDIdleTime')) return { stdout: '99', stderr: '', exitCode: 0 };
       return { stdout: '', stderr: '', exitCode: 0 };
     });
     const provider = new SSHComputerUseProvider({
@@ -718,13 +769,17 @@ describe('SSHComputerUseProvider macOS support', () => {
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
       }
-      if (cmd.includes('get frontmost of')) {
+      if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
-        return { stdout: frontmostChecks >= 2 ? 'true' : 'false', stderr: '', exitCode: 0 };
+        // The restore guard sees a third app (8888) holding the foreground
+        // after the key landed, so no restore command may be issued.
+        const pid = frontmostChecks === 1 ? 7777 : frontmostChecks === 2 ? 4242 : 8888;
+        return {
+          stdout: JSON.stringify({ results: [{ pid }, { idleSeconds: 99 }] }),
+          stderr: '',
+          exitCode: 0,
+        };
       }
-      if (cmd.includes('whose frontmost is true'))
-        return { stdout: '8888', stderr: '', exitCode: 0 };
-      if (cmd.includes('HIDIdleTime')) return { stdout: '99', stderr: '', exitCode: 0 };
       return { stdout: '', stderr: '', exitCode: 0 };
     });
     const provider = new SSHComputerUseProvider({
@@ -792,7 +847,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
         'scroll ': {
           stdout: '{"ok":false,"error":"NO_SCROLLABLE"}',
           stderr: '',
@@ -895,6 +950,22 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     expect(SWIFT_AX_TOOL_SOURCE).toContain('"AXConfirm" as CFString');
   });
 
+  it('runSwiftAxOnce is the one-shot CLI diagnostic mode (no resident server)', async () => {
+    const calls: string[] = [];
+    const runner = {
+      exec: vi.fn().mockImplementation(async (cmd: string) => {
+        calls.push(cmd);
+        return { stdout: '{"ok":true}', stderr: '', exitCode: 0 };
+      }),
+    };
+    const res = await runSwiftAxOnce(runner as any, ['probe']);
+    expect(res).toEqual({ ok: true });
+    expect(calls[0]).toContain('oma-ax-');
+    expect(calls[0]).toContain(' probe');
+    expect(calls[0]).not.toContain('--server');
+    expect(calls[0]).not.toContain('swiftc');
+  });
+
   it('runSwiftAx caches the compiled tool by source hash under the app-support dir', async () => {
     // The old cache wrote to /tmp and compared mtimes, so ANY invocation
     // with a different embedded source silently recompiled — overwriting a
@@ -931,6 +1002,98 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     // A failed compile is an explicit error the caller can distinguish from
     // an empty AX tree — the old chain just broke silently.
     expect(res).toEqual({ ok: false, error: 'COMPILE_FAILED' });
+  });
+
+  it('press_key without a US keycode posts unicode text to the leased pid (no activation)', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        postunicode: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: '你',
+    });
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('cgevent:pid');
+    const cmd = mockPool.exec.mock.lastCall?.[0] as string;
+    // CGEventKeyboardSetUnicodeString + CGEventPostToPid inside the helper,
+    // addressed to the leased app: no foreground activation, no global keys.
+    expect(cmd).toContain('postunicode 12345');
+    expect(cmd).toContain(Buffer.from('你', 'utf8').toString('base64'));
+    expect(cmd).not.toContain('keystroke');
+    expect(cmd).not.toContain('key code');
+    expect(cmd).not.toContain('set frontmost');
+  });
+
+  it('unicode key falls back to synthesized keystroke (focus steal declared) when background delivery fails', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: JSON.stringify({ pid: 12345 }),
+          stderr: '',
+          exitCode: 0,
+        },
+        postunicode: {
+          stdout: '{"ok":false,"error":"EVENT_CREATE_FAILED"}',
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: '你',
+    });
+    expect(result.ok).toBe(true);
+    // The degraded route is a real focus/physical-input fallback.
+    expect(result.mechanism).toBe('osascript:physical');
+    expect(result.focusStolen).toBe(true);
+    expect(mockPool.exec.mock.lastCall?.[0]).toContain('keystroke "你"');
+  });
+
+  it('type_text setvalue passes the AX value readback through', async () => {
+    const { provider } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        'setvalue ': {
+          stdout: '{"ok":true,"verified":true,"observedChanges":{"value":"updated"}}',
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'type_text',
+      text: 'hello',
+      snapshotElement: makeElement({ role: 'textbox' }),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.verified).toBe(true);
+    expect(result.observedChanges).toEqual({ value: 'updated' });
+  });
+
+  it('Swift tool serves a resident server and reads foreground/idle natively', () => {
+    // One long-lived helper (request/response files) instead of a process per
+    // action; frontmost pid and HID idle time are read through AX/IOKit, not
+    // by spawning osascript/ioreg.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('--server');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('func runServer');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "frontmost"');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "idle"');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('HIDIdleTime');
+    expect(SWIFT_AX_TOOL_SOURCE).not.toContain('ioreg -c IOHIDSystem');
+  });
+
+  it('Swift tool posts unicode text to the leased pid (no keycode needed)', () => {
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('CGEventKeyboardSetUnicodeString');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('cmdPostUnicode');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "postunicode"');
   });
 
   it('click_element with snapshotElement issues a JXA AXPress command (never "click at")', async () => {
@@ -1100,7 +1263,7 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
       },
     });
     await provider.listApps(DEFAULT_CTX);
@@ -1122,9 +1285,13 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
-      if (cmd.includes('get frontmost of')) {
+      if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
-        return { stdout: frontmostChecks >= 2 ? 'true' : 'false', stderr: '', exitCode: 0 };
+        return {
+          stdout: JSON.stringify({ pid: frontmostChecks >= 2 ? 4242 : 0 }),
+          stderr: '',
+          exitCode: 0,
+        };
       }
       return { stdout: '', stderr: '', exitCode: 0 };
     });
@@ -1167,7 +1334,7 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     const { provider } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'false', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 0 }), stderr: '', exitCode: 0 },
       },
     });
     await provider.listApps(DEFAULT_CTX);
@@ -1187,7 +1354,7 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
       },
     });
     await provider.listApps(DEFAULT_CTX);
@@ -1237,7 +1404,7 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
         // JXA scroll fails -> degraded arrow keys
-        'get frontmost of': { stdout: 'true', stderr: '', exitCode: 0 },
+        '"frontmost"': { stdout: JSON.stringify({ pid: 12345 }), stderr: '', exitCode: 0 },
         'scroll ': {
           stdout: '{"ok":false,"error":"NO_SCROLLABLE"}',
           stderr: '',
@@ -1277,40 +1444,47 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
   });
 
   it('getAppState parses AX elements from Swift tool JSON output (role mapping + elementId as path)', async () => {
+    const treePayload = {
+      ok: true,
+      elements: [
+        {
+          path: '/0',
+          role: 'AXButton',
+          label: 'OK',
+          description: '',
+          actions: ['AXPress'],
+          enabled: true,
+          bounds: { x: 10, y: 20, width: 100, height: 30 },
+        },
+        {
+          path: '/0/1',
+          role: 'AXTextField',
+          label: '',
+          description: '',
+          actions: ['AXPress', 'AXSetValue'],
+          enabled: true,
+          bounds: { x: 10, y: 60, width: 200, height: 22 },
+        },
+      ],
+      truncated: false,
+    };
     const { provider } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        screencapture: { stdout: '', stderr: '', exitCode: 0 },
-        'base64 -i': { stdout: 'iVBOR', stderr: '', exitCode: 0 },
-        'tree ': {
-          stdout: JSON.stringify({
-            ok: true,
-            elements: [
-              {
-                path: '/0',
-                role: 'AXButton',
-                label: 'OK',
-                description: '',
-                actions: ['AXPress'],
-                enabled: true,
-                bounds: { x: 10, y: 20, width: 100, height: 30 },
-              },
-              {
-                path: '/0/1',
-                role: 'AXTextField',
-                label: '',
-                description: '',
-                actions: ['AXPress', 'AXSetValue'],
-                enabled: true,
-                bounds: { x: 10, y: 60, width: 200, height: 22 },
-              },
-            ],
-            truncated: false,
-          }),
+        screencapture: { stdout: 'iVBOR', stderr: '', exitCode: 0 },
+        // One merged state request: frontmost, tree, name, windowid.
+        '"frontmost"': (cmd: string) => ({
+          stdout: axBatch(
+            axOpsFromCommand(cmd).map((op) => {
+              if (op.startsWith('tree')) return treePayload;
+              if (op.startsWith('windowid')) return { id: 0 };
+              if (op.startsWith('name')) return { ok: true, name: 'Safari' };
+              return { ok: true, pid: 12345, name: 'Finder' };
+            }),
+          ),
           stderr: '',
           exitCode: 0,
-        },
-        osascript: { stdout: 'Finder', stderr: '', exitCode: 0 },
+        }),
       },
     });
     const lease = makeLease({ leaseId: 'test-lease-1' });

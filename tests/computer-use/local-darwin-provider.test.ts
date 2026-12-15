@@ -58,6 +58,25 @@ const TREE_STDOUT = JSON.stringify({
 
 const OK_STDOUT = JSON.stringify({ ok: true });
 
+/** Batch-shaped helper response for the merged macOS state request. */
+function axBatch(results: Array<Record<string, unknown>>): string {
+  return JSON.stringify({ id: 1, results });
+}
+
+/** Merged state request (frontmost, tree, name, windowid) for the test lease. */
+function stateBatch(overrides?: {
+  frontmostName?: string;
+  windowId?: number;
+  tree?: unknown;
+}): string {
+  return axBatch([
+    { ok: true, pid: 4242, name: overrides?.frontmostName ?? 'Finder' },
+    (overrides?.tree ?? JSON.parse(TREE_STDOUT)) as Record<string, unknown>,
+    { ok: true, name: 'TextEdit' },
+    { ok: true, id: overrides?.windowId ?? 0 },
+  ]);
+}
+
 function makeLease(overrides?: Partial<Lease>): Lease {
   return {
     leaseId: 'lease-1',
@@ -90,7 +109,7 @@ describe('LocalDarwinProvider', () => {
   });
 
   it('getStatus is available when the AX probe succeeds', async () => {
-    const { runner } = createMockRunner({ ' probe': { stdout: '{"ok":true}' } });
+    const { runner } = createMockRunner({ probe: { stdout: '{"ok":true}' } });
     const provider = new LocalDarwinProvider({ runner });
     const status = await provider.getStatus(DEFAULT_CTX);
     expect(status.available).toBe(true);
@@ -98,7 +117,7 @@ describe('LocalDarwinProvider', () => {
   });
 
   it('getStatus reports unavailable when the AX probe is denied (no Accessibility permission)', async () => {
-    const { runner } = createMockRunner({ ' probe': { stdout: '{"ok":false}' } });
+    const { runner } = createMockRunner({ probe: { stdout: '{"ok":false}' } });
     const provider = new LocalDarwinProvider({ runner });
     const status = await provider.getStatus(DEFAULT_CTX);
     expect(status.available).toBe(false);
@@ -163,11 +182,29 @@ describe('LocalDarwinProvider', () => {
     expect(commands.some((c) => c.startsWith("open -g -a 'Microsoft Edge'"))).toBe(true);
   });
 
+  it('createLease activates the app only for an explicit focus_app (activateOnly)', async () => {
+    const { runner, commands } = createMockRunner({
+      'open -a': { stdout: '' },
+      'whose name is "TextEdit"': { stdout: '4242' },
+    });
+    const provider = new LocalDarwinProvider({ runner });
+    await provider.createLease(DEFAULT_CTX, { appName: 'TextEdit', activateOnly: true });
+    // focus_app is the explicit activation request; open_app never activates.
+    expect(commands.some((c) => c === "open -a 'TextEdit'")).toBe(true);
+    expect(commands.some((c) => c.includes('open -g -a'))).toBe(false);
+  });
+
+  it('releaseLease stops the resident AX helper', async () => {
+    const { runner, commands } = createMockRunner({ kill: { stdout: '' } });
+    const provider = new LocalDarwinProvider({ runner });
+    await provider.releaseLease(DEFAULT_CTX, makeLease());
+    expect(commands.some((c) => c.includes('kill'))).toBe(true);
+  });
+
   it('getAppState parses the JXA tree into UI elements', async () => {
     const { runner, commands } = createMockRunner({
-      screencapture: { stdout: '' },
+      '"frontmost"': { stdout: stateBatch() },
       'base64 -i': { stdout: 'c2NyZWVuc2hvdA==' },
-      'tree ': { stdout: TREE_STDOUT },
     });
     const provider = new LocalDarwinProvider({ runner });
     const state = await provider.getAppState(DEFAULT_CTX, makeLease());
@@ -184,8 +221,7 @@ describe('LocalDarwinProvider', () => {
 
   it('getAppState with screenshot:false skips screencapture and base64', async () => {
     const { runner, commands } = createMockRunner({
-      'tree ': { stdout: TREE_STDOUT },
-      osascript: { stdout: 'Finder' },
+      '"frontmost"': { stdout: stateBatch() },
     });
     const provider = new LocalDarwinProvider({ runner });
     const state = await provider.getAppState(DEFAULT_CTX, makeLease(), { screenshot: false });
@@ -197,13 +233,8 @@ describe('LocalDarwinProvider', () => {
 
   it('getAppState captures the leased app window (screencapture -l) when a window id resolves', async () => {
     const { runner, commands } = createMockRunner({
-      // Order matters: the window-id command contains 'windowid ' and the
-      // first matching pattern wins.
-      'windowid ': { stdout: '{"id": 777}' },
-      'screencapture -x -l': { stdout: '' },
+      '"frontmost"': { stdout: stateBatch({ windowId: 777 }) },
       'base64 -i': { stdout: 'c2NyZWVuc2hvdA==' },
-      'tree ': { stdout: TREE_STDOUT },
-      osascript: { stdout: 'Finder' },
     });
     const provider = new LocalDarwinProvider({ runner });
     const state = await provider.getAppState(DEFAULT_CTX, makeLease());
@@ -216,11 +247,8 @@ describe('LocalDarwinProvider', () => {
 
   it('getAppState falls back to a full-screen capture when no window id resolves', async () => {
     const { runner, commands } = createMockRunner({
-      // Window query returns a tree JSON (non-matching) → no id.
-      'tree ': { stdout: TREE_STDOUT },
-      'screencapture -x -T0': { stdout: '' },
+      '"frontmost"': { stdout: stateBatch({ windowId: 0 }) },
       'base64 -i': { stdout: 'c2NyZWVuc2hvdA==' },
-      osascript: { stdout: 'Finder' },
     });
     const provider = new LocalDarwinProvider({ runner });
     const state = await provider.getAppState(DEFAULT_CTX, makeLease());
@@ -230,11 +258,8 @@ describe('LocalDarwinProvider', () => {
 
   it('getAppState reports a locked screen (frontmost = loginwindow) via notice', async () => {
     const { runner } = createMockRunner({
-      'frontmost is true': { stdout: 'loginwindow' },
-      'screencapture -x -T0': { stdout: '' },
+      '"frontmost"': { stdout: stateBatch({ frontmostName: 'loginwindow' }) },
       'base64 -i': { stdout: 'c2NyZWVuc2hvdA==' },
-      'tree ': { stdout: TREE_STDOUT },
-      osascript: { stdout: 'Finder' },
     });
     const provider = new LocalDarwinProvider({ runner });
     const state = await provider.getAppState(DEFAULT_CTX, makeLease());
