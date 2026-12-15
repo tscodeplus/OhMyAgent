@@ -1,23 +1,217 @@
 // src/computer-use/ssh-actions-linux.ts
 //
-// Linux desktop window-state reading and action execution over SSH.
+// Linux desktop window-state reading and action execution.
 // Primary path: AT-SPI2 accessibility tree + control actions (no mouse
-// movement). Fallback: xdotool coordinate injection for apps without an
-// accessibility tree (games, custom-drawn UIs).
+// movement, no foreground requirement). Input synthesis is the explicit
+// fallback: XSendEvent first (no focus change), then a guarded
+// focus -> inject -> restore cycle that marks focusStolen/foregroundRestored.
 //
-// AT-SPI2 access runs a python3 + pyatspi script on the remote host. SSH
-// non-login sessions have no DBUS_SESSION_BUS_ADDRESS, so the script recovers
-// the address from the at-spi-bus-launcher / dbus-daemon --session process
-// (via /proc/<pid>/environ) before touching the bus.
+// AT-SPI2 access runs through linux-atspi-helper.ts: a resident python3 +
+// pyatspi process when the transport can hold one, or the same server script
+// one-shot per request otherwise. SSH non-login sessions have no
+// DBUS_SESSION_BUS_ADDRESS, so the script recovers the address from the
+// at-spi-bus-launcher / dbus-daemon --session process (via
+// /proc/<pid>/environ) before touching the bus.
 
 import type { ExecRunner, ActionResultMeta } from './ssh-actions-common.js';
-import type { Action, ActionResult, AppInfo, UIElement, WindowInfo } from './types.js';
+import type {
+  Action,
+  ActionResult,
+  ActionEffect,
+  AppInfo,
+  ComputerUseCapabilities,
+  UIElement,
+  WindowInfo,
+} from './types.js';
+import { quoteShellArg, truncateStdout, errorRecoveryForCode } from './ssh-actions-common.js';
 import {
-  quoteShellArg,
-  truncateStdout,
-  extractActionMeta,
-  errorRecoveryForCode,
-} from './ssh-actions-common.js';
+  LinuxAtspiHelper,
+  type AtspiHelperResponse,
+  type AtspiHelperWitness,
+} from './linux-atspi-helper.js';
+
+// ---------------------------------------------------------------------------
+// Session capabilities (X11 vs Wayland, tool availability)
+// ---------------------------------------------------------------------------
+
+export type LinuxSessionType = 'x11' | 'wayland' | 'unknown';
+
+/**
+ * What the Linux desktop session can actually do. `physicalInput` is the
+ * crucial distinction: under Wayland xdotool/XTEST cannot inject into native
+ * Wayland windows (only XWayland ones), while AT-SPI semantic actions keep
+ * working through the accessibility bus for apps that expose it.
+ */
+export interface LinuxSessionCapabilities {
+  sessionType: LinuxSessionType;
+  /** A Wayland session with an XWayland DISPLAY (some windows are X11). */
+  xwayland: boolean;
+  display?: string;
+  tools: {
+    xdotool: boolean;
+    wmctrl: boolean;
+    scrot: boolean;
+    importTool: boolean;
+    python3: boolean;
+    xprintidle: boolean;
+  };
+  /** XTEST/xdotool reach: all X11 windows, only XWayland windows, or nothing. */
+  physicalInput: 'full' | 'xwayland-only' | 'unavailable';
+  /** AT-SPI is expected to work when python3/pyatspi is present. */
+  atspi: 'expected' | 'unavailable';
+  notes: string[];
+}
+
+const EMPTY_TOOLS: LinuxSessionCapabilities['tools'] = {
+  xdotool: false,
+  wmctrl: false,
+  scrot: false,
+  importTool: false,
+  python3: false,
+  xprintidle: false,
+};
+
+/**
+ * Probe the desktop session once: session type, DISPLAY/WAYLAND_DISPLAY and
+ * the X11/AT-SPI toolchain. Never throws; a failed probe reports an unknown
+ * session with no tools so callers can degrade instead of silently assuming
+ * X11.
+ */
+export async function detectLinuxSession(runner: ExecRunner): Promise<LinuxSessionCapabilities> {
+  const probe = [
+    'echo "SESSION=${XDG_SESSION_TYPE:-}"',
+    'echo "WAYLAND=${WAYLAND_DISPLAY:-}"',
+    'echo "DISPLAY=${DISPLAY:-}"',
+    'for t in xdotool wmctrl scrot import python3 xprintidle; do printf "%s=%s\\n" "$t" "$(command -v $t)"; done',
+  ].join('; ');
+
+  let stdout = '';
+  try {
+    const result = await runner.exec(probe, { timeoutMs: 10_000 });
+    stdout = result.stdout;
+  } catch {
+    return {
+      sessionType: 'unknown',
+      xwayland: false,
+      tools: { ...EMPTY_TOOLS },
+      physicalInput: 'unavailable',
+      atspi: 'unavailable',
+      notes: ['Linux session probe failed; X11/Wayland capabilities are unknown.'],
+    };
+  }
+
+  const values = new Map<string, string>();
+  for (const line of stdout.split('\n')) {
+    const index = line.indexOf('=');
+    if (index <= 0) continue;
+    values.set(line.slice(0, index).trim(), line.slice(index + 1).trim());
+  }
+
+  const sessionRaw = (values.get('SESSION') ?? '').toLowerCase();
+  const waylandDisplay = values.get('WAYLAND') ?? '';
+  const display = values.get('DISPLAY') ?? '';
+  let sessionType: LinuxSessionType = 'unknown';
+  if (sessionRaw.includes('wayland') || waylandDisplay) sessionType = 'wayland';
+  else if (sessionRaw.includes('x11') || display) sessionType = 'x11';
+
+  const tools = {
+    xdotool: Boolean(values.get('xdotool')),
+    wmctrl: Boolean(values.get('wmctrl')),
+    scrot: Boolean(values.get('scrot')),
+    importTool: Boolean(values.get('import')),
+    python3: Boolean(values.get('python3')),
+    xprintidle: Boolean(values.get('xprintidle')),
+  };
+
+  const xwayland = sessionType === 'wayland' && Boolean(display);
+  const physicalInput: LinuxSessionCapabilities['physicalInput'] =
+    sessionType === 'wayland'
+      ? xwayland
+        ? 'xwayland-only'
+        : 'unavailable'
+      : tools.xdotool
+        ? 'full'
+        : 'unavailable';
+
+  const notes: string[] = [];
+  if (sessionType === 'wayland') {
+    notes.push(
+      xwayland
+        ? 'Wayland session (XWayland present): xdotool/XTEST can only reach XWayland windows; native Wayland windows ignore synthetic input. AT-SPI semantic actions still work where the app exposes the accessibility bus.'
+        : 'Wayland session without XWayland: xdotool/XTEST cannot inject input. Use AT-SPI element actions, or run an X11 session.',
+    );
+  }
+  if (!tools.xdotool)
+    notes.push('xdotool is missing: key/coordinate input is unavailable (apt install xdotool).');
+  if (!tools.wmctrl)
+    notes.push(
+      'wmctrl is missing: window listing falls back to xdotool search (apt install wmctrl).',
+    );
+  if (!tools.scrot && !tools.importTool) {
+    notes.push('scrot/import is missing: screenshots are unavailable (apt install scrot).');
+  }
+  if (!tools.python3) notes.push('python3 is missing: AT-SPI tree/actions are unavailable.');
+  if (!tools.xprintidle) {
+    notes.push(
+      'xprintidle is missing: the user-active guard cannot detect recent input (apt install xprintidle).',
+    );
+  }
+
+  return {
+    sessionType,
+    xwayland,
+    ...(display ? { display } : {}),
+    tools,
+    physicalInput,
+    atspi: tools.python3 ? 'expected' : 'unavailable',
+    notes,
+  };
+}
+
+/**
+ * Provider capabilities derived from a probed session. Without a probe the
+ * historical X11-first defaults are returned (never silently claim Wayland
+ * input works).
+ */
+export function linuxProviderCapabilities(
+  session?: LinuxSessionCapabilities,
+): Partial<ComputerUseCapabilities> {
+  const base: Partial<ComputerUseCapabilities> = {
+    platform: 'linux',
+    observationModes: ['vision-native'],
+    screenshot: true,
+    accessibilityTree: true,
+    elementActions: 'semantic',
+    elementDoubleClick: true,
+    backgroundControl: 'partial',
+    pointClick: 'allowed',
+    drag: 'unsupported',
+    textInput: 'semantic',
+    keyboardInput: 'pidScoped',
+    requiresForegroundForInput: false,
+    nativeCursor: false,
+    isolated: false,
+  };
+  if (!session) return base;
+
+  const input = session.physicalInput;
+  return {
+    ...base,
+    screenshot: session.tools.scrot || session.tools.importTool,
+    accessibilityTree: session.tools.python3,
+    elementActions: session.tools.python3 ? 'semantic' : false,
+    pointClick:
+      input === 'full'
+        ? 'allowed'
+        : input === 'xwayland-only'
+          ? 'requiresForeground'
+          : 'unsupported',
+    keyboardInput:
+      input === 'full' ? 'pidScoped' : input === 'xwayland-only' ? 'foreground' : 'unsupported',
+    textInput: session.tools.python3 ? 'semantic' : 'unsupported',
+    requiresForegroundForInput: session.sessionType === 'wayland',
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -94,12 +288,23 @@ function escapeShellText(text: string): string {
 
 /**
  * Element ids from the AT-SPI tree are DFS index paths ("/0/2/5"). Anything
- * else (legacy ids, window handles) falls back to coordinate injection.
+ * else (legacy ids, window handles) has no accessibility path.
  */
 const ATSPI_PATH_RE = /^\/\d+(?:\/\d+)*$/;
 
 /** Cap for injected text (64KB); oversized payloads are truncated. */
 const MAX_TEXT_LENGTH = 64 * 1024;
+
+/** Default user-active threshold shared with the macOS/Windows guards. */
+const USER_ACTIVE_MS = 3000;
+
+/** Window ids come from wmctrl (hex) or xdotool (decimal); nothing else. */
+const WINDOW_ID_RE = /^(?:0x[0-9a-fA-F]+|\d+)$/;
+
+function safeWindowId(windowId: string | undefined): string | undefined {
+  if (!windowId) return undefined;
+  return WINDOW_ID_RE.test(windowId.trim()) ? windowId.trim() : undefined;
+}
 
 /**
  * Log a degraded (non-accessibility-tree) fallback. The action modules have
@@ -181,6 +386,10 @@ export async function listLinuxApps(runner: ExecRunner): Promise<AppInfo[]> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Window state
+// ---------------------------------------------------------------------------
+
 export interface LinuxWindowState {
   screenshotBase64: string;
   windowTitle: string;
@@ -189,18 +398,32 @@ export interface LinuxWindowState {
   screenWidth: number;
   screenHeight: number;
   elements: UIElement[];
+  /** Per-operation capability gaps (missing tools, unreachable AT-SPI bus). */
+  warnings?: string[];
+}
+
+export interface LinuxWindowStateOptions {
+  screenshot?: boolean;
+  /** Resident AT-SPI helper; a one-shot helper is created when absent. */
+  helper?: LinuxAtspiHelper;
+  /** Probed session capabilities (declares missing tools per operation). */
+  session?: LinuxSessionCapabilities;
 }
 
 /**
  * Read the current state of the remote Linux desktop: screenshot, window
  * title/geometry, display geometry and the AT-SPI2 accessibility tree.
  * Every step degrades gracefully (never throws).
+ *
+ * The AT-SPI state request also returns window metadata (title, geometry,
+ * pid), so a healthy tree costs one helper round trip instead of separate
+ * xdotool title/geometry queries (D2).
  */
 export async function readLinuxWindowState(
   runner: ExecRunner,
   leaseId: string,
   windowId?: string,
-  options?: { screenshot?: boolean },
+  options?: LinuxWindowStateOptions,
 ): Promise<LinuxWindowState> {
   // NOTE: this function must never activate the target window — stealing
   // focus would violate the no-intrusion core promise of the accessibility
@@ -208,6 +431,9 @@ export async function readLinuxWindowState(
   // leased window is addressed directly below; only when no window id is
   // known do we fall back to the currently active window's metadata (no
   // activation involved).
+  const warnings: string[] = [];
+  const session = options?.session;
+  const helper = options?.helper ?? new LinuxAtspiHelper({ runner });
 
   // 1. Capture a screenshot (skipped for tree-only witness reads).
   let screenshotBase64 = '';
@@ -221,7 +447,7 @@ export async function readLinuxWindowState(
         await runner.exec(`import -window root /tmp/cua_${leaseId}.png`);
         screenshotTaken = true;
       } catch {
-        /* both failed */
+        warnings.push('scrot/import is unavailable: no screenshot was captured.');
       }
     }
     if (screenshotTaken) {
@@ -229,78 +455,85 @@ export async function readLinuxWindowState(
         const b64Result = await runner.exec(`base64 -w0 /tmp/cua_${leaseId}.png`);
         screenshotBase64 = b64Result.stdout.trim();
       } catch {
-        /* encoding failed */
+        warnings.push('base64 failed: the screenshot could not be encoded.');
       }
       await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
     }
   }
 
-  // 2. Window title and geometry — read the leased window *by id* (no
-  // activation). Without a window id, fall back to the currently active
-  // window's metadata; both degrade to defaults on failure.
-  let windowTitle = '';
-  let windowWidth = 1920;
-  let windowHeight = 1080;
-  const titleCommand = windowId
-    ? `xdotool getwindowname ${windowId}`
-    : 'xdotool getactivewindow getwindowname';
-  const geoCommand = windowId
-    ? `xdotool getwindowgeometry --shell ${windowId}`
-    : 'xdotool getactivewindow getwindowgeometry --shell';
-  try {
-    const titleResult = await runner.exec(titleCommand);
-    windowTitle = truncateStdout(titleResult.stdout.trim());
-  } catch {
-    /* Non-critical */
-  }
-
-  try {
-    const geoResult = await runner.exec(geoCommand);
-    const geo = geoResult.stdout.trim();
-    for (const line of geo.split('\n')) {
-      const eqIdx = line.indexOf('=');
-      if (eqIdx === -1) continue;
-      const key = line.slice(0, eqIdx);
-      const value = line.slice(eqIdx + 1);
-      if (key === 'WIDTH') {
-        windowWidth = parseInt(value, 10) || windowWidth;
-      } else if (key === 'HEIGHT') {
-        windowHeight = parseInt(value, 10) || windowHeight;
-      }
-    }
-  } catch {
-    /* Use defaults */
-  }
-
-  // 3. Full display geometry.
-  let screenWidth = windowWidth;
-  let screenHeight = windowHeight;
-  try {
-    const displayGeo = await runner.exec('xdotool getdisplaygeometry');
-    const parts = displayGeo.stdout.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      screenWidth = parseInt(parts[0], 10) || screenWidth;
-      screenHeight = parseInt(parts[1], 10) || screenHeight;
-    }
-  } catch {
-    /* fallback */
-  }
-
-  // 4. Accessibility tree (AT-SPI2). Best-effort: derive the window owner PID
-  // from the lease's windowId for app matching; when that fails the python
-  // script falls back to the focused window. Returns [] when AT-SPI is
-  // unavailable, degrading to coordinate-only interaction.
+  // 2. Window owner pid (AT-SPI targets the app by pid when known).
   let appTarget: string | number | undefined;
-  if (windowId) {
+  const safeWid = safeWindowId(windowId);
+  if (safeWid) {
     try {
-      const pidResult = await runner.exec(`xdotool getwindowpid ${windowId}`);
+      const pidResult = await runner.exec(`xdotool getwindowpid ${safeWid}`);
       const parsedPid = parseInt(pidResult.stdout.trim(), 10);
       if (!isNaN(parsedPid)) appTarget = parsedPid;
     } catch {
       /* Non-critical */
     }
   }
-  const elements = await readLinuxAccessibilityTree(runner, appTarget);
+
+  // 3. One AT-SPI request: tree + window metadata.
+  const state = await helper.request('state', { target: appTarget ?? null });
+  const elements = state.ok ? parseTreeElements(state.elements) : [];
+  if (!state.ok) {
+    warnings.push(atspiDiagnostic(state));
+  }
+
+  // 4. Window title/geometry from AT-SPI metadata, xdotool only as fallback.
+  let windowTitle = state.window?.title ?? '';
+  let windowWidth = state.window?.bounds?.width ?? 0;
+  let windowHeight = state.window?.bounds?.height ?? 0;
+  if (!windowTitle || windowWidth <= 0 || windowHeight <= 0) {
+    const titleCommand = safeWid
+      ? `xdotool getwindowname ${safeWid}`
+      : 'xdotool getactivewindow getwindowname';
+    const geoCommand = safeWid
+      ? `xdotool getwindowgeometry --shell ${safeWid}`
+      : 'xdotool getactivewindow getwindowgeometry --shell';
+    try {
+      const titleResult = await runner.exec(titleCommand);
+      if (!windowTitle) windowTitle = truncateStdout(titleResult.stdout.trim());
+    } catch {
+      /* Non-critical */
+    }
+    if (windowWidth <= 0 || windowHeight <= 0) {
+      try {
+        const geoResult = await runner.exec(geoCommand);
+        for (const line of geoResult.stdout.trim().split('\n')) {
+          const eqIdx = line.indexOf('=');
+          if (eqIdx === -1) continue;
+          const key = line.slice(0, eqIdx);
+          const value = line.slice(eqIdx + 1);
+          if (key === 'WIDTH') windowWidth = parseInt(value, 10) || windowWidth;
+          else if (key === 'HEIGHT') windowHeight = parseInt(value, 10) || windowHeight;
+        }
+      } catch {
+        /* Use defaults */
+      }
+    }
+  }
+  if (windowWidth <= 0) windowWidth = 1920;
+  if (windowHeight <= 0) windowHeight = 1080;
+
+  // 5. Full display geometry (needed to sanity-check coordinates).
+  let screenWidth = windowWidth;
+  let screenHeight = windowHeight;
+  if (!session || session.tools.xdotool) {
+    try {
+      const displayGeo = await runner.exec('xdotool getdisplaygeometry');
+      const parts = displayGeo.stdout.trim().split(/\s+/);
+      if (parts.length >= 2) {
+        screenWidth = parseInt(parts[0], 10) || screenWidth;
+        screenHeight = parseInt(parts[1], 10) || screenHeight;
+      }
+    } catch {
+      /* fallback */
+    }
+  } else {
+    warnings.push('xdotool is unavailable: display geometry could not be read.');
+  }
 
   return {
     screenshotBase64,
@@ -310,509 +543,9 @@ export async function readLinuxWindowState(
     screenWidth,
     screenHeight,
     elements,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Python (pyatspi) scripts
-// ---------------------------------------------------------------------------
-//
-// Each script is wrapped in shell single quotes by the caller, so the python
-// code must not contain single quotes; inner strings use double quotes.
-// All failures are reported as {"ok":false,"error":...} JSON on stdout —
-// never a non-zero exit / traceback the caller has to interpret.
-
-/**
- * Shared preamble: recover DBUS_SESSION_BUS_ADDRESS (SSH sessions have none)
- * and connect to the AT-SPI bus. `_find_node` walks a DFS index path like
- * "/0/2/5" from the desktop root.
- */
-const PY_COMMON = `
-import os, sys, json
-
-def _dbus_env():
-    d = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-    if d:
-        return d
-    try:
-        out = os.popen("ps aux").read()
-    except Exception:
-        return None
-    for line in out.splitlines():
-        if "at-spi-bus-launcher" in line or ("dbus-daemon" in line and "--session" in line):
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            pid = parts[1]
-            try:
-                data = open("/proc/" + pid + "/environ", "rb").read()
-            except Exception:
-                continue
-            for part in data.split(b"\\0"):
-                if part.startswith(b"DBUS_SESSION_BUS_ADDRESS="):
-                    return part.split(b"=", 1)[1].decode()
-    return None
-
-def _setup():
-    d = _dbus_env()
-    if d is None:
-        return (None, None, "NO_DBUS")
-    os.environ["DBUS_SESSION_BUS_ADDRESS"] = d
-    try:
-        import pyatspi
-    except Exception:
-        return (None, None, "PYATSPI_MISSING")
-    try:
-        desktop = pyatspi.Registry.getDesktop(0)
-    except Exception:
-        return (None, None, "DBUS_FAIL")
-    return (pyatspi, desktop, None)
-
-def _find_node(desktop, path):
-    parts = path.split("/")[1:]
-    cur = desktop
-    for part in parts:
-        try:
-            cur = cur.get_child_at_index(int(part))
-        except Exception:
-            return None
-        if cur is None:
-            return None
-    return cur
-`.trim();
-
-/**
- * Read the accessibility tree of the target application: match by pid or
- * process name (argv[1]), fall back to the focused application, then to the
- * first application on the desktop. Emits interactive nodes only
- * (depth <= 12, at most 300 elements, 2000 visited nodes), each with its DFS
- * index path relative to the desktop root.
- */
-const PY_READ_SCRIPT = `
-${PY_COMMON}
-
-def _apps(desktop):
-    out = []
-    try:
-        n = desktop.get_child_count()
-    except Exception:
-        return out
-    for i in range(n):
-        try:
-            out.append((i, desktop.get_child_at_index(i)))
-        except Exception:
-            continue
-    return out
-
-def _app_pid(app):
-    try:
-        v = app.get_process_id()
-        if v is not None:
-            return v
-    except Exception:
-        pass
-    try:
-        a = app.get_application()
-        if a is None:
-            return None
-        try:
-            return a.get_process_id()
-        except Exception:
-            return None
-    except Exception:
-        return None
-
-def _pick_app(apps, arg):
-    want = str(arg)
-    if want.isdigit():
-        pid = int(want)
-        for idx, app in apps:
-            try:
-                if _app_pid(app) == pid:
-                    return (idx, app)
-            except Exception:
-                continue
-        return None
-    low = want.lower()
-    for idx, app in apps:
-        try:
-            name = (app.get_name() or "").lower()
-        except Exception:
-            continue
-        if name == low:
-            return (idx, app)
-    for idx, app in apps:
-        try:
-            name = (app.get_name() or "").lower()
-        except Exception:
-            continue
-        if name and low in name:
-            return (idx, app)
-    return None
-
-def _focused_app(apps, pyatspi):
-    try:
-        focused = pyatspi.Registry.getFocused()
-    except Exception:
-        return None
-    if focused is None:
-        return None
-    cur = focused
-    last = None
-    for _ in range(64):
-        p = None
-        try:
-            p = cur.parent
-        except Exception:
-            p = None
-        if p is None:
-            try:
-                p = cur.get_parent()
-            except Exception:
-                p = None
-        if p is None:
-            break
-        last = cur
-        cur = p
-    if last is None:
-        return None
-    try:
-        fname = (last.get_name() or "").lower()
-    except Exception:
-        return None
-    for idx, app in apps:
-        try:
-            if (app.get_name() or "").lower() == fname:
-                return (idx, app)
-        except Exception:
-            continue
-    return None
-
-INTERACTIVE = set([
-    "push button", "check box", "radio button", "combo box",
-    "text entry", "list item", "tab", "page tab", "menu item",
-    "slider", "spin button", "tree table cell",
-    "scroll bar", "text", "password text",
-])
-
-def _is_interactive(obj, pyatspi):
-    try:
-        if obj.get_state().contains(pyatspi.STATE_FOCUSABLE):
-            return True
-    except Exception:
-        pass
-    try:
-        acts = obj.get_actions()
-        if acts is not None and acts.length > 0:
-            return True
-    except Exception:
-        pass
-    try:
-        return obj.get_role_name() in INTERACTIVE
-    except Exception:
-        return False
-
-def _element(obj, path, pyatspi):
-    try:
-        role = obj.get_role_name()
-    except Exception:
-        role = ""
-    try:
-        name = obj.get_name() or ""
-    except Exception:
-        name = ""
-    try:
-        desc = obj.get_description() or ""
-    except Exception:
-        desc = ""
-    anames = []
-    try:
-        acts = obj.get_actions()
-        for j in range(acts.length):
-            try:
-                anames.append(acts.get_name(j))
-            except Exception:
-                continue
-    except Exception:
-        pass
-    ext = None
-    try:
-        ext = obj.get_component().get_extents(pyatspi.XY_SCREEN)
-    except Exception:
-        pass
-    if ext is None or len(ext) < 4:
-        return None
-    x, y, w, h = ext[0], ext[1], ext[2], ext[3]
-    if w <= 0 or h <= 0:
-        return None
-    try:
-        enabled = obj.get_state().contains(pyatspi.STATE_ENABLED)
-    except Exception:
-        enabled = True
-    return {
-        "path": path,
-        "role": role,
-        "label": name,
-        "description": desc,
-        "actions": anames,
-        "bounds": {"x": int(x), "y": int(y), "width": int(w), "height": int(h)},
-        "enabled": enabled,
-    }
-
-MAX_DEPTH = 12
-MAX_ELEMENTS = 300
-MAX_VISITS = 2000
-
-def _walk(obj, depth, path, out, state, pyatspi):
-    if state[1]:
-        return
-    if depth > MAX_DEPTH:
-        return
-    if state[0] >= MAX_VISITS:
-        state[1] = True
-        return
-    try:
-        n = obj.get_child_count()
-    except Exception:
-        n = 0
-    for i in range(n):
-        if state[1] or len(out) >= MAX_ELEMENTS:
-            state[1] = True
-            return
-        try:
-            child = obj.get_child_at_index(i)
-        except Exception:
-            continue
-        if child is None:
-            continue
-        cpath = path + "/" + str(i)
-        state[0] += 1
-        try:
-            if _is_interactive(child, pyatspi):
-                el = _element(child, cpath, pyatspi)
-                if el is not None:
-                    out.append(el)
-        except Exception:
-            pass
-        _walk(child, depth + 1, cpath, out, state, pyatspi)
-
-def _main():
-    arg = None
-    if len(sys.argv) > 1:
-        arg = sys.argv[1]
-    pyatspi, desktop, err = _setup()
-    if err is not None:
-        print(json.dumps({"ok": False, "error": err}))
-        return
-    apps = _apps(desktop)
-    target = None
-    if arg is not None:
-        target = _pick_app(apps, arg)
-    if target is None:
-        target = _focused_app(apps, pyatspi)
-    if target is None and len(apps) > 0:
-        target = (apps[0][0], apps[0][1])
-    if target is None:
-        print(json.dumps({"ok": False, "error": "NO_APP"}))
-        return
-    idx, app = target
-    out = []
-    state = [1, False]
-    _walk(app, 1, "/" + str(idx), out, state, pyatspi)
-    print(json.dumps({"ok": True, "elements": out, "truncated": state[1]}))
-
-_main()
-`.trim();
-
-/**
- * Activate an element by path: re-walk the tree, then invoke the role
- * appropriate action (toggle/press for check boxes, otherwise click, press
- * or activate — first match wins).
- */
-const PY_CLICK_SCRIPT = `
-${PY_COMMON}
-
-def _pick_action(role, actions, n):
-    names = []
-    for j in range(n):
-        try:
-            names.append(actions.get_name(j).lower())
-        except Exception:
-            continue
-    if role == "check box":
-        for name in names:
-            if "toggle" in name:
-                return name
-        if "press" in names:
-            return "press"
-        return None
-    for name in ("click", "press", "activate"):
-        if name in names:
-            return name
-    return None
-
-def _main():
-    if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "error": "NO_PATH"}))
-        return
-    path = sys.argv[1]
-    pyatspi, desktop, err = _setup()
-    if err is not None:
-        print(json.dumps({"ok": False, "error": err}))
-        return
-    node = _find_node(desktop, path)
-    if node is None:
-        print(json.dumps({"ok": False, "error": "STALE"}))
-        return
-    try:
-        actions = node.get_actions()
-        n = actions.length
-    except Exception:
-        actions = None
-        n = 0
-    if actions is None or n <= 0:
-        print(json.dumps({"ok": False, "error": "NO_ACTION"}))
-        return
-    try:
-        role = node.get_role_name()
-    except Exception:
-        role = ""
-    picked = _pick_action(role, actions, n)
-    if picked is None:
-        print(json.dumps({"ok": False, "error": "NO_ACTION"}))
-        return
-    try:
-        done = False
-        for j in range(n):
-            if actions.get_name(j).lower() == picked:
-                done = actions.do_action(j)
-                break
-        if done:
-            print(json.dumps({"ok": True}))
-        else:
-            print(json.dumps({"ok": False, "error": "DO_ACTION_FAILED"}))
-    except Exception:
-        print(json.dumps({"ok": False, "error": "DO_ACTION_FAILED"}))
-
-_main()
-`.trim();
-
-/**
- * Replace the whole content of a text field via the EditableText interface.
- * Nodes without EditableText report NO_EDITABLE_TEXT so the caller can fall
- * back to keyboard typing.
- */
-const PY_TYPE_SCRIPT = `
-${PY_COMMON}
-
-def _main():
-    if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "error": "NO_PATH"}))
-        return
-    if len(sys.argv) < 3:
-        print(json.dumps({"ok": False, "error": "NO_TEXT"}))
-        return
-    path = sys.argv[1]
-    text = sys.argv[2]
-    pyatspi, desktop, err = _setup()
-    if err is not None:
-        print(json.dumps({"ok": False, "error": err}))
-        return
-    node = _find_node(desktop, path)
-    if node is None:
-        print(json.dumps({"ok": False, "error": "STALE"}))
-        return
-    try:
-        editable = node.get_editable_text()
-    except Exception:
-        print(json.dumps({"ok": False, "error": "NO_EDITABLE_TEXT"}))
-        return
-    try:
-        editable.set_text_contents(text)
-        print(json.dumps({"ok": True}))
-    except Exception:
-        print(json.dumps({"ok": False, "error": "SET_TEXT_FAILED"}))
-
-_main()
-`.trim();
-
-/**
- * Scroll an element into view (scrollTo) or, for scroll-bar nodes, move the
- * scroll-bar value in the requested direction. Any failure is reported so
- * the caller can fall back to xdotool wheel clicks.
- */
-const PY_SCROLL_SCRIPT = `
-${PY_COMMON}
-
-def _main():
-    if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "error": "NO_PATH"}))
-        return
-    path = sys.argv[1]
-    direction = "down"
-    amount = 1
-    if len(sys.argv) > 2:
-        direction = sys.argv[2]
-    if len(sys.argv) > 3:
-        try:
-            amount = max(int(sys.argv[3]), 1)
-        except Exception:
-            amount = 1
-    pyatspi, desktop, err = _setup()
-    if err is not None:
-        print(json.dumps({"ok": False, "error": err}))
-        return
-    node = _find_node(desktop, path)
-    if node is None:
-        print(json.dumps({"ok": False, "error": "STALE"}))
-        return
-    try:
-        role = node.get_role_name()
-    except Exception:
-        role = ""
-    if role == "scroll bar":
-        try:
-            value = node.get_value()
-            lo = value.get_minimum_value()
-            hi = value.get_maximum_value()
-            cur = value.get_current_value()
-            step = (hi - lo) / 10.0
-            if step < 1.0:
-                step = 1.0
-            if direction == "up" or direction == "left":
-                new = cur - step * amount
-            else:
-                new = cur + step * amount
-            if new < lo:
-                new = lo
-            if new > hi:
-                new = hi
-            value.set_current_value(new)
-            print(json.dumps({"ok": True}))
-        except Exception:
-            print(json.dumps({"ok": False, "error": "SCROLL_FAILED"}))
-        return
-    try:
-        st = None
-        for name in ("SCROLL_TYPE_ANY", "SCROLL_TYPE_ANYWHERE"):
-            try:
-                st = getattr(pyatspi, name)
-                break
-            except Exception:
-                continue
-        if st is None:
-            print(json.dumps({"ok": False, "error": "NO_SCROLL_TYPE"}))
-            return
-        done = node.get_component().scroll_to(st)
-        if done:
-            print(json.dumps({"ok": True}))
-        else:
-            print(json.dumps({"ok": False, "error": "SCROLL_FAILED"}))
-    except Exception:
-        print(json.dumps({"ok": False, "error": "SCROLL_FAILED"}))
-
-_main()
-`.trim();
 
 // ---------------------------------------------------------------------------
 // Tree parsing
@@ -873,111 +606,623 @@ function mapTreeElement(raw: RawTreeElement): UIElement | null {
   };
 }
 
+function parseTreeElements(rawElements: unknown): UIElement[] {
+  if (!Array.isArray(rawElements)) return [];
+  const elements: UIElement[] = [];
+  for (const raw of rawElements) {
+    if (!isRecord(raw)) continue;
+    const el = mapTreeElement(raw as RawTreeElement);
+    if (el) elements.push(el);
+  }
+  return elements;
+}
+
+/** Readable diagnostic for a failed AT-SPI helper response. */
+function atspiDiagnostic(response: AtspiHelperResponse): string {
+  const code = response.error ?? 'ATSPI_FAILED';
+  if (response.diagnostic) return `${code}: ${response.diagnostic}`;
+  if (response.detail) return `${code}: ${response.detail}`;
+  return code;
+}
+
 /**
- * Read the AT-SPI2 accessibility tree from the remote host.
+ * Read the AT-SPI2 accessibility tree.
  *
  * `appNameOrPid` optionally narrows the tree to one application (process name
- * or numeric pid). Without it the python script uses the focused window's
+ * or numeric pid). Without it the helper uses the focused window's
  * application, then the first application on the desktop.
  *
  * Returns [] (never throws) when pyatspi is not installed, the session has no
- * accessible bus, or the script output is not JSON.
+ * accessible bus, or the helper output is not JSON.
  */
 export async function readLinuxAccessibilityTree(
   runner: ExecRunner,
   appNameOrPid?: string | number,
+  helper?: LinuxAtspiHelper,
 ): Promise<UIElement[]> {
-  let command = `python3 -c '${PY_READ_SCRIPT}'`;
-  if (appNameOrPid !== undefined && appNameOrPid !== '') {
-    command += ` ${quoteShellArg(String(appNameOrPid))}`;
-  }
-  try {
-    const result = await runner.exec(command, { timeoutMs: 15_000 });
-    const text = result.stdout.trim();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return []; // Non-JSON output (e.g. legacy pyatspi probe) — empty tree.
-    }
-    if (!isRecord(parsed) || parsed.ok === false) return [];
-    const rawElements = parsed.elements;
-    if (!Array.isArray(rawElements)) return [];
-    const elements: UIElement[] = [];
-    for (const raw of rawElements) {
-      if (!isRecord(raw)) continue;
-      const el = mapTreeElement(raw as RawTreeElement);
-      if (el) elements.push(el);
-    }
-    return elements;
-  } catch {
-    return [];
-  }
+  const client = helper ?? new LinuxAtspiHelper({ runner });
+  const response = await client.request('state', { target: appNameOrPid ?? null });
+  if (!response.ok) return [];
+  return parseTreeElements(response.elements);
 }
 
 // ---------------------------------------------------------------------------
-// Actions
+// Foreground / user-active helpers (shared pattern with darwin/win32)
 // ---------------------------------------------------------------------------
 
-interface PythonActionResult {
-  ok: boolean;
-  error?: string;
-  /** Witness/effect fields the python script emitted (verified/changes/...). */
-  meta?: ActionResultMeta;
+/** Currently active X11 window id, undefined when the query fails. */
+export async function getActiveWindowId(runner: ExecRunner): Promise<string | undefined> {
+  try {
+    const result = await runner.exec('xdotool getactivewindow');
+    const value = result.stdout.trim();
+    return WINDOW_ID_RE.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * Run a python action script with the given argv. All arguments are
- * single-quote shell escaped, so user-controlled text cannot break out of
- * the command. Failures are returned as {ok:false,error} — never thrown.
+ * Whether the user touched keyboard/mouse within `thresholdMs` (xprintidle).
+ * Unknown (tool missing, command failed) means idle: the guard must never
+ * block on an unknown answer.
  */
-async function runPythonAction(
+export async function isLinuxUserActive(
   runner: ExecRunner,
-  script: string,
-  args: string[],
-): Promise<PythonActionResult> {
-  const argv = args.map(quoteShellArg).join(' ');
-  const command = `python3 -c '${script}'${argv ? ` ${argv}` : ''}`;
-  let result;
+  thresholdMs: number = USER_ACTIVE_MS,
+): Promise<boolean> {
+  if (thresholdMs <= 0) return false;
   try {
-    result = await runner.exec(command, { timeoutMs: 15_000 });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: `python script failed: ${message}` };
-  }
-  const text = result.stdout.trim();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
+    const result = await runner.exec('xprintidle');
+    const idleMs = parseInt(result.stdout.trim(), 10);
+    if (isNaN(idleMs)) return false;
+    return idleMs < thresholdMs;
   } catch {
-    return {
-      ok: false,
-      error: `python script returned invalid JSON: ${truncateStdout(text) || '(empty)'}`,
-    };
+    return false;
   }
-  if (!isRecord(parsed)) {
-    return { ok: false, error: 'python script returned invalid output' };
+}
+
+interface FocusSwap {
+  ok: boolean;
+  /** Failure code: USER_ACTIVE or FOCUS_FAILED. */
+  error?: string;
+  /** Window that held the foreground before the swap; restore target. */
+  previousWindowId?: string;
+  /** True when the target was already active (no swap happened). */
+  alreadyActive: boolean;
+}
+
+/** Activate a window, verifying that it really became active. */
+async function activateWindow(runner: ExecRunner, windowId: string): Promise<boolean> {
+  try {
+    await runner.exec(
+      `xdotool windowactivate --sync ${windowId} 2>/dev/null || xdotool windowfocus ${windowId}`,
+    );
+  } catch {
+    return false;
   }
+  return (await getActiveWindowId(runner)) === windowId;
+}
+
+/**
+ * Ensure synthesized input reaches the leased window: no-op when it is
+ * already active; otherwise refuse while the user is active, then activate
+ * and verify. Mirrors the macOS `requireFrontmostForInput` and the Windows
+ * USER_ACTIVE guard.
+ */
+async function focusForInput(
+  runner: ExecRunner,
+  windowId: string,
+  userActiveMs?: number,
+): Promise<FocusSwap> {
+  const active = await getActiveWindowId(runner);
+  if (active === windowId) return { ok: true, alreadyActive: true };
+  if (await isLinuxUserActive(runner, userActiveMs ?? USER_ACTIVE_MS)) {
+    return { ok: false, error: 'USER_ACTIVE', alreadyActive: false };
+  }
+  if (!(await activateWindow(runner, windowId))) {
+    return { ok: false, error: 'FOCUS_FAILED', alreadyActive: false, previousWindowId: active };
+  }
+  return { ok: true, alreadyActive: false, previousWindowId: active };
+}
+
+/**
+ * Hand the foreground back after an agent-initiated activation, but only
+ * while the target still holds it — a third window means the user/OS
+ * switched, never yank it away.
+ */
+async function restoreForeground(
+  runner: ExecRunner,
+  targetWindowId: string,
+  previousWindowId?: string,
+): Promise<boolean> {
+  if (!previousWindowId || previousWindowId === targetWindowId) return false;
+  if ((await getActiveWindowId(runner)) !== targetWindowId) return false;
+  try {
+    await runner.exec(
+      `xdotool windowactivate ${previousWindowId} 2>/dev/null || xdotool windowfocus ${previousWindowId}`,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Key witness
+// ---------------------------------------------------------------------------
+
+type WitnessField = keyof AtspiHelperWitness;
+const WITNESS_FIELDS: readonly WitnessField[] = [
+  'focusedPath',
+  'focusedName',
+  'focusedRole',
+  'focusedValue',
+  'windowTitle',
+];
+
+async function readKeyWitness(
+  helper: LinuxAtspiHelper,
+  target?: string | number,
+): Promise<AtspiHelperWitness | undefined> {
+  const response = await helper.request('witness', { target: target ?? null });
+  return response.ok ? response.witness : undefined;
+}
+
+/** Changed witness fields only; undefined when nothing changed. */
+function witnessChanges(
+  before: AtspiHelperWitness,
+  after: AtspiHelperWitness,
+): Record<string, unknown> | undefined {
+  const changes: Record<string, unknown> = {};
+  for (const field of WITNESS_FIELDS) {
+    if (after[field] !== undefined && before[field] !== after[field]) {
+      changes[field] = after[field];
+    }
+  }
+  return Object.keys(changes).length > 0 ? changes : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Action execution
+// ---------------------------------------------------------------------------
+
+export interface LinuxActionContext {
+  /** Leased X11 window id (enables no-focus XSendEvent and foreground restore). */
+  windowId?: string;
+  /** Leased application pid (AT-SPI targeting + witness). */
+  pid?: number;
+  /** Probed session; absent means legacy X11 assumptions (direct callers). */
+  session?: LinuxSessionCapabilities;
+  /** Resident AT-SPI helper; a one-shot helper is created when absent. */
+  helper?: LinuxAtspiHelper;
+  /** User-active guard threshold (ms); 0 disables the guard. */
+  userActiveMs?: number;
+}
+
+interface CommandOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+async function runCommand(runner: ExecRunner, command: string): Promise<CommandOutcome> {
+  try {
+    await runner.exec(command);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Missing-tool / unavailable-input message for a session, if any. */
+function inputBlockedReason(
+  session: LinuxSessionCapabilities | undefined,
+  tool: 'xdotool' | 'python3' = 'xdotool',
+): string | undefined {
+  if (!session) return undefined;
+  if (tool === 'xdotool') {
+    if (session.physicalInput === 'unavailable') {
+      return session.sessionType === 'wayland'
+        ? 'Wayland session without XWayland: xdotool/XTEST cannot inject input into native Wayland windows. Use AT-SPI element actions, or run an X11 session.'
+        : 'xdotool is not installed: install it with "apt install xdotool".';
+    }
+    return undefined;
+  }
+  if (!session.tools.python3) {
+    return 'python3 is not installed: AT-SPI tree and semantic actions are unavailable. Install python3 and python3-pyatspi.';
+  }
+  return undefined;
+}
+
+function blockedResult(
+  action: Action,
+  code: 'INPUT_UNAVAILABLE' | 'TOOL_MISSING',
+  reason: string,
+): ActionResult {
   return {
-    ok: parsed.ok === true,
-    error: typeof parsed.error === 'string' ? parsed.error : undefined,
-    meta: extractActionMeta(parsed),
+    ok: false,
+    action: action.type,
+    error: `${code}: ${reason}`,
+    retryable: false,
+    suggestion: reason,
+    mechanism: 'xdotool:unavailable',
+  };
+}
+
+function atspiErrorResult(action: Action, response: AtspiHelperResponse): ActionResult {
+  const code = response.error ?? 'ATSPI_FAILED';
+  return {
+    ok: false,
+    action: action.type,
+    error: atspiDiagnostic(response),
+    mechanism: 'atspi:action',
+    ...errorRecoveryForCode(code),
+  };
+}
+
+function semanticResult(action: Action, meta?: ActionResultMeta): ActionResult {
+  return {
+    ok: true,
+    action: action.type,
+    mechanism: 'atspi:action',
+    effects: ['semantic_write'],
+    ...(meta ?? {}),
   };
 }
 
 /**
- * Execute a computer-use action on the remote Linux desktop.
+ * Focus the leased window, run a foreground-bound command, then hand the
+ * foreground back. Reports focusStolen/foregroundRestored only when an
+ * actual swap happened.
+ */
+async function runForegroundCommand(
+  runner: ExecRunner,
+  action: Action,
+  windowId: string,
+  command: string,
+  context: LinuxActionContext,
+  extra: Partial<ActionResult> = {},
+): Promise<ActionResult> {
+  const swap = await focusForInput(runner, windowId, context.userActiveMs);
+  if (!swap.ok) {
+    const userActive = swap.error === 'USER_ACTIVE';
+    return {
+      ok: false,
+      action: action.type,
+      error: userActive
+        ? 'USER_ACTIVE: the user is actively using the computer; retry later'
+        : 'FOCUS_FAILED: could not bring the target window to the foreground',
+      retryable: userActive,
+      suggestion: userActive
+        ? 'The user is actively using the computer; wait for input to settle and retry.'
+        : 'The window manager refused the activation; check that the window still exists and retry.',
+      mechanism: 'xdotool:foreground',
+      focusStolen: false,
+      ...extra,
+    };
+  }
+
+  const outcome = await runCommand(runner, command);
+  const restored = swap.alreadyActive
+    ? false
+    : await restoreForeground(runner, windowId, swap.previousWindowId);
+  const focusStolen = !swap.alreadyActive;
+  const base: ActionResult = {
+    ok: outcome.ok,
+    action: action.type,
+    ...(outcome.error ? { error: outcome.error } : {}),
+    mechanism: 'xdotool:foreground',
+    focusStolen,
+    ...(focusStolen && swap.previousWindowId ? { foregroundRestored: restored } : {}),
+    ...extra,
+  };
+  if (!outcome.ok) {
+    return {
+      ...base,
+      retryable: true,
+      suggestion: 'Synthetic input failed; verify the window still exists and retry.',
+    };
+  }
+  return base;
+}
+
+async function performPressKey(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  const key = action.key;
+  if (!key) return { ok: false, action: action.type, error: 'No key provided for press_key' };
+  if (!isValidKey(key)) {
+    return { ok: false, action: action.type, error: `Invalid key: '${key}'` };
+  }
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+
+  const helper = context.helper ?? new LinuxAtspiHelper({ runner });
+  const windowId = safeWindowId(context.windowId);
+  const active = await getActiveWindowId(runner);
+
+  // No leased window, or it already holds the focus: plain injection is
+  // already non-stealing (the key goes where the user expects).
+  if (!windowId || active === windowId) {
+    const outcome = await runCommand(runner, `xdotool key "${key}"`);
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        action: action.type,
+        error: outcome.error ?? 'xdotool key failed',
+        mechanism: 'xdotool:key',
+        focusStolen: false,
+        retryable: true,
+      };
+    }
+    return {
+      ok: true,
+      action: action.type,
+      mechanism: 'xdotool:key',
+      focusStolen: false,
+      effects: ['physical_input'],
+    };
+  }
+
+  // 1. No-focus XSendEvent, verified by a witness. Toolkits often ignore
+  //    synthetic events, so a witness is what distinguishes "delivered" from
+  //    "silently dropped" before we escalate to a focus swap.
+  const target = context.pid ?? windowId;
+  // Only attempt XSendEvent when a witness can judge it: without one the
+  // event may be silently ignored (most toolkits ignore synthetic keys) and
+  // the focus fallback would deliver the key twice.
+  const before = await readKeyWitness(helper, target);
+  if (before) {
+    const xsend = await runCommand(runner, `xdotool key --window ${windowId} "${key}"`);
+    if (xsend.ok) {
+      const after = await readKeyWitness(helper, target);
+      const changes = after ? witnessChanges(before, after) : undefined;
+      if (changes) {
+        return {
+          ok: true,
+          action: action.type,
+          mechanism: 'xdotool:xsend-event',
+          focusStolen: false,
+          verified: true,
+          observedChanges: changes,
+          effects: ['physical_input'],
+        };
+      }
+    }
+  }
+
+  // 2. Focus the target, inject, restore the previous foreground.
+  logDegraded('press_key: XSendEvent was not witnessed; focusing the target window');
+  const focused = await runForegroundCommand(
+    runner,
+    action,
+    windowId,
+    `xdotool key "${key}"`,
+    context,
+    { effects: ['focus_steal', 'physical_input'] },
+  );
+  if (!focused.ok || !before) return focused;
+  const after = await readKeyWitness(helper, target);
+  const changes = after ? witnessChanges(before, after) : undefined;
+  return changes
+    ? { ...focused, verified: true, observedChanges: changes }
+    : {
+        ...focused,
+        verified: false,
+        verificationReason: 'the key press produced no witness change',
+      };
+}
+
+async function performTypeText(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  if (!action.text) {
+    return { ok: false, action: action.type, error: 'No text provided for type_text' };
+  }
+  const text =
+    action.text.length > MAX_TEXT_LENGTH ? action.text.slice(0, MAX_TEXT_LENGTH) : action.text;
+  const helper = context.helper ?? new LinuxAtspiHelper({ runner });
+  const elementId = action.snapshotElement?.elementId;
+  const role = action.snapshotElement?.role;
+
+  // EditableText only exists on real input fields; static "text" (label)
+  // elements must not go down this path.
+  if (
+    typeof elementId === 'string' &&
+    ATSPI_PATH_RE.test(elementId) &&
+    (role === 'textbox' || role === 'password text')
+  ) {
+    const response = await helper.request('type', { path: elementId, text });
+    if (response.ok) return semanticResult(action);
+    if (response.error !== 'NO_EDITABLE_TEXT') return atspiErrorResult(action, response);
+    logDegraded('type_text: element lacks EditableText; focusing the target and typing');
+  } else {
+    logDegraded(
+      `type_text: element role '${role ?? 'none'}' is not a text field; focusing the target and typing`,
+    );
+  }
+
+  // Keyboard fallback: never type into whatever happens to have focus.
+  const windowId = safeWindowId(context.windowId);
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  if (!windowId) {
+    return {
+      ok: false,
+      action: action.type,
+      error:
+        'TARGET_REQUIRED: type_text without an EditableText element needs a leased window id to focus and restore',
+      retryable: false,
+      suggestion:
+        'Target a text field element (AT-SPI EditableText) or provide a lease with a window id.',
+    };
+  }
+  const escaped = escapeShellText(text);
+  logDegraded('type_text: using xdotool type in the focused target window');
+  return runForegroundCommand(
+    runner,
+    action,
+    windowId,
+    `xdotool type --delay 50 "${escaped}"`,
+    context,
+    { effects: ['focus_steal', 'physical_input'] },
+  );
+}
+
+async function performScroll(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  const direction = action.direction ?? 'down';
+  const amount = action.amount ?? 1;
+  const elementId = action.snapshotElement?.elementId;
+  const helper = context.helper ?? new LinuxAtspiHelper({ runner });
+
+  if (typeof elementId === 'string' && ATSPI_PATH_RE.test(elementId)) {
+    const response = await helper.request('scroll', { path: elementId, direction, amount });
+    if (response.ok) return semanticResult(action);
+  }
+
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  const buttonMap: Record<string, number> = { up: 4, down: 5, left: 6, right: 7 };
+  const button = buttonMap[direction] ?? 5;
+  logDegraded('scroll: no AT-SPI scrollable; using xdotool wheel clicks');
+  const outcome = await runCommand(runner, `xdotool click ${button} --repeat ${amount}`);
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      action: action.type,
+      error: outcome.error ?? 'xdotool wheel click failed',
+      mechanism: 'xdotool:wheel',
+      retryable: true,
+    };
+  }
+  // The wheel goes to the window under the pointer: no pointer move and no
+  // focus change, but it is still synthesized physical input.
+  return {
+    ok: true,
+    action: action.type,
+    mechanism: 'xdotool:wheel',
+    focusStolen: false,
+    effects: ['physical_input'],
+  };
+}
+
+async function performClickPoint(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  if (action.x === undefined || action.y === undefined) {
+    return {
+      ok: false,
+      action: action.type,
+      error: 'No coordinates provided for click_point',
+    };
+  }
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  const x = Math.round(Number(action.x) || 0);
+  const y = Math.round(Number(action.y) || 0);
+  const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click 1`);
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      action: action.type,
+      error: outcome.error ?? 'xdotool coordinate click failed',
+      mechanism: 'xdotool:coordinate',
+      retryable: true,
+    };
+  }
+  return {
+    ok: true,
+    action: action.type,
+    mechanism: 'xdotool:coordinate',
+    // A pointer click may focus the clicked window, and always moves the
+    // real pointer; both are declared.
+    focusStolen: true,
+    effects: ['cursor_move', 'physical_input'],
+  };
+}
+
+async function performDoubleClick(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  const helper = context.helper ?? new LinuxAtspiHelper({ runner });
+  const elementId = action.snapshotElement?.elementId;
+
+  // AT-SPI element: two semantic activations, no pointer movement.
+  if (typeof elementId === 'string' && ATSPI_PATH_RE.test(elementId)) {
+    const first = await helper.request('click', { path: elementId });
+    if (!first.ok) return atspiErrorResult(action, first);
+    const second = await helper.request('click', { path: elementId });
+    if (!second.ok) return atspiErrorResult(action, second);
+    return {
+      ok: true,
+      action: action.type,
+      mechanism: 'atspi:action',
+      effects: ['semantic_write'],
+      verified: true,
+    };
+  }
+
+  // Coordinate double-click only when the user asked for coordinates.
+  if (action.x === undefined || action.y === undefined) {
+    return {
+      ok: false,
+      action: action.type,
+      error:
+        'COORDINATES_REQUIRED: double_click without an AT-SPI element needs explicit x/y coordinates',
+      retryable: false,
+      suggestion:
+        'Pass explicit coordinates (click_point semantics) or target an element that exposes an AT-SPI action.',
+    };
+  }
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  const x = Math.round(Number(action.x) || 0);
+  const y = Math.round(Number(action.y) || 0);
+  const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click --repeat 2 1`);
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      action: action.type,
+      error: outcome.error ?? 'xdotool double click failed',
+      mechanism: 'xdotool:coordinate',
+      retryable: true,
+    };
+  }
+  return {
+    ok: true,
+    action: action.type,
+    mechanism: 'xdotool:coordinate',
+    focusStolen: true,
+    effects: ['cursor_move', 'physical_input'],
+  };
+}
+
+/**
+ * Execute a computer-use action on the Linux desktop.
  *
  * Accessibility-tree actions (element path based, no mouse movement) are the
- * primary path; xdotool coordinate injection is the fallback for apps without
- * a tree and for press_key (AT-SPI has no input-injection API — only
- * component/action interfaces, no key synthesis).
+ * primary path. Input synthesis is an explicit fallback with declared
+ * effects: XSendEvent first, then a user-active-guarded focus swap that
+ * restores the previous foreground. Coordinate clicks require explicit
+ * coordinates.
  */
 export async function performLinuxAction(
   runner: ExecRunner,
   action: Action,
+  context: LinuxActionContext = {},
 ): Promise<ActionResult> {
-  let command: string;
+  const helper = context.helper ?? new LinuxAtspiHelper({ runner });
 
   switch (action.type) {
     case 'click_element': {
@@ -990,149 +1235,35 @@ export async function performLinuxAction(
       }
       const elementId = action.snapshotElement.elementId;
       if (typeof elementId === 'string' && ATSPI_PATH_RE.test(elementId)) {
-        // Tree element — activate it via AT-SPI (no mouse movement).
-        const r = await runPythonAction(runner, PY_CLICK_SCRIPT, [elementId]);
-        if (r.ok) {
-          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
-        }
-        return {
-          ok: false,
-          action: action.type,
-          error: r.error ?? 'AT-SPI click failed',
-          mechanism: 'atspi:action',
-          ...errorRecoveryForCode(r.error),
-          ...(r.meta ?? {}),
-        };
+        const response = await helper.request('click', { path: elementId });
+        if (response.ok) return semanticResult(action);
+        return atspiErrorResult(action, response);
       }
-      // Non-tree element id — coordinate fallback.
-      logDegraded('click_element: element id has no AT-SPI path; using xdotool coordinate click');
-      const b = action.snapshotElement.bounds;
-      const cx = Math.round(b.x + b.width / 2);
-      const cy = Math.round(b.y + b.height / 2);
-      command = `xdotool mousemove ${cx} ${cy} click 1`;
-      break;
-    }
-
-    case 'click_point': {
-      const px = action.x ?? 0;
-      const py = action.y ?? 0;
-      command = `xdotool mousemove ${px} ${py} click 1`;
-      break;
-    }
-
-    case 'type_text': {
-      if (!action.text) {
-        return {
-          ok: false,
-          action: action.type,
-          error: 'No text provided for type_text',
-        };
-      }
-      // Cap oversized payloads (SSH command-line sanity limit).
-      const text =
-        action.text.length > MAX_TEXT_LENGTH ? action.text.slice(0, MAX_TEXT_LENGTH) : action.text;
-      const el = action.snapshotElement;
-      const elementId = el?.elementId;
-      const role = el?.role;
-      // EditableText only exists on real input fields; static 'text' (label)
-      // elements must not go down this path — they cannot hold a value.
-      if (
-        typeof elementId === 'string' &&
-        ATSPI_PATH_RE.test(elementId) &&
-        (role === 'textbox' || role === 'password text')
-      ) {
-        // Tree text field — replace contents via EditableText.
-        const r = await runPythonAction(runner, PY_TYPE_SCRIPT, [elementId, text]);
-        if (r.ok) {
-          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
-        }
-        if (r.error === 'NO_EDITABLE_TEXT') {
-          logDegraded('type_text: element lacks EditableText interface; using xdotool typing');
-          // No EditableText interface — fall through to keyboard typing.
-        } else {
-          return {
-            ok: false,
-            action: action.type,
-            error: r.error ?? 'AT-SPI type failed',
-            mechanism: 'atspi:action',
-            ...errorRecoveryForCode(r.error),
-            ...(r.meta ?? {}),
-          };
-        }
-      } else {
-        logDegraded(
-          `type_text: element role '${role ?? 'none'}' is not a text field; using xdotool typing`,
-        );
-      }
-      const escaped = escapeShellText(text);
-      command = `xdotool type --delay 50 "${escaped}"`;
-      break;
-    }
-
-    case 'press_key': {
-      if (!action.key) {
-        return {
-          ok: false,
-          action: action.type,
-          error: 'No key provided for press_key',
-        };
-      }
-      if (!isValidKey(action.key)) {
-        return {
-          ok: false,
-          action: action.type,
-          error: `Invalid key: '${action.key}'`,
-        };
-      }
-      // AT-SPI2 has no key-synthesis API — xdotool key remains the only path.
-      logDegraded('press_key: AT-SPI has no key-synthesis API; using xdotool key');
-      command = `xdotool key "${action.key}"`;
-      break;
-    }
-
-    case 'scroll': {
-      const direction = action.direction ?? 'down';
-      const amount = action.amount ?? 1;
-      const buttonMap: Record<string, number> = {
-        up: 4,
-        down: 5,
-        left: 6,
-        right: 7,
+      return {
+        ok: false,
+        action: action.type,
+        error:
+          'NO_ATSPI_PATH: the element exposes no accessibility path, so no semantic action is possible',
+        retryable: false,
+        suggestion:
+          'Use click_point with explicit x/y coordinates if a pointer click is intended, or target an element that exposes an AT-SPI action.',
       };
-      const button = buttonMap[direction] ?? 5;
-      const elementId = action.snapshotElement?.elementId;
-      if (typeof elementId === 'string' && ATSPI_PATH_RE.test(elementId)) {
-        // Tree element — scroll via AT-SPI, fall back to wheel clicks below.
-        const r = await runPythonAction(runner, PY_SCROLL_SCRIPT, [
-          elementId,
-          direction,
-          String(amount),
-        ]);
-        if (r.ok) {
-          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
-        }
-      }
-      logDegraded('scroll: no AT-SPI scrollable; using xdotool wheel clicks');
-      command = `xdotool click ${button} --repeat ${amount}`;
-      break;
     }
 
-    case 'double_click': {
-      logDegraded(
-        'double_click: no AT-SPI double-click API; using xdotool coordinate double click',
-      );
-      if (action.snapshotElement) {
-        const b = action.snapshotElement.bounds;
-        const dblCx = Math.round(b.x + b.width / 2);
-        const dblCy = Math.round(b.y + b.height / 2);
-        command = `xdotool mousemove ${dblCx} ${dblCy} click --repeat 2 1`;
-      } else {
-        const dblX = action.x ?? 0;
-        const dblY = action.y ?? 0;
-        command = `xdotool mousemove ${dblX} ${dblY} click --repeat 2 1`;
-      }
-      break;
-    }
+    case 'click_point':
+      return performClickPoint(runner, action, context);
+
+    case 'type_text':
+      return performTypeText(runner, action, context);
+
+    case 'press_key':
+      return performPressKey(runner, action, context);
+
+    case 'scroll':
+      return performScroll(runner, action, context);
+
+    case 'double_click':
+      return performDoubleClick(runner, action, context);
 
     case 'stop':
       return { ok: true, action: 'stop' };
@@ -1143,27 +1274,5 @@ export async function performLinuxAction(
         action: action.type,
         error: `Unsupported action type: '${action.type}'`,
       };
-  }
-
-  // Every command reaching this shared exec is an xdotool physical-input
-  // fallback (the AT-SPI semantic routes return above). xdotool moves the real
-  // pointer / injects XTest keys and may shift window focus, so flag the
-  // route as a coordinate/physical fallback for post-action re-observation.
-  try {
-    await runner.exec(command);
-    return {
-      ok: true,
-      action: action.type,
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      action: action.type,
-      error: message,
-      mechanism: 'xdotool:physical',
-    };
   }
 }

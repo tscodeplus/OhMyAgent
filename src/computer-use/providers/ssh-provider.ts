@@ -25,7 +25,13 @@ import type { ComputerUseSSHSettings } from '../settings.js';
 import type { SSHPool } from '../transports/ssh-pool.js';
 import type { Logger } from 'pino';
 import { psListWindows, wrapPowerShell } from '../powershell-scripts.js';
-import { listLinuxApps, readLinuxWindowState, performLinuxAction } from '../ssh-actions-linux.js';
+import {
+  detectLinuxSession,
+  listLinuxApps,
+  performLinuxAction,
+  readLinuxWindowState,
+  type LinuxSessionCapabilities,
+} from '../ssh-actions-linux.js';
 import {
   listDarwinApps,
   readDarwinWindowState,
@@ -85,6 +91,8 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   private _remotePlatformDetectedAt = 0;
   /** Re-detect remote OS after this many ms (default: 5 minutes). */
   private static readonly OS_CACHE_TTL_MS = 5 * 60 * 1000;
+  /** Cached X11/Wayland capability probe for the remote Linux host (D3). */
+  private _linuxSession?: Promise<LinuxSessionCapabilities>;
 
   constructor(options: { sshPool: SSHPool; ssh: ComputerUseSSHSettings; logger?: Logger }) {
     this.sshPool = options.sshPool;
@@ -318,7 +326,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         this.sshPool,
         leaseId,
         providerState?.windowId || lease.windowId,
-        options,
+        { ...(options ?? {}), session: await this._linuxSessionCaps() },
       );
       screenshotBase64 = st.screenshotBase64;
       windowTitle = st.windowTitle;
@@ -327,6 +335,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       screenWidth = st.screenWidth;
       screenHeight = st.screenHeight;
       elements = st.elements;
+      if (st.warnings && st.warnings.length > 0) {
+        notice = [notice, ...st.warnings].filter(Boolean).join(' ');
+      }
     }
 
     return {
@@ -444,10 +455,20 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         : { ...result, platformCalls: counted.calls() };
     }
     const counted = createCountingExecRunner(this.sshPool);
-    const result = await performLinuxAction(counted.runner, action);
+    const result = await performLinuxAction(counted.runner, action, {
+      windowId: providerState?.windowId || lease.windowId,
+      pid: providerState?.pid,
+      session: await this._linuxSessionCaps(),
+    });
     return result.platformCalls !== undefined
       ? result
       : { ...result, platformCalls: counted.calls() };
+  }
+
+  /** Probe the remote Linux session once (X11 vs Wayland, installed tools). */
+  private _linuxSessionCaps(): Promise<LinuxSessionCapabilities> {
+    if (!this._linuxSession) this._linuxSession = detectLinuxSession(this.sshPool);
+    return this._linuxSession;
   }
 
   // -----------------------------------------------------------------------
