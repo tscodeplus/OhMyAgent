@@ -285,7 +285,7 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({ ok: true, action: 'click_element' });
+    expect(result).toEqual({ ok: true, action: 'click_element', mechanism: 'ssh:win32' });
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='click-element'");
     expect(written).toContain("elementId='win-12345:1:5'"); // located by DFS index
@@ -316,6 +316,34 @@ describe('performWin32Action (UIA stateless)', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toContain('stale accessibility tree');
+    expect(result.mechanism).toBe('ssh:win32');
+    expect(result.retryable).toBe(true);
+    expect(result.suggestion).toContain('refresh the snapshot');
+  });
+
+  it('passes through script-reported mechanism/focus/verified/observedChanges meta', async () => {
+    const { pool } = createMockSSHPool({
+      AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
+      WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
+      'win-uia-once.ps1': {
+        stdout:
+          '{"ok":true,"result":{"mechanism":"postmessage:click","focusStolen":true,"foregroundRestored":true,"verified":true,"observedChanges":{"clicked":true}}}',
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performWin32Action(pool, {
+      type: 'click_element',
+      snapshotElement: snapshotElement(),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('postmessage:click'); // script meta overrides the ssh:win32 default
+    expect(result.focusStolen).toBe(true);
+    expect(result.foregroundRestored).toBe(true);
+    expect(result.verified).toBe(true);
+    expect(result.observedChanges).toEqual({ clicked: true });
   });
 
   it('click_element with a non-UIA element id falls back to coordinate click', async () => {
@@ -350,7 +378,7 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement({ role: 'textbox' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'type_text' });
+    expect(result).toEqual({ ok: true, action: 'type_text', mechanism: 'ssh:win32' });
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='type-text'");
     expect(written).toContain('GetCurrentPattern($pv).SetValue($text)');
@@ -388,7 +416,7 @@ describe('performWin32Action (UIA stateless)', () => {
 
     const result = await performWin32Action(pool, { type: 'press_key', key: 'Return' }, '0x10f4');
 
-    expect(result).toEqual({ ok: true, action: 'press_key' });
+    expect(result).toEqual({ ok: true, action: 'press_key', mechanism: 'ssh:win32' });
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='press-key'");
     expect(written).toContain('hwnd=4340');
@@ -429,7 +457,7 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement({ elementId: 'win-12345:1:9' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'scroll' });
+    expect(result).toEqual({ ok: true, action: 'scroll', mechanism: 'ssh:win32' });
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='scroll'");
     expect(written).toContain("elementId='win-12345:1:9'");

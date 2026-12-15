@@ -215,7 +215,11 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({ ok: true, action: 'click_element' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'click_element',
+      mechanism: 'atspi:action',
+    });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toContain('python3');
     expect(cmd).toContain("'/0/2/5'");
@@ -234,7 +238,14 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({ ok: false, action: 'click_element', error: 'NO_ACTION' });
+    expect(result).toMatchObject({
+      ok: false,
+      action: 'click_element',
+      error: 'NO_ACTION',
+      mechanism: 'atspi:action',
+      retryable: false,
+    });
+    expect(result.suggestion).toContain('no performable accessibility action');
     expect(execMock.mock.lastCall?.[0] as string).toContain('python3');
   });
 
@@ -284,7 +295,12 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement({ elementId: 'btn-1' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'click_element' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'click_element',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 140 215 click 1');
   });
 
@@ -297,7 +313,12 @@ describe('performLinuxAction', () => {
       y: 60,
     });
 
-    expect(result).toEqual({ ok: true, action: 'click_point' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'click_point',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 50 60 click 1');
   });
 
@@ -312,7 +333,11 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement({ role: 'textbox' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'type_text' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'type_text',
+      mechanism: 'atspi:action',
+    });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toContain('python3');
     expect(cmd).toContain("'/0/2/5'");
@@ -332,7 +357,12 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement({ role: 'textbox' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'type_text' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'type_text',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toMatch(/^xdotool type --delay 50 "/);
     expect(cmd).toContain('hi');
@@ -343,7 +373,12 @@ describe('performLinuxAction', () => {
 
     const result = await performLinuxAction(pool, { type: 'type_text', text: 'a$b' });
 
-    expect(result).toEqual({ ok: true, action: 'type_text' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'type_text',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toMatch(/^xdotool type --delay 50 "/);
     expect(cmd).toContain('\\$b');
@@ -354,7 +389,12 @@ describe('performLinuxAction', () => {
 
     const result = await performLinuxAction(pool, { type: 'press_key', key: 'Return' });
 
-    expect(result).toEqual({ ok: true, action: 'press_key' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'press_key',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool key "Return"');
   });
 
@@ -367,7 +407,12 @@ describe('performLinuxAction', () => {
       amount: 2,
     });
 
-    expect(result).toEqual({ ok: true, action: 'scroll' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'scroll',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool click 5 --repeat 2');
   });
 
@@ -383,7 +428,12 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement({ role: 'list item', elementId: '/0/9' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'scroll' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'scroll',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     const calls = execMock.mock.calls;
     expect(calls[0][0] as string).toContain('python3');
     expect(calls[0][0] as string).toContain("'/0/9'");
@@ -399,7 +449,55 @@ describe('performLinuxAction', () => {
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({ ok: true, action: 'double_click' });
+    expect(result).toEqual({
+      ok: true,
+      action: 'double_click',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 140 215 click --repeat 2 1');
+  });
+
+  it('passes through verified/observedChanges meta emitted by the AT-SPI script', async () => {
+    const { pool } = createMockSSHPool({
+      python3: {
+        stdout: JSON.stringify({
+          ok: true,
+          mechanism: 'atspi:action',
+          verified: true,
+          observedChanges: { role: 'check box', checked: true },
+        }),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performLinuxAction(pool, {
+      type: 'click_element',
+      elementId: '/0/2/5',
+      snapshotElement: snapshotElement({ role: 'checkbox' }),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('atspi:action');
+    expect(result.verified).toBe(true);
+    expect(result.observedChanges).toEqual({ role: 'check box', checked: true });
+  });
+
+  it('maps a stale AT-SPI path error to retryable recovery guidance', async () => {
+    const { pool } = createMockSSHPool({
+      python3: { stdout: '{"ok":false,"error":"STALE"}', stderr: '', exitCode: 0 },
+    });
+
+    const result = await performLinuxAction(pool, {
+      type: 'click_element',
+      elementId: '/0/2/99',
+      snapshotElement: snapshotElement({ elementId: '/0/2/99' }),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.mechanism).toBe('atspi:action');
+    expect(result.retryable).toBe(true);
+    expect(result.suggestion).toContain('refresh the snapshot');
   });
 });

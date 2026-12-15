@@ -10,9 +10,14 @@
 // the address from the at-spi-bus-launcher / dbus-daemon --session process
 // (via /proc/<pid>/environ) before touching the bus.
 
-import type { ExecRunner } from './ssh-actions-common.js';
+import type { ExecRunner, ActionResultMeta } from './ssh-actions-common.js';
 import type { Action, ActionResult, AppInfo, UIElement, WindowInfo } from './types.js';
-import { quoteShellArg, truncateStdout } from './ssh-actions-common.js';
+import {
+  quoteShellArg,
+  truncateStdout,
+  extractActionMeta,
+  errorRecoveryForCode,
+} from './ssh-actions-common.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -914,6 +919,8 @@ export async function readLinuxAccessibilityTree(
 interface PythonActionResult {
   ok: boolean;
   error?: string;
+  /** Witness/effect fields the python script emitted (verified/changes/...). */
+  meta?: ActionResultMeta;
 }
 
 /**
@@ -951,6 +958,7 @@ async function runPythonAction(
   return {
     ok: parsed.ok === true,
     error: typeof parsed.error === 'string' ? parsed.error : undefined,
+    meta: extractActionMeta(parsed),
   };
 }
 
@@ -981,11 +989,16 @@ export async function performLinuxAction(
       if (typeof elementId === 'string' && ATSPI_PATH_RE.test(elementId)) {
         // Tree element — activate it via AT-SPI (no mouse movement).
         const r = await runPythonAction(runner, PY_CLICK_SCRIPT, [elementId]);
-        if (r.ok) return { ok: true, action: action.type };
+        if (r.ok) {
+          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
+        }
         return {
           ok: false,
           action: action.type,
           error: r.error ?? 'AT-SPI click failed',
+          mechanism: 'atspi:action',
+          ...errorRecoveryForCode(r.error),
+          ...(r.meta ?? {}),
         };
       }
       // Non-tree element id — coordinate fallback.
@@ -1027,7 +1040,9 @@ export async function performLinuxAction(
       ) {
         // Tree text field — replace contents via EditableText.
         const r = await runPythonAction(runner, PY_TYPE_SCRIPT, [elementId, text]);
-        if (r.ok) return { ok: true, action: action.type };
+        if (r.ok) {
+          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
+        }
         if (r.error === 'NO_EDITABLE_TEXT') {
           logDegraded('type_text: element lacks EditableText interface; using xdotool typing');
           // No EditableText interface — fall through to keyboard typing.
@@ -1036,6 +1051,9 @@ export async function performLinuxAction(
             ok: false,
             action: action.type,
             error: r.error ?? 'AT-SPI type failed',
+            mechanism: 'atspi:action',
+            ...errorRecoveryForCode(r.error),
+            ...(r.meta ?? {}),
           };
         }
       } else {
@@ -1087,7 +1105,9 @@ export async function performLinuxAction(
           direction,
           String(amount),
         ]);
-        if (r.ok) return { ok: true, action: action.type };
+        if (r.ok) {
+          return { ok: true, action: action.type, mechanism: 'atspi:action', ...r.meta };
+        }
       }
       logDegraded('scroll: no AT-SPI scrollable; using xdotool wheel clicks');
       command = `xdotool click ${button} --repeat ${amount}`;
@@ -1122,11 +1142,25 @@ export async function performLinuxAction(
       };
   }
 
+  // Every command reaching this shared exec is an xdotool physical-input
+  // fallback (the AT-SPI semantic routes return above). xdotool moves the real
+  // pointer / injects XTest keys and may shift window focus, so flag the
+  // route as a coordinate/physical fallback for post-action re-observation.
   try {
     await runner.exec(command);
-    return { ok: true, action: action.type };
+    return {
+      ok: true,
+      action: action.type,
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, action: action.type, error: message };
+    return {
+      ok: false,
+      action: action.type,
+      error: message,
+      mechanism: 'xdotool:physical',
+    };
   }
 }

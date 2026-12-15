@@ -1554,6 +1554,11 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
               : undefined,
           allowedAgents: strList(cuCfg.allowed_agents, '', 'cuCfg.allowed_agents'),
           approvalWhitelist: strList(cuCfg.approval_whitelist, '', 'cuCfg.approval_whitelist'),
+          focusFallbackPolicy: str(
+            cuCfg.focus_fallback_policy ?? cuCfg.focusFallbackPolicy,
+            'require_approval',
+            'cuCfg.focus_fallback_policy',
+          ),
           devices: cuDevices ? mapComputerUseDevices(cuDevices) : undefined,
           defaultDevice: cuCfg.default_device
             ? str(cuCfg.default_device, '', 'cuCfg.default_device')
@@ -2201,6 +2206,9 @@ export function jsConfigToYaml(
         if (cu.allowedApps !== undefined) c.allowed_apps = cu.allowedApps;
         if (cu.allowedAgents !== undefined) c.allowed_agents = cu.allowedAgents;
         if (cu.approvalWhitelist !== undefined) c.approval_whitelist = cu.approvalWhitelist;
+        if (cu.focusFallbackPolicy !== undefined) {
+          c.focus_fallback_policy = cu.focusFallbackPolicy;
+        }
         if (cu.devices !== undefined) {
           const devices = toYamlComputerUseDevices(cu.devices);
           if (devices) c.devices = devices;

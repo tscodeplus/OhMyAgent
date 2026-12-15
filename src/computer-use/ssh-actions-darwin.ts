@@ -29,7 +29,12 @@
 import { createHash } from 'node:crypto';
 import type { ExecRunner } from './ssh-actions-common.js';
 import type { Action, ActionResult, ActionType, AppInfo, UIElement } from './types.js';
-import { quoteShellArg, truncateStdout } from './ssh-actions-common.js';
+import {
+  quoteShellArg,
+  truncateStdout,
+  extractActionMeta,
+  errorRecoveryForCode,
+} from './ssh-actions-common.js';
 
 /** macOS key name -> key code mapping for osascript(1) key code commands. */
 export const MAC_KEY_CODES: Record<string, number> = {
@@ -803,10 +808,13 @@ async function restoreFrontmost(
   runner: ExecRunner,
   targetPid: number | undefined,
   prevFgPid?: number,
-) {
-  if (!prevFgPid || !targetPid || prevFgPid === targetPid) return;
-  if ((await getFrontmostPid(runner)) !== targetPid) return;
+): Promise<boolean> {
+  if (!prevFgPid || !targetPid || prevFgPid === targetPid) return false;
+  // A third app (or the user) switched after the agent activation — never
+  // yank the foreground away from it.
+  if ((await getFrontmostPid(runner)) !== targetPid) return false;
   await runner.exec(macActivateAppCommand(prevFgPid)).catch(() => {});
+  return true;
 }
 
 /**
@@ -1074,6 +1082,35 @@ async function execCommand(
   }
 }
 
+/**
+ * Run a degraded System Events command after the leased app was brought to
+ * the foreground, then hand the foreground back. These are physical/focus
+ * fallback routes (real synthesized input), so they report `focusStolen` and
+ * the `foregroundRestored` hand-back; background AX/CGEvent routes do not.
+ * `foregroundRestored` is only claimed when an actual swap was recorded.
+ */
+async function runForegroundFallback(
+  runner: ExecRunner,
+  pid: number | undefined,
+  swap: FrontmostSwap,
+  command: string,
+  action: ActionType,
+): Promise<ActionResult> {
+  const result = await execCommand(runner, command, action);
+  const restored = await restoreFrontmost(runner, pid, swap.prevFgPid);
+  return {
+    ...result,
+    mechanism: 'osascript:physical',
+    focusStolen: true,
+    ...(swap.prevFgPid !== undefined ? { foregroundRestored: restored } : {}),
+  };
+}
+
+/** Tag a direct synthesized-coordinate fallback (no foreground swap/restore). */
+function physicalCoordinateFallback(result: ActionResult): ActionResult {
+  return { ...result, mechanism: 'osascript:physical', focusStolen: true };
+}
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
@@ -1119,13 +1156,27 @@ export async function performDarwinAction(
         String(pid ?? 0),
         action.snapshotElement.elementId,
       ]);
-      if (result?.ok === true) return { ok: true, action: action.type };
-      return { ok: false, action: action.type, error: jxaErrorToMessage(result) };
+      if (result?.ok === true) {
+        return {
+          ok: true,
+          action: action.type,
+          mechanism: 'ax:action',
+          ...extractActionMeta(result),
+        };
+      }
+      return {
+        ok: false,
+        action: action.type,
+        error: jxaErrorToMessage(result),
+        mechanism: 'ax:action',
+        ...errorRecoveryForCode(result?.error),
+        ...extractActionMeta(result),
+      };
     }
 
     case 'click_point': {
-      const cx = action.x ?? 0;
-      const cy = action.y ?? 0;
+      const cx = Math.round(Number(action.x) || 0);
+      const cy = Math.round(Number(action.y) || 0);
       // Primary path: AX hit-test at the screen point and AXPress the
       // resolved element (only when it belongs to the leased app — never
       // click whatever the user has on top). No synthesized mouse event, so
@@ -1133,15 +1184,29 @@ export async function performDarwinAction(
       // click (cursor moves) when no pid is available or AX cannot resolve.
       if (pid !== undefined && pid > 0) {
         const result = await runSwiftAx(runner, ['hitpress', String(pid), String(cx), String(cy)]);
-        if (result?.ok === true) return { ok: true, action: action.type };
+        if (result?.ok === true) {
+          return {
+            ok: true,
+            action: action.type,
+            mechanism: 'ax:action',
+            ...extractActionMeta(result),
+          };
+        }
         if (result?.error === 'API_DISABLED') {
-          return { ok: false, action: action.type, error: AX_API_DISABLED_MESSAGE };
+          return {
+            ok: false,
+            action: action.type,
+            error: AX_API_DISABLED_MESSAGE,
+            mechanism: 'ax:action',
+          };
         }
       }
-      return execCommand(
-        runner,
-        `osascript -e 'tell application "System Events" to click at {${cx}, ${cy}}'`,
-        action.type,
+      return physicalCoordinateFallback(
+        await execCommand(
+          runner,
+          `osascript -e 'tell application "System Events" to click at {${cx}, ${cy}}'`,
+          action.type,
+        ),
       );
     }
 
@@ -1187,9 +1252,7 @@ export async function performDarwinAction(
           error: swap.error ?? 'Could not foreground target app for text entry',
         };
       }
-      const result = await execCommand(runner, macKeystrokeCommand(text), action.type);
-      await restoreFrontmost(runner, pid, swap.prevFgPid);
-      return result;
+      return runForegroundFallback(runner, pid, swap, macKeystrokeCommand(text), action.type);
     }
 
     case 'press_key': {
@@ -1278,9 +1341,7 @@ export async function performDarwinAction(
           error: `Unsupported macOS key: '${action.key}'`,
         };
       }
-      const result = await execCommand(runner, command, action.type);
-      await restoreFrontmost(runner, pid, swap.prevFgPid);
-      return result;
+      return runForegroundFallback(runner, pid, swap, command, action.type);
     }
 
     case 'scroll': {
@@ -1342,9 +1403,7 @@ export async function performDarwinAction(
         { length: repeat },
         () => `osascript -e 'tell application "System Events" to key code ${keyCode}'`,
       ).join(' && ');
-      const result = await execCommand(runner, command, action.type);
-      await restoreFrontmost(runner, pid, swap.prevFgPid);
-      return result;
+      return runForegroundFallback(runner, pid, swap, command, action.type);
     }
 
     // Explicit coordinate action — degraded, kept as-is.
@@ -1353,18 +1412,22 @@ export async function performDarwinAction(
         const b = action.snapshotElement.bounds;
         const dblCx = Math.round(b.x + b.width / 2);
         const dblCy = Math.round(b.y + b.height / 2);
-        return execCommand(
-          runner,
-          `osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}'`,
-          action.type,
+        return physicalCoordinateFallback(
+          await execCommand(
+            runner,
+            `osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}'`,
+            action.type,
+          ),
         );
       }
-      const dblX = action.x ?? 0;
-      const dblY = action.y ?? 0;
-      return execCommand(
-        runner,
-        `osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}'`,
-        action.type,
+      const dblX = Math.round(Number(action.x) || 0);
+      const dblY = Math.round(Number(action.y) || 0);
+      return physicalCoordinateFallback(
+        await execCommand(
+          runner,
+          `osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}'`,
+          action.type,
+        ),
       );
     }
 

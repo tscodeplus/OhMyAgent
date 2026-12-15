@@ -8,6 +8,98 @@
 // run the very same commands through child_process).
 
 import { exec } from 'node:child_process';
+import type { ActionResult } from './types.js';
+
+/**
+ * Optional witness/effect fields a remote action script may return alongside
+ * `ok`/`error`. All additive and optional: older scripts simply omit them and
+ * the gateway treats absence as "not reported", never as a verified effect.
+ * Mirrors the same-named ActionResult fields (see types.ts).
+ */
+export type ActionResultMeta = Pick<
+  ActionResult,
+  | 'mechanism'
+  | 'focusStolen'
+  | 'foregroundRestored'
+  | 'verified'
+  | 'observedChanges'
+  | 'retryable'
+  | 'suggestion'
+>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extract known witness/effect fields from a parsed script JSON object.
+ * Unknown or mistyped fields are ignored so a newer remote script can emit
+ * meta without breaking an older gateway. Returns `{}` when nothing known is
+ * present, so callers can spread the result unconditionally.
+ */
+export function extractActionMeta(parsed: unknown): ActionResultMeta {
+  if (!isRecord(parsed)) return {};
+  const meta: ActionResultMeta = {};
+  if (typeof parsed.mechanism === 'string' && parsed.mechanism) {
+    meta.mechanism = parsed.mechanism;
+  }
+  if (typeof parsed.suggestion === 'string' && parsed.suggestion) {
+    meta.suggestion = parsed.suggestion;
+  }
+  if (typeof parsed.focusStolen === 'boolean') meta.focusStolen = parsed.focusStolen;
+  if (typeof parsed.foregroundRestored === 'boolean') {
+    meta.foregroundRestored = parsed.foregroundRestored;
+  }
+  if (typeof parsed.verified === 'boolean') meta.verified = parsed.verified;
+  if (typeof parsed.retryable === 'boolean') meta.retryable = parsed.retryable;
+  if (isRecord(parsed.observedChanges)) {
+    meta.observedChanges = parsed.observedChanges;
+  }
+  return meta;
+}
+
+/**
+ * Stable recovery hints for well-known accessibility error codes shared by
+ * the Linux AT-SPI, macOS AX and Windows SSH action layers. Returns `{}` for
+ * codes without a tested, safe suggestion. Script/provider-provided meta
+ * always overrides these defaults at the call site. Codes whose error message
+ * already carries full recovery guidance (e.g. macOS API_DISABLED) are
+ * intentionally absent to avoid repeating the same text.
+ */
+export function errorRecoveryForCode(code: string | undefined): ActionResultMeta {
+  switch (code) {
+    case 'STALE':
+    case 'ELEMENT_STALE_TREE':
+    case 'ELEMENT_NOT_FOUND':
+      return {
+        retryable: true,
+        suggestion:
+          'The target element is stale or no longer in the accessibility tree; refresh the snapshot (view_screen), re-resolve the element, and retry.',
+      };
+    case 'NO_ACTION':
+    case 'ELEMENT_NO_ACTION':
+      return {
+        retryable: false,
+        suggestion:
+          'The element exposes no performable accessibility action; retry with a coordinate click or a different element.',
+      };
+    case 'USER_ACTIVE':
+      return {
+        retryable: true,
+        suggestion: 'The user is actively using the computer; wait for input to settle and retry.',
+      };
+    case 'NO_DBUS':
+    case 'PYATSPI_MISSING':
+    case 'DBUS_FAIL':
+      return {
+        retryable: false,
+        suggestion:
+          'The Linux AT-SPI accessibility bus is unavailable; ensure pyatspi and the desktop accessibility service are running, or use coordinate fallback.',
+      };
+    default:
+      return {};
+  }
+}
 
 /** Result of a single command run (mirrors SSHPool's ExecResult shape). */
 export interface ExecResult {

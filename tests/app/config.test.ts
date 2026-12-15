@@ -232,6 +232,7 @@ computer_use:
 computer_use:
   enabled: true
   default_device: desktop
+  focus_fallback_policy: allow
   devices:
     desktop:
       platform: windows
@@ -262,6 +263,7 @@ computer_use:
     const config = loadConfig({ CONFIG_FILE: yamlPath });
     const settings = normalizeComputerUseSettings(config.computerUse);
     expect(settings.defaultDevice).toBe('desktop');
+    expect(settings.focusFallbackPolicy).toBe('allow');
     const byId = new Map(settings.devices.map((d) => [d.deviceId, d]));
     expect(byId.get('desktop')).toMatchObject({
       platform: 'windows',

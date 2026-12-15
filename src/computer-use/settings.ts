@@ -3,7 +3,11 @@
 // Computer Use configuration — reads from config.yaml (via AppConfig.computerUse).
 // The calling code in bootstrap.ts passes the parsed config section.
 
-import type { ComputerUseConfig, ComputerUseDeviceConfig } from '../app/types.js';
+import type {
+  ComputerUseConfig,
+  ComputerUseDeviceConfig,
+  ComputerUseFocusFallbackPolicy,
+} from '../app/types.js';
 import { normalizeComputerUsePlatform } from './device-registry.js';
 
 export interface ComputerUseSSHSettings {
@@ -66,6 +70,8 @@ export interface ComputerUseSettings {
   allowedApps: string[];
   allowedAgents: string[];
   approvalWhitelist: string[];
+  /** What to do when an action has to steal focus/foreground or use physical input. */
+  focusFallbackPolicy: ComputerUseFocusFallbackPolicy;
   /** Devices are the only way to configure Computer Use; there is no global
    *  provider anymore. */
   devices: ComputerUseDeviceSettings[];
@@ -103,6 +109,7 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
       allowedApps: [],
       allowedAgents: [],
       approvalWhitelist: [],
+      focusFallbackPolicy: 'require_approval',
       devices: [],
       defaultDevice: undefined,
     };
@@ -113,9 +120,24 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
     allowedApps: cfg.allowedApps ?? [],
     allowedAgents: cfg.allowedAgents ?? [],
     approvalWhitelist: cfg.approvalWhitelist || [],
+    focusFallbackPolicy: normalizeFocusFallbackPolicy(cfg.focusFallbackPolicy),
     devices: normalizeDevices(cfg),
     defaultDevice: cfg.defaultDevice?.trim() || undefined,
   };
+}
+
+function normalizeFocusFallbackPolicy(value: unknown): ComputerUseFocusFallbackPolicy {
+  if (value === undefined || value === null || value === '') return 'require_approval';
+  const normalized = String(value).trim().toLowerCase().replace(/-/g, '_');
+  if (normalized === 'require_approval' || normalized === 'required' || normalized === 'approval') {
+    return 'require_approval';
+  }
+  if (normalized === 'allow' || normalized === 'allow_without_approval' || normalized === 'auto') {
+    return 'allow';
+  }
+  throw new Error(
+    `computer_use.focus_fallback_policy: invalid value "${String(value)}"; expected require_approval or allow`,
+  );
 }
 
 // ---------------------------------------------------------------------------

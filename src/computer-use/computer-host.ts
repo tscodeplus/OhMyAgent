@@ -27,6 +27,7 @@ import type {
   DeviceSelection,
 } from './device-registry.js';
 import { computerUseError, COMPUTER_USE_ERRORS } from './errors.js';
+import { focusFallbackApprovalRequired, isComputerUseFocusFallbackAction } from './focus-policy.js';
 import type { ComputerUseSettings } from './settings.js';
 import { canonicalComputerUseAppTarget } from './app-approval-subject.js';
 
@@ -125,6 +126,22 @@ export class ComputerUseHost {
     this._getAccessMode = options.getAccessMode ?? (() => 'operate');
     this._getPrimaryAgentId = options.getPrimaryAgentId ?? (() => null);
     this._logger = options.logger;
+  }
+
+  // -----------------------------------------------------------------------
+  // Focus / foreground fallback policy
+  // -----------------------------------------------------------------------
+
+  getFocusFallbackPolicy(): ComputerUseSettings['focusFallbackPolicy'] {
+    return this._getSettings().focusFallbackPolicy ?? 'require_approval';
+  }
+
+  isFocusFallbackAction(args: unknown): boolean {
+    return isComputerUseFocusFallbackAction(args);
+  }
+
+  focusFallbackApprovalRequired(args: unknown): boolean {
+    return focusFallbackApprovalRequired(this.getFocusFallbackPolicy(), args);
   }
 
   // -----------------------------------------------------------------------

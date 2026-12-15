@@ -138,6 +138,17 @@ $png=[System.Drawing.Imaging.ImageFormat]::Png
 $rx='\.exe$'
 $cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
+# IUIAutomation2 AutoSetFocus=false is intentionally NOT set in this managed
+# System.Windows.Automation path. The managed client owns its internal
+# CUIAutomation COM instance, and IUIAutomation2.AutoSetFocus is a per-instance
+# property: a side-channel CoCreateInstance(CUIAutomation8) +
+# SetAutoSetFocus($false) would configure a DIFFERENT COM object and leave these
+# managed pattern calls unchanged. Routing every call through raw IUIAutomation2
+# (as agent-desktop does) is a large helper rewrite / sidecar, explicitly out of
+# scope. Focus-free delivery here instead relies on the Shield (EnableWindow)
+# self-activation suppressor plus RestoreFg hand-back; explicit SetForegroundWindow,
+# physical keyboard and coordinate PostMessage/fallback routes report
+# focusStolen / foregroundRestored in their OK results. See reference doc 5B/6.2.
 function OE($id,$code,$msg) { OJ @{id=$id;ok=$false;error=@{code=$code;message=$msg}} }
 function OK($id,$r) { OJ @{id=$id;ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
@@ -310,7 +321,7 @@ function Walk($el,$depth,[ref]$idx) {
     if ($S.Cache.Count -lt $S.MaxE) { $S.Cache[$eid]=$el }
     $label=$name
     if (-not $label) { try { $label=$el.GetCurrentPattern($pl).Current.Name } catch { $label='' } }
-    $S.N++; $S.List += @{elementId=$eid;role=(Role $el);label=$label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$cu.IsEnabled;focused=$cu.HasKeyboardFocus;sensitive=$cu.IsPassword;actions=@(Acts $el)}
+    $S.N++; $S.List += @{elementId=$eid;role=(Role $el);label=$label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$cu.IsEnabled;focused=$cu.HasKeyboardFocus;sensitive=$cu.IsPassword;automationId=$cu.AutomationId;nativeId=$cu.NativeWindowHandle;actions=@(Acts $el)}
   }
   $c=0
   foreach ($child in $el.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) { if ($c -ge 20) { $S.Trunc=$true; break }; Walk $child ($depth+1) $idx; $c++; if ($S.N -ge $S.MaxE) { $S.Trunc=$true; break } }
@@ -363,7 +374,25 @@ $r
 }
 Start-Sleep -m 250
 RestoreFg $prevFg $S.Hwnd
-if ($ok) { OK $id @{clicked=$true} } else { OE $id 'ELEMENT_NO_ACTION' 'No action' }
+# Foreground evidence after the hand-back: true when the foreground is at
+# (or was restored to) the previous window; false only when a third window
+# took over and RestoreFg deliberately did not yank it.
+$fr=($prevFg -ne $z -and $prevFg -ne $S.Hwnd -and $N::GetForegroundWindow() -eq $prevFg)
+if ($ok) {
+# Post-action witness: re-read the pattern state the action just wrote.
+# Best-effort only - a readback failure must not fail the already-done click.
+$mech=$null; $fs=$false; $v=$null; $ch=$null
+$null = switch ($cm[(Role $el)]) {
+'FOC' { $mech='foreground:setfocus'; $fs=$true }
+'INV' { $mech='uia:InvokePattern'; $fs=$false }
+'SEL' { $mech='uia:SelectionItemPattern'; $fs=$false; try { $sp2=$el.GetCurrentPattern($psi); $v=[bool]$sp2.Current.IsSelected; $ch=@{selected=$v} } catch {} }
+'TOG' { $mech='uia:TogglePattern'; $fs=$false; try { $tp2=$el.GetCurrentPattern($pt); $ts=[int]$tp2.Current.ToggleState; $v=$true; $ch=@{toggleState=$ts} } catch {} }
+'EXP' { $mech='uia:ExpandCollapsePattern'; $fs=$false; try { $ep2=$el.GetCurrentPattern($pe); $es=[int]$ep2.Current.ExpandCollapseState; $v=$true; $ch=@{expandCollapseState=$es} } catch {} }
+'RNG' { $mech='uia:RangeValuePattern'; $fs=$false; try { $rv2=$el.GetCurrentPattern($pr); $v=$true; $ch=@{value=[double]$rv2.Current.Value} } catch {} }
+default { $mech='uia:pattern'; $fs=$false }
+}
+OK $id @{clicked=$true;mechanism=$mech;focusStolen=$fs;foregroundRestored=$fr;verified=$v;observedChanges=$ch}
+} else { OE $id 'ELEMENT_NO_ACTION' 'No action' }
 }
 }
 'type-text' {
@@ -390,7 +419,13 @@ if (-not $r) { try { $w=$fe.Current.NativeWindowHandle; if ($w -ne 0 -and -not (
 }
 $r
 }
-if ($ok) { OK $id @{typed=$true} } else { OE $id 'ELEMENT_NO_ACTION' 'No text target' }
+if ($ok) {
+# Post-action value readback. Never echo the value for password/secret
+# fields: verified stays a boolean, observedChanges omits the raw text.
+$mech='uia:ValuePattern'; $fs=$false; $v=$null; $ch=$null
+if ($el) { try { $vp3=$el.GetCurrentPattern($pv); $after=$vp3.Current.Value; $v=($after -eq $text); if (-not $el.Current.IsPassword) { $ch=@{value=$after} } } catch {} }
+OK $id @{typed=$true;mechanism=$mech;focusStolen=$fs;verified=$v;observedChanges=$ch}
+} else { OE $id 'ELEMENT_NO_ACTION' 'No text target' }
 }
 }
 'press-key' {
@@ -430,7 +465,13 @@ switch ($req.key) {
 } catch {}
 $r
 }
-if ($vpOk) { OK $id @{key=$req.key} }
+if ($vpOk) {
+# Document ValuePattern append (Win11 Notepad): semantic, no foreground.
+# Read back the post-append length as a compact witness (no content echo).
+$dv=$null; $dch=$null
+try { $dvp=$doc.GetCurrentPattern($pv); $dval=[string]$dvp.Current.Value; $dv=$true; $dch=@{ length=$dval.Length } } catch {}
+OK $id @{key=$req.key;mechanism='uia:ValuePattern';focusStolen=$false;verified=$dv;observedChanges=$dch}
+}
 else {
 # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
 #    keys without text semantics: foreground the target and inject a
@@ -459,7 +500,8 @@ try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk) } catch
 # the target before handing the foreground back to the user's window.
 Start-Sleep -m 200
 RestoreFg $prevFg $hwnd
-OK $id @{key=$req.key}
+$fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
+OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
 }
 }
 }
@@ -474,7 +516,7 @@ if (UipiBlocked $w) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input in
 else {
 $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
 $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
-OK $id @{key=$req.key}
+OK $id @{key=$req.key;mechanism='postmessage:keyboard';focusStolen=$false}
 }
 }
 else {
@@ -505,7 +547,8 @@ try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk) } catch
 # the target before handing the foreground back to the user's window.
 Start-Sleep -m 200
 RestoreFg $prevFg $hwnd
-OK $id @{key=$req.key}
+$fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
+OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
 }
 }
 }
@@ -528,7 +571,9 @@ switch ($req.direction) {
 'right' { $sp.Scroll($sn,$si) } default { $sp.Scroll($si,$sn) }
 }
 }
-OK $id @{scrolled=$true}
+$sv=$null; $sch=$null
+try { $sch=@{ verticalScrollPercent=[double]$sp.Current.VerticalScrollPercent; horizontalScrollPercent=[double]$sp.Current.HorizontalScrollPercent }; $sv=$true } catch {}
+OK $id @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false;verified=$sv;observedChanges=$sch}
 }
 }
 }
@@ -682,7 +727,16 @@ $hwnd=HW $req.hwnd
 if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
 if ($hwnd -eq $z) { OE $id 'SERVER_ERROR' 'No target window for click-point' }
 elseif (UipiBlocked $hwnd) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
-else { PostClick $hwnd $req.x $req.y 1 > $null; OK $id @{clicked=$true} }
+else {
+# Coordinate input is a declared focus/physical-fallback route (focus
+# policy v1), even though PostClick delivers it background via PostMessage
+# with WS_EX_NOACTIVATE and hands the foreground back if a host self-activates.
+$pcPrev=$N::GetForegroundWindow()
+PostClick $hwnd $req.x $req.y 1 > $null
+$pcFg=$N::GetForegroundWindow()
+$pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $pcFg -eq $pcPrev)
+OK $id @{clicked=$true;mechanism='postmessage:click';focusStolen=$true;foregroundRestored=$pcRestored}
+}
 }
 }
 'double-click' {
@@ -692,7 +746,14 @@ $hwnd=HW $req.hwnd
 if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
 if ($hwnd -eq $z) { OE $id 'SERVER_ERROR' 'No target window for double-click' }
 elseif (UipiBlocked $hwnd) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
-else { PostClick $hwnd $req.x $req.y 2 > $null; OK $id @{clicked=$true} }
+else {
+# Coordinate double-click: same PostMessage/NOACTIVATE + restore evidence as click-point.
+$pcPrev=$N::GetForegroundWindow()
+PostClick $hwnd $req.x $req.y 2 > $null
+$pcFg=$N::GetForegroundWindow()
+$pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $pcFg -eq $pcPrev)
+OK $id @{clicked=$true;mechanism='postmessage:click';focusStolen=$true;foregroundRestored=$pcRestored}
+}
 }
 }
 'quit' { OK $id @{bye=$true}; exit 0 }

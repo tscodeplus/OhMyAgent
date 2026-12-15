@@ -329,6 +329,16 @@ export default function ComputerUseSettings({
     defaultOptions.push({ value: defaultDevice, label: defaultDevice });
   }
 
+  // The local asString helper takes one argument; the require_approval default
+  // for a missing/empty config value is applied with || at the call site. The
+  // loader accepts allow_without_approval as an input alias, but the Select
+  // only offers canonical values, so normalize stored aliases before render.
+  const storedFocusFallbackPolicy = asString(cu.focusFallbackPolicy) || 'require_approval';
+  const focusFallbackPolicy = getField(
+    'computerUse.focusFallbackPolicy',
+    storedFocusFallbackPolicy === 'allow_without_approval' ? 'allow' : storedFocusFallbackPolicy,
+  ) as string;
+
   const rules: RequiredFieldRule[] = [];
   if (enabled) {
     for (const device of devices) {
@@ -366,6 +376,24 @@ export default function ComputerUseSettings({
               options={defaultOptions}
             />
           )}
+          <Select
+            label={t('settings.computer.focusFallbackPolicy')}
+            value={focusFallbackPolicy}
+            onChange={(e) => setField('computerUse.focusFallbackPolicy', e.target.value)}
+            options={[
+              {
+                value: 'require_approval',
+                label: t('settings.computer.focusFallbackPolicyRequireApproval'),
+              },
+              {
+                value: 'allow',
+                label: t('settings.computer.focusFallbackPolicyAllow'),
+              },
+            ]}
+          />
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.focusFallbackPolicyHint')}
+          </p>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             {t('settings.computer.devicesHint')}
           </p>

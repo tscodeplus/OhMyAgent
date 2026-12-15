@@ -23,6 +23,7 @@ describe('createBeforeToolCall computer_use approval', () => {
       isAppApproved: vi.fn(() => false),
       approveApp: vi.fn(),
       resolveDeviceId: vi.fn(() => 'windows'),
+      getFocusFallbackPolicy: vi.fn(() => 'require_approval'),
     };
 
     const sendApprovalCard = vi.fn(async (_chatId: string, _request: unknown) => 'msg-approval');
@@ -113,6 +114,7 @@ describe('createBeforeToolCall computer_use approval', () => {
     const computerUseHost = {
       isAppApproved: vi.fn(() => true),
       approveApp: vi.fn(),
+      getFocusFallbackPolicy: vi.fn(() => 'require_approval'),
     } as any;
 
     const beforeToolCall = createBeforeToolCall({
@@ -190,7 +192,11 @@ describe('createBeforeToolCall computer_use approval', () => {
         getPolicy: vi.fn(),
       } as unknown as ApprovalGate,
       approvalTimeoutMs: 30_000,
-      computerUseHost: { isAppApproved: vi.fn(() => false), approveApp: vi.fn() } as any,
+      computerUseHost: {
+        isAppApproved: vi.fn(() => false),
+        approveApp: vi.fn(),
+        getFocusFallbackPolicy: vi.fn(() => 'require_approval'),
+      } as any,
       pendingApprovals,
       sessionId: 'session-1',
       chatId: 'chat-1',
@@ -242,7 +248,11 @@ describe('createBeforeToolCall computer_use approval', () => {
         getPolicy: vi.fn(),
       } as unknown as ApprovalGate,
       approvalTimeoutMs: 30_000,
-      computerUseHost: { isAppApproved: vi.fn(() => true), approveApp: vi.fn() } as any,
+      computerUseHost: {
+        isAppApproved: vi.fn(() => true),
+        approveApp: vi.fn(),
+        getFocusFallbackPolicy: vi.fn(() => 'require_approval'),
+      } as any,
       pendingApprovals: new PendingApprovalStore(),
       sessionId: 'session-1',
       chatId: 'chat-1',

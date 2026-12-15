@@ -392,3 +392,98 @@ describe('createComputerUseTool — devices', () => {
     expect(extractText(result)).toContain('win-1');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Phase C: verified/witness results vs fallback re-observation guidance
+// ---------------------------------------------------------------------------
+
+describe('createComputerUseTool — Phase C result guidance', () => {
+  it('verified result with observed changes does not prompt another screenshot', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: true,
+      action: 'click_element',
+      mechanism: 'uia:InvokePattern',
+      verified: true,
+      observedChanges: { toggled: true, value: 'on' },
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'click', element_id: 'btn-1' });
+    const text = extractText(result);
+
+    expect(text).toContain('Clicked element "btn-1"');
+    expect(text).toContain('Verified changes:');
+    expect(text).toContain('toggled=true');
+    expect(text).toContain('No immediate screenshot');
+    expect(text).not.toContain('Re-observe');
+  });
+
+  it('physical/focus fallback result advises re-observation', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: true,
+      action: 'click_point',
+      mechanism: 'xdotool:physical',
+      focusStolen: true,
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'click_point', x: 10, y: 20 });
+    const text = extractText(result);
+
+    expect(text).toContain('Clicked at (10, 20)');
+    expect(text).toContain('Re-observe with view_screen');
+    expect(text).toContain('focus');
+  });
+
+  it('background PostMessage delivery does not claim real pointer/focus movement', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: true,
+      action: 'click_point',
+      mechanism: 'postmessage:click',
+      focusStolen: true,
+      foregroundRestored: true,
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'click_point', x: 10, y: 20 });
+    const text = extractText(result);
+
+    expect(text).toContain('Clicked at (10, 20)');
+    expect(text).not.toContain('moved the real pointer');
+    expect(text).not.toContain('Re-observe with view_screen');
+    expect(text).toContain('foreground window was restored');
+  });
+
+  it('failed result surfaces the structured suggestion and retryability', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: false,
+      action: 'click_element',
+      error: 'NO_ACTION',
+      mechanism: 'atspi:action',
+      retryable: false,
+      suggestion:
+        'The element exposes no performable accessibility action; use a coordinate click.',
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'click', element_id: 'btn-1' });
+    const text = extractText(result);
+
+    expect(text).toContain('Failed to click element "btn-1"');
+    expect(text).toContain('NO_ACTION');
+    expect(text).toContain('Suggestion:');
+    expect(text).toContain('coordinate click');
+    expect(text).toContain('Do not retry unchanged');
+  });
+
+  it('description drops the blanket re-screenshot-after-every-action instruction', () => {
+    const tool = createTool(createMockHost());
+    expect(tool.description).toContain('Do NOT automatically call view_screen');
+    expect(tool.description).toContain('verified readback with observed changes');
+    expect(tool.description).not.toContain('and after every action that changes the screen');
+  });
+});

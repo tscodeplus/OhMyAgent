@@ -134,6 +134,32 @@ describe('RemoteUiaClient', () => {
     expect(fake.calls[0].cmd).toBe('ping');
   });
 
+  it('passes action witness/effect metadata through the helper unchanged', async () => {
+    const fake = new FakeUia();
+    fake.response = {
+      ok: true,
+      result: {
+        clicked: true,
+        mechanism: 'physical:keyboard',
+        focusStolen: true,
+        foregroundRestored: false,
+      },
+    };
+    const { url } = await start(fake);
+    const client = new RemoteUiaClient({ baseUrl: url, token: TOKEN });
+
+    await expect(client.request('press-key', { hwnd: 1, key: 'Enter' })).resolves.toEqual({
+      ok: true,
+      result: {
+        clicked: true,
+        mechanism: 'physical:keyboard',
+        focusStolen: true,
+        foregroundRestored: false,
+      },
+    });
+    expect(fake.calls[0].cmd).toBe('press-key');
+  });
+
   it('reports an auth failure instead of throwing', async () => {
     const fake = new FakeUia();
     const { url } = await start(fake);

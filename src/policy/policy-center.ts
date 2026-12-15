@@ -26,6 +26,10 @@ import {
   computerUseApprovalSubject,
   computerUseApprovalSubjectCandidates,
 } from '../computer-use/app-approval-subject.js';
+import {
+  FOCUS_FALLBACK_APPROVAL_REASON,
+  isComputerUseFocusFallbackAction,
+} from '../computer-use/focus-policy.js';
 
 export { type PolicyCenter } from './types.js';
 
@@ -202,6 +206,25 @@ export class PolicyCenterImpl implements PolicyCenter {
           return { allowed: true, requiresApproval: false, resolvedPath };
         }
       }
+    }
+
+    // 5.5 Computer Use focus/foreground fallback. Approval reuse and explicit
+    // denies have already returned above; global bypass also returns earlier.
+    // This adds a focus-specific approval decision for known physical routes
+    // without weakening the normal high-risk Computer Use gate.
+    if (
+      input.toolName === 'computer_use' &&
+      (input.policyScope.computerUseFocusFallbackPolicy ?? 'require_approval') ===
+        'require_approval' &&
+      isComputerUseFocusFallbackAction(input.args)
+    ) {
+      return {
+        allowed: false,
+        requiresApproval: true,
+        approvalKind: 'computer_use_action',
+        reason: FOCUS_FALLBACK_APPROVAL_REASON,
+        resolvedPath,
+      };
     }
 
     // 6. Default based on capability AND policy mode

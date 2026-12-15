@@ -237,10 +237,12 @@ describe('win-uia server script (PowerShell template)', () => {
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
   // Raised from 20KB when the foreground-steal shield + PostMessage click
-  // chain (+~5KB of helpers) landed, and to 34KB when launch-app/focus-app
-  // gained path and shortcut resolution (+~2.5KB).
-  it('stays under the 34KB length budget', () => {
-    expect(script.length).toBeLessThan(34_000);
+  // chain (+~5KB of helpers) landed, to 34KB when launch-app/focus-app
+  // gained path and shortcut resolution, and to 40KB when action
+  // mechanism/focus/foreground witness metadata, readback and AutomationId
+  // locator evidence were added to the action/state responses.
+  it('stays under the 40KB length budget', () => {
+    expect(script.length).toBeLessThan(40_000);
   });
 
   it('guards against Rect.Empty bounds (Width/Height = -Infinity would throw [int])', () => {
@@ -263,6 +265,52 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).not.toContain('$C::In.Peek()');
     expect(script).not.toContain("'EXIT'");
     expect(script).not.toContain('600000');
+  });
+
+  it('emits AutomationId and NativeWindowHandle in element JSON (locator evidence)', () => {
+    expect(script).toContain('automationId=$cu.AutomationId');
+    expect(script).toContain('nativeId=$cu.NativeWindowHandle');
+    // Existing win-{hwnd}:{gen}:{index} id, cache and DFS contract is preserved.
+    expect(script).toContain('win-$($S.Hwnd):$($S.Gen):$($idx.Value)');
+    expect(script).toContain('$S.Cache[$eid]=$el');
+  });
+
+  it('returns stable mechanism names plus focus/foreground/witness fields', () => {
+    for (const mech of [
+      'uia:InvokePattern',
+      'uia:ValuePattern',
+      'uia:SelectionItemPattern',
+      'uia:TogglePattern',
+      'uia:ExpandCollapsePattern',
+      'uia:ScrollPattern',
+      'foreground:setfocus',
+      'postmessage:click',
+      'postmessage:keyboard',
+      'physical:keyboard',
+    ]) {
+      expect(script).toContain(`'${mech}'`);
+    }
+    // Declared/observed focus effect and foreground hand-back evidence.
+    expect(script).toContain('focusStolen=$true');
+    expect(script).toContain('focusStolen=$false');
+    expect(script).toContain('foregroundRestored=$fr');
+    expect(script).toContain('foregroundRestored=$pcRestored');
+    // Post-action readback witnesses.
+    expect(script).toContain('verified=');
+    expect(script).toContain('observedChanges=');
+    // Coordinate routes keep the PostMessage delivery + restore chain.
+    expect(script).toContain('PostClick $hwnd $req.x $req.y 1');
+    expect(script).toContain('PostClick $hwnd $req.x $req.y 2');
+  });
+
+  it('documents the IUIAutomation2 AutoSetFocus blocker without raw COM interop', () => {
+    // The managed System.Windows.Automation path has no injectable
+    // CUIAutomation8 instance; a side-channel CoCreateInstance would configure
+    // a different object and be inert, so it is intentionally not faked.
+    expect(script).toContain('AutoSetFocus');
+    expect(script).toContain('per-instance');
+    expect(script).not.toContain('ole32.dll');
+    expect(script).not.toContain('ComImport');
   });
 });
 

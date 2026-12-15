@@ -26,7 +26,7 @@ import type {
   ComputerUseCapabilities,
 } from '../types.js';
 import type { Logger } from 'pino';
-import { UiaClient, type UiaRequester } from '../win-uia/uia-client.js';
+import { UiaClient, type UiaRequester, type UiaResult } from '../win-uia/uia-client.js';
 
 export interface LocalWindowsProviderOptions {
   logger?: Logger;
@@ -70,7 +70,55 @@ interface UiaElementResult {
   enabled?: boolean;
   focused?: boolean;
   sensitive?: boolean;
+  automationId?: string;
+  nativeId?: number;
   actions?: string[];
+}
+
+/** Optional witness/effect fields the resident UIA helper returns per action. */
+interface UiaActionMeta {
+  mechanism?: string;
+  focusStolen?: boolean;
+  foregroundRestored?: boolean;
+  verified?: boolean;
+  observedChanges?: Record<string, unknown>;
+  retryable?: boolean;
+  suggestion?: string;
+}
+
+/** Structured recovery hints for known helper error codes. */
+function errorRecovery(code?: string): { retryable?: boolean; suggestion?: string } {
+  switch (code) {
+    case 'ELEMENT_STALE_TREE':
+      return {
+        retryable: true,
+        suggestion:
+          'The element is stale; refresh the snapshot, re-resolve by label/locator, and retry.',
+      };
+    case 'USER_ACTIVE':
+      return {
+        retryable: true,
+        suggestion:
+          'The user is actively using the computer; wait for input to settle and retry, or use a background semantic action.',
+      };
+    case 'UIPI_BLOCKED':
+      return {
+        retryable: false,
+        suggestion:
+          'The target window is elevated and the helper runs at a lower integrity level; run the helper in the elevated interactive session or target a non-elevated app.',
+      };
+    case 'TIMEOUT':
+    case 'SERVER_CRASHED':
+    case 'SERVER_STOPPED':
+    case 'TRANSPORT':
+      return {
+        retryable: true,
+        suggestion:
+          'The Windows helper did not respond; ensure the Session-1 helper is running and reachable, then retry.',
+      };
+    default:
+      return {};
+  }
 }
 
 export class LocalWindowsProvider implements ComputerUseProvider {
@@ -275,17 +323,31 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     }
     const state = res.result as UiaAppStateResult;
 
-    const elements: UIElement[] = (state.elements ?? []).map((el: UiaElementResult) => ({
-      elementId: el.elementId,
-      role: el.role || 'pane',
-      label: el.label || undefined,
-      bounds: el.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
-      enabled: el.enabled !== false,
-      focused: el.focused,
-      sensitive: el.sensitive,
-      // PS 5.1 serializes an empty array property as null — normalize to [].
-      actions: Array.isArray(el.actions) ? el.actions : [],
-    }));
+    const elements: UIElement[] = (state.elements ?? []).map((el: UiaElementResult) => {
+      const role = el.role || 'pane';
+      const label = el.label || undefined;
+      return {
+        elementId: el.elementId,
+        role,
+        label,
+        bounds: el.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
+        enabled: el.enabled !== false,
+        focused: el.focused,
+        sensitive: el.sensitive,
+        // PS 5.1 serializes an empty array property as null — normalize to [].
+        actions: Array.isArray(el.actions) ? el.actions : [],
+        // Multi-evidence identity bundle. automationId/nativeId come from the
+        // managed UIA tree; role/name mirror the mapped fields above.
+        locator: {
+          ...(el.automationId ? { automationId: el.automationId } : {}),
+          ...(typeof el.nativeId === 'number' && el.nativeId !== 0
+            ? { nativeId: el.nativeId }
+            : {}),
+          role,
+          ...(label ? { name: label } : {}),
+        },
+      };
+    });
 
     return {
       mode: 'vision-native',
@@ -392,12 +454,30 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     // The resident server stays up for other sessions; idle-exits on its own.
   }
 
-  private _toResult(
-    action: Action['type'],
-    res: { ok: boolean; error?: { message: string } },
-  ): ActionResult {
-    return res.ok
-      ? { ok: true, action }
-      : { ok: false, action, error: res.error?.message ?? 'UIA action failed' };
+  private _toResult(action: Action['type'], res: UiaResult): ActionResult {
+    if (!res.ok) {
+      return {
+        ok: false,
+        action,
+        error: res.error?.message ?? 'UIA action failed',
+        ...errorRecovery(res.error?.code),
+      };
+    }
+    const r = (res.result ?? {}) as UiaActionMeta;
+    return {
+      ok: true,
+      action,
+      ...(typeof r.mechanism === 'string' && r.mechanism ? { mechanism: r.mechanism } : {}),
+      ...(typeof r.focusStolen === 'boolean' ? { focusStolen: r.focusStolen } : {}),
+      ...(typeof r.foregroundRestored === 'boolean'
+        ? { foregroundRestored: r.foregroundRestored }
+        : {}),
+      ...(typeof r.verified === 'boolean' ? { verified: r.verified } : {}),
+      ...(r.observedChanges && typeof r.observedChanges === 'object'
+        ? { observedChanges: r.observedChanges }
+        : {}),
+      ...(typeof r.retryable === 'boolean' ? { retryable: r.retryable } : {}),
+      ...(typeof r.suggestion === 'string' && r.suggestion ? { suggestion: r.suggestion } : {}),
+    };
   }
 }

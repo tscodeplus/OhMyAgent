@@ -17,6 +17,29 @@ describe('normalizeComputerUseSettings — devices', () => {
     const settings = normalizeComputerUseSettings({ ...base(), enabled: false });
     expect(settings.devices).toEqual([]);
     expect(settings.defaultDevice).toBeUndefined();
+    expect(settings.focusFallbackPolicy).toBe('require_approval');
+  });
+
+  it('defaults focus fallback policy to require_approval', () => {
+    const settings = normalizeComputerUseSettings(base());
+    expect(settings.focusFallbackPolicy).toBe('require_approval');
+  });
+
+  it('parses allow focus fallback policy and the explicit no-approval alias', () => {
+    expect(
+      normalizeComputerUseSettings(base({ focusFallbackPolicy: 'allow' })).focusFallbackPolicy,
+    ).toBe('allow');
+    expect(
+      normalizeComputerUseSettings(
+        base({ focusFallbackPolicy: 'allow_without_approval' as 'allow' }),
+      ).focusFallbackPolicy,
+    ).toBe('allow');
+  });
+
+  it('rejects an invalid focus fallback policy', () => {
+    expect(() =>
+      normalizeComputerUseSettings(base({ focusFallbackPolicy: 'nope' as 'allow' })),
+    ).toThrow(/focus_fallback_policy/);
   });
 
   it('parses explicit devices with flat connection fields', () => {

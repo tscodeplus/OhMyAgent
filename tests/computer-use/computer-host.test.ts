@@ -523,6 +523,31 @@ describe('ComputerUseHost — devices', () => {
     expect(lease.providerId).toBe('win-provider');
   });
 
+  it('classifies focus/physical fallback actions for the approval policy', () => {
+    const { host } = createMultiDeviceHost();
+    expect(host.isFocusFallbackAction({ action: 'click_point', x: 1, y: 2 })).toBe(true);
+    expect(host.isFocusFallbackAction({ action: 'press_key', key: 'Enter' })).toBe(true);
+    expect(host.isFocusFallbackAction({ action: 'drag' })).toBe(true);
+    expect(host.isFocusFallbackAction({ action: 'double_click', x: 1, y: 2 })).toBe(true);
+    expect(host.isFocusFallbackAction({ action: 'double_click', element_id: 'win-1:0:1' })).toBe(
+      false,
+    );
+    expect(host.isFocusFallbackAction({ action: 'click_element', element_id: 'win-1:0:1' })).toBe(
+      false,
+    );
+    expect(host.isFocusFallbackAction({ action: 'click', element_id: 'win-1:0:1' })).toBe(false);
+    expect(host.focusFallbackApprovalRequired({ action: 'click_point' })).toBe(true);
+  });
+
+  it('does not require focus fallback approval when policy is allow', () => {
+    const { host } = createMultiDeviceHost();
+    (host as unknown as { _getSettings: () => unknown })._getSettings = () => ({
+      focusFallbackPolicy: 'allow',
+    });
+    expect(host.getFocusFallbackPolicy()).toBe('allow');
+    expect(host.focusFallbackApprovalRequired({ action: 'click_point' })).toBe(false);
+  });
+
   it('resolves a platform when exactly one device matches it', async () => {
     const { host } = createMultiDeviceHost();
     const lease = await host.createLease(baseCtx, { appName: 'app.notes', platform: 'windows' });

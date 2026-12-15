@@ -27,6 +27,12 @@ export interface AgentPolicyScope {
   computerUseEnabled: boolean;
   policyMode: PolicyMode;
   /**
+   * Computer Use focus/foreground fallback policy. `require_approval` makes
+   * the policy center return an approval decision for known physical/focus
+   * fallback actions; `allow` leaves the normal tool decision unchanged.
+   */
+  computerUseFocusFallbackPolicy?: 'require_approval' | 'allow';
+  /**
    * MCP visibility source (`mcp.allow_servers` / `mcp.deny_servers`, §12.3).
    *
    * Optional on purpose: an ABSENT field means "no MCP section in config" and

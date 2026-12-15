@@ -81,6 +81,26 @@ export interface AppState {
   notice?: string;
 }
 
+/**
+ * Stable identity evidence for an element beyond the DFS-derived
+ * `win-{hwnd}:{gen}:{index}` id. All fields are optional; providers populate
+ * what their accessibility tree exposes (agent-desktop style locator).
+ */
+export interface ElementLocator {
+  /** UIA AutomationId / accessibility identifier, when the target exposes one. */
+  automationId?: string;
+  /** Native window/control handle (UIA NativeWindowHandle), when nonzero. */
+  nativeId?: number;
+  /** Control role, same vocabulary as UIElement.role. */
+  role?: string;
+  /** Accessible name (UIA Name), same as UIElement.label. */
+  name?: string;
+  /** Current value (e.g. edit/text content), when cheaply available. */
+  value?: string;
+  /** Child-index path from the window/root element, when known. */
+  indexPath?: number[];
+}
+
 export interface UIElement {
   elementId: string;
   role: string; // button, textbox, menu, window, link, combobox, ...
@@ -91,6 +111,8 @@ export interface UIElement {
   enabled: boolean;
   focused?: boolean;
   actions?: string[]; // AXPress, AXOpen, AXShowDefaultUI, ...
+  /** Stable multi-evidence locator (AutomationId/native id/role/name/...). */
+  locator?: ElementLocator;
   /** True for password/secret fields — value must never be included. */
   sensitive?: boolean;
 }
@@ -123,6 +145,29 @@ export interface ActionResult {
   ok: boolean;
   action: ActionType;
   error?: string;
+  /**
+   * Stable delivery mechanism that executed the action, e.g.
+   * `uia:InvokePattern`, `uia:ValuePattern`, `postmessage:click`,
+   * `foreground:setfocus`, `physical:keyboard`, `coordinate:click`.
+   */
+  mechanism?: string;
+  /**
+   * Declared/observed focus effect: true for routes that explicitly activate a
+   * window (SetForegroundWindow/AttachThreadInput), move real element focus
+   * (SetFocus), inject physical input, or are coordinate/drag/press-key
+   * fallback paths. Background semantic UIA patterns leave this false.
+   */
+  focusStolen?: boolean;
+  /** True when an agent-initiated foreground activation was handed back. */
+  foregroundRestored?: boolean;
+  /** True when post-action readback confirmed the intended state change. */
+  verified?: boolean;
+  /** Structured post-action observations (value/toggle/selection/expand/...). */
+  observedChanges?: Record<string, unknown>;
+  /** True when the same action may succeed after a refresh, wait, or retry. */
+  retryable?: boolean;
+  /** Agent-facing recovery hint (stale element, user active, UIPI, ...). */
+  suggestion?: string;
 }
 
 export interface Lease {

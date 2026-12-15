@@ -707,20 +707,26 @@ async function handleViaPolicyCenter(
     args: JSON.stringify(context.args).slice(0, 100),
   });
 
-  // Step 1: Build a minimal AgentPolicyScope from deps
-  const scope = deps.policyScope ?? {
-    toolsProfile: (deps.effectiveProfile || 'standard') as AgentPolicyScope['toolsProfile'],
-    readRoots: [] as string[],
-    writeRoots: [] as string[],
-    deniedPatterns: [] as string[],
-    shellExecMode: (deps.shellMode === 'read-only' ? 'safe' : 'balanced') as
-      'safe' | 'balanced' | 'trusted',
-    sessionApprovals: [] as string[],
-    appApprovals: [] as string[],
-    readOnly: deps.shellMode === 'read-only',
-    // restricted is the no-escalation capability domain: no computer_use.
-    computerUseEnabled: deps.effectiveProfile !== 'restricted',
-    policyMode: 'balanced',
+  // Step 1: Build a minimal AgentPolicyScope from deps. Merge immutably so a
+  // frozen or child-provided scope is not mutated by host policy injection.
+  const scope: AgentPolicyScope = {
+    ...(deps.policyScope ?? {
+      toolsProfile: (deps.effectiveProfile || 'standard') as AgentPolicyScope['toolsProfile'],
+      readRoots: [] as string[],
+      writeRoots: [] as string[],
+      deniedPatterns: [] as string[],
+      shellExecMode: (deps.shellMode === 'read-only' ? 'safe' : 'balanced') as
+        'safe' | 'balanced' | 'trusted',
+      sessionApprovals: [] as string[],
+      appApprovals: [] as string[],
+      readOnly: deps.shellMode === 'read-only',
+      // restricted is the no-escalation capability domain: no computer_use.
+      computerUseEnabled: deps.effectiveProfile !== 'restricted',
+      policyMode: 'balanced',
+    }),
+    computerUseFocusFallbackPolicy:
+      deps.policyScope?.computerUseFocusFallbackPolicy ??
+      deps.computerUseHost?.getFocusFallbackPolicy(),
   };
 
   // Step 2: Build a capability descriptor for the tool

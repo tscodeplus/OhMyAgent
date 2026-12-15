@@ -1053,6 +1053,29 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     expect(result.error).toContain('NO_ACTION');
   });
 
+  it('click_element AXPress success reports ax:action and passes through script meta', async () => {
+    const { provider } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        'press ': {
+          stdout: '{"ok":true,"verified":true,"observedChanges":{"pressed":true}}',
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const lease = makeLease();
+    const result = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_element',
+      snapshotElement: makeElement(),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('ax:action');
+    expect(result.verified).toBe(true);
+    expect(result.observedChanges).toEqual({ pressed: true });
+  });
+
   it('type_text with a textbox snapshotElement sets kAXValueAttribute (no keystroke)', async () => {
     const { provider, mockPool } = createProvider({
       responses: {
@@ -1126,6 +1149,11 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
       snapshotElement: makeElement({ role: 'button' }),
     });
     expect(result.ok).toBe(true);
+    // Degraded keystroke is a physical/focus fallback route: it must flag the
+    // route so the tool layer can advise re-observation (foregroundRestored is
+    // omitted when no previous pid could be resolved for hand-back).
+    expect(result.mechanism).toBe('osascript:physical');
+    expect(result.focusStolen).toBe(true);
     const calls = execFn.mock.calls.map((c) => c[0] as string);
     expect(
       calls.some((c) =>

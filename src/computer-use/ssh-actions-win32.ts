@@ -12,6 +12,7 @@
 // steal the foreground either.
 
 import type { ExecRunner } from './ssh-actions-common.js';
+import { extractActionMeta, errorRecoveryForCode } from './ssh-actions-common.js';
 import type { Action, ActionResult, UIElement } from './types.js';
 import {
   buildWinUiaOnceScript,
@@ -90,6 +91,37 @@ function onceErrorToMessage(once: OnceResult, fallback: string): string {
   }
   const message = once.error?.message;
   return `${fallback}: ${typeof message === 'string' && message ? message : String(code ?? 'unknown')}`;
+}
+
+/**
+ * Map a stateless one-shot UIA result to the shared ActionResult shape,
+ * preserving any witness/effect meta the script reports (mechanism,
+ * focusStolen, verified, observedChanges, ...) and attaching structured
+ * recovery hints for known error codes. The one-shot script does not report a
+ * fine-grained mechanism, so the SSH platform tag is the stable default;
+ * script-emitted meta (including a more specific mechanism) overrides it.
+ */
+function mapWin32ActionResult(
+  actionType: Action['type'],
+  once: OnceResult,
+  fallbackError: string,
+): ActionResult {
+  if (once.ok) {
+    return {
+      ok: true,
+      action: actionType,
+      mechanism: 'ssh:win32',
+      ...extractActionMeta(once.result),
+    };
+  }
+  const code = typeof once.error?.code === 'string' ? once.error.code : undefined;
+  return {
+    ok: false,
+    action: actionType,
+    error: onceErrorToMessage(once, fallbackError),
+    mechanism: 'ssh:win32',
+    ...errorRecoveryForCode(code),
+  };
 }
 
 /**
@@ -244,8 +276,7 @@ async function runWin32ClickPoint(
   y: number,
 ): Promise<ActionResult> {
   const once = await runWin32Once(runner, 'click-point', { x, y });
-  if (once.ok) return { ok: true, action: actionType };
-  return { ok: false, action: actionType, error: onceErrorToMessage(once, 'UIA click failed') };
+  return mapWin32ActionResult(actionType, once, 'UIA click failed');
 }
 
 /** Coordinate double-click via the PostMessage chain (WM_LBUTTONDBLCLK). */
@@ -256,12 +287,7 @@ async function runWin32DoubleClick(
   y: number,
 ): Promise<ActionResult> {
   const once = await runWin32Once(runner, 'double-click', { x, y });
-  if (once.ok) return { ok: true, action: actionType };
-  return {
-    ok: false,
-    action: actionType,
-    error: onceErrorToMessage(once, 'UIA double-click failed'),
-  };
+  return mapWin32ActionResult(actionType, once, 'UIA double-click failed');
 }
 
 /**
@@ -301,12 +327,7 @@ export async function performWin32Action(
         );
       }
       const once = await runWin32Once(runner, 'click-element', { elementId });
-      if (once.ok) return { ok: true, action: action.type };
-      return {
-        ok: false,
-        action: action.type,
-        error: onceErrorToMessage(once, 'UIA click failed'),
-      };
+      return mapWin32ActionResult(action.type, once, 'UIA click failed');
     }
 
     case 'click_point': {
@@ -329,8 +350,7 @@ export async function performWin32Action(
         text: action.text,
         hwnd,
       });
-      if (once.ok) return { ok: true, action: action.type };
-      return { ok: false, action: action.type, error: onceErrorToMessage(once, 'UIA type failed') };
+      return mapWin32ActionResult(action.type, once, 'UIA type failed');
     }
 
     case 'press_key': {
@@ -352,12 +372,7 @@ export async function performWin32Action(
       }
       // PostMessage to the leased window (pidScoped semantics, no focus steal).
       const once = await runWin32Once(runner, 'press-key', { key: action.key, hwnd });
-      if (once.ok) return { ok: true, action: action.type };
-      return {
-        ok: false,
-        action: action.type,
-        error: onceErrorToMessage(once, 'UIA press failed'),
-      };
+      return mapWin32ActionResult(action.type, once, 'UIA press failed');
     }
 
     case 'scroll': {
@@ -369,12 +384,7 @@ export async function performWin32Action(
         amount,
         hwnd,
       });
-      if (once.ok) return { ok: true, action: action.type };
-      return {
-        ok: false,
-        action: action.type,
-        error: onceErrorToMessage(once, 'UIA scroll failed'),
-      };
+      return mapWin32ActionResult(action.type, once, 'UIA scroll failed');
     }
 
     case 'double_click': {
@@ -383,12 +393,7 @@ export async function performWin32Action(
         const elementId = action.snapshotElement.elementId;
         if (WIN_UIA_ELEMENT_ID_RE.test(elementId)) {
           const once = await runWin32Once(runner, 'click-element', { elementId });
-          if (once.ok) return { ok: true, action: action.type };
-          return {
-            ok: false,
-            action: action.type,
-            error: onceErrorToMessage(once, 'UIA click failed'),
-          };
+          return mapWin32ActionResult(action.type, once, 'UIA click failed');
         }
         const b = action.snapshotElement.bounds;
         return runWin32DoubleClick(

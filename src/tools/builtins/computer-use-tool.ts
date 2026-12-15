@@ -1,7 +1,7 @@
 import { Type } from 'typebox';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { ComputerUseHost } from '../../computer-use/computer-host.js';
-import type { Ctx, UIElement } from '../../computer-use/types.js';
+import type { ActionResult, Ctx, UIElement } from '../../computer-use/types.js';
 import type { PolicyCenter } from '../../policy/policy-center.js';
 import type { AgentPolicyScope } from '../../policy/types.js';
 import type { Logger } from 'pino';
@@ -139,6 +139,97 @@ function formatError(err: unknown): { type: 'text'; text: string } {
   };
 }
 
+/** Mechanism tokens marking an observed coordinate/physical/focus fallback route. */
+const FALLBACK_MECHANISM_RE =
+  /xdotool|osascript|physical|coordinate|foreground|setfocus|setforeground/i;
+
+/** Background PostMessage delivery is an approval category upstream, not observed physical input. */
+const BACKGROUND_POSTMESSAGE_RE = /^postmessage:/i;
+
+function isBackgroundPostMessage(result: ActionResult): boolean {
+  return typeof result.mechanism === 'string' && BACKGROUND_POSTMESSAGE_RE.test(result.mechanism);
+}
+
+/**
+ * A result is an observed fallback route when it reports a focus steal or a
+ * physical/foreground mechanism. Background PostMessage is deliberately
+ * excluded: the upstream approval gate still classifies click_point/press_key
+ * as focus/physical fallback before execution, but NOACTIVATE PostMessage does
+ * not move the real pointer or foreground window on success.
+ */
+function isFallbackRoute(result: ActionResult): boolean {
+  if (isBackgroundPostMessage(result)) return false;
+  if (result.focusStolen === true) return true;
+  return typeof result.mechanism === 'string' && FALLBACK_MECHANISM_RE.test(result.mechanism);
+}
+
+/** Render structured post-action observations as `key=value` pairs. */
+function formatObservedChanges(changes: Record<string, unknown> | undefined): string {
+  if (!changes || typeof changes !== 'object') return '';
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(changes)) {
+    if (value === undefined || value === null) continue;
+    let rendered: string;
+    if (typeof value === 'object') {
+      try {
+        rendered = JSON.stringify(value);
+      } catch {
+        rendered = String(value);
+      }
+    } else {
+      rendered = String(value);
+    }
+    parts.push(`${key}=${rendered}`);
+  }
+  return parts.join(', ');
+}
+
+/**
+ * Append witness/effect meta to an action outcome line. Plain results without
+ * meta return the base line unchanged, so existing provider messages and tests
+ * stay stable. A verified result with observed changes tells the model no
+ * immediate re-screenshot is needed; fallback routes advise re-observation;
+ * failures surface the structured recovery suggestion and retryability.
+ */
+function formatActionOutcome(base: string, result: ActionResult): string {
+  const lines = [base];
+  const changes = formatObservedChanges(result.observedChanges);
+  if (result.ok) {
+    if (result.verified === true) {
+      lines.push(
+        changes
+          ? `Verified changes: ${changes}`
+          : 'Verified: post-action readback confirmed the change.',
+      );
+      lines.push(
+        'No immediate screenshot or full element tree is needed; continue unless a new window/menu/dialog appeared, the route was a focus/physical fallback, or the user asks to view the screen.',
+      );
+    } else if (isFallbackRoute(result)) {
+      if (result.focusStolen === true) {
+        lines.push(
+          'This was a coordinate/physical/focus fallback route that may have moved the real pointer, keyboard focus, or foreground window.',
+        );
+      }
+      lines.push(
+        'Re-observe with view_screen to confirm the result and check for new menus/dialogs or focus changes.',
+      );
+    } else if (changes) {
+      lines.push(`Observed changes: ${changes}`);
+    }
+    if (result.foregroundRestored === true) {
+      lines.push('The previous foreground window was restored after the fallback input.');
+    }
+  } else {
+    if (result.suggestion) lines.push(`Suggestion: ${result.suggestion}`);
+    if (result.retryable === true) {
+      lines.push('This may succeed after a snapshot refresh or a short wait.');
+    } else if (result.retryable === false) {
+      lines.push('Do not retry unchanged; adjust the target, route, or permissions first.');
+    }
+  }
+  return lines.join('\n');
+}
+
 /** @deprecated Use `createComputerUseToolDefinition` from `./computer-use/definition.js` instead. */
 export function createComputerUseTool(
   computerUseHost: ComputerUseHost,
@@ -153,7 +244,7 @@ export function createComputerUseTool(
     label: 'Computer Use',
     description: `GUI automation on the user's desktop. Workflow:
 1. open_app: launch or reuse an app (pass target with its process name, e.g. notepad, firefox, msedge.exe). Launches without stealing the user's foreground window.
-2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id>: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#') plus a screenshot you can analyze. Call it after open_app and after every action that changes the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
+2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id>: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#') plus a screenshot you can analyze. Call it after open_app. Do NOT automatically call view_screen again after every action: when a semantic action succeeds and returns verified readback with observed changes, continue with the next step without a new screenshot or full element tree. Re-observe with view_screen only when (a) verification failed or the result is uncertain, (b) a new window, menu, popup, or dialog appeared, (c) the action used a coordinate, physical-input, or focus/foreground fallback route (the result reports focusStolen or a mechanism such as xdotool/osascript/physical/postmessage), or (d) the user explicitly asks to see the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
 3. Interact using element_ids from the view_screen result:
    - click / click_point / double_click: click an element (element_id) or a coordinate (x, y).
    - type_text: type into an input element (pass element_id + text). If you need to type into a text field, first click it, then type_text.
@@ -608,14 +699,22 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             });
             if (result.ok) {
               return {
-                content: [{ type: 'text', text: `Clicked element "${params.element_id}"` }],
+                content: [
+                  {
+                    type: 'text',
+                    text: formatActionOutcome(`Clicked element "${params.element_id}"`, result),
+                  },
+                ],
               };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to click element "${params.element_id}": ${result.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    `Failed to click element "${params.element_id}": ${result.error ?? 'unknown error'}`,
+                    result,
+                  ),
                 },
               ],
             };
@@ -638,13 +737,23 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               y: params.y,
             });
             if (ptResult.ok) {
-              return { content: [{ type: 'text', text: `Clicked at (${params.x}, ${params.y})` }] };
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: formatActionOutcome(`Clicked at (${params.x}, ${params.y})`, ptResult),
+                  },
+                ],
+              };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to click at (${params.x}, ${params.y}): ${ptResult.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    `Failed to click at (${params.x}, ${params.y}): ${ptResult.error ?? 'unknown error'}`,
+                    ptResult,
+                  ),
                 },
               ],
             };
@@ -676,9 +785,12 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                 content: [
                   {
                     type: 'text',
-                    text: params.element_id
-                      ? `Double-clicked element "${params.element_id}"`
-                      : `Double-clicked at (${params.x}, ${params.y})`,
+                    text: formatActionOutcome(
+                      params.element_id
+                        ? `Double-clicked element "${params.element_id}"`
+                        : `Double-clicked at (${params.x}, ${params.y})`,
+                      dblResult,
+                    ),
                   },
                 ],
               };
@@ -687,9 +799,12 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               content: [
                 {
                   type: 'text',
-                  text: params.element_id
-                    ? `Failed to double-click element "${params.element_id}": ${dblResult.error ?? 'unknown error'}`
-                    : `Failed to double-click at (${params.x}, ${params.y}): ${dblResult.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    params.element_id
+                      ? `Failed to double-click element "${params.element_id}": ${dblResult.error ?? 'unknown error'}`
+                      : `Failed to double-click at (${params.x}, ${params.y}): ${dblResult.error ?? 'unknown error'}`,
+                    dblResult,
+                  ),
                 },
               ],
             };
@@ -708,13 +823,23 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               elementId: params.element_id,
             });
             if (result.ok) {
-              return { content: [{ type: 'text', text: `Typed text: "${params.text}"` }] };
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: formatActionOutcome(`Typed text: "${params.text}"`, result),
+                  },
+                ],
+              };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to type text: ${result.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    `Failed to type text: ${result.error ?? 'unknown error'}`,
+                    result,
+                  ),
                 },
               ],
             };
@@ -731,13 +856,23 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               key: params.key,
             });
             if (result.ok) {
-              return { content: [{ type: 'text', text: `Pressed key "${params.key}"` }] };
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: formatActionOutcome(`Pressed key "${params.key}"`, result),
+                  },
+                ],
+              };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to press key "${params.key}": ${result.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    `Failed to press key "${params.key}": ${result.error ?? 'unknown error'}`,
+                    result,
+                  ),
                 },
               ],
             };
@@ -758,13 +893,23 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             });
             if (result.ok) {
               const detail = params.amount != null ? ` by ${params.amount}px` : '';
-              return { content: [{ type: 'text', text: `Scrolled ${params.direction}${detail}` }] };
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: formatActionOutcome(`Scrolled ${params.direction}${detail}`, result),
+                  },
+                ],
+              };
             }
             return {
               content: [
                 {
                   type: 'text',
-                  text: `Failed to scroll: ${result.error ?? 'unknown error'}`,
+                  text: formatActionOutcome(
+                    `Failed to scroll: ${result.error ?? 'unknown error'}`,
+                    result,
+                  ),
                 },
               ],
             };

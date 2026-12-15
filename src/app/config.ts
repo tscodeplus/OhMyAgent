@@ -1010,6 +1010,9 @@ export const configSchema = z.object({
       allowedApps: z.array(z.string()).default([]),
       allowedAgents: z.array(z.string()).default([]),
       approvalWhitelist: z.array(z.string()).default([]),
+      focusFallbackPolicy: z
+        .enum(['require_approval', 'allow', 'allow_without_approval'])
+        .default('require_approval'),
       /** Named machines; values are normalized by the loader. */
       devices: z.record(z.any()).optional(),
       defaultDevice: z.string().optional(),

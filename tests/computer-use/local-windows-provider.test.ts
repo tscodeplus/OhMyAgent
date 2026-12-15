@@ -286,4 +286,137 @@ describe('LocalWindowsProvider', () => {
     const status = await provider.getStatus(DEFAULT_CTX);
     expect(status.available).toBe(false);
   });
+
+  it('maps AutomationId/NativeWindowHandle into UIElement.locator', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        gen: 1,
+        display: { width: 1920, height: 1080 },
+        elements: [
+          {
+            elementId: 'win-524318:1:2',
+            role: 'button',
+            label: 'OK',
+            automationId: 'okBtn',
+            nativeId: 0,
+            bounds: { x: 1, y: 2, width: 3, height: 4 },
+            enabled: true,
+            actions: ['Invoke'],
+          },
+          {
+            elementId: 'win-524318:1:3',
+            role: 'textbox',
+            label: 'Editor',
+            automationId: '',
+            nativeId: 4242,
+            bounds: { x: 0, y: 0, width: 10, height: 10 },
+            enabled: true,
+          },
+        ],
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease());
+
+    expect(state.elements[0].locator).toMatchObject({
+      automationId: 'okBtn',
+      role: 'button',
+      name: 'OK',
+    });
+    expect(state.elements[0].locator?.nativeId).toBeUndefined();
+
+    expect(state.elements[1].locator).toMatchObject({
+      nativeId: 4242,
+      role: 'textbox',
+      name: 'Editor',
+    });
+    expect(state.elements[1].locator?.automationId).toBeUndefined();
+  });
+
+  it('passes through coordinate route focus/foreground evidence', async () => {
+    MOCK_RESPONSES['click-point'] = {
+      ok: true,
+      result: {
+        clicked: true,
+        mechanism: 'postmessage:click',
+        focusStolen: true,
+        foregroundRestored: true,
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_point',
+      x: 500,
+      y: 300,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      mechanism: 'postmessage:click',
+      focusStolen: true,
+      foregroundRestored: true,
+    });
+  });
+
+  it('passes through UIA pattern witness metadata (verified/observedChanges)', async () => {
+    MOCK_RESPONSES['click-element'] = {
+      ok: true,
+      result: {
+        clicked: true,
+        mechanism: 'uia:TogglePattern',
+        focusStolen: false,
+        verified: true,
+        observedChanges: { toggleState: 1 },
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      elementId: 'win-524318:3:1',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      mechanism: 'uia:TogglePattern',
+      focusStolen: false,
+      verified: true,
+      observedChanges: { toggleState: 1 },
+    });
+  });
+
+  it('maps ELEMENT_STALE_TREE to a retryable error with a suggestion', async () => {
+    MOCK_RESPONSES['click-element'] = {
+      ok: false,
+      error: { code: 'ELEMENT_STALE_TREE', message: 'Stale element' },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      elementId: 'win-524318:9:1',
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('Stale');
+    expect(result.retryable).toBe(true);
+    expect(result.suggestion).toBeTruthy();
+  });
+
+  it('maps UIPI_BLOCKED to a non-retryable elevation suggestion', async () => {
+    MOCK_RESPONSES['click-point'] = {
+      ok: false,
+      error: { code: 'UIPI_BLOCKED', message: 'Target window is elevated' },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_point',
+      x: 1,
+      y: 2,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.retryable).toBe(false);
+    expect(result.suggestion).toContain('elevated');
+  });
 });

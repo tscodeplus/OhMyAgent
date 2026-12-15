@@ -675,11 +675,22 @@ export interface ComputerUseDeviceConfig {
   windowsHelper?: ComputerUseWindowsHelperConfig;
 }
 
+export type ComputerUseFocusFallbackPolicy = 'require_approval' | 'allow';
+export type ComputerUseFocusFallbackPolicyInput =
+  ComputerUseFocusFallbackPolicy | 'allow_without_approval';
+
 export interface ComputerUseConfig {
   enabled: boolean;
   allowedApps: string[];
   allowedAgents?: string[];
   approvalWhitelist: string[];
+  /**
+   * How to handle an action that has to take foreground/focus or use physical
+   * input. `require_approval` adds an explicit approval gate; `allow` skips
+   * only that extra focus-fallback gate (normal Computer Use/tool policy still
+   * applies).
+   */
+  focusFallbackPolicy?: ComputerUseFocusFallbackPolicyInput;
   /** Named machines; protocol is a per-device implementation detail. */
   devices?: Record<string, ComputerUseDeviceConfig>;
   /** Device used when a tool call does not name one. */
