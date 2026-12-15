@@ -17,7 +17,11 @@ import {
   UIA_GET_STATE_TIMEOUT_MS,
   UIA_LAUNCH_TIMEOUT_MS,
   UIA_IDLE_EXIT_MS,
+  UIA_CONNECT_TIMEOUT_MS,
+  UIA_TRANSACTION_TIMEOUT_MS,
+  buildWinUiaServerScript,
   writeUiaServerScript,
+  type WinUiaScriptOptions,
 } from './win-uia-scripts.js';
 
 export interface UiaErrorInfo {
@@ -94,6 +98,7 @@ export class UiaClient implements UiaRequester {
   private readonly logger?: Logger;
   private readonly handshakeTimeoutMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly scriptOptions: WinUiaScriptOptions;
   private child: ChildProcess | null = null;
   private ready = false;
   private nextId = 1;
@@ -109,10 +114,20 @@ export class UiaClient implements UiaRequester {
   /** FIFO chain — each request is queued after the previous one resolves. */
   private chain: Promise<void> = Promise.resolve();
 
-  constructor(options?: { logger?: Logger; handshakeTimeoutMs?: number; idleTimeoutMs?: number }) {
+  constructor(options?: {
+    logger?: Logger;
+    handshakeTimeoutMs?: number;
+    idleTimeoutMs?: number;
+    uiaConnectTimeoutMs?: number;
+    uiaTransactionTimeoutMs?: number;
+  }) {
     this.logger = options?.logger;
     this.handshakeTimeoutMs = options?.handshakeTimeoutMs ?? UIA_COMMAND_TIMEOUT_MS;
     this.idleTimeoutMs = options?.idleTimeoutMs ?? UIA_IDLE_EXIT_MS;
+    this.scriptOptions = {
+      connectTimeoutMs: options?.uiaConnectTimeoutMs ?? UIA_CONNECT_TIMEOUT_MS,
+      transactionTimeoutMs: options?.uiaTransactionTimeoutMs ?? UIA_TRANSACTION_TIMEOUT_MS,
+    };
     this.lastActivity = Date.now();
   }
 
@@ -257,7 +272,7 @@ export class UiaClient implements UiaRequester {
     // Materialize the script on the Windows filesystem (path differs under WSL).
     const wslPath = winToWslPath(UIA_SERVER_SCRIPT_PATH);
     try {
-      writeUiaServerScript(wslPath);
+      writeUiaServerScript(wslPath, buildWinUiaServerScript(this.scriptOptions));
     } catch (err) {
       this.logger?.error({ err }, 'Failed to write UIA server script');
       this._scheduleRestart();

@@ -14,9 +14,23 @@
 // at low input activity (frequency-based guard; an idle wireless poke is
 // filtered out) and returns the foreground. Explicit physical/foreground routes
 // are `click-point`, `double-click`, `press-key` fallback and `focus-app`.
+//
+// Foreground-route audit (B3):
+//   (a) explicit user-requested focus/coordinate/physical actions:
+//       focus-app, click-point, double-click. These declare focus_steal (the
+//       coordinate route still posts messages and restores the foreground).
+//   (b) fallbacks: press-key foreground+SendKeys. The script first tries the
+//       no-focus routes (document ValuePattern, PostMessage keydown/WM_CHAR/
+//       keyup to the focused child) and only takes the foreground when the
+//       request carries focusSteal=true (a policy-approved focus_steal
+//       declaration); it keeps the USER_ACTIVE guard and restores the previous
+//       foreground afterwards. RestoreFg is a return-to-user path, not an
+//       activation. launch-app/state restore minimized windows without
+//       activating.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { ElementLocator } from '../types.js';
 
 // ---------------------------------------------------------------------------
 // Protocol constants
@@ -51,6 +65,25 @@ export const UIA_IDLE_EXIT_MS = 10 * 60 * 1000;
 export const UIA_MAX_ELEMENTS = 300;
 /** Tree walk depth cap inside the server. */
 export const UIA_MAX_DEPTH = 20;
+
+/** Default IUIAutomation2.ConnectionTimeout (ms) when the caller passes none. */
+export const UIA_CONNECT_TIMEOUT_MS = 2_000;
+/** Default IUIAutomation2.TransactionTimeout (ms) when the caller passes none. */
+export const UIA_TRANSACTION_TIMEOUT_MS = 5_000;
+
+/** Optional UIA timeouts applied through the raw IUIAutomation2 vtable. */
+export interface WinUiaScriptOptions {
+  connectTimeoutMs?: number;
+  transactionTimeoutMs?: number;
+}
+
+function normalizeTimeout(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid UIA timeout: ${String(value)}`);
+  }
+  return Math.floor(value);
+}
 
 // ---------------------------------------------------------------------------
 // Raw IUIAutomation2 COM interop
@@ -191,9 +224,15 @@ public struct UiaPoint { public int X; public int Y; }
 public struct UiaRect { public int L; public int T; public int R; public int B; }
 [UnmanagedFunctionPointer(CallingConvention.StdCall)]
 internal delegate int PutBoolDelegate(IntPtr self, [MarshalAs(UnmanagedType.Bool)] bool value);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)]
+internal delegate int PutDwordDelegate(IntPtr self, uint value);
 public static class CuaUia {
  private const int InvokeId=10000, ValueId=10002, RangeId=10003, ScrollId=10004, ExpandId=10005, SelectionId=10010, ToggleId=10015, LegacyId=10018;
  private const int DocumentTypeId=50030;
+ // IUIAutomation2 vtable slots after IUnknown(3) + IUIAutomation(55):
+ // AutoSetFocus get/put = 58/59, ConnectionTimeout get/put = 60/61,
+ // TransactionTimeout get/put = 62/63 (UIAutomationClient.idl).
+ private const int AutoSetFocusPutSlot=59, ConnectionTimeoutPutSlot=61, TransactionTimeoutPutSlot=63;
  private static IUiaAutomation2 _uia;
  private static IUiaTreeWalker _walker;
  public static void Init() {
@@ -202,13 +241,31 @@ public static class CuaUia {
   IntPtr p=Marshal.GetComInterfaceForObject(uia, typeof(IUiaAutomation2));
   try {
    IntPtr vt=Marshal.ReadIntPtr(p);
-   IntPtr slot=Marshal.ReadIntPtr(vt, 59 * IntPtr.Size);
+   IntPtr slot=Marshal.ReadIntPtr(vt, AutoSetFocusPutSlot * IntPtr.Size);
    PutBoolDelegate put=(PutBoolDelegate)Marshal.GetDelegateForFunctionPointer(slot, typeof(PutBoolDelegate));
    int hr=put(p, false);
    if (hr < 0) Marshal.ThrowExceptionForHR(hr);
   } finally { Marshal.Release(p); }
   _uia=uia;
   _walker=uia.get_RawViewWalker();
+ }
+ // B1: IUIAutomation2 connection/transaction timeouts through the raw vtable.
+ // A hung provider call then fails with a UIA timeout instead of blocking the
+ // resident helper forever. No managed UIAutomationClient instance is used.
+ public static void SetTimeouts(int connectionMs, int transactionMs) {
+  Init();
+  IntPtr p=Marshal.GetComInterfaceForObject(_uia, typeof(IUiaAutomation2));
+  try {
+   IntPtr vt=Marshal.ReadIntPtr(p);
+   if (connectionMs > 0) PutDword(p, vt, ConnectionTimeoutPutSlot, (uint)connectionMs);
+   if (transactionMs > 0) PutDword(p, vt, TransactionTimeoutPutSlot, (uint)transactionMs);
+  } finally { Marshal.Release(p); }
+ }
+ private static void PutDword(IntPtr p, IntPtr vt, int slotIndex, uint value) {
+  IntPtr slot=Marshal.ReadIntPtr(vt, slotIndex * IntPtr.Size);
+  PutDwordDelegate put=(PutDwordDelegate)Marshal.GetDelegateForFunctionPointer(slot, typeof(PutDwordDelegate));
+  int hr=put(p, value);
+  if (hr < 0) Marshal.ThrowExceptionForHR(hr);
  }
  public static object FromHandle(IntPtr hwnd) { Init(); return _uia.ElementFromHandle(hwnd); }
  public static object Focused(object root) { Init(); return FindFocused(AsElement(root), 0); }
@@ -304,7 +361,13 @@ public static class CuaUia {
   d["sensitive"]=SafeBool(() => el.get_CurrentIsPassword());
   d["automationId"]=SafeString(() => el.get_CurrentAutomationId());
   d["nativeId"]=SafeLong(() => el.get_CurrentNativeWindowHandle().ToInt64());
-  d["actions"]=Actions(el);
+  var actions=Actions(el);
+  d["actions"]=actions;
+  // Identity evidence for locator rebinding (B2). Values are read only for
+  // value-capable elements and never for password fields.
+  string val="";
+  if (Array.IndexOf(actions, "Value") >= 0 && !SafeBool(() => el.get_CurrentIsPassword())) val=Value(el) ?? "";
+  d["value"]=val;
   return d;
  }
  public static string[] Actions(object el) {
@@ -472,7 +535,12 @@ public static class CuaUia {
  * Length is budgeted under ~30k chars (the resident script runs via
  * `powershell.exe -File`, so the 32KB cmdline limit does not apply to it).
  */
-export function buildWinUiaServerScript(): string {
+export function buildWinUiaServerScript(options: WinUiaScriptOptions = {}): string {
+  const connectTimeoutMs = normalizeTimeout(options.connectTimeoutMs, UIA_CONNECT_TIMEOUT_MS);
+  const transactionTimeoutMs = normalizeTimeout(
+    options.transactionTimeoutMs,
+    UIA_TRANSACTION_TIMEOUT_MS,
+  );
   return (
     String.raw`
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
@@ -480,6 +548,7 @@ export function buildWinUiaServerScript(): string {
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -TypeDefinition 'using System;using System.Collections;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text; ${UIA_RAW_INTEROP}'
+[CuaUia]::SetTimeouts(${connectTimeoutMs}, ${transactionTimeoutMs})
 Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;
 public struct CuaRect { public int L; public int T; public int R; public int B; }
 public struct CuaPoint { public int X; public int Y; }
@@ -645,6 +714,53 @@ function GE($req) {
   if ($req.elementId -match '^win-(-?\d+):(\d+):\d+$') { if ([int64]$matches[2] -ne $S.Gen) { return $null } }
   $S.Cache[$req.elementId]
 }
+# B2 identity re-resolution: when the cached element id is stale (tree gen
+# changed / DFS index shifted), rebind through the recorded locator evidence
+# (automationId -> nativeId -> role+name+value -> indexPath) instead of failing.
+function RootFor($req) {
+  if ($req.elementId -and $req.elementId -match '^win-(-?\d+):') { return [IntPtr][int64]$matches[1] }
+  return $S.Hwnd
+}
+function LocWalk($el,$depth,$path,$loc,$mode) {
+  if ($null -eq $el -or $depth -gt $S.MaxD) { return $null }
+  $d=[CuaUia]::Describe($el)
+  if ($null -eq $d) { return $null }
+  $actions=@($d.actions); $area=[int]$d.area
+  if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
+    $m=$false
+    switch ($mode) {
+      1 { $m=([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
+      2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId) }
+      3 { $m=([string]$d.role -eq [string]$loc.role); if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) } }
+      4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) } }
+    }
+    if ($m) { return $el }
+  }
+  $childTrunc=$false
+  $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
+  $ci=0
+  foreach ($child in $children) {
+    $r=LocWalk $child ($depth+1) ($path+$ci) $loc $mode
+    if ($null -ne $r) { return $r }
+    $ci++
+  }
+  return $null
+}
+function FindEl($root,$loc) {
+  if ($null -eq $loc -or [int64]$root -eq 0) { return $null }
+  $el=FH $root
+  if ($loc.automationId) { $r=LocWalk $el 0 @() $loc 1; if ($r) { return $r } }
+  if ($loc.nativeId) { $r=LocWalk $el 0 @() $loc 2; if ($r) { return $r } }
+  if ($loc.role -or $loc.name) { $r=LocWalk $el 0 @() $loc 3; if ($r) { return $r } }
+  if ($loc.indexPath) { $r=LocWalk $el 0 @() $loc 4; if ($r) { return $r } }
+  return $null
+}
+function GE2($req) {
+  $el=GE $req
+  if ($el) { return $el }
+  if ($req.locator) { return (FindEl (RootFor $req) $req.locator) }
+  return $null
+}
 # PS 5.1 trap: MainWindowHandle is $null for a main-window-less process
 # (AppX activator) - keep $z, else $null -eq $z is false, the AppX poll is
 # skipped and ShowWindow($null) throws.
@@ -675,7 +791,7 @@ function SK($k) {
   if ($k -match '^[A-Za-z0-9]$') { return $k }
   return $null
 }
-function Walk($el,$depth,[ref]$idx) {
+function Walk($el,$depth,[ref]$idx,$path) {
   if ($null -eq $el) { return }
   if ($depth -gt $S.MaxD -or $S.N -ge $S.MaxE) { $S.Trunc=$true; return }
   $d=[CuaUia]::Describe($el)
@@ -685,13 +801,15 @@ function Walk($el,$depth,[ref]$idx) {
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($S.Hwnd):$($S.Gen):$($idx.Value)"; $idx.Value++
     if ($S.Cache.Count -lt $S.MaxE) { $S.Cache[$eid]=$el }
-    $S.N++; $S.List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;automationId=$d.automationId;nativeId=$d.nativeId;actions=$actions}
+    $S.N++; $S.List += @{elementId=$eid;role=$d.role;label=$d.label;value=$d.value;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;automationId=$d.automationId;nativeId=$d.nativeId;indexPath=$path;actions=$actions}
   }
   $childTrunc=$false
   $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
   if ($childTrunc) { $S.Trunc=$true }
+  $ci=0
   foreach ($child in $children) {
-    Walk $child ($depth+1) $idx
+    Walk $child ($depth+1) $idx ($path + $ci)
+    $ci++
     if ($S.N -ge $S.MaxE) { $S.Trunc=$true; break }
   }
 }
@@ -731,14 +849,17 @@ if ([CuaUia]::WindowIsIconic($hwnd)) {
   $restoreInfo.foregroundAfter=[int64]$nowFg
   $restoreInfo.foregroundStolen=($nowFg -eq $hwnd -and $prevFg -ne $hwnd)
 }
-Walk (FH $hwnd) 0 ([ref]0)
+Walk (FH $hwnd) 0 ([ref]0) @()
 $shot=''
 if ($req.screenshot -ne $false) { $shot=Shot $hwnd }
 OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=$shot;truncated=$S.Trunc;windowRestored=$restoreInfo}
 }
 'click-element' {
-$el=GE $req
-if (-not $el) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
+$el=GE2 $req
+if (-not $el) {
+  if ($req.locator) { OE $id 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' }
+  else { OE $id 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }
+}
 else {
 # AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
 # SetFocus/Legacy Select here: placing caret focus is an explicit physical/
@@ -771,8 +892,11 @@ OK $id @{clicked=$true;mechanism=$mech;focusStolen=$false;foregroundRestored=$fa
 }
 }
 'type-text' {
-$text=$req.text; $el=GE $req
-if (-not $el -and $req.elementId) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
+$text=$req.text; $el=GE2 $req
+if ($req.elementId -and -not $el) {
+  if ($req.locator) { OE $id 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' }
+  else { OE $id 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }
+}
 else {
 $script:messageFallback=$false
 $ok=Shield $S.Hwnd {
@@ -850,6 +974,9 @@ else {
 $sk=SK $req.key
 if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
+# Foreground fallback is explicit: only when the declared effects include
+# focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
+if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
 # Real key injection needs the foreground - but only when the target is not
 # already there. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
@@ -886,6 +1013,7 @@ elseif ([int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
 if (UipiBlocked $w) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
 else {
 $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
+if ($req.key -eq 'Space' -or $req.key.Length -eq 1) { $N::PostMessage($w,0x0102,[IntPtr]$vk,$z) > $null }
 $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
 OK $id @{key=$req.key;mechanism='postmessage:keyboard';focusStolen=$false}
 }
@@ -897,6 +1025,9 @@ else {
 $sk=SK $req.key
 if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
+# Foreground fallback is explicit: only when the declared effects include
+# focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
+if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
 # Real key injection needs the foreground - but only when the target is not
 # already there. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
@@ -927,8 +1058,11 @@ OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foreground
 }
 }
 'scroll' {
-$el=GE $req
-if ($req.elementId -and -not $el) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
+$el=GE2 $req
+if ($req.elementId -and -not $el) {
+  if ($req.locator) { OE $id 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' }
+  else { OE $id 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }
+}
 else {
 if (-not $el) { $hwnd=$S.Hwnd; if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }; try { $el=FH $hwnd } catch {} }
 $rep=$req.amount; if (-not $rep -or $rep -lt 1) { $rep=1 }
@@ -1192,6 +1326,8 @@ export interface WinUiaOncePayload {
   hwnd?: number | string;
   /** `win-{hwnd}:{gen}:{index}` element id (DFS index into the kept tree). */
   elementId?: string;
+  /** Identity evidence used to rebind a stale element id (B2). */
+  locator?: ElementLocator;
   /** Text to set on the target element (type-text). */
   text?: string;
   /** Key name for press-key (see the Vk() table). */
@@ -1202,6 +1338,8 @@ export interface WinUiaOncePayload {
    *  input events over a 1s window and rejects at >2/s - a human at the keys,
    *  not a wireless idle poke). */
   userActiveMs?: number;
+  /** Foreground fallback is policy-approved (declared focus_steal effect). */
+  focusSteal?: boolean;
   x?: number;
   y?: number;
   depth?: number;
@@ -1259,12 +1397,19 @@ export function buildWinUiaOnceRunCommand(): string {
 export function buildWinUiaOnceScript(
   cmd: WinUiaOnceCommand,
   payload: WinUiaOncePayload = {},
+  options: WinUiaScriptOptions = {},
 ): string {
   if (!(WIN_UIA_ONCE_COMMANDS as readonly string[]).includes(cmd)) {
     throw new Error(`Unsupported win-uia once command: '${cmd}'`);
   }
+  const connectTimeoutMs = normalizeTimeout(options.connectTimeoutMs, UIA_CONNECT_TIMEOUT_MS);
+  const transactionTimeoutMs = normalizeTimeout(
+    options.transactionTimeoutMs,
+    UIA_TRANSACTION_TIMEOUT_MS,
+  );
   const reqLiteral = buildOnceRequestLiteral(cmd, payload);
   return `${WIN_UIA_ONCE_CORE}
+[CuaUia]::SetTimeouts(${connectTimeoutMs}, ${transactionTimeoutMs})
 $MaxD=20; $MaxE=300
 $R=${reqLiteral}
 try {
@@ -1301,6 +1446,13 @@ function buildOnceRequestLiteral(cmd: WinUiaOnceCommand, payload: WinUiaOncePayl
     }
     parts.push(`elementId='${payload.elementId}'`);
   }
+  if (payload.locator !== undefined) {
+    // JSON is safe by construction; base64 keeps it out of the PowerShell
+    // single-quoted literal grammar entirely.
+    parts.push(
+      `locatorB64='${Buffer.from(JSON.stringify(payload.locator), 'utf8').toString('base64')}'`,
+    );
+  }
   if (payload.text !== undefined) {
     parts.push(`textB64='${Buffer.from(payload.text, 'utf8').toString('base64')}'`);
   }
@@ -1317,6 +1469,8 @@ function buildOnceRequestLiteral(cmd: WinUiaOnceCommand, payload: WinUiaOncePayl
   // Only emitted when explicitly provided - num() would force `=0` on
   // undefined and silently disable the user-activity guard.
   if (payload.userActiveMs !== undefined) parts.push(num('userActiveMs', payload.userActiveMs));
+  if (payload.focusSteal !== undefined)
+    parts.push(`focusSteal=${payload.focusSteal ? '$true' : '$false'}`);
   if (payload.x !== undefined) parts.push(num('x', payload.x));
   if (payload.y !== undefined) parts.push(num('y', payload.y));
   if (payload.depth !== undefined) parts.push(num('depth', payload.depth));
@@ -1521,7 +1675,7 @@ function SK($k) {
   if ($k -match '^[A-Za-z0-9]$') { return $k }
   return $null
 }
-function Walk($el,$depth,[ref]$n) {
+function Walk($el,$depth,[ref]$n,$path) {
   if ($null -eq $el) { return }
   if ($n.Value -ge $MaxE) { $script:Trunc=$true; return }
   if ($depth -gt $MaxD) { return }
@@ -1531,14 +1685,16 @@ function Walk($el,$depth,[ref]$n) {
   $actions=@($d.actions)
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($HWND):1:$($n.Value)"
-    $script:List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;actions=$actions}
+    $script:List += @{elementId=$eid;role=$d.role;label=$d.label;value=$d.value;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;automationId=$d.automationId;nativeId=$d.nativeId;indexPath=$path;actions=$actions}
     $n.Value++
   }
   $childTrunc=$false
   $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
   if ($childTrunc) { $script:Trunc=$true }
+  $ci=0
   foreach ($child in $children) {
-    Walk $child ($depth+1) $n
+    Walk $child ($depth+1) $n ($path + $ci)
+    $ci++
     if ($n.Value -ge $MaxE) { $script:Trunc=$true; return }
   }
 }
@@ -1562,6 +1718,46 @@ function ElByIdx($el,$depth,$want,[ref]$n) {
   return $null
 }
 function FocEl($root,$depth) { [CuaUia]::Focused($root) }
+# B2: rebind a stale DFS index through locator evidence
+# (automationId -> nativeId -> role+name+value -> indexPath).
+function LocWalk($el,$depth,$path,$loc,$mode) {
+  if ($null -eq $el -or $depth -gt $MaxD) { return $null }
+  $d=[CuaUia]::Describe($el)
+  if ($null -eq $d) { return $null }
+  $actions=@($d.actions); $area=[int]$d.area
+  if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
+    $m=$false
+    switch ($mode) {
+      1 { $m=([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
+      2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId) }
+      3 { $m=([string]$d.role -eq [string]$loc.role); if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) } }
+      4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) } }
+    }
+    if ($m) { return $el }
+  }
+  $childTrunc=$false
+  $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
+  $ci=0
+  foreach ($child in $children) {
+    $r=LocWalk $child ($depth+1) ($path+$ci) $loc $mode
+    if ($null -ne $r) { return $r }
+    $ci++
+  }
+  return $null
+}
+function FindEl($root,$loc) {
+  if ($null -eq $loc -or [int64]$root -eq 0) { return $null }
+  $el=FH $root
+  if ($loc.automationId) { $r=LocWalk $el 0 @() $loc 1; if ($r) { return $r } }
+  if ($loc.nativeId) { $r=LocWalk $el 0 @() $loc 2; if ($r) { return $r } }
+  if ($loc.role -or $loc.name) { $r=LocWalk $el 0 @() $loc 3; if ($r) { return $r } }
+  if ($loc.indexPath) { $r=LocWalk $el 0 @() $loc 4; if ($r) { return $r } }
+  return $null
+}
+function LocFrom($req) {
+  if (-not $req.locatorB64) { return $null }
+  try { return ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.locatorB64)) | ConvertFrom-Json) } catch { return $null }
+}
 `;
 
 /** One branch per command — emitted into the switch only for the requested
@@ -1588,7 +1784,7 @@ if ([CuaUia]::WindowIsIconic($HWND)) {
   $restoreInfo.foregroundAfter=[int64]$nowFg
   $restoreInfo.foregroundStolen=($nowFg -eq $HWND -and $prevFg -ne $HWND)
 }
-Walk (FH $HWND) 0 ([ref]0)
+Walk (FH $HWND) 0 ([ref]0) @()
   $shot=''
   if ($R.screenshot) { $shot=Shot $HWND }
   OK @{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc;windowRestored=$restoreInfo}
@@ -1596,9 +1792,10 @@ Walk (FH $HWND) 0 ([ref]0)
   'click-element': `'click-element' {
   if (-not $R.elementId) { OE 'SERVER_ERROR' 'elementId required'; break }
   if ($R.elementId -notmatch '^win-(-?\\d+):\\d+:(\\d+)$') { OE 'ELEMENT_STALE_TREE' 'Invalid element id'; break }
-  $el=ElByIdx (FH ([IntPtr][int64]$matches[1])) 0 ([int]$matches[2]) ([ref]0)
-  if (-not $el) { OE 'ELEMENT_STALE_TREE' 'Stale element'; break }
   $HWND=[IntPtr][int64]$matches[1]
+  $el=ElByIdx (FH $HWND) 0 ([int]$matches[2]) ([ref]0)
+  if (-not $el) { $loc=LocFrom $R; if ($loc) { $el=FindEl $HWND $loc } }
+  if (-not $el) { if ($R.locatorB64) { OE 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' } else { OE 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }; break }
   # AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
   # SetFocus/Legacy Select for FOC; caret focus needs an explicit physical route.
   $ok=Shield $HWND {
@@ -1633,9 +1830,10 @@ Walk (FH $HWND) 0 ([ref]0)
   $HWND=$z
   if ($R.elementId) {
     if ($R.elementId -notmatch '^win-(-?\\d+):\\d+:(\\d+)$') { OE 'ELEMENT_STALE_TREE' 'Invalid element id'; break }
-    $el=ElByIdx (FH ([IntPtr][int64]$matches[1])) 0 ([int]$matches[2]) ([ref]0)
-    if (-not $el) { OE 'ELEMENT_STALE_TREE' 'Stale element'; break }
     $HWND=[IntPtr][int64]$matches[1]
+    $el=ElByIdx (FH $HWND) 0 ([int]$matches[2]) ([ref]0)
+    if (-not $el) { $loc=LocFrom $R; if ($loc) { $el=FindEl $HWND $loc } }
+    if (-not $el) { if ($R.locatorB64) { OE 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' } else { OE 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }; break }
   }
   $ok=$false
   if ($el) {
@@ -1705,6 +1903,7 @@ Walk (FH $HWND) 0 ([ref]0)
   if ($null -eq $doc -and [int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
     if (UipiBlocked $w) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
     $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
+    if ($R.key -eq 'Space' -or $R.key.Length -eq 1) { $N::PostMessage($w,0x0102,[IntPtr]$vk,$z) > $null }
     $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
     OK @{key=$R.key}
   } else {
@@ -1714,6 +1913,9 @@ Walk (FH $HWND) 0 ([ref]0)
     $sk=SK $R.key
     if (-not $sk) { OE 'SERVER_ERROR' ("Unsupported key: " + $R.key); break }
     else {
+      # Foreground fallback is explicit: only when the declared effects include
+      # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
+      if ($R.focusSteal -ne $true) { OE 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
       # Real key injection needs the foreground - but only when the target is
       # not already there. Refuse at >2 input events/s (human at the keys; an
       # idle wireless poke is filtered; userActiveMs 0 disables the guard).
@@ -1743,8 +1945,10 @@ Walk (FH $HWND) 0 ([ref]0)
   $el=$null
   if ($R.elementId) {
     if ($R.elementId -notmatch '^win-(-?\\d+):\\d+:(\\d+)$') { OE 'ELEMENT_STALE_TREE' 'Invalid element id'; break }
-    $el=ElByIdx (FH ([IntPtr][int64]$matches[1])) 0 ([int]$matches[2]) ([ref]0)
-    if (-not $el) { OE 'ELEMENT_STALE_TREE' 'Stale element'; break }
+    $root=[IntPtr][int64]$matches[1]
+    $el=ElByIdx (FH $root) 0 ([int]$matches[2]) ([ref]0)
+    if (-not $el) { $loc=LocFrom $R; if ($loc) { $el=FindEl $root $loc } }
+    if (-not $el) { if ($R.locatorB64) { OE 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' } else { OE 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }; break }
   }
   if (-not $el) {
     $hwnd=HW $R.hwnd

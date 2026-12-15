@@ -25,7 +25,7 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('e22ad333-b25f-460c-83d0-0581107395c9');
     expect(script).toContain('34723aff-0c9d-49d0-9896-7ab52df8cd8a');
     expect(script).toContain('Marshal.GetComInterfaceForObject');
-    expect(script).toContain('59 * IntPtr.Size');
+    expect(script).toContain('AutoSetFocusPutSlot * IntPtr.Size');
     expect(script).toContain('put(p, false)');
     expect(script).toContain('[CuaUia]::FromHandle');
     expect(script).toContain('IUiaInvokePattern');
@@ -45,6 +45,32 @@ describe('win-uia server script (PowerShell template)', () => {
       script.indexOf('private static string SafeString'),
     );
     expect(facade).not.toMatch(/public static [^\n]*\(IUiaElement /);
+  });
+
+  it('sets IUIAutomation2 connection/transaction timeouts through the raw vtable (B1)', () => {
+    expect(script).toContain('PutDword(p, vt, ConnectionTimeoutPutSlot');
+    expect(script).toContain('PutDword(p, vt, TransactionTimeoutPutSlot');
+    expect(script).toContain('[CuaUia]::SetTimeouts(2000, 5000)');
+    // No managed UIAutomationClient instance is loaded to set them.
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
+
+    const custom = buildWinUiaServerScript({
+      connectTimeoutMs: 1234,
+      transactionTimeoutMs: 5678,
+    });
+    expect(custom).toContain('[CuaUia]::SetTimeouts(1234, 5678)');
+  });
+
+  it('emits indexPath/value locator evidence and rebinds stale elements (B2)', () => {
+    expect(script).toContain('indexPath=$path');
+    expect(script).toContain('value=$d.value');
+    expect(script).toContain('function FindEl($root,$loc)');
+    expect(script).toContain('function GE2($req)');
+    expect(script).toContain("'TARGET_NOT_FOUND'");
+    // Rebinding is by evidence strength, not a blind DFS index retry.
+    expect(script).toContain('if ($loc.automationId)');
+    expect(script).toContain('if ($loc.nativeId)');
+    expect(script).toContain('if ($loc.indexPath)');
   });
 
   it('sets UTF-8 console encodings first (CJK-safe protocol)', () => {
@@ -274,14 +300,20 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(pressKey).toContain("'USER_ACTIVE'");
     expect(pressKey).toContain('RestoreFg $prevFg $hwnd');
     expect(pressKey).toContain('Start-Sleep -m 200');
+    // B3: foreground is only allowed when policy declared focus_steal; the
+    // no-focus PostMessage route (keydown/WM_CHAR/keyup) runs first.
+    expect(pressKey).toContain('if ($req.focusSteal -ne $true)');
+    expect(pressKey).toContain("'FOCUS_REQUIRED'");
+    expect(pressKey).toContain('0x0102');
   });
 
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
   // The raw IUIAutomation2 COM interface/facade block is larger than the old
-  // managed pattern variables, so the budget was raised from 40KB to 56KB.
-  it('stays under the 56KB length budget', () => {
-    expect(script.length).toBeLessThan(56_000);
+  // managed pattern variables; locator rebinding and raw timeout slots grew
+  // it further, so the budget was raised from 56KB to 64KB.
+  it('stays under the 64KB length budget', () => {
+    expect(script.length).toBeLessThan(64_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {

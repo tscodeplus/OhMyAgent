@@ -131,6 +131,22 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     expect(script).toContain("elementId='win-12345:1:5'");
   });
 
+  it('applies raw UIA timeouts and emits locator evidence in the one-shot script (B1/B2)', () => {
+    const script = buildWinUiaOnceScript('click-element', {
+      elementId: 'win-12345:1:5',
+      locator: { automationId: 'okBtn', role: 'button', name: 'OK', indexPath: [0, 2] },
+    });
+    expect(script).toContain('[CuaUia]::SetTimeouts(2000, 5000)');
+    expect(script).toContain('PutDword(p, vt, ConnectionTimeoutPutSlot');
+    expect(script).toContain('PutDword(p, vt, TransactionTimeoutPutSlot');
+    expect(script).toContain('indexPath=$path');
+    expect(script).toContain('function FindEl($root,$loc)');
+    expect(script).toContain('locatorB64=');
+    expect(script).toContain("'TARGET_NOT_FOUND'");
+    // The locator travels as base64 JSON, never inside a PS literal.
+    expect(script).not.toContain("automationId='okBtn'");
+  });
+
   it('semantic branches never inject input (no SetCursorPos/mouse_event/SendKeys/Clipboard)', () => {
     // press-key is excluded: its SendKeys fallback (for apps whose UIA
     // elements have no native hwnd, e.g. Chrome/Edge) is asserted separately.
@@ -239,6 +255,7 @@ describe('readWin32WindowState', () => {
       focused: false,
       sensitive: false,
       actions: ['Invoke'],
+      locator: { role: 'button', name: 'OK' },
     });
     expect(state.elements[1].role).toBe('textbox');
 

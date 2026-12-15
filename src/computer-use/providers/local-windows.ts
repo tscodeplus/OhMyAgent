@@ -37,6 +37,10 @@ export interface LocalWindowsProviderOptions {
   client?: UiaRequester;
   providerId?: string;
   capabilities?: ComputerUseCapabilities;
+  /** IUIAutomation2.ConnectionTimeout forwarded to the resident helper (B1). */
+  uiaConnectTimeoutMs?: number;
+  /** IUIAutomation2.TransactionTimeout forwarded to the resident helper (B1). */
+  uiaTransactionTimeoutMs?: number;
 }
 
 /**
@@ -69,6 +73,7 @@ interface UiaElementResult {
   elementId: string;
   role: string;
   label?: string;
+  value?: string;
   bounds?: { x: number; y: number; width: number; height: number };
   enabled?: boolean;
   focused?: boolean;
@@ -76,6 +81,7 @@ interface UiaElementResult {
   offscreen?: boolean;
   automationId?: string;
   nativeId?: number;
+  indexPath?: number[];
   actions?: string[];
 }
 
@@ -98,6 +104,18 @@ function errorRecovery(code?: string): { retryable?: boolean; suggestion?: strin
         retryable: true,
         suggestion:
           'The element is stale; refresh the snapshot, re-resolve by label/locator, and retry.',
+      };
+    case 'TARGET_NOT_FOUND':
+      return {
+        retryable: true,
+        suggestion:
+          'The element id and its locator evidence no longer resolve; re-read the screen (view_screen) and retry with a fresh element or ref.',
+      };
+    case 'FOCUS_REQUIRED':
+      return {
+        retryable: true,
+        suggestion:
+          'No background key route exists for this target. Retry only with an approved focus fallback (focus_steal), or target an element that exposes a semantic pattern.',
       };
     case 'USER_ACTIVE':
       return {
@@ -137,11 +155,20 @@ export class LocalWindowsProvider implements ComputerUseProvider {
 
   private readonly _logger?: Logger;
   private readonly _providedClient?: UiaRequester;
+  private readonly _uiaConnectTimeoutMs?: number;
+  private readonly _uiaTransactionTimeoutMs?: number;
   private _client?: UiaRequester;
+  /** B4: one cached tree per lease, invalidated only when a witness proves a change. */
+  private readonly _stateCache = new Map<
+    string,
+    { hwnd?: string | number; depth?: number; maxElements?: number; state: AppState }
+  >();
 
   constructor(options?: LocalWindowsProviderOptions) {
     this._logger = options?.logger;
     this._providedClient = options?.client;
+    this._uiaConnectTimeoutMs = options?.uiaConnectTimeoutMs;
+    this._uiaTransactionTimeoutMs = options?.uiaTransactionTimeoutMs;
     this.providerId = options?.providerId ?? 'windows:local';
     this.capabilities =
       options?.capabilities ??
@@ -168,7 +195,11 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   private client(): UiaRequester {
     if (this._providedClient) return this._providedClient;
     if (!this._client) {
-      this._client = new UiaClient({ logger: this._logger });
+      this._client = new UiaClient({
+        logger: this._logger,
+        uiaConnectTimeoutMs: this._uiaConnectTimeoutMs,
+        uiaTransactionTimeoutMs: this._uiaTransactionTimeoutMs,
+      });
     }
     return this._client;
   }
@@ -290,8 +321,9 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     };
   }
 
-  async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // The resident server is shared; nothing to release per lease.
+  async releaseLease(_ctx: Ctx, lease: Lease): Promise<void> {
+    // The resident server is shared; only the per-lease tree cache is ours.
+    this._stateCache.delete(lease.leaseId);
   }
 
   async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
@@ -330,11 +362,31 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       };
     }
 
+    const hwnd = providerState?.hwnd ?? lease.windowId;
+    const needScreenshot = options?.screenshot !== false;
+    const cached = this._stateCache.get(lease.leaseId);
+    if (
+      cached &&
+      cached.hwnd === hwnd &&
+      cached.depth === options?.depth &&
+      cached.maxElements === options?.maxElements &&
+      (!needScreenshot || cached.state.screenshot)
+    ) {
+      // B4: reuse the tree for this lease until a witness proves it changed.
+      this._logger?.debug({ cmd: 'get-app-state', cached: true }, 'Windows CUA round trip');
+      return needScreenshot ? cached.state : { ...cached.state, screenshot: undefined };
+    }
+    const startedAt = Date.now();
     const res = await this.client().request('get-app-state', {
-      hwnd: providerState?.hwnd ?? lease.windowId,
+      hwnd,
       ...(options?.depth !== undefined ? { depth: options.depth } : {}),
+      ...(options?.maxElements !== undefined ? { maxElements: options.maxElements } : {}),
       ...(options?.screenshot === false ? { screenshot: false } : {}),
     });
+    this._logger?.debug(
+      { cmd: 'get-app-state', cached: false, elapsedMs: Date.now() - startedAt },
+      'Windows CUA round trip',
+    );
     if (!res.ok) {
       throw new Error(`Failed to read Windows app state: ${res.error.message}`);
     }
@@ -343,10 +395,13 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     const elements: UIElement[] = (state.elements ?? []).map((el: UiaElementResult) => {
       const role = el.role || 'pane';
       const label = el.label || undefined;
+      // A sensitive element's value is never copied out of the helper.
+      const value = !el.sensitive && el.value ? el.value : undefined;
       return {
         elementId: el.elementId,
         role,
         label,
+        ...(value ? { value } : {}),
         bounds: el.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
         enabled: el.enabled !== false,
         focused: el.focused,
@@ -355,7 +410,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         // PS 5.1 serializes an empty array property as null — normalize to [].
         actions: Array.isArray(el.actions) ? el.actions : [],
         // Multi-evidence identity bundle. automationId/nativeId come from the
-        // managed UIA tree; role/name mirror the mapped fields above.
+        // raw UIA tree; role/name/value/indexPath let a stale id rebind.
         locator: {
           ...(el.automationId ? { automationId: el.automationId } : {}),
           ...(typeof el.nativeId === 'number' && el.nativeId !== 0
@@ -363,11 +418,13 @@ export class LocalWindowsProvider implements ComputerUseProvider {
             : {}),
           role,
           ...(label ? { name: label } : {}),
+          ...(value ? { value } : {}),
+          ...(Array.isArray(el.indexPath) ? { indexPath: el.indexPath } : {}),
         },
       };
     });
 
-    return {
+    const mapped: AppState = {
       mode: 'vision-native',
       screenshot: state.screenshot
         ? {
@@ -384,6 +441,13 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       windowTitle: state.windowTitle || providerState?.windowTitle,
       ...(state.truncated ? { truncated: true } : {}),
     };
+    this._stateCache.set(lease.leaseId, {
+      hwnd,
+      depth: options?.depth,
+      maxElements: options?.maxElements,
+      state: mapped,
+    });
+    return mapped;
   }
 
   /**
@@ -401,6 +465,8 @@ export class LocalWindowsProvider implements ComputerUseProvider {
 
   async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {
     const elementId = action.elementId ?? action.snapshotElement?.elementId;
+    const locator = action.snapshotElement?.locator;
+    const startedAt = Date.now();
 
     switch (action.type) {
       case 'click_element': {
@@ -411,8 +477,11 @@ export class LocalWindowsProvider implements ComputerUseProvider {
             error: 'No elementId provided for click_element',
           };
         }
-        const res = await this.client().request('click-element', { elementId });
-        return this._toResult(action.type, res);
+        const res = await this.client().request('click-element', {
+          elementId,
+          ...(locator ? { locator } : {}),
+        });
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'click_point': {
         if (action.x === undefined || action.y === undefined) {
@@ -424,7 +493,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           y: action.y,
           ...(providerState?.hwnd ? { hwnd: providerState.hwnd } : {}),
         });
-        return this._toResult(action.type, res);
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'double_click': {
         if (action.x === undefined || action.y === undefined) {
@@ -436,7 +505,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           y: action.y,
           ...(providerState?.hwnd ? { hwnd: providerState.hwnd } : {}),
         });
-        return this._toResult(action.type, res);
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'type_text': {
         if (!action.text) {
@@ -444,9 +513,10 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         }
         const res = await this.client().request('type-text', {
           ...(elementId ? { elementId } : {}),
+          ...(locator ? { locator } : {}),
           text: action.text,
         });
-        return this._toResult(action.type, res);
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'press_key': {
         if (!action.key) {
@@ -457,16 +527,24 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         if (!hwnd) {
           return { ok: false, action: action.type, error: 'No target window for press_key' };
         }
-        const res = await this.client().request('press-key', { hwnd, key: action.key });
-        return this._toResult(action.type, res);
+        // The helper only takes the foreground when the declared effects
+        // include focus_steal (policy-approved); otherwise it stays background.
+        const focusSteal = action.effects?.includes('focus_steal') === true;
+        const res = await this.client().request('press-key', {
+          hwnd,
+          key: action.key,
+          focusSteal,
+        });
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'scroll': {
         const res = await this.client().request('scroll', {
           ...(elementId ? { elementId } : {}),
+          ...(locator ? { locator } : {}),
           direction: action.direction ?? 'down',
           amount: action.amount ?? 3,
         });
-        return this._toResult(action.type, res);
+        return this._after(lease, action.type, res, startedAt);
       }
       case 'stop':
         return { ok: true, action: 'stop' };
@@ -486,12 +564,35 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     // The resident server stays up for other sessions; idle-exits on its own.
   }
 
-  private _toResult(action: Action['type'], res: UiaResult): ActionResult {
+  /**
+   * Map a helper response and drop the lease's cached tree only when the
+   * witness proves something changed (B4). A failed action may also have
+   * changed the tree, so it invalidates too.
+   */
+  private _after(
+    lease: Lease,
+    action: Action['type'],
+    res: UiaResult,
+    startedAt: number,
+  ): ActionResult {
+    const result = this._toResult(action, res, startedAt);
+    const changed =
+      result.verified === true ||
+      result.focusStolen === true ||
+      (result.observedChanges !== undefined && Object.keys(result.observedChanges).length > 0);
+    if (!result.ok || changed) this._stateCache.delete(lease.leaseId);
+    return result;
+  }
+
+  private _toResult(action: Action['type'], res: UiaResult, startedAt: number): ActionResult {
+    const durationMs = Date.now() - startedAt;
     if (!res.ok) {
       return {
         ok: false,
         action,
         error: res.error?.message ?? 'UIA action failed',
+        platformCalls: 1,
+        durationMs,
         ...errorRecovery(res.error?.code),
       };
     }
@@ -499,6 +600,8 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     return {
       ok: true,
       action,
+      platformCalls: 1,
+      durationMs,
       ...(typeof r.mechanism === 'string' && r.mechanism ? { mechanism: r.mechanism } : {}),
       ...(typeof r.focusStolen === 'boolean' ? { focusStolen: r.focusStolen } : {}),
       ...(typeof r.foregroundRestored === 'boolean'

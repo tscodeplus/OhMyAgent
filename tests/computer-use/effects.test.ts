@@ -24,6 +24,14 @@ describe('declareActionEffects', () => {
       expect(effects).toContain('physical_input');
       expect(effectsRequireFocusFallback(effects)).toBe(true);
     }
+    // Windows may need to foreground the target for its SendKeys fallback, so
+    // the declaration is honest about focus_steal (approval-gated).
+    expect(declareActionEffects({ platform: 'win32', actionType: 'press_key' })).toContain(
+      'focus_steal',
+    );
+    expect(declareActionEffects({ platform: 'linux', actionType: 'press_key' })).not.toContain(
+      'focus_steal',
+    );
   });
 
   it('adds focus_steal to the Windows coordinate route only', () => {

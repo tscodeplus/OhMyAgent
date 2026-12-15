@@ -106,9 +106,11 @@ export function declareActionEffects(input: EffectDeclarationInput): ActionEffec
       // Linux and macOS fall back to real key/clipboard injection.
       return windows ? ['semantic_write'] : ['physical_input'];
     case 'press_key':
-      // Synthesized key input on every platform. macOS posts to the pid,
-      // Windows uses PostMessage/SendInput, Linux xdotool uses the X focus.
-      return ['physical_input'];
+      // Synthesized key input on every platform. On Windows the helper may
+      // need to foreground the target for apps whose UIA elements have no
+      // native hwnd, so the declaration includes focus_steal (approval-gated);
+      // the observed PostMessage mechanism reconciles it back off.
+      return windows ? ['focus_steal', 'physical_input'] : ['physical_input'];
     case 'scroll':
       if (hasElement) return ['semantic_write'];
       return linux || darwin ? ['physical_input'] : ['semantic_write'];

@@ -66,7 +66,11 @@ export async function createComputerUseServices(
   let localProvider: ComputerUseProvider | undefined;
   let localPlatform: string | undefined;
   if (isWSL || process.platform === 'win32') {
-    localProvider = new LocalWindowsProvider({ logger });
+    localProvider = new LocalWindowsProvider({
+      logger,
+      uiaConnectTimeoutMs: cuaSettings.uiaConnectTimeoutMs,
+      uiaTransactionTimeoutMs: cuaSettings.uiaTransactionTimeoutMs,
+    });
     localPlatform = 'windows';
   } else if (process.platform === 'darwin' && !isTermux) {
     localProvider = new LocalDarwinProvider({ logger });

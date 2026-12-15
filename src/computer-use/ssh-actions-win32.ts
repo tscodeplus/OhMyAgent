@@ -180,11 +180,15 @@ interface RawWinUiaElement {
   elementId?: unknown;
   role?: unknown;
   label?: unknown;
+  value?: unknown;
   bounds?: unknown;
   enabled?: unknown;
   focused?: unknown;
   sensitive?: unknown;
   offscreen?: unknown;
+  automationId?: unknown;
+  nativeId?: unknown;
+  indexPath?: unknown;
   actions?: unknown;
 }
 
@@ -194,10 +198,29 @@ function mapWinUiaElement(raw: RawWinUiaElement): UIElement | null {
   const actions = Array.isArray(raw.actions)
     ? raw.actions.filter((a): a is string => typeof a === 'string')
     : undefined;
+  const sensitive = typeof raw.sensitive === 'boolean' ? raw.sensitive : undefined;
+  const value =
+    typeof raw.value === 'string' && raw.value && sensitive !== true ? raw.value : undefined;
+  const automationId =
+    typeof raw.automationId === 'string' && raw.automationId ? raw.automationId : undefined;
+  const nativeId =
+    typeof raw.nativeId === 'number' && raw.nativeId !== 0 ? raw.nativeId : undefined;
+  const indexPath = Array.isArray(raw.indexPath)
+    ? raw.indexPath.filter((n): n is number => typeof n === 'number')
+    : undefined;
+  const locator = {
+    ...(automationId ? { automationId } : {}),
+    ...(nativeId ? { nativeId } : {}),
+    role: raw.role,
+    ...(typeof raw.label === 'string' && raw.label ? { name: raw.label } : {}),
+    ...(value ? { value } : {}),
+    ...(indexPath && indexPath.length > 0 ? { indexPath } : {}),
+  };
   return {
     elementId: raw.elementId,
     role: raw.role,
     label: typeof raw.label === 'string' && raw.label ? raw.label : undefined,
+    ...(value ? { value } : {}),
     bounds: {
       x: asNum(b.x) ?? 0,
       y: asNum(b.y) ?? 0,
@@ -206,9 +229,10 @@ function mapWinUiaElement(raw: RawWinUiaElement): UIElement | null {
     },
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
     ...(typeof raw.focused === 'boolean' ? { focused: raw.focused } : {}),
-    ...(typeof raw.sensitive === 'boolean' ? { sensitive: raw.sensitive } : {}),
+    ...(sensitive !== undefined ? { sensitive } : {}),
     ...(raw.offscreen === true ? { offscreen: true } : {}),
     ...(actions && actions.length > 0 ? { actions } : {}),
+    locator,
   };
 }
 
@@ -329,7 +353,10 @@ export async function performWin32Action(
           Math.round(b.y + b.height / 2),
         );
       }
-      const once = await runWin32Once(runner, 'click-element', { elementId });
+      const once = await runWin32Once(runner, 'click-element', {
+        elementId,
+        ...(action.snapshotElement?.locator ? { locator: action.snapshotElement.locator } : {}),
+      });
       return mapWin32ActionResult(action.type, once, 'UIA click failed');
     }
 
@@ -350,6 +377,7 @@ export async function performWin32Action(
       // WM_SETTEXT to the leased window.
       const once = await runWin32Once(runner, 'type-text', {
         elementId: action.snapshotElement?.elementId,
+        ...(action.snapshotElement?.locator ? { locator: action.snapshotElement.locator } : {}),
         text: action.text,
         hwnd,
       });
@@ -374,7 +402,14 @@ export async function performWin32Action(
         };
       }
       // PostMessage to the leased window (pidScoped semantics, no focus steal).
-      const once = await runWin32Once(runner, 'press-key', { key: action.key, hwnd });
+      // The one-shot script stays background unless the declared effects
+      // include focus_steal (policy-approved); then its SendKeys fallback may
+      // foreground and restore.
+      const once = await runWin32Once(runner, 'press-key', {
+        key: action.key,
+        hwnd,
+        focusSteal: action.effects?.includes('focus_steal') === true,
+      });
       return mapWin32ActionResult(action.type, once, 'UIA press failed');
     }
 
@@ -383,6 +418,7 @@ export async function performWin32Action(
       const amount = action.amount ?? 1;
       const once = await runWin32Once(runner, 'scroll', {
         elementId: action.snapshotElement?.elementId,
+        ...(action.snapshotElement?.locator ? { locator: action.snapshotElement.locator } : {}),
         direction,
         amount,
         hwnd,
@@ -395,7 +431,10 @@ export async function performWin32Action(
         // Map to a UIA element click (pattern invoke) — no coordinate injection.
         const elementId = action.snapshotElement.elementId;
         if (WIN_UIA_ELEMENT_ID_RE.test(elementId)) {
-          const once = await runWin32Once(runner, 'click-element', { elementId });
+          const once = await runWin32Once(runner, 'click-element', {
+            elementId,
+            ...(action.snapshotElement.locator ? { locator: action.snapshotElement.locator } : {}),
+          });
           return mapWin32ActionResult(action.type, once, 'UIA click failed');
         }
         const b = action.snapshotElement.bounds;

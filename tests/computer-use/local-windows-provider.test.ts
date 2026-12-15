@@ -245,7 +245,7 @@ describe('LocalWindowsProvider', () => {
 
     expect(result.ok).toBe(true);
     expect(requests[0].cmd).toBe('press-key');
-    expect(requests[0].payload).toEqual({ hwnd: 524318, key: 'Enter' });
+    expect(requests[0].payload).toEqual({ hwnd: 524318, key: 'Enter', focusSteal: false });
   });
 
   it('maps server ELEMENT_STALE_TREE to an action failure', async () => {
@@ -466,5 +466,119 @@ describe('LocalWindowsProvider', () => {
     expect(result.error).toContain('No action');
     expect(result.retryable).toBe(false);
     expect(result.suggestion).toContain('type_text');
+  });
+
+  it('caches the tree per lease and invalidates it when a witness proves a change (B4)', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        gen: 1,
+        display: { width: 1920, height: 1080 },
+        elements: [],
+        screenshot: 'aGVsbG8=',
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const lease = makeLease();
+
+    await provider.getAppState(DEFAULT_CTX, lease);
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(1);
+
+    // An unproven action leaves the cached tree in place.
+    MOCK_RESPONSES['click-element'] = { ok: true, result: { clicked: true } };
+    const first = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_element',
+      elementId: 'win-524318:1:0',
+    });
+    expect(first.platformCalls).toBe(1);
+    expect(typeof first.durationMs).toBe('number');
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(1);
+
+    // A witness-backed change drops it so the next read is live.
+    MOCK_RESPONSES['click-element'] = {
+      ok: true,
+      result: { clicked: true, verified: true, observedChanges: { toggleState: 1 } },
+    };
+    await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_element',
+      elementId: 'win-524318:1:0',
+    });
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(2);
+  });
+
+  it('forwards maxElements and maps indexPath/value locator evidence (B2/B4)', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        gen: 1,
+        display: { width: 1920, height: 1080 },
+        elements: [
+          {
+            elementId: 'win-524318:1:4',
+            role: 'textbox',
+            label: 'Editor',
+            value: 'hello',
+            automationId: 'editor',
+            indexPath: [0, 1, 2],
+            bounds: { x: 0, y: 0, width: 10, height: 10 },
+            enabled: true,
+            actions: ['Value'],
+          },
+        ],
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease(), {
+      maxElements: 25,
+      depth: 7,
+    });
+    expect(requests[0].payload).toMatchObject({ maxElements: 25, depth: 7 });
+    expect(state.elements[0].value).toBe('hello');
+    expect(state.elements[0].locator).toMatchObject({
+      automationId: 'editor',
+      role: 'textbox',
+      name: 'Editor',
+      value: 'hello',
+      indexPath: [0, 1, 2],
+    });
+  });
+
+  it('sends locator evidence for rebinding and gates foreground on focus_steal (B2/B3)', async () => {
+    MOCK_RESPONSES['click-element'] = { ok: true, result: { clicked: true } };
+    MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'Enter' } };
+    const provider = new LocalWindowsProvider();
+    const locator = { automationId: 'okBtn', role: 'button', name: 'OK' };
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      elementId: 'win-524318:3:7',
+      snapshotElement: {
+        elementId: 'win-524318:3:7',
+        role: 'button',
+        label: 'OK',
+        locator,
+        bounds: { x: 0, y: 0, width: 10, height: 10 },
+        enabled: true,
+      },
+    });
+    expect(requests[0].payload).toMatchObject({ elementId: 'win-524318:3:7', locator });
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+      effects: ['focus_steal', 'physical_input'],
+    });
+    expect(requests[1].payload).toMatchObject({ key: 'Enter', focusSteal: true });
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+    });
+    expect(requests[2].payload).toMatchObject({ key: 'Enter', focusSteal: false });
   });
 });

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { UiaClient } from '../../../src/computer-use/win-uia/uia-client.js';
+import { writeUiaServerScript } from '../../../src/computer-use/win-uia/win-uia-scripts.js';
 
 // ---------------------------------------------------------------------------
 // Fake powershell.exe child process
@@ -103,6 +104,24 @@ describe('UiaClient', () => {
     await warm;
     fake.sentLines.length = 0;
   }
+
+  it('passes UIA timeouts into the materialized server script (B1)', async () => {
+    const client = new UiaClient({
+      uiaConnectTimeoutMs: 1234,
+      uiaTransactionTimeoutMs: 5678,
+    });
+    const p = client.request('ping');
+    await tick();
+    fake.emitStdout('CUAREADY 1');
+    await wait(20);
+    const msg = JSON.parse(fake.sentLines[0]);
+    fake.emitStdout(JSON.stringify({ id: msg.id, ok: true, result: {} }));
+    await p;
+
+    const calls = vi.mocked(writeUiaServerScript).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toContain('[CuaUia]::SetTimeouts(1234, 5678)');
+  });
 
   it('serializes requests FIFO (second waits for first response)', async () => {
     const client = new UiaClient();

@@ -20,6 +20,8 @@ interface CliOptions {
   token: string;
   logFile?: string;
   logLevel: string;
+  uiaConnectTimeoutMs?: number;
+  uiaTransactionTimeoutMs?: number;
 }
 
 function readArg(name: string): string | undefined {
@@ -48,7 +50,23 @@ function parseOptions(): CliOptions {
     token: readToken(),
     logFile: readArg('log-file') ?? process.env.OMA_CUA_HELPER_LOG_FILE,
     logLevel: readArg('log-level') ?? process.env.OMA_CUA_HELPER_LOG_LEVEL ?? 'info',
+    uiaConnectTimeoutMs: readTimeout('uia-connect-timeout-ms', 'OMA_CUA_UIA_CONNECT_TIMEOUT_MS'),
+    uiaTransactionTimeoutMs: readTimeout(
+      'uia-transaction-timeout-ms',
+      'OMA_CUA_UIA_TRANSACTION_TIMEOUT_MS',
+    ),
   };
+}
+
+/** Optional positive integer timeout from an argument or environment variable. */
+function readTimeout(arg: string, env: string): number | undefined {
+  const raw = readArg(arg) ?? process.env[env];
+  if (raw === undefined || raw === '') return undefined;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Invalid ${arg}: ${raw}`);
+  }
+  return value;
 }
 
 async function main(): Promise<void> {
@@ -68,7 +86,11 @@ async function main(): Promise<void> {
     : undefined;
   const logger = pino({ level: options.logLevel, name: 'windows-cua-helper' }, destination);
 
-  const client = new UiaClient({ logger });
+  const client = new UiaClient({
+    logger,
+    uiaConnectTimeoutMs: options.uiaConnectTimeoutMs,
+    uiaTransactionTimeoutMs: options.uiaTransactionTimeoutMs,
+  });
   const helper = createWindowsHelperServer({
     client,
     token: options.token,
