@@ -36,6 +36,7 @@ vi.mock('../../src/pi-mono/ai/compat.js', async (importOriginal) => {
 
 // ─── Import routes after mocks ───
 
+import { stopConfigWatcher } from '../../src/app/config.js';
 import { registerConfigRoutes } from '../../src/app/webui/config-routes.js';
 import { MASKED_SECRET } from '../../src/mcp/masking.js';
 
@@ -691,6 +692,10 @@ describe('GET/PUT /api/config — computer_use.devices', () => {
 
   afterEach(async () => {
     await app.close();
+    // The device editor saves through the real PUT route, which arms the global
+    // config watcher. Stop it before deleting the temp directory; on Windows the
+    // pending watch handle otherwise emits an asynchronous EPERM after cleanup.
+    stopConfigWatcher();
     if (previousConfigFile === undefined) delete process.env.CONFIG_FILE;
     else process.env.CONFIG_FILE = previousConfigFile;
     rmSync(dir, { recursive: true, force: true });

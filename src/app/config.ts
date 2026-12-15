@@ -2114,6 +2114,20 @@ export function startConfigWatcher(configPath: string, onReload: ConfigReloadFn)
     }, 500);
   });
 
+  configWatcher.on('error', (err: unknown) => {
+    // The reload try/catch above handles invalid config; this handles the
+    // underlying watcher handle. On Windows an atomic save/delete can fail the
+    // directory watch with EPERM; without an 'error' listener that becomes an
+    // uncaught exception and fails the process. Drop the dead handle so a later
+    // startConfigWatcher() call can re-arm it.
+    const msg = err instanceof Error ? err.message : String(err);
+    _watcherLogger?.error('[config-watcher] Watcher error:', msg);
+    if (configWatcher) {
+      configWatcher.close();
+      configWatcher = null;
+    }
+  });
+
   reloadTimer?.unref();
 }
 
@@ -2163,6 +2177,16 @@ export function startEnvWatcher(
         _watcherLogger?.error('[env-watcher] Failed to reload config:', msg);
       }
     }, 500);
+  });
+
+  envWatcher.on('error', (err: unknown) => {
+    // Same Windows atomic-replace/delete watcher failure as the config watcher.
+    const msg = err instanceof Error ? err.message : String(err);
+    _watcherLogger?.error('[env-watcher] Watcher error:', msg);
+    if (envWatcher) {
+      envWatcher.close();
+      envWatcher = null;
+    }
   });
 
   envReloadTimer?.unref();
