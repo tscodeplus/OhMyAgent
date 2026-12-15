@@ -19,6 +19,7 @@ import type {
   Action,
   ActionResult,
   ActionEffect,
+  AppStateOptions,
 } from '../types.js';
 import type { ComputerUseNodeSettings } from '../settings.js';
 import { computerUseError } from '../errors.js';
@@ -353,7 +354,7 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
   // App state
   // -----------------------------------------------------------------------
 
-  async getAppState(_ctx: Ctx, _lease: Lease): Promise<AppState> {
+  async getAppState(_ctx: Ctx, _lease: Lease, options?: AppStateOptions): Promise<AppState> {
     this._assertConfigured();
     if (this._manageScreen) {
       try {
@@ -375,13 +376,16 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
       this._display = { width: maxRight, height: maxBottom };
     }
 
-    // 截图在树之后调用(独立请求,失败容忍):截图只是观测辅助,不应拖慢主路径
+    // 截图在树之后调用(独立请求,失败容忍):截图只是观测辅助,不应拖慢主路径。
+    // 回读/见证只需要树时跳过截图请求。
     let screenshot: AppState['screenshot'];
-    try {
-      const data = await this.client.screenshot();
-      screenshot = { type: 'image', mimeType: 'image/png', data };
-    } catch (err) {
-      this.logger?.warn({ err }, 'node provider screenshot failed, skip');
+    if (options?.screenshot !== false) {
+      try {
+        const data = await this.client.screenshot();
+        screenshot = { type: 'image', mimeType: 'image/png', data };
+      } catch (err) {
+        this.logger?.warn({ err }, 'node provider screenshot failed, skip');
+      }
     }
 
     const focused = elements.find((e) => e.focused);

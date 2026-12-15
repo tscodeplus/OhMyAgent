@@ -59,6 +59,36 @@ describe('witness', () => {
     });
   });
 
+  it('does not verify when the target disappeared (no value recorded)', () => {
+    const action = { type: 'type_text' as const, text: 'hi' };
+    const before = captureWitness(state(), element({ value: 'x' }));
+    const after = captureWitness(state(), undefined);
+    const verification = verifyActionWitness(action, before, after);
+    expect(verification.verified).toBe(false);
+    expect(verification.observedChanges).toBeUndefined();
+  });
+
+  it('never records a sensitive value as a witness', () => {
+    const before = captureWitness(state(), element({ value: 'secret', sensitive: true }));
+    expect(before.value).toBeUndefined();
+    const after = captureWitness(
+      state({ windowTitle: 'changed' }),
+      element({ value: 'secret2', sensitive: true }),
+    );
+    const changes = diffWitness(before, after);
+    expect(changes).toEqual({ windowTitle: 'changed' });
+    expect(JSON.stringify(changes)).not.toContain('secret');
+  });
+
+  it('does not mark an element click verified just because the window title changed', () => {
+    const action = { type: 'click_element' as const, elementId: 'e1' };
+    const before = captureWitness(state({ windowTitle: 'A' }), element());
+    const after = captureWitness(state({ windowTitle: 'B' }), element());
+    const verification = verifyActionWitness(action, before, after);
+    expect(verification.verified).toBe(false);
+    expect(verification.reason).toMatch(/do not prove click_element/);
+  });
+
   it('does not verify when no witness field changed', () => {
     const action = { type: 'type_text' as const, text: 'hi' };
     const before = captureWitness(state(), element({ value: '' }));

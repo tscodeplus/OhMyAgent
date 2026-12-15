@@ -184,6 +184,7 @@ interface RawWinUiaElement {
   enabled?: unknown;
   focused?: unknown;
   sensitive?: unknown;
+  offscreen?: unknown;
   actions?: unknown;
 }
 
@@ -206,6 +207,7 @@ function mapWinUiaElement(raw: RawWinUiaElement): UIElement | null {
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
     ...(typeof raw.focused === 'boolean' ? { focused: raw.focused } : {}),
     ...(typeof raw.sensitive === 'boolean' ? { sensitive: raw.sensitive } : {}),
+    ...(raw.offscreen === true ? { offscreen: true } : {}),
     ...(actions && actions.length > 0 ? { actions } : {}),
   };
 }
@@ -227,10 +229,11 @@ export async function readWin32WindowState(
   runner: ExecRunner,
   _leaseId: string,
   windowId?: string,
+  options?: { screenshot?: boolean },
 ): Promise<Win32WindowState> {
   const once = await runWin32Once(runner, 'get-app-state', {
     hwnd: parseWin32WindowId(windowId),
-    screenshot: true,
+    screenshot: options?.screenshot !== false,
   });
   if (!once.ok) {
     return {

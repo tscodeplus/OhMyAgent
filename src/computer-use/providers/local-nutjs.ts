@@ -21,6 +21,7 @@ import type {
   Action,
   ActionResult,
   ActionEffect,
+  AppStateOptions,
 } from '../types.js';
 import type { Logger } from 'pino';
 import { Key, Button, Point } from '@nut-tree-fork/shared';
@@ -242,7 +243,7 @@ export class NutJSProvider implements ComputerUseProvider {
 
   // ─── getAppState ─────────────────────────────────────────────────────────
 
-  async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+  async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     let nut;
     try {
       nut = await this._getNut();
@@ -255,16 +256,7 @@ export class NutJSProvider implements ComputerUseProvider {
       };
     }
 
-    // Dynamically import sharp for image conversion
-    let sharpModule: any;
-    try {
-      sharpModule = await import('sharp');
-    } catch {
-      this._logger?.warn('NutJSProvider: sharp module not available, screenshot will be omitted');
-    }
-    const sharp = sharpModule?.default;
-
-    // 1. Screen dimensions and grab raw pixel data
+    // 1. Screen dimensions and (unless this is a tree-only readback) pixels.
     const [screenWidth, screenHeight] = await Promise.all([
       nut.screen.width(),
       nut.screen.height(),
@@ -274,36 +266,49 @@ export class NutJSProvider implements ComputerUseProvider {
     let imageWidth = screenWidth;
     let imageHeight = screenHeight;
 
-    try {
-      const image = await nut.screen.grab();
-      let pixelData = image;
-
-      // Default color mode is BGR; convert to RGB for sharp
-      if (pixelData.channels >= 3 && pixelData.channels < 4) {
-        pixelData = await pixelData.toRGB();
+    // A witness/readback call passes screenshot=false: skip the pixel grab,
+    // PNG encoding and sharp import entirely.
+    if (options?.screenshot !== false) {
+      // Dynamically import sharp for image conversion
+      let sharpModule: any;
+      try {
+        sharpModule = await import('sharp');
+      } catch {
+        this._logger?.warn('NutJSProvider: sharp module not available, screenshot will be omitted');
       }
+      const sharp = sharpModule?.default;
 
-      imageWidth = pixelData.width;
-      imageHeight = pixelData.height;
+      try {
+        const image = await nut.screen.grab();
+        let pixelData = image;
 
-      if (sharp && pixelData.data && pixelData.data.length > 0) {
-        // 2. Raw pixel data -> PNG -> base64
-        const pngBuffer = await sharp(pixelData.data, {
-          raw: {
-            width: pixelData.width,
-            height: pixelData.height,
-            channels: pixelData.channels,
-          },
-        })
-          .png()
-          .toBuffer();
-        base64Data = pngBuffer.toString('base64');
+        // Default color mode is BGR; convert to RGB for sharp
+        if (pixelData.channels >= 3 && pixelData.channels < 4) {
+          pixelData = await pixelData.toRGB();
+        }
+
+        imageWidth = pixelData.width;
+        imageHeight = pixelData.height;
+
+        if (sharp && pixelData.data && pixelData.data.length > 0) {
+          // 2. Raw pixel data -> PNG -> base64
+          const pngBuffer = await sharp(pixelData.data, {
+            raw: {
+              width: pixelData.width,
+              height: pixelData.height,
+              channels: pixelData.channels,
+            },
+          })
+            .png()
+            .toBuffer();
+          base64Data = pngBuffer.toString('base64');
+        }
+      } catch (err: unknown) {
+        this._logger?.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'NutJSProvider: screen capture failed',
+        );
       }
-    } catch (err: unknown) {
-      this._logger?.warn(
-        { err: err instanceof Error ? err.message : String(err) },
-        'NutJSProvider: screen capture failed',
-      );
     }
 
     // 3. Window list as UI elements

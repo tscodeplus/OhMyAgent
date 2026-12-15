@@ -20,6 +20,7 @@ import type {
   Action,
   ActionResult,
   ActionEffect,
+  AppStateOptions,
 } from '../types.js';
 import {
   createCountingExecRunner,
@@ -173,9 +174,14 @@ export class LocalLinuxProvider implements ComputerUseProvider {
     // No persistent process to stop.
   }
 
-  async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+  async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     const providerState = lease.providerState as { pid?: number; windowId?: string } | undefined;
-    const st = await readLinuxWindowState(this.runner, lease.leaseId, providerState?.windowId);
+    const st = await readLinuxWindowState(
+      this.runner,
+      lease.leaseId,
+      providerState?.windowId,
+      options,
+    );
     if (st.elements.length === 0) {
       this.logger?.warn(
         { windowId: providerState?.windowId },

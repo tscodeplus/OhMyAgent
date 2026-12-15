@@ -629,6 +629,9 @@ export class ComputerUseHost {
    */
   private _releaseLeaseForTakeover(ctx: Ctx, lease: Lease): void {
     this._leases.releaseLeaseRecord(lease);
+    // Refs are lease-scoped: a taken-over lease must not leave resolvable
+    // tokens behind for the next session.
+    this._refs.releaseLease(this._refScope(lease));
 
     try {
       const provider = this._deviceForLease(lease).provider;
@@ -860,9 +863,11 @@ export class ComputerUseHost {
         maxElements: options?.maxElements,
         page: options?.page,
         cursor: options?.cursor,
+        filter: options?.filter,
         defaultPageSize: this._getSettings().defaultMaxElements,
         snapshotId: cursorSnapshot,
         filtered: Boolean(options?.filter && options.filter.trim()),
+        truncated: stored.truncated,
       });
       return {
         ...stored,
@@ -882,6 +887,7 @@ export class ComputerUseHost {
       maxElements: options?.maxElements,
       page: options?.page,
       cursor: options?.cursor,
+      filter: options?.filter,
       defaultPageSize: this._getSettings().defaultMaxElements,
       snapshotId: state.snapshotId,
       filtered: Boolean(options?.filter && options.filter.trim()),
@@ -950,9 +956,16 @@ export class ComputerUseHost {
       }
     }
 
-    // Validate snapshot if one was referenced
+    // Validate snapshot if one was referenced. A ref may name an older
+    // snapshot than the lease's last one (an action refreshed the tree in
+    // between); validating it would throw STALE_SNAPSHOT before the locator
+    // can rebind, so that case resolves against the current tree instead.
     let validatedSnapshot: (AppState & { snapshotId: string }) | null = null;
-    if (actionForProvider.snapshotId) {
+    const refSnapshotStale =
+      refEntry !== undefined &&
+      actionForProvider.snapshotId !== undefined &&
+      actionForProvider.snapshotId !== lease.lastSnapshotId;
+    if (actionForProvider.snapshotId && !refSnapshotStale) {
       validatedSnapshot = this._leases.validateSnapshot(
         ctx,
         lease.leaseId,
@@ -967,11 +980,16 @@ export class ComputerUseHost {
 
     // Element lookup
     if (actionForProvider.elementId) {
-      const snap =
+      let snap: (AppState & { snapshotId: string }) | null =
         validatedSnapshot ??
         (lease.lastSnapshotId
           ? this._leases.validateSnapshot(ctx, lease.leaseId, lease.lastSnapshotId)
           : null);
+
+      // No snapshot at all yet: a ref still lets us read the live tree.
+      if (!snap && refEntry) {
+        snap = await this._readProviderState(ctx, lease, device, { screenshot: false });
+      }
 
       if (!snap) {
         throw computerUseError('STALE_SNAPSHOT', COMPUTER_USE_ERRORS.STALE_SNAPSHOT, {
@@ -989,12 +1007,20 @@ export class ComputerUseHost {
         if (!element) {
           // Live re-read by locator before giving up: the tree may have
           // refreshed under the ref without a new snapshot on this lease.
-          const fresh = await this._readProviderState(ctx, lease, device, {});
+          const fresh = await this._readProviderState(ctx, lease, device, {
+            screenshot: false,
+          });
           element =
             matchElementByLocator(refEntry, fresh.elements) ??
             fresh.elements.find((e) => e.elementId === refEntry!.elementId) ??
             null;
-          if (element) validatedSnapshot = fresh;
+          if (element) snap = fresh;
+        }
+        // Bind the action to the snapshot the element was actually found in,
+        // so preflight and witness read the same tree.
+        if (element) {
+          validatedSnapshot = snap;
+          actionForProvider = { ...actionForProvider, snapshotId: snap.snapshotId };
         }
         if (!element) {
           throw computerUseError('TARGET_NOT_FOUND', COMPUTER_USE_ERRORS.TARGET_NOT_FOUND, {
@@ -1080,7 +1106,7 @@ export class ComputerUseHost {
     const witnessEnabled = this._getSettings().witnessEnabled;
     const witnessBefore =
       witnessEnabled && validatedSnapshot
-        ? captureWitness(validatedSnapshot, actionForProvider.snapshotElement, lease.windowId)
+        ? captureWitness(validatedSnapshot, actionForProvider.snapshotElement)
         : undefined;
 
     this._logger?.debug(
@@ -1094,7 +1120,6 @@ export class ComputerUseHost {
       'Computer Use calling provider.performAction',
     );
     let result = await provider.performAction(ctx, lease, actionForProvider);
-    const durationMs = Date.now() - actionStart;
     let platformCalls = result.platformCalls ?? 1;
 
     // Witness post-state: only when the provider did not already prove the
@@ -1109,7 +1134,10 @@ export class ComputerUseHost {
       result.observedChanges === undefined
     ) {
       try {
-        const after = await this._readProviderState(ctx, lease, device, {});
+        // Witness only needs the tree: skip screenshot capture/base64.
+        const after = await this._readProviderState(ctx, lease, device, {
+          screenshot: false,
+        });
         platformCalls += 1;
         const target = actionForProvider.snapshotElement;
         const afterElement = target
@@ -1128,13 +1156,16 @@ export class ComputerUseHost {
           result,
           actionForProvider,
           witnessBefore,
-          captureWitness(after, afterElement, lease.windowId),
+          captureWitness(after, afterElement),
         );
       } catch (err) {
         // A failed readback must not turn a successful action into a failure.
         this._logger?.debug({ err, leaseId: lease.leaseId }, 'Witness readback failed');
       }
     }
+
+    // Measured after the witness readback so latency telemetry is truthful.
+    const durationMs = Date.now() - actionStart;
 
     const effects = reconcileActionEffects(declaredEffects, {
       mechanism: result.mechanism,

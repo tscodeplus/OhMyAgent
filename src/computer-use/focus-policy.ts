@@ -5,6 +5,7 @@ import {
   effectsRequireFocusFallback,
   formatActionEffects,
   normalizeActionEffects,
+  normalizeEffectPlatform,
 } from './effects.js';
 
 export const FOCUS_FALLBACK_APPROVAL_REASON =
@@ -63,7 +64,9 @@ export function resolveComputerUseActionEffects(args: unknown): ResolvedActionEf
     const hasCoordinates = typeof record.x === 'number' && typeof record.y === 'number';
     return {
       effects: declareActionEffects({
-        platform: typeof record.platform === 'string' ? record.platform : undefined,
+        platform: normalizeEffectPlatform(
+          typeof record.platform === 'string' ? record.platform : undefined,
+        ),
         actionType,
         hasElement,
         hasCoordinates,

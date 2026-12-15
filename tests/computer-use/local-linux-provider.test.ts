@@ -151,6 +151,18 @@ describe('LocalLinuxProvider', () => {
     expect(all).toContain('xdotool getwindowpid 0x04000007');
   });
 
+  it('getAppState with screenshot:false skips scrot and base64', async () => {
+    const { runner, commands } = createMockRunner({
+      'python3 -c': { stdout: TREE_STDOUT },
+    });
+    const provider = new LocalLinuxProvider({ runner });
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease(), { screenshot: false });
+    expect(state.screenshot).toBeUndefined();
+    expect(state.elements).toHaveLength(1);
+    expect(commands.some((c) => c.includes('scrot'))).toBe(false);
+    expect(commands.some((c) => c.includes('base64'))).toBe(false);
+  });
+
   it('click_element runs the AT-SPI python action script (no coordinate injection)', async () => {
     const { runner, commands } = createMockRunner({ 'python3 -c': { stdout: OK_STDOUT } });
     const provider = new LocalLinuxProvider({ runner });

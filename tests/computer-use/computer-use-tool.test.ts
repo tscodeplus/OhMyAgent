@@ -113,6 +113,47 @@ describe('createComputerUseTool', () => {
     expect(result.content.some((c: { type: string }) => c.type === 'image')).toBe(false);
   });
 
+  it('find returns matches with refs and does not suggest a cursor it cannot accept', async () => {
+    const host = createMockHost();
+    host.getAppState.mockResolvedValueOnce({
+      mode: 'vision-native',
+      display: { width: 1024, height: 768 },
+      elements: [
+        {
+          elementId: 'btn-1',
+          ref: '@snap-1:e1',
+          role: 'button',
+          label: 'Continue',
+          bounds: { x: 1, y: 2, width: 10, height: 10 },
+          enabled: true,
+        },
+      ],
+      windowTitle: 'Test Window',
+      leaseId: 'test-1',
+      providerId: 'ssh',
+      deviceId: 'test-device',
+      allowedActions: ['click_element'],
+      snapshotId: 'snap-1',
+      pageInfo: {
+        total: 3,
+        shown: 1,
+        offset: 0,
+        page: 1,
+        pageSize: 1,
+        nextCursor: 'opaque-cursor',
+        filtered: true,
+      },
+    });
+    const tool = createTool(host);
+
+    const text = extractText(await tool.execute('call-1', { action: 'find', query: 'button' }));
+
+    expect(text).toContain('@snap-1:e1');
+    expect(text).toContain('Matches for "button" (3)');
+    // find has no cursor parameter - the hint must not be printed.
+    expect(text).not.toContain('cursor=');
+  });
+
   it('view_screen fullscreen asks for the desktop and returns the image', async () => {
     const host = createMockHost();
     const tool = createTool(host);

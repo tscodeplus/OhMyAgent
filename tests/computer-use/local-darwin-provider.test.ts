@@ -182,6 +182,19 @@ describe('LocalDarwinProvider', () => {
     expect(commands.some((c) => c.includes('tree 4242'))).toBe(true);
   });
 
+  it('getAppState with screenshot:false skips screencapture and base64', async () => {
+    const { runner, commands } = createMockRunner({
+      'tree ': { stdout: TREE_STDOUT },
+      osascript: { stdout: 'Finder' },
+    });
+    const provider = new LocalDarwinProvider({ runner });
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease(), { screenshot: false });
+    expect(state.screenshot).toBeUndefined();
+    expect(state.elements).toHaveLength(2);
+    expect(commands.some((c) => c.includes('screencapture'))).toBe(false);
+    expect(commands.some((c) => c.includes('base64 -i'))).toBe(false);
+  });
+
   it('getAppState captures the leased app window (screencapture -l) when a window id resolves', async () => {
     const { runner, commands } = createMockRunner({
       // Order matters: the window-id command contains 'windowid ' and the

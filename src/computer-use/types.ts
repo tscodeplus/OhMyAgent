@@ -127,6 +127,8 @@ export interface UIElement {
   checked?: boolean | 'mixed';
   /** Expand/collapse state when the provider exposes it (witness field). */
   expanded?: boolean;
+  /** The control is scrolled out of view (UIA CurrentIsOffscreen). */
+  offscreen?: boolean;
   /** Selection state when the provider exposes it (witness field). */
   selected?: boolean;
 }
@@ -256,6 +258,8 @@ export interface Lease {
 export interface AppStateOptions {
   /** Capture the whole desktop instead of the leased window. */
   fullscreen?: boolean;
+  /** Capture an image; false skips screencapture/scrot/base64 work (default true). */
+  screenshot?: boolean;
   /** Provider tree-walk cap (Windows UIA honors it). */
   maxElements?: number;
   /** Provider tree depth cap (Windows UIA honors it). */

@@ -200,6 +200,7 @@ export async function readLinuxWindowState(
   runner: ExecRunner,
   leaseId: string,
   windowId?: string,
+  options?: { screenshot?: boolean },
 ): Promise<LinuxWindowState> {
   // NOTE: this function must never activate the target window — stealing
   // focus would violate the no-intrusion core promise of the accessibility
@@ -208,28 +209,30 @@ export async function readLinuxWindowState(
   // known do we fall back to the currently active window's metadata (no
   // activation involved).
 
-  // 1. Capture a screenshot.
+  // 1. Capture a screenshot (skipped for tree-only witness reads).
   let screenshotBase64 = '';
-  let screenshotTaken = false;
-  try {
-    await runner.exec(`scrot -z /tmp/cua_${leaseId}.png`);
-    screenshotTaken = true;
-  } catch {
+  if (options?.screenshot !== false) {
+    let screenshotTaken = false;
     try {
-      await runner.exec(`import -window root /tmp/cua_${leaseId}.png`);
+      await runner.exec(`scrot -z /tmp/cua_${leaseId}.png`);
       screenshotTaken = true;
     } catch {
-      /* both failed */
+      try {
+        await runner.exec(`import -window root /tmp/cua_${leaseId}.png`);
+        screenshotTaken = true;
+      } catch {
+        /* both failed */
+      }
     }
-  }
-  if (screenshotTaken) {
-    try {
-      const b64Result = await runner.exec(`base64 -w0 /tmp/cua_${leaseId}.png`);
-      screenshotBase64 = b64Result.stdout.trim();
-    } catch {
-      /* encoding failed */
+    if (screenshotTaken) {
+      try {
+        const b64Result = await runner.exec(`base64 -w0 /tmp/cua_${leaseId}.png`);
+        screenshotBase64 = b64Result.stdout.trim();
+      } catch {
+        /* encoding failed */
+      }
+      await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
     }
-    await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
   }
 
   // 2. Window title and geometry — read the leased window *by id* (no

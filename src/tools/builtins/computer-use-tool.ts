@@ -95,7 +95,10 @@ function formatElementLine(el: UIElement): string {
   return `  #${el.elementId}${ref}: ${el.role}${label}${value} at (${el.bounds.x},${el.bounds.y},${el.bounds.width},${el.bounds.height})${status}`;
 }
 
-function formatPageInfo(pageInfo: ElementPageInfo | undefined): string[] {
+function formatPageInfo(
+  pageInfo: ElementPageInfo | undefined,
+  options?: { allowCursor?: boolean },
+): string[] {
   if (!pageInfo) return [];
   const flags = [
     pageInfo.filtered ? 'filtered' : '',
@@ -105,7 +108,7 @@ function formatPageInfo(pageInfo: ElementPageInfo | undefined): string[] {
   const lines = [
     `Elements page: ${pageInfo.shown} of ${pageInfo.total} shown (page ${pageInfo.page}, size ${pageInfo.pageSize})${suffix}`,
   ];
-  if (pageInfo.nextCursor) {
+  if (pageInfo.nextCursor && options?.allowCursor !== false) {
     lines.push(`Next page: pass cursor="${pageInfo.nextCursor}" (or page=${pageInfo.page + 1})`);
   }
   return lines;
@@ -721,7 +724,8 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                 lines.push(formatElementLine(el));
               }
             }
-            lines.push(...formatPageInfo(pageInfo));
+            // find has no cursor parameter, so never suggest one.
+            lines.push(...formatPageInfo(pageInfo, { allowCursor: false }));
             lines.push('Act on a match with click/type_text by passing its ref or element_id.');
             return {
               content: [{ type: 'text', text: lines.join('\n') }],

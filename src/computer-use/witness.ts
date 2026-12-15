@@ -17,8 +17,6 @@ export interface WitnessState {
   selected?: boolean;
   focusedElementId?: string;
   windowTitle?: string;
-  /** Leased window handle/id (hwnd on Windows) - changes when a new window appears. */
-  windowId?: string;
   elementCount?: number;
 }
 
@@ -29,7 +27,6 @@ export const WITNESS_KEYS = [
   'selected',
   'focusedElementId',
   'windowTitle',
-  'windowId',
   'elementCount',
 ] as const;
 
@@ -39,16 +36,17 @@ export type WitnessKey = (typeof WITNESS_KEYS)[number];
 export function captureWitness(
   state: Pick<AppState, 'elements' | 'focusedElementId' | 'windowTitle'>,
   element?: UIElement | null,
-  windowId?: string,
 ): WitnessState {
   const witness: WitnessState = {
     focusedElementId: state.focusedElementId,
     windowTitle: state.windowTitle,
-    windowId,
     elementCount: state.elements.length,
   };
   if (element) {
-    if (typeof element.value === 'string') witness.value = element.value;
+    // A password/secret field's value must never leave the element.
+    if (typeof element.value === 'string' && element.sensitive !== true) {
+      witness.value = element.value;
+    }
     if (element.checked !== undefined) {
       witness.toggle = element.checked === 'mixed' ? 'mixed' : element.checked ? 'on' : 'off';
     }
@@ -65,7 +63,9 @@ export function diffWitness(before: WitnessState, after: WitnessState): Record<s
   for (const key of WITNESS_KEYS) {
     const prev = before[key];
     const next = after[key];
-    if (prev === undefined && next === undefined) continue;
+    // A key that disappeared is not a proof of change: recording
+    // `changes[key] = undefined` let a vanished target mark the action verified.
+    if (next === undefined) continue;
     if (prev !== next) changes[key] = next;
   }
   return changes;
@@ -81,25 +81,18 @@ export function witnessIntentForAction(action: Action): WitnessKey[] {
     case 'type_text':
       return ['value'];
     case 'press_key':
-      return ['value', 'focusedElementId', 'windowTitle', 'windowId', 'elementCount'];
+      return ['value', 'focusedElementId', 'windowTitle', 'elementCount'];
     case 'click_element':
     case 'double_click':
     case 'perform_secondary_action':
-      return [
-        'toggle',
-        'expanded',
-        'selected',
-        'value',
-        'focusedElementId',
-        'windowTitle',
-        'windowId',
-        'elementCount',
-      ];
+      // A tooltip/menu opening is not proof that the click did what was
+      // intended: only a state change of the target counts.
+      return ['toggle', 'expanded', 'selected', 'value', 'focusedElementId'];
     case 'scroll':
       return ['windowTitle', 'elementCount'];
     case 'click_point':
     case 'drag':
-      return ['focusedElementId', 'windowTitle', 'windowId', 'elementCount'];
+      return ['focusedElementId', 'windowTitle', 'elementCount'];
     default:
       return [];
   }

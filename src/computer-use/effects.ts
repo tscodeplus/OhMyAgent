@@ -83,7 +83,8 @@ export interface EffectDeclarationInput {
  * afterwards in {@link reconcileActionEffects}.
  */
 export function declareActionEffects(input: EffectDeclarationInput): ActionEffect[] {
-  const { actionType, hasElement, platform } = input;
+  const { actionType, hasElement } = input;
+  const platform = normalizeEffectPlatform(input.platform);
   const windows = platform === 'win32';
   const linux = platform === 'linux';
   const darwin = platform === 'darwin';
@@ -114,6 +115,28 @@ export function declareActionEffects(input: EffectDeclarationInput): ActionEffec
     default:
       return [];
   }
+}
+
+/**
+ * The tool surface says `windows`, the provider layer says `win32`; macOS has
+ * several spellings too. One canonical value keeps the declaration table exact.
+ */
+export function normalizeEffectPlatform(platform: string | undefined): string | undefined {
+  if (!platform) return undefined;
+  const normalized = platform.trim().toLowerCase();
+  if (normalized === 'windows' || normalized === 'win' || normalized === 'win32') return 'win32';
+  if (
+    normalized === 'macos' ||
+    normalized === 'osx' ||
+    normalized === 'mac' ||
+    normalized === 'darwin'
+  ) {
+    return 'darwin';
+  }
+  if (normalized === 'linux' || normalized === 'android' || normalized === 'sandbox') {
+    return normalized;
+  }
+  return normalized;
 }
 
 function coordinateEffects(windows: boolean): ActionEffect[] {

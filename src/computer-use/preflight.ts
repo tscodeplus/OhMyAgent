@@ -104,6 +104,17 @@ export function preflightAction(input: PreflightInput): PreflightResult {
     };
   }
 
+  if (element.offscreen === true && !input.allowOffscreen) {
+    return {
+      ok: false,
+      code: 'ELEMENT_OFFSCREEN',
+      error: `Element "${element.label ?? element.elementId}" is reported offscreen by the provider`,
+      retryable: true,
+      suggestion:
+        'Scroll it into view, maximize the window, or pass allow_offscreen=true for a background semantic action that does not need visibility.',
+    };
+  }
+
   if (!input.allowOffscreen && input.display && isEntirelyOffscreen(element, input.display)) {
     return {
       ok: false,

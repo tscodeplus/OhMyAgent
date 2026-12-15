@@ -92,6 +92,34 @@ describe('ComputerRefStore', () => {
     expect(entry).toMatchObject({ snapshotId: 'snap-2', elementId: 'win-1:1:7' });
   });
 
+  it('never stores a sensitive element value', () => {
+    const store = new ComputerRefStore();
+    store.registerSnapshot(SCOPE, 'snap-1', [
+      element({ elementId: 'pw', role: 'textbox', value: 'hunter2', sensitive: true }),
+    ]);
+    const entry = store.resolve(SCOPE, '@snap-1:e1');
+    expect(entry?.value).toBeUndefined();
+    expect(JSON.stringify(entry)).not.toContain('hunter2');
+  });
+
+  it('drops a rebinding target value when it is sensitive', () => {
+    const store = new ComputerRefStore();
+    store.registerSnapshot(SCOPE, 'snap-1', [
+      element({ elementId: 'a', value: 'old', locator: { automationId: 'pw' } }),
+    ]);
+    store.registerSnapshot(SCOPE, 'snap-2', [
+      element({
+        elementId: 'b',
+        value: 'new-secret',
+        sensitive: true,
+        locator: { automationId: 'pw' },
+      }),
+    ]);
+    const entry = store.resolve(SCOPE, '@snap-1:e1');
+    expect(entry?.elementId).toBe('b');
+    expect(entry?.value).toBeUndefined();
+  });
+
   it('drops refs when the lease is released', () => {
     const store = new ComputerRefStore();
     store.registerSnapshot(SCOPE, 'snap-1', [element({ elementId: 'a' })]);
@@ -116,6 +144,22 @@ describe('matchElementByLocator', () => {
       elements,
     );
     expect(match?.elementId).toBe('y');
+  });
+
+  it('rejects a tie between two elements with the same role and name', () => {
+    const elements = [
+      element({ elementId: 'x', role: 'button', label: 'Save' }),
+      element({ elementId: 'y', role: 'button', label: 'Save' }),
+    ];
+    expect(matchElementByLocator({ role: 'button', name: 'Save' }, elements)).toBeUndefined();
+  });
+
+  it('rejects a tie between two elements with the same automationId', () => {
+    const elements = [
+      element({ elementId: 'x', locator: { automationId: 'save' } }),
+      element({ elementId: 'y', locator: { automationId: 'save' } }),
+    ];
+    expect(matchElementByLocator({ locator: { automationId: 'save' } }, elements)).toBeUndefined();
   });
 
   it('does not match on role alone', () => {

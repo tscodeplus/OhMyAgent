@@ -73,6 +73,7 @@ interface UiaElementResult {
   enabled?: boolean;
   focused?: boolean;
   sensitive?: boolean;
+  offscreen?: boolean;
   automationId?: string;
   nativeId?: number;
   actions?: string[];
@@ -298,6 +299,15 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       { hwnd?: number; windowTitle?: string } | undefined;
 
     if (options?.fullscreen) {
+      if (options?.screenshot === false) {
+        return {
+          mode: 'vision-native',
+          display: { width: 0, height: 0 },
+          elements: [],
+          windowTitle: 'Desktop',
+          notice: 'Fullscreen capture skipped (screenshot=false).',
+        };
+      }
       // The UIA server's `screenshot` without a target window uses
       // CopyFromScreen over the primary display: the taskbar and every
       // window are included even when the leased window is minimized.
@@ -323,6 +333,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     const res = await this.client().request('get-app-state', {
       hwnd: providerState?.hwnd ?? lease.windowId,
       ...(options?.depth !== undefined ? { depth: options.depth } : {}),
+      ...(options?.screenshot === false ? { screenshot: false } : {}),
     });
     if (!res.ok) {
       throw new Error(`Failed to read Windows app state: ${res.error.message}`);
@@ -340,6 +351,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         enabled: el.enabled !== false,
         focused: el.focused,
         sensitive: el.sensitive,
+        ...(el.offscreen === true ? { offscreen: true } : {}),
         // PS 5.1 serializes an empty array property as null — normalize to [].
         actions: Array.isArray(el.actions) ? el.actions : [],
         // Multi-evidence identity bundle. automationId/nativeId come from the

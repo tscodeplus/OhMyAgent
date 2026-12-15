@@ -236,6 +236,8 @@ export class ComputerLeaseRegistry {
       elements: snapshot.elements,
       focusedElementId: snapshot.focusedElementId,
       windowTitle: snapshot.windowTitle,
+      notice: snapshot.notice,
+      truncated: snapshot.truncated,
       snapshotId,
       leaseId,
       capturedAt,
@@ -288,6 +290,8 @@ export class ComputerLeaseRegistry {
       elements: record.elements,
       focusedElementId: record.focusedElementId,
       windowTitle: record.windowTitle,
+      notice: record.notice,
+      truncated: record.truncated,
       snapshotId: record.snapshotId,
     };
   }

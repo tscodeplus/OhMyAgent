@@ -106,7 +106,8 @@ export class ComputerRefStore {
         locator: element.locator,
         role: element.role,
         name: element.label,
-        value: element.value,
+        // Secrets are never retained in the store.
+        value: element.sensitive ? undefined : element.value,
         leaseId: scope.leaseId,
         deviceId: scope.deviceId,
         sessionPath: scope.sessionPath ?? '',
@@ -256,7 +257,7 @@ export class ComputerRefStore {
       if (match.locator) entry.locator = match.locator;
       entry.role = match.role;
       entry.name = match.label;
-      entry.value = match.value;
+      entry.value = match.sensitive ? undefined : match.value;
       entry.lastSeen = now;
     }
   }
@@ -301,14 +302,48 @@ export function matchElementByLocator(
 ): UIElement | undefined {
   let best: UIElement | undefined;
   let bestScore = 0;
+  let bestStrong = false;
+  let ties = 0;
+
   for (const element of elements) {
     const score = locatorMatchScore(target, element);
     if (score > bestScore) {
       best = element;
       bestScore = score;
+      bestStrong = hasStrongEvidence(target, element);
+      ties = 1;
+    } else if (score === bestScore && score > 0) {
+      ties += 1;
+      // A tie that includes a strong identity is still ambiguous unless
+      // exactly one candidate carries that identity.
+      if (hasStrongEvidence(target, element)) bestStrong = false;
     }
   }
-  return bestScore >= MIN_MATCH_SCORE ? best : undefined;
+
+  if (bestScore < MIN_MATCH_SCORE) return undefined;
+  if (ties > 1 && !bestStrong) return undefined;
+  return best;
+}
+
+/**
+ * True when the candidate matches on identity evidence (automationId,
+ * nativeId or indexPath) rather than role/name/value alone.
+ */
+function hasStrongEvidence(target: LocatorEvidence, element: UIElement): boolean {
+  const wanted = target.locator;
+  const have = element.locator;
+  if (wanted?.automationId && have?.automationId === wanted.automationId) return true;
+  if (
+    wanted?.nativeId !== undefined &&
+    have?.nativeId !== undefined &&
+    have.nativeId === wanted.nativeId
+  ) {
+    return true;
+  }
+  if (wanted?.indexPath && have?.indexPath && sameNumberPath(wanted.indexPath, have.indexPath)) {
+    return true;
+  }
+  return false;
 }
 
 export function locatorMatchScore(target: LocatorEvidence, element: UIElement): number {
@@ -332,7 +367,10 @@ export function locatorMatchScore(target: LocatorEvidence, element: UIElement): 
   const wantedValue = wanted?.value ?? target.value;
   if (wantedRole && element.role === wantedRole) score += 2;
   if (wantedName && element.label === wantedName) score += 3;
-  if (wantedValue !== undefined && element.value === wantedValue) score += 1;
+  // A secret value is never evidence (and must not be compared/echoed).
+  if (wantedValue !== undefined && element.sensitive !== true && element.value === wantedValue) {
+    score += 1;
+  }
 
   // A plain elementId is only a tie-breaker: it is a DFS index and may name a
   // different control after a refresh.

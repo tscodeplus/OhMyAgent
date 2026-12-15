@@ -156,8 +156,11 @@ Examples:
 `computer_use.default_max_elements`), `depth` (provider tree cap; Windows UIA
 honours it), `filter` (case-insensitive substring over role/name/value/
 automationId), `page` (one-based) and `cursor` (opaque token from the previous
-result, wins over `page`). A cursor minted from an older snapshot is rejected
-with `STALE_SNAPSHOT`; `find` is the preferred way to search a large window.
+result, wins over `page`). A cursor is bound to the snapshot, page size and
+filter that minted it: a mismatch is rejected (`STALE_SNAPSHOT` for an older
+snapshot, `CURSOR_INVALID` for a different page size/filter or a malformed
+token) instead of silently returning a page from another list. `find` is the
+preferred way to search a large window.
 
 ## Resolution rules
 

@@ -65,6 +65,25 @@ describe('preflightAction', () => {
     ).toEqual({ ok: true });
   });
 
+  it('rejects a provider-reported offscreen element regardless of display bounds', () => {
+    const offscreen = element({ offscreen: true });
+    expect(
+      preflightAction({
+        action: { type: 'click_element', elementId: 'e' },
+        element: offscreen,
+        display: DISPLAY,
+      }),
+    ).toMatchObject({ ok: false, code: 'ELEMENT_OFFSCREEN' });
+    expect(
+      preflightAction({
+        action: { type: 'click_element', elementId: 'e' },
+        element: offscreen,
+        display: DISPLAY,
+        allowOffscreen: true,
+      }),
+    ).toEqual({ ok: true });
+  });
+
   it('rejects an element whose action list cannot satisfy the request', () => {
     const result = preflightAction({
       action: { type: 'click_element', elementId: 'e' },

@@ -45,10 +45,11 @@ describe('element query', () => {
     });
     expect(first.elements.map((e) => e.elementId)).toEqual(['e1', 'e2']);
     expect(first.pageInfo).toMatchObject({ total: 3, shown: 2, offset: 0, page: 1 });
-    expect(first.pageInfo.nextCursor).toBe('snap-1:2');
+    expect(first.pageInfo.nextCursor).toBeDefined();
 
     const second = paginateElements(elements, {
       cursor: first.pageInfo.nextCursor,
+      maxElements: 2,
       defaultPageSize: 100,
       snapshotId: 'snap-1',
       filtered: false,
@@ -70,13 +71,70 @@ describe('element query', () => {
   });
 
   it('rejects a cursor from an older snapshot', () => {
+    const first = paginateElements(elements, {
+      maxElements: 2,
+      defaultPageSize: 100,
+      snapshotId: 'snap-1',
+      filtered: false,
+    });
     expect(() =>
       paginateElements(elements, {
-        cursor: 'snap-old:2',
+        cursor: first.pageInfo.nextCursor,
+        maxElements: 2,
+        defaultPageSize: 100,
+        snapshotId: 'snap-2',
+        filtered: false,
+      }),
+    ).toThrow(/older snapshot/);
+  });
+
+  it('rejects a cursor minted with a different filter', () => {
+    const filtered = filterElements(elements, 'button');
+    const first = paginateElements(filtered, {
+      maxElements: 1,
+      filter: 'button',
+      defaultPageSize: 100,
+      snapshotId: 'snap-1',
+      filtered: true,
+    });
+    expect(() =>
+      paginateElements(filtered, {
+        cursor: first.pageInfo.nextCursor,
+        maxElements: 1,
+        filter: 'textbox',
+        defaultPageSize: 100,
+        snapshotId: 'snap-1',
+        filtered: true,
+      }),
+    ).toThrow(/filter/);
+  });
+
+  it('rejects a malformed cursor instead of falling back to page 1', () => {
+    expect(() =>
+      paginateElements(elements, {
+        cursor: 'not-a-cursor',
         defaultPageSize: 100,
         snapshotId: 'snap-1',
         filtered: false,
       }),
-    ).toThrow(/older snapshot/);
+    ).toThrow(/Invalid page cursor/);
+  });
+
+  it('rejects a cursor offset past the end of the list', () => {
+    const first = paginateElements(elements, {
+      maxElements: 1,
+      defaultPageSize: 100,
+      snapshotId: 'snap-1',
+      filtered: false,
+    });
+    expect(() =>
+      paginateElements(elements.slice(0, 0), {
+        cursor: first.pageInfo.nextCursor,
+        maxElements: 1,
+        defaultPageSize: 100,
+        snapshotId: 'snap-1',
+        filtered: false,
+      }),
+    ).toThrow(/past the end/);
   });
 });

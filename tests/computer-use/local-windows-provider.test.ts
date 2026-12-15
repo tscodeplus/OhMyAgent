@@ -113,6 +113,37 @@ describe('LocalWindowsProvider', () => {
     expect(state.screenshot).toBeDefined();
   });
 
+  it('passes depth and screenshot:false to the helper and maps offscreen', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        windowTitle: 'Untitled - Notepad',
+        display: { width: 1920, height: 1080 },
+        elements: [
+          {
+            elementId: 'win-524318:1:1',
+            role: 'button',
+            label: 'Hidden',
+            bounds: { x: 0, y: 0, width: 10, height: 10 },
+            enabled: true,
+            offscreen: true,
+            actions: ['Invoke'],
+          },
+        ],
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease(), {
+      depth: 5,
+      screenshot: false,
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].payload).toMatchObject({ depth: 5, screenshot: false });
+    expect(state.screenshot).toBeUndefined();
+    expect(state.elements[0].offscreen).toBe(true);
+  });
+
   it('fullscreen captures the desktop (no hwnd) and reports the real screen size', async () => {
     // IHDR width/height only: enough for the provider's PNG size probe.
     const png = (() => {

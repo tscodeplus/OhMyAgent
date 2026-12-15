@@ -882,6 +882,7 @@ export async function readDarwinWindowState(
   runner: ExecRunner,
   leaseId: string,
   pid?: number,
+  options?: { screenshot?: boolean },
 ): Promise<DarwinWindowState> {
   // The leased app is launched in the background (open -g) and stays
   // non-frontmost, so a full-screen capture shows whatever IS frontmost
@@ -890,28 +891,32 @@ export async function readDarwinWindowState(
   // window's content even when it is occluded), falling back to the full
   // screen when no window id can be resolved.
   let screenshotBase64 = '';
-  if (pid !== undefined && pid > 0) {
-    const windowId = await getWindowIdForPid(runner, pid);
-    if (windowId) {
+  // A witness/readback call only needs the tree: skip screencapture, base64
+  // and the temp-file cleanup entirely.
+  if (options?.screenshot !== false) {
+    if (pid !== undefined && pid > 0) {
+      const windowId = await getWindowIdForPid(runner, pid);
+      if (windowId) {
+        try {
+          await runner.exec(`screencapture -x -l ${windowId} /tmp/cua_${leaseId}.png`);
+          const b64Result = await runner.exec(`base64 -i /tmp/cua_${leaseId}.png`);
+          screenshotBase64 = b64Result.stdout.trim();
+        } catch {
+          /* window capture failed — full-screen fallback below */
+        }
+      }
+    }
+    if (!screenshotBase64) {
       try {
-        await runner.exec(`screencapture -x -l ${windowId} /tmp/cua_${leaseId}.png`);
+        await runner.exec(`screencapture -x -T0 /tmp/cua_${leaseId}.png`);
         const b64Result = await runner.exec(`base64 -i /tmp/cua_${leaseId}.png`);
         screenshotBase64 = b64Result.stdout.trim();
       } catch {
-        /* window capture failed — full-screen fallback below */
+        /* screencapture failed */
       }
     }
+    await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
   }
-  if (!screenshotBase64) {
-    try {
-      await runner.exec(`screencapture -x -T0 /tmp/cua_${leaseId}.png`);
-      const b64Result = await runner.exec(`base64 -i /tmp/cua_${leaseId}.png`);
-      screenshotBase64 = b64Result.stdout.trim();
-    } catch {
-      /* screencapture failed */
-    }
-  }
-  await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
 
   // Frontmost app name: identifies the locked-screen case (loginwindow) and
   // is the fallback title when no pid is available. NOTE: `front process`

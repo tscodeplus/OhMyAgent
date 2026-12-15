@@ -42,6 +42,19 @@ describe('declareActionEffects', () => {
     expect(declareActionEffects({ actionType: 'double_click' })).toContain('physical_input');
   });
 
+  it('normalizes the tool platform spelling "windows" to win32', () => {
+    expect(
+      declareActionEffects({
+        platform: 'windows',
+        actionType: 'click_point',
+        hasCoordinates: true,
+      }),
+    ).toEqual(['focus_steal', 'cursor_move', 'physical_input']);
+    expect(
+      declareActionEffects({ platform: 'macos', actionType: 'click_point', hasCoordinates: true }),
+    ).toEqual(['cursor_move', 'physical_input']);
+  });
+
   it('declares no effects for stop', () => {
     expect(declareActionEffects({ actionType: 'stop' })).toEqual([]);
   });

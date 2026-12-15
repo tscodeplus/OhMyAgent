@@ -21,6 +21,7 @@ export const COMPUTER_USE_ERRORS = {
   REF_INVALID: 'Element ref is unknown for this lease',
   REF_EXPIRED: 'Element ref expired',
   REF_SCOPE_MISMATCH: 'Element ref belongs to another lease, session or device',
+  CURSOR_INVALID: 'Element page cursor is invalid or no longer matches the request',
   DEVICE_NOT_FOUND: 'No Computer Use device matches the request',
   DEVICE_AMBIGUOUS: 'Multiple Computer Use devices match the platform',
   DEVICE_REQUIRED: 'No Computer Use device selected',

@@ -390,6 +390,20 @@ describe('NodeComputerUseProvider', () => {
       expect(urls[1]).toMatch(/\/v1\/SCREENSHOT$/);
     });
 
+    it('screenshot:false → 只请求 DUMP,不抓图', async () => {
+      mockFetch({ ok: true, data: { nodes: [] } });
+      const provider = createProvider();
+
+      const state = await provider.getAppState(DEFAULT_CTX, makeLease(), {
+        screenshot: false,
+      });
+
+      expect(state.screenshot).toBeUndefined();
+      const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+      expect(urls).toHaveLength(1);
+      expect(urls[0]).toMatch(/\/v1\/DUMP$/);
+    });
+
     it('SCREENSHOT 失败 → 容忍跳过,screenshot 为空,不 throw', async () => {
       fetchMock
         .mockResolvedValueOnce({

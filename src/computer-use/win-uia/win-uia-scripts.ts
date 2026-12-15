@@ -685,7 +685,7 @@ function Walk($el,$depth,[ref]$idx) {
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($S.Hwnd):$($S.Gen):$($idx.Value)"; $idx.Value++
     if ($S.Cache.Count -lt $S.MaxE) { $S.Cache[$eid]=$el }
-    $S.N++; $S.List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;automationId=$d.automationId;nativeId=$d.nativeId;actions=$actions}
+    $S.N++; $S.List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;automationId=$d.automationId;nativeId=$d.nativeId;actions=$actions}
   }
   $childTrunc=$false
   $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
@@ -732,7 +732,9 @@ if ([CuaUia]::WindowIsIconic($hwnd)) {
   $restoreInfo.foregroundStolen=($nowFg -eq $hwnd -and $prevFg -ne $hwnd)
 }
 Walk (FH $hwnd) 0 ([ref]0)
-OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=(Shot $hwnd);truncated=$S.Trunc;windowRestored=$restoreInfo}
+$shot=''
+if ($req.screenshot -ne $false) { $shot=Shot $hwnd }
+OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=$shot;truncated=$S.Trunc;windowRestored=$restoreInfo}
 }
 'click-element' {
 $el=GE $req
@@ -1529,7 +1531,7 @@ function Walk($el,$depth,[ref]$n) {
   $actions=@($d.actions)
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($HWND):1:$($n.Value)"
-    $script:List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;actions=$actions}
+    $script:List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;offscreen=$d.offscreen;actions=$actions}
     $n.Value++
   }
   $childTrunc=$false

@@ -21,6 +21,7 @@ import type {
   Action,
   ActionResult,
   ActionEffect,
+  AppStateOptions,
 } from '../types.js';
 import {
   createCountingExecRunner,
@@ -157,9 +158,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     // No persistent process to stop.
   }
 
-  async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+  async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     const providerState = lease.providerState as { pid?: number } | undefined;
-    const st = await readDarwinWindowState(this.runner, lease.leaseId, providerState?.pid);
+    const st = await readDarwinWindowState(this.runner, lease.leaseId, providerState?.pid, options);
     if (st.axError) {
       this.logger?.warn({ axError: st.axError }, 'macOS accessibility tree unavailable');
     } else if (st.elements.length === 0) {

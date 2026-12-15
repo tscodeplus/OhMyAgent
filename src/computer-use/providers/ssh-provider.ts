@@ -19,6 +19,7 @@ import type {
   Action,
   ActionResult,
   ActionEffect,
+  AppStateOptions,
 } from '../types.js';
 import type { ComputerUseSSHSettings } from '../settings.js';
 import type { SSHPool } from '../transports/ssh-pool.js';
@@ -261,7 +262,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   // App state observation
   // -----------------------------------------------------------------------
 
-  async getAppState(_ctx: Ctx, lease: Lease): Promise<AppState> {
+  async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     const providerState = lease.providerState as
       { pid?: number; windowId?: string; display?: string } | undefined;
     const leaseId = lease.leaseId;
@@ -281,6 +282,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         this.sshPool,
         leaseId,
         providerState?.pid, // AX tree targets the leased app; undefined = focused app
+        options,
       );
       screenshotBase64 = st.screenshotBase64;
       windowTitle = st.windowTitle;
@@ -302,6 +304,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         this.sshPool,
         leaseId,
         providerState?.windowId || lease.windowId,
+        options,
       );
       screenshotBase64 = st.screenshotBase64;
       windowTitle = st.windowTitle;
@@ -315,6 +318,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         this.sshPool,
         leaseId,
         providerState?.windowId || lease.windowId,
+        options,
       );
       screenshotBase64 = st.screenshotBase64;
       windowTitle = st.windowTitle;
