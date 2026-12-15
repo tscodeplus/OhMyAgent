@@ -27,6 +27,7 @@
 // no-permission case is still reported.
 
 import type { ExecRunner } from './ssh-actions-common.js';
+import type { Logger } from 'pino';
 import { DarwinAxClient, darwinAxPaths } from './darwin-ax-client.js';
 import type { Action, ActionResult, ActionType, AppInfo, UIElement } from './types.js';
 import {
@@ -109,6 +110,14 @@ func ax(_ el: AXUIElement, _ name: CFString) -> CFTypeRef? {
 func axErr(_ el: AXUIElement, _ name: CFString) -> AXError {
     var v: CFTypeRef?
     return AXUIElementCopyAttributeValue(el, name, &v)
+}
+
+// App element with a bounded AX messaging timeout: one unresponsive app must
+// not block the resident helper (and every queued request) indefinitely.
+func appElement(_ pid: pid_t) -> AXUIElement {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 5.0)
+    return app
 }
 
 // macOS 15.x regression: the "AXActions" ATTRIBUTE returns
@@ -199,7 +208,7 @@ func walk(_ el: AXUIElement, _ path: [Int], _ depth: Int, _ out: inout [[String:
 }
 
 func cmdTree(_ pid: pid_t) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) {
         print(json(["ok": false, "error" as CFString: "API_DISABLED"]))
         return
@@ -214,7 +223,7 @@ func cmdTree(_ pid: pid_t) {
 // ================= press =================
 
 func cmdPress(_ pid: pid_t, _ path: [Int]) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let target = elByPath(app, path) else { fail("ELEMENT_NOT_FOUND") }
     let actions = actionsOf(target)
@@ -230,7 +239,7 @@ func cmdPress(_ pid: pid_t, _ path: [Int]) {
 // ================= setvalue =================
 
 func cmdSetValue(_ pid: pid_t, _ path: [Int], _ b64: String) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let target = elByPath(app, path) else { fail("ELEMENT_NOT_FOUND") }
     guard let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8), !text.isEmpty else {
@@ -240,11 +249,14 @@ func cmdSetValue(_ pid: pid_t, _ path: [Int], _ b64: String) {
     if err.rawValue == -25211 { fail("API_DISABLED") }
     if err != AXError.success { fail("SET_VALUE_FAILED") }
     // Read back the value: a successful AXSetValue is not proof the field
-    // accepted it (read-only fields, formatters, secure fields).
+    // accepted it (read-only fields, formatters, secure fields). Only a real
+    // change is reported in observedChanges; a mismatch is just unverified.
     var out: [String: Any] = ["ok": true]
     if let readback = ax(target, "AXValue" as CFString) as? String {
         out["verified"] = readback == text
-        out["observedChanges"] = ["value": readback == text ? "updated" : "unchanged"]
+        if readback == text {
+            out["observedChanges"] = ["value": "updated"]
+        }
     }
     print(json(out))
 }
@@ -257,7 +269,7 @@ func cmdSetValue(_ pid: pid_t, _ path: [Int], _ b64: String) {
 // AXConfirm when it offers one; fail with NO_FOCUS / NO_CONFIRM so the
 // caller can fall back to the CGEvent path.
 func cmdConfirmFocused(_ pid: pid_t) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let focused = ax(app, "AXFocusedUIElement" as CFString) else { fail("NO_FOCUS") }
     let target = focused as! AXUIElement
@@ -280,7 +292,7 @@ func cmdConfirmFocused(_ pid: pid_t) {
 // element it last set text into (providerState.lastTextTargetPath) and
 // confirms that element here.
 func cmdConfirmPath(_ pid: pid_t, _ path: [Int]) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let target = elByPath(app, path) else { fail("ELEMENT_NOT_FOUND") }
     let actions = actionsOf(target)
@@ -304,7 +316,7 @@ func focusedValue(_ app: AXUIElement) -> String? {
 }
 
 func cmdPostKey(_ pid: pid_t, _ code: CGKeyCode, _ flags: UInt64, _ repeatCount: Int) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
           let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
@@ -320,11 +332,12 @@ func cmdPostKey(_ pid: pid_t, _ code: CGKeyCode, _ flags: UInt64, _ repeatCount:
         up.postToPid(pid)
     }
     let after = focusedValue(app)
+    // Verified only when a readback exists on both sides: a background app
+    // usually has no focused value, and that is "not provable", not failure.
     var out: [String: Any] = ["ok": true]
-    if let a = after {
-        let changed = before != a
-        out["verified"] = changed
-        out["observedChanges"] = ["focusedValue": changed ? "changed" : "unchanged"]
+    if let b = before, let a = after {
+        out["verified"] = a != b
+        if a != b { out["observedChanges"] = ["focusedValue": "changed"] }
     }
     print(json(out))
 }
@@ -334,20 +347,29 @@ func cmdPostKey(_ pid: pid_t, _ code: CGKeyCode, _ flags: UInt64, _ repeatCount:
 // itself (CGEventKeyboardSetUnicodeString) and still posted into the leased
 // app's queue with CGEventPostToPid — no foreground, no global key stream.
 func cmdPostUnicode(_ pid: pid_t, _ b64: String) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8), !text.isEmpty else {
         fail("EMPTY_TEXT")
     }
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
-        fail("EVENT_CREATE_FAILED")
+    // CGEventKeyboardSetUnicodeString takes at most 20 UTF-16 units per event
+    // pair, so long text is chunked, never split across a surrogate pair.
+    let units = Array(text.utf16)
+    var start = 0
+    while start < units.count {
+        var end = min(start + 20, units.count)
+        if end < units.count && UTF16.isTrailSurrogate(units[end]) { end -= 1 }
+        var chunk = Array(units[start..<end])
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            fail("EVENT_CREATE_FAILED")
+        }
+        CGEventKeyboardSetUnicodeString(down, chunk.count, &chunk)
+        CGEventKeyboardSetUnicodeString(up, chunk.count, &chunk)
+        down.postToPid(pid)
+        up.postToPid(pid)
+        start = end
     }
-    var utf16 = Array(text.utf16)
-    CGEventKeyboardSetUnicodeString(down, utf16.count, &utf16)
-    CGEventKeyboardSetUnicodeString(up, utf16.count, &utf16)
-    down.postToPid(pid)
-    up.postToPid(pid)
     print(json(["ok": true]))
 }
 
@@ -383,7 +405,7 @@ func cmdHitPress(_ pid: pid_t, _ x: Float, _ y: Float) {
 // ================= scroll =================
 
 func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) {
-    let app = AXUIElementCreateApplication(pid)
+    let app = appElement(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
     guard let target = elByPath(app, path) else { fail("ELEMENT_NOT_FOUND") }
     let actionName: String
@@ -426,11 +448,12 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
     if err.rawValue == -25211 { fail("API_DISABLED") }
     if err != AXError.success { fail("SET_VALUE_FAILED") }
     // Read back the scrollbar position: the set can be clamped or ignored.
+    // Only a real change is an observed change.
     let after = (ax(scrollEl, "AXValue" as CFString) as? NSNumber)?.doubleValue ?? Double.nan
     var out: [String: Any] = ["ok": true]
     if !after.isNaN {
         out["verified"] = after != val
-        out["observedChanges"] = ["scrollValue": after]
+        if after != val { out["observedChanges"] = ["scrollValue": after] }
     }
     print(json(out))
 }
@@ -451,7 +474,7 @@ func appName(_ pid: pid_t) -> String {
     if let name = NSRunningApplication(processIdentifier: pid)?.localizedName, !name.isEmpty {
         return name
     }
-    return (ax(AXUIElementCreateApplication(pid), "AXTitle" as CFString) as? String) ?? ""
+    return (ax(appElement(pid), "AXTitle" as CFString) as? String) ?? ""
 }
 
 // Seconds since the user's last HID input, straight from IOKit (the number
@@ -567,6 +590,11 @@ func runChild(_ argv: [String]) -> String {
     var fds: [Int32] = [0, 0]
     guard pipe(&fds) == 0 else { return "" }
     let pid = fork()
+    if pid < 0 {
+        close(fds[0])
+        close(fds[1])
+        return ""
+    }
     if pid == 0 {
         close(fds[0])
         dup2(fds[1], STDOUT_FILENO)
@@ -684,21 +712,47 @@ interface SwiftAxResult {
 
 /**
  * Resident AX clients, one per transport. Keyed by the base runner so a
- * per-action counting wrapper reuses the same helper process.
+ * per-action counting wrapper reuses the same helper process; the key is
+ * unwrapped to the bottom of the wrapper chain.
  */
 const darwinAxClients = new WeakMap<object, DarwinAxClient>();
+/** Stable per-transport id used to keep protocol files from colliding. */
+const darwinAxTransportIds = new WeakMap<object, number>();
+let nextDarwinAxTransportId = 1;
 
 function darwinAxClientKey(runner: ExecRunner): object {
-  const base = (runner as ExecRunner & { base?: ExecRunner }).base;
-  return (base ?? runner) as object;
+  let current: ExecRunner = runner;
+  const seen = new Set<ExecRunner>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    const base = (current as ExecRunner & { base?: ExecRunner }).base;
+    if (!base) break;
+    current = base;
+  }
+  return current as object;
 }
 
-export function getDarwinAxClient(runner: ExecRunner): DarwinAxClient {
+function darwinAxTransportId(key: object): number {
+  let id = darwinAxTransportIds.get(key);
+  if (id === undefined) {
+    id = nextDarwinAxTransportId++;
+    darwinAxTransportIds.set(key, id);
+  }
+  return id;
+}
+
+export function getDarwinAxClient(runner: ExecRunner, logger?: Logger): DarwinAxClient {
   const key = darwinAxClientKey(runner);
   let client = darwinAxClients.get(key);
   if (!client || client.isStopped) {
-    client = new DarwinAxClient({ source: SWIFT_AX_TOOL_SOURCE });
+    client = new DarwinAxClient({
+      source: SWIFT_AX_TOOL_SOURCE,
+      discriminator: `t${darwinAxTransportId(key)}`,
+      ...(logger ? { logger } : {}),
+    });
     darwinAxClients.set(key, client);
+  } else if (logger) {
+    client.attachLogger(logger);
   }
   return client;
 }
@@ -915,6 +969,26 @@ function macModifiersAppleScript(flags: number): string {
   return mods.length > 0 ? ` using {${mods.join(', ')}}` : '';
 }
 
+/** Number of grapheme clusters (Intl.Segmenter when available). */
+function graphemeCount(value: string): number {
+  if (typeof Intl.Segmenter === 'function') {
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    return Array.from(segmenter.segment(value)).length;
+  }
+  return Array.from(value).length;
+}
+
+/**
+ * Whether a press_key value is literal text (a single grapheme, not a named
+ * key, not a modifier combo) that can only be delivered as unicode. Named
+ * keys without a keycode and combos are rejected, never typed literally.
+ */
+function isUnicodeTextKey(key: string): boolean {
+  if (!key || key.includes('+')) return false;
+  if (MAC_KEY_CODES[key] !== undefined) return false;
+  return graphemeCount(key) === 1;
+}
+
 /** Cap for injected text (64KB); oversized payloads are truncated. */
 const MAX_AX_TEXT_LENGTH = 64 * 1024;
 
@@ -1046,10 +1120,16 @@ async function restoreFrontmost(
 ): Promise<boolean> {
   if (!prevFgPid || !targetPid || prevFgPid === targetPid) return false;
   // A third app (or the user) switched after the agent activation — never
-  // yank the foreground away from it.
-  if ((await getFrontmostPid(runner)) !== targetPid) return false;
-  await runner.exec(macActivateAppCommand(prevFgPid)).catch(() => {});
-  return true;
+  // yank the foreground away from it. An unknown answer (helper down) is not
+  // a reason to leave the agent's app in front: attempt the hand-back.
+  const current = await getFrontmostPid(runner);
+  if (current !== undefined && current !== targetPid) return false;
+  try {
+    await runner.exec(macActivateAppCommand(prevFgPid));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1124,13 +1204,9 @@ export async function readDarwinWindowState(
   if (targetPid > 0) ops.push(['name', String(targetPid)], ['windowid', String(targetPid)]);
   const [frontmost, treeResult, nameResult, windowResult] = await runSwiftAxBatch(runner, ops);
 
-  // The leased app is launched in the background (open -g) and stays
-  // non-frontmost, so a full-screen capture shows whatever IS frontmost
-  // (the desktop / the user's app) — never the leased app. When the pid is
-  // known, capture the app's own window instead (screencapture -l grabs the
-  // window's content even when it is occluded), falling back to the full
-  // screen when no window id can be resolved. Capture + base64 + cleanup are
-  // one exec: two processes, one round trip.
+  // Capture + base64 + cleanup ride in one exec: one round trip (the shell
+  // runs screencapture, base64 and rm). The C2 win is the merged helper
+  // request above plus this single capture round trip, not a process count.
   let screenshotBase64 = '';
   if (options?.screenshot !== false) {
     const windowId =
@@ -1288,9 +1364,9 @@ async function execCommand(
 /**
  * Run a degraded System Events command after the leased app was brought to
  * the foreground, then hand the foreground back. These are physical/focus
- * fallback routes (real synthesized input), so they report `focusStolen` and
- * the `foregroundRestored` hand-back; background AX/CGEvent routes do not.
- * `foregroundRestored` is only claimed when an actual swap was recorded.
+ * fallback routes (real synthesized input), so they report `focusStolen` only
+ * when an actual foreground swap happened, and `foregroundRestored` whenever
+ * focus was stolen. Background AX/CGEvent routes do neither.
  */
 async function runForegroundFallback(
   runner: ExecRunner,
@@ -1300,12 +1376,12 @@ async function runForegroundFallback(
   action: ActionType,
 ): Promise<ActionResult> {
   const result = await execCommand(runner, command, action);
-  const restored = await restoreFrontmost(runner, pid, swap.prevFgPid);
+  const swapped = swap.prevFgPid !== undefined;
+  const restored = swapped ? await restoreFrontmost(runner, pid, swap.prevFgPid) : false;
   return {
     ...result,
     mechanism: 'osascript:physical',
-    focusStolen: true,
-    ...(swap.prevFgPid !== undefined ? { foregroundRestored: restored } : {}),
+    ...(swapped ? { focusStolen: true, foregroundRestored: restored } : {}),
   };
 }
 
@@ -1469,6 +1545,17 @@ export async function performDarwinAction(
         };
       }
       const keyEvent = macKeyToKeyEvent(action.key);
+      const unicodeKey = !keyEvent && isUnicodeTextKey(action.key);
+      // A named key the map does not know (PageDown, F13, ...) or a combo whose
+      // base has no keycode (Cmd+你) is not text: typing it literally would
+      // report success for something the agent never asked for.
+      if (!keyEvent && !unicodeKey) {
+        return {
+          ok: false,
+          action: action.type,
+          error: `Unsupported macOS key: '${action.key}'`,
+        };
+      }
       // Enter/Return: the AX-native commit for text fields is AXConfirm on
       // the focused element. Safari (and most Cocoa apps) ignore Enter
       // posted in the background via CGEventPostToPid for smart-search
@@ -1520,10 +1607,10 @@ export async function performDarwinAction(
         }
         // Other JXA failures degrade to synthesized input below.
       }
-      // Keys without a US-layout keycode (CJK, emoji) are still delivered in
-      // the background: the text rides on the event itself
+      // Keys without a US-layout keycode (a single CJK/emoji grapheme) are
+      // still delivered in the background: the text rides on the event itself
       // (CGEventKeyboardSetUnicodeString) and is posted to the leased pid.
-      if (!keyEvent && pid !== undefined && pid > 0) {
+      if (unicodeKey && pid !== undefined && pid > 0) {
         const b64 = Buffer.from(action.key, 'utf8').toString('base64');
         const result = await runSwiftAx(runner, ['postunicode', String(pid), b64]);
         if (result?.ok === true) {
@@ -1552,14 +1639,10 @@ export async function performDarwinAction(
         // Keep the combo modifiers on the degraded path: without them
         // "Cmd+L" would arrive as a bare "l" in the leased app.
         command = `osascript -e 'tell application "System Events" to key code ${keyEvent.code}${macModifiersAppleScript(keyEvent.flags)}'`;
-      } else if (action.key.length === 1) {
-        command = macKeystrokeCommand(action.key);
       } else {
-        return {
-          ok: false,
-          action: action.type,
-          error: `Unsupported macOS key: '${action.key}'`,
-        };
+        // Only reachable for a unicode grapheme whose background delivery
+        // failed; the unsupported-key case returned above.
+        command = macKeystrokeCommand(action.key);
       }
       return runForegroundFallback(runner, pid, swap, command, action.type);
     }

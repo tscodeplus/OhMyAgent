@@ -58,6 +58,19 @@ describe('darwinAxPaths', () => {
     expect(a.response).toBe(a.request.replace(/\.req$/, '.out'));
     expect(a.pid).toBe(a.request.replace(/\.req$/, '.pid'));
   });
+
+  it('separates protocol files per transport discriminator (no cross-client collision)', () => {
+    const first = darwinAxPaths(SOURCE, 't1');
+    const second = darwinAxPaths(SOURCE, 't2');
+    // Same source and gateway process, different transport: the binary cache
+    // is shared but the request/response streams are not.
+    expect(first.binary).toBe(second.binary);
+    expect(first.request).not.toBe(second.request);
+    expect(first.response).not.toBe(second.response);
+    expect(first.pid).not.toBe(second.pid);
+    expect(first.request).toContain('t1');
+    expect(second.request).toContain('t2');
+  });
 });
 
 describe('command construction', () => {
@@ -71,6 +84,13 @@ describe('command construction', () => {
     expect(cmd).toContain('"ready":true'); // waits for the handshake
     expect(cmd).not.toContain('-nt'); // no mtime-compare dance
     expect(cmd).not.toContain('/tmp/oma-ax');
+    // A restart must kill the previous helper before wiping its protocol
+    // files: an orphan could otherwise re-read the new request file and
+    // execute actions twice.
+    const killIdx = cmd.indexOf(`kill "$old"`);
+    const rmIdx = cmd.indexOf('rm -f');
+    expect(killIdx).toBeGreaterThan(-1);
+    expect(rmIdx).toBeGreaterThan(killIdx);
   });
 
   it('request command appends one JSON line and reads the next response line', () => {
@@ -83,6 +103,10 @@ describe('command construction', () => {
     expect(cmd).toContain(`>> "${paths.request}"`);
     expect(cmd).toContain(`tail -n +4 -f "${paths.response}"`);
     expect(cmd).toContain('head -n 1');
+    // A dead helper (idle exit / crash) must fail fast instead of blocking
+    // the whole request timeout on a response file that will never grow.
+    expect(cmd).toContain(`kill -0 "$(cat "${paths.pid}")"`);
+    expect(cmd.indexOf('kill -0')).toBeLessThan(cmd.indexOf('tail -n'));
     // Embedded single quotes cannot break out of the shell quoting.
     const quoted = buildDarwinAxRequestCommand(
       paths,
@@ -236,5 +260,74 @@ describe('DarwinAxClient', () => {
       { ok: true },
       null,
     ]);
+  });
+
+  it('fails the start when the helper never reports ready (no response desync)', async () => {
+    const { runner, calls } = makeRunner(
+      () => ({ stdout: '{"ok":true}' }),
+      () => ({
+        stdout: '{"ok":true}',
+      }),
+    );
+    const client = new DarwinAxClient({ source: SOURCE, initialRestartDelayMs: 1 });
+    expect(await client.request(runner, ['probe'])).toEqual({ ok: false, error: 'START_FAILED' });
+    // The request must not be sent into a response stream whose offset is unknown.
+    expect(calls.some((c) => c.includes('printf'))).toBe(false);
+  });
+
+  it('detects an idle-exited helper from the crash marker and retries on a fresh one', async () => {
+    let requests = 0;
+    const { runner, calls } = makeRunner(() => {
+      requests += 1;
+      if (requests === 1) {
+        return { stdout: '{"ok":false,"error":"SERVER_CRASHED"}' };
+      }
+      return { stdout: '{"ok":true}' };
+    });
+    const client = new DarwinAxClient({ source: SOURCE, initialRestartDelayMs: 1 });
+    expect(await client.request(runner, ['probe'])).toEqual({ ok: true });
+    // Two helper generations: the dead one was replaced before the retry.
+    expect(calls.filter((c) => c.includes('--server'))).toHaveLength(2);
+  });
+
+  it('resets the response offset after a restart', async () => {
+    let requests = 0;
+    const { runner, calls } = makeRunner(() => {
+      requests += 1;
+      if (requests === 1) throw new Error('timed out');
+      return { stdout: '{"ok":true}' };
+    });
+    const client = new DarwinAxClient({ source: SOURCE, initialRestartDelayMs: 1 });
+    expect(await client.request(runner, ['probe'])).toBeNull();
+    expect(await client.request(runner, ['probe'])).toEqual({ ok: true });
+    const requestCalls = calls.filter((c) => c.includes('printf'));
+    // Generation 1 consumed the ready line; generation 2 starts from the top
+    // again (ready is line 1).
+    expect(requestCalls[0]).toContain('tail -n +2 -f');
+    expect(requestCalls[1]).toContain('tail -n +2 -f');
+  });
+
+  it('stop waits for an in-flight request instead of killing the shared helper under it', async () => {
+    let resolveRequest: (() => void) | undefined;
+    const { runner, calls } = makeRunner(async (cmd) => {
+      // Only the request round trip is held open; the stop command itself
+      // must run as soon as the chain drains.
+      if (cmd.includes('printf')) {
+        await new Promise<void>((resolve) => {
+          resolveRequest = resolve;
+        });
+      }
+      return { stdout: '{"ok":true}' };
+    });
+    const client = new DarwinAxClient({ source: SOURCE });
+    const inFlight = client.request(runner, ['probe']);
+    while (!resolveRequest) await new Promise((resolve) => setTimeout(resolve, 1));
+    const stopping = client.stop(runner);
+    // stop is queued behind the in-flight request: no kill yet.
+    expect(calls.some((c) => c.includes('kill "$(cat'))).toBe(false);
+    resolveRequest?.();
+    expect(await inFlight).toEqual({ ok: true });
+    await stopping;
+    expect(calls[calls.length - 1]).toContain('kill');
   });
 });
