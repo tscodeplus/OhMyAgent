@@ -19,9 +19,16 @@ import type {
   AppState,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
-import { createLocalExecRunner, quoteShellArg, type ExecRunner } from '../ssh-actions-common.js';
+import {
+  createCountingExecRunner,
+  createLocalExecRunner,
+  quoteShellArg,
+  type ExecRunner,
+} from '../ssh-actions-common.js';
 import { listLinuxApps, readLinuxWindowState, performLinuxAction } from '../ssh-actions-linux.js';
+import { declareActionEffects } from '../effects.js';
 
 export class LocalLinuxProvider implements ComputerUseProvider {
   readonly providerId = 'linux:local';
@@ -191,8 +198,25 @@ export class LocalLinuxProvider implements ComputerUseProvider {
     };
   }
 
-  async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {
-    return performLinuxAction(this.runner, action);
+  /**
+   * Declared effects before dispatch. Delegates to the shared table so the
+   * vocabulary stays central; observed mechanism refines it in the host.
+   */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
+  }
+
+  async performAction(_ctx: Ctx, _lease: Lease, action: Action): Promise<ActionResult> {
+    const counted = createCountingExecRunner(this.runner);
+    const result = await performLinuxAction(counted.runner, action);
+    return result.platformCalls !== undefined
+      ? result
+      : { ...result, platformCalls: counted.calls() };
   }
 }
 

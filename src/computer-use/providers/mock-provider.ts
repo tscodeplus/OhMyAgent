@@ -10,8 +10,10 @@ import type {
   ProviderStatus,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
 import { normalizeComputerProviderCapabilities } from '../provider-contract.js';
+import { declareActionEffects } from '../effects.js';
 
 const ONE_PIXEL_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
@@ -115,6 +117,15 @@ export function createMockComputerProvider(options?: {
           },
         ],
       };
+    },
+
+    declareEffects(action: Action): ActionEffect[] {
+      return declareActionEffects({
+        platform: this.capabilities.platform,
+        actionType: action.type,
+        hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+        hasCoordinates: action.x !== undefined && action.y !== undefined,
+      });
     },
 
     async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {

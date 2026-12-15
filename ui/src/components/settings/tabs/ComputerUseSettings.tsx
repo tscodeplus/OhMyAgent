@@ -338,6 +338,16 @@ export default function ComputerUseSettings({
     'computerUse.focusFallbackPolicy',
     storedFocusFallbackPolicy === 'allow_without_approval' ? 'allow' : storedFocusFallbackPolicy,
   ) as string;
+  const witnessEnabled = getField(
+    'computerUse.witnessEnabled',
+    cu.witnessEnabled !== false,
+  ) as boolean;
+  const defaultMaxElements = String(
+    getField('computerUse.defaultMaxElements', asString(cu.defaultMaxElements) || '100'),
+  );
+  const refTtlSeconds = String(
+    getField('computerUse.refTtlSeconds', asString(cu.refTtlSeconds) || '900'),
+  );
 
   const rules: RequiredFieldRule[] = [];
   if (enabled) {
@@ -394,6 +404,46 @@ export default function ComputerUseSettings({
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             {t('settings.computer.focusFallbackPolicyHint')}
           </p>
+          <div className="flex items-center justify-between">
+            <label className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+              {t('settings.computer.witnessEnabled')}
+            </label>
+            <Toggle
+              checked={witnessEnabled}
+              onChange={(v) => setField('computerUse.witnessEnabled', v)}
+            />
+          </div>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.computer.witnessEnabledHint')}
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <Input
+                label={t('settings.computer.defaultMaxElements')}
+                type="number"
+                min={1}
+                value={defaultMaxElements}
+                onChange={(e) =>
+                  setField('computerUse.defaultMaxElements', Number(e.target.value) || 1)
+                }
+              />
+              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                {t('settings.computer.defaultMaxElementsHint')}
+              </p>
+            </div>
+            <div>
+              <Input
+                label={t('settings.computer.refTtlSeconds')}
+                type="number"
+                min={1}
+                value={refTtlSeconds}
+                onChange={(e) => setField('computerUse.refTtlSeconds', Number(e.target.value) || 1)}
+              />
+              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                {t('settings.computer.refTtlSecondsHint')}
+              </p>
+            </div>
+          </div>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
             {t('settings.computer.devicesHint')}
           </p>

@@ -21,6 +21,12 @@ computer_use tool
 computer_use:
   enabled: true
   default_device: windows-desktop
+  focus_fallback_policy: require_approval # or allow
+  ref_ttl_seconds: 900 # retained element ref lifetime
+  witness_enabled: true # post-action readback/diff
+  default_max_elements: 100 # view_screen page size
+  uia_connect_timeout_ms: 2000 # Windows UIA helper
+  uia_transaction_timeout_ms: 5000
 
   devices:
     phone:
@@ -113,6 +119,45 @@ Examples:
 { "action": "view_screen",     "platform": "android" }
 { "action": "list_devices" }
 ```
+
+## Element refs, preflight and witness
+
+`view_screen` and `find` return each element as
+`#<element_id> [@<snapshot>:eN]: <role> "<label>" at <x,y,w,h>`.
+
+- **ref** is a retained token scoped to the lease, session, agent and device.
+  It carries the element's multi-evidence locator (`automationId`, `nativeId`,
+  `role+name+value`, `indexPath`) and is rebound after a tree refresh instead of
+  a full rescan. Actions accept `ref` or the legacy `element_id`; a ref from
+  another lease/device is rejected (`REF_SCOPE_MISMATCH`), and an expired one
+  (`computer_use.ref_ttl_seconds`, default 900 s) returns `REF_EXPIRED` with a
+  refresh suggestion.
+- **Preflight** runs before dispatch: the element must still exist, be enabled,
+  have non-zero geometry, be inside the display unless `allow_offscreen: true`,
+  and expose an action token that fits the request. Failures return
+  `ok: false` with `retryable` and a `suggestion` (refresh / wait / coordinate
+  fallback) instead of executing a stale snapshot.
+- **Witness/diff**: after an element action the host reads the state back once
+  (skipped when the provider already returned `verified`/`observedChanges`) and
+  diffs value, toggle, expand, selection, focus, window title and element count.
+  `verified: true` means the diff proved the intended change; otherwise
+  `verified: false` carries a `verificationReason` and the tool advises a
+  re-observe. Disable with `computer_use.witness_enabled: false` to save the
+  round trip.
+- **Effects** are declared per action before dispatch (`semantic_write`,
+  `focus_steal`, `cursor_move`, `clipboard_write`, `physical_input`) and the
+  observed mechanism refines them afterwards. `focus_fallback_policy` is driven
+  by the declared effects; the old action-type heuristic remains only as a
+  fallback. Approval reasons name the declared effects.
+
+## Element list paging
+
+`view_screen` accepts `max_elements` (page size, default
+`computer_use.default_max_elements`), `depth` (provider tree cap; Windows UIA
+honours it), `filter` (case-insensitive substring over role/name/value/
+automationId), `page` (one-based) and `cursor` (opaque token from the previous
+result, wins over `page`). A cursor minted from an older snapshot is rejected
+with `STALE_SNAPSHOT`; `find` is the preferred way to search a large window.
 
 ## Resolution rules
 

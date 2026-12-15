@@ -11,8 +11,11 @@ import type {
   Lease,
   Target,
   AppState,
+  AppStateOptions,
   Action,
   ActionResult,
+  ActionEffect,
+  ElementPageInfo,
   ProviderStatus,
   ActionType,
   UIElement,
@@ -20,6 +23,17 @@ import type {
 } from './types.js';
 import type { ComputerUseProvider } from './provider-contract.js';
 import type { ComputerLeaseRegistry } from './lease-registry.js';
+import { ComputerRefStore, isElementRef, matchElementByLocator } from './ref-store.js';
+import type { RefEntry, RefScope } from './ref-store.js';
+import { declareActionEffects, reconcileActionEffects } from './effects.js';
+import { preflightAction } from './preflight.js';
+import { applyWitnessToResult, captureWitness } from './witness.js';
+import {
+  filterElements,
+  paginateElements,
+  parseCursorSnapshot,
+  providerTreeOptions,
+} from './element-query.js';
 import type {
   ComputerDeviceRegistry,
   ComputerUseDevice,
@@ -107,6 +121,7 @@ export class ComputerUseHost {
   private readonly _approvedAppsBySession = new Map<string, Set<string>>();
   // One-shot approvals: consumed on the next successful createLease for this app.
   private readonly _approvedAppsOnce = new Map<string, Set<string>>();
+  private readonly _refs: ComputerRefStore;
 
   constructor(options: {
     devices: ComputerDeviceRegistry;
@@ -117,6 +132,7 @@ export class ComputerUseHost {
     getAccessMode?: (sessionPath?: string) => string;
     getPrimaryAgentId?: () => string | null;
     logger?: Logger;
+    refStore?: ComputerRefStore;
   }) {
     this._leases = options.leases;
     this._devices = options.devices;
@@ -126,6 +142,63 @@ export class ComputerUseHost {
     this._getAccessMode = options.getAccessMode ?? (() => 'operate');
     this._getPrimaryAgentId = options.getPrimaryAgentId ?? (() => null);
     this._logger = options.logger;
+    this._refs = options.refStore ?? new ComputerRefStore();
+  }
+
+  // -----------------------------------------------------------------------
+  // Retained refs
+  // -----------------------------------------------------------------------
+
+  private _refScope(lease: Lease): RefScope {
+    return {
+      sessionPath: lease.sessionPath,
+      agentId: lease.agentId,
+      leaseId: lease.leaseId,
+      deviceId: lease.deviceId,
+    };
+  }
+
+  private _syncRefTtl(): void {
+    this._refs.setTtlMs(this._getSettings().refTtlMs);
+  }
+
+  /**
+   * Read the provider tree, record the snapshot and mint/rebind retained refs.
+   * Every screen read goes through here so refs and snapshots never diverge.
+   */
+  private async _readProviderState(
+    ctx: Ctx,
+    lease: Lease,
+    device: ComputerUseDevice,
+    options?: AppStateOptions,
+  ): Promise<AppState & { snapshotId: string }> {
+    const provider = device.provider;
+    const stateStart = Date.now();
+    const state = await provider.getAppState(ctx, lease, options);
+    this._logger?.info(
+      {
+        leaseId: lease.leaseId,
+        deviceId: device.deviceId,
+        providerId: device.providerId,
+        elementCount: state.elements.length,
+        elapsedMs: Date.now() - stateStart,
+      },
+      'Computer Use provider.getAppState completed',
+    );
+    const recorded = this._leases.recordSnapshot(ctx, lease.leaseId, state);
+    this._syncRefTtl();
+    const refs = this._refs.registerSnapshot(
+      this._refScope(lease),
+      recorded.snapshotId,
+      recorded.elements,
+    );
+    return {
+      ...recorded,
+      elements: recorded.elements.map((element) => ({
+        ...element,
+        ref: refs.get(element.elementId),
+      })),
+    };
   }
 
   // -----------------------------------------------------------------------
@@ -728,7 +801,7 @@ export class ComputerUseHost {
   async getAppState(
     ctx: Ctx,
     leaseId?: string | null,
-    options?: { fullscreen?: boolean; deviceId?: string; platform?: string },
+    options?: AppStateOptions & { deviceId?: string; platform?: string },
   ): Promise<
     AppState & {
       snapshotId: string;
@@ -736,6 +809,7 @@ export class ComputerUseHost {
       providerId: string;
       deviceId: string;
       allowedActions: ActionType[];
+      pageInfo: ElementPageInfo;
     }
   > {
     this._assertRuntimeAllowed(ctx);
@@ -758,25 +832,66 @@ export class ComputerUseHost {
       },
       'Computer Use getAppState requested',
     );
-    const provider = device.provider;
 
-    const stateStart = Date.now();
-    const state = await provider.getAppState(ctx, lease, options);
-    this._logger?.info(
-      {
+    // Paging through an unchanged snapshot costs no provider round trip: the
+    // cursor names the snapshot it was minted from, and a cursor whose
+    // snapshot is no longer the lease's last one is stale (an action or a new
+    // view_screen happened in between).
+    const cursorSnapshot = parseCursorSnapshot(options?.cursor);
+    if (cursorSnapshot) {
+      if (cursorSnapshot !== lease.lastSnapshotId) {
+        throw computerUseError('STALE_SNAPSHOT', COMPUTER_USE_ERRORS.STALE_SNAPSHOT, {
+          cursor: options?.cursor,
+          cursorSnapshotId: cursorSnapshot,
+          lastSnapshotId: lease.lastSnapshotId,
+          retryable: true,
+          suggestion: 'Call view_screen again without a cursor to get a current snapshot.',
+        });
+      }
+      const stored = this._leases.validateSnapshot(ctx, lease.leaseId, cursorSnapshot);
+      this._syncRefTtl();
+      const scope = this._refScope(lease);
+      const elements = stored.elements.map((element) => ({
+        ...element,
+        ref: this._refs.refForElement(scope, element.elementId, cursorSnapshot),
+      }));
+      const filtered = filterElements(elements, options?.filter);
+      const paged = paginateElements(filtered, {
+        maxElements: options?.maxElements,
+        page: options?.page,
+        cursor: options?.cursor,
+        defaultPageSize: this._getSettings().defaultMaxElements,
+        snapshotId: cursorSnapshot,
+        filtered: Boolean(options?.filter && options.filter.trim()),
+      });
+      return {
+        ...stored,
+        elements: paged.elements,
+        pageInfo: paged.pageInfo,
         leaseId: lease.leaseId,
-        deviceId: device.deviceId,
         providerId: device.providerId,
-        elementCount: state.elements.length,
-        elapsedMs: Date.now() - stateStart,
-      },
-      'Computer Use provider.getAppState completed',
-    );
-    const recorded = this._leases.recordSnapshot(ctx, lease.leaseId, state);
+        deviceId: device.deviceId,
+        allowedActions: [...lease.allowedActions],
+      };
+    }
+
+    const state = await this._readProviderState(ctx, lease, device, providerTreeOptions(options));
+
+    const filtered = filterElements(state.elements, options?.filter);
+    const { elements, pageInfo } = paginateElements(filtered, {
+      maxElements: options?.maxElements,
+      page: options?.page,
+      cursor: options?.cursor,
+      defaultPageSize: this._getSettings().defaultMaxElements,
+      snapshotId: state.snapshotId,
+      filtered: Boolean(options?.filter && options.filter.trim()),
+      truncated: state.truncated,
+    });
 
     return {
       ...state,
-      snapshotId: recorded.snapshotId,
+      elements,
+      pageInfo,
       leaseId: lease.leaseId,
       providerId: device.providerId,
       deviceId: device.deviceId,
@@ -814,20 +929,44 @@ export class ComputerUseHost {
       );
     }
 
+    this._syncRefTtl();
+
+    // Retained ref resolution (A3). A ref may also arrive in elementId for
+    // callers written before the separate field existed.
+    const refToken =
+      action.ref ??
+      (action.elementId && isElementRef(action.elementId) ? action.elementId : undefined);
+    let refEntry: RefEntry | undefined;
+    let actionForProvider: Action = action;
+    if (refToken) {
+      refEntry = this._refs.resolve(this._refScope(lease), refToken);
+      if (refEntry) {
+        actionForProvider = {
+          ...action,
+          ref: refToken,
+          elementId: refEntry.elementId,
+          snapshotId: action.snapshotId ?? refEntry.snapshotId,
+        };
+      }
+    }
+
     // Validate snapshot if one was referenced
     let validatedSnapshot: (AppState & { snapshotId: string }) | null = null;
-    if (action.snapshotId) {
-      validatedSnapshot = this._leases.validateSnapshot(ctx, lease.leaseId, action.snapshotId);
+    if (actionForProvider.snapshotId) {
+      validatedSnapshot = this._leases.validateSnapshot(
+        ctx,
+        lease.leaseId,
+        actionForProvider.snapshotId,
+      );
     }
 
     const provider = device.provider;
 
     // Capability check
-    this._assertCapability(provider.capabilities, action);
+    this._assertCapability(provider.capabilities, actionForProvider);
 
     // Element lookup
-    let actionForProvider = action;
-    if (action.elementId) {
+    if (actionForProvider.elementId) {
       const snap =
         validatedSnapshot ??
         (lease.lastSnapshotId
@@ -837,42 +976,178 @@ export class ComputerUseHost {
       if (!snap) {
         throw computerUseError('STALE_SNAPSHOT', COMPUTER_USE_ERRORS.STALE_SNAPSHOT, {
           leaseId: lease.leaseId,
-          elementId: action.elementId,
+          elementId: actionForProvider.elementId,
         });
       }
 
-      // 回退匹配:模型常把 view_screen 显示格式 "#<id>: <role> "<label>"
-      // 中的 "#<id>" 或 label 直接当 element_id 传回。精确匹配失败时:
-      // ① 剥离 "#" 前缀后按 elementId 匹配
-      // ② 再按 label 精确匹配
-      let element: UIElement | null =
-        snap.elements.find((e) => e.elementId === action.elementId) ?? null;
-      if (!element && action.elementId.startsWith('#')) {
-        const stripped = action.elementId.slice(1);
-        element = snap.elements.find((e) => e.elementId === stripped) ?? null;
-      }
-      if (!element) {
-        element = snap.elements.find((e) => e.label === action.elementId) ?? null;
+      let element: UIElement | null;
+      if (refEntry) {
+        element =
+          matchElementByLocator(refEntry, snap.elements) ??
+          snap.elements.find((e) => e.elementId === refEntry!.elementId) ??
+          null;
+        if (!element) {
+          // Live re-read by locator before giving up: the tree may have
+          // refreshed under the ref without a new snapshot on this lease.
+          const fresh = await this._readProviderState(ctx, lease, device, {});
+          element =
+            matchElementByLocator(refEntry, fresh.elements) ??
+            fresh.elements.find((e) => e.elementId === refEntry!.elementId) ??
+            null;
+          if (element) validatedSnapshot = fresh;
+        }
+        if (!element) {
+          throw computerUseError('TARGET_NOT_FOUND', COMPUTER_USE_ERRORS.TARGET_NOT_FOUND, {
+            ref: refToken,
+            elementId: refEntry.elementId,
+            retryable: true,
+            suggestion:
+              'The element behind this ref is gone. Re-read the screen (view_screen) and retry with a fresh ref.',
+          });
+        }
+      } else {
+        // 回退匹配:模型常把 view_screen 显示格式 "#<id>: <role> \"<label>\""
+        // 中的 "#<id>" 或 label 直接当 element_id 传回。精确匹配失败时:
+        // ① 剥离 "#" 前缀后按 elementId 匹配
+        // ② 再按 label 精确匹配
+        element = snap.elements.find((e) => e.elementId === actionForProvider.elementId) ?? null;
+        if (!element && actionForProvider.elementId.startsWith('#')) {
+          const stripped = actionForProvider.elementId.slice(1);
+          element = snap.elements.find((e) => e.elementId === stripped) ?? null;
+        }
+        if (!element) {
+          element = snap.elements.find((e) => e.label === actionForProvider.elementId) ?? null;
+        }
       }
       if (!element) {
         throw computerUseError('TARGET_NOT_FOUND', COMPUTER_USE_ERRORS.TARGET_NOT_FOUND, {
-          elementId: action.elementId,
+          elementId: actionForProvider.elementId,
+          retryable: true,
+          suggestion: 'Re-read the screen (view_screen) and retry with a current element id.',
         });
       }
-      actionForProvider = { ...action, snapshotElement: element };
+      actionForProvider = { ...actionForProvider, snapshotElement: element };
     }
 
+    // Declared effects (A1/A2): provider first, shared table as fallback.
+    const declaredEffects: ActionEffect[] =
+      provider.declareEffects?.(actionForProvider) ??
+      declareActionEffects({
+        platform: provider.capabilities.platform,
+        actionType: actionForProvider.type,
+        hasElement: actionForProvider.snapshotElement !== undefined,
+        hasCoordinates: actionForProvider.x !== undefined && actionForProvider.y !== undefined,
+      });
+    actionForProvider = { ...actionForProvider, effects: declaredEffects };
+
     const actionStart = Date.now();
+
+    // Live actionability preflight (A4). Lease/snapshot validity was already
+    // checked above; this rejects disabled, unsized, offscreen or unsupported
+    // targets with a structured, retryable outcome.
+    const preflight = preflightAction({
+      action: actionForProvider,
+      element: actionForProvider.snapshotElement ?? null,
+      display: validatedSnapshot?.display,
+      allowOffscreen: actionForProvider.allowOffscreen,
+    });
+    if (!preflight.ok) {
+      const elapsed = Date.now() - actionStart;
+      this._logger?.info(
+        {
+          leaseId: lease.leaseId,
+          actionType: action.type,
+          code: preflight.code,
+          effects: declaredEffects,
+          durationMs: elapsed,
+          platformCalls: 0,
+        },
+        'Computer Use action rejected by preflight',
+      );
+      return {
+        ok: false,
+        action: action.type,
+        error: `${preflight.code}: ${preflight.error}`,
+        retryable: preflight.retryable,
+        suggestion: preflight.suggestion,
+        effects: declaredEffects,
+        durationMs: elapsed,
+        platformCalls: 0,
+      };
+    }
+
+    // Witness pre-state (A5) from the snapshot already in hand - no extra read.
+    const witnessEnabled = this._getSettings().witnessEnabled;
+    const witnessBefore =
+      witnessEnabled && validatedSnapshot
+        ? captureWitness(validatedSnapshot, actionForProvider.snapshotElement, lease.windowId)
+        : undefined;
+
     this._logger?.debug(
       {
         leaseId: lease.leaseId,
         deviceId: device.deviceId,
         providerId: device.providerId,
         actionType: action.type,
+        effects: declaredEffects,
       },
       'Computer Use calling provider.performAction',
     );
-    const result = await provider.performAction(ctx, lease, actionForProvider);
+    let result = await provider.performAction(ctx, lease, actionForProvider);
+    const durationMs = Date.now() - actionStart;
+    let platformCalls = result.platformCalls ?? 1;
+
+    // Witness post-state: only when the provider did not already prove the
+    // change, so a platform helper's own readback is never replaced by a
+    // weaker generic diff.
+    if (
+      witnessEnabled &&
+      result.ok &&
+      witnessBefore &&
+      actionForProvider.type !== 'stop' &&
+      result.verified === undefined &&
+      result.observedChanges === undefined
+    ) {
+      try {
+        const after = await this._readProviderState(ctx, lease, device, {});
+        platformCalls += 1;
+        const target = actionForProvider.snapshotElement;
+        const afterElement = target
+          ? (matchElementByLocator(
+              {
+                locator: target.locator,
+                elementId: target.elementId,
+                role: target.role,
+                name: target.label,
+                value: target.value,
+              },
+              after.elements,
+            ) ?? after.elements.find((e) => e.elementId === target.elementId))
+          : undefined;
+        result = applyWitnessToResult(
+          result,
+          actionForProvider,
+          witnessBefore,
+          captureWitness(after, afterElement, lease.windowId),
+        );
+      } catch (err) {
+        // A failed readback must not turn a successful action into a failure.
+        this._logger?.debug({ err, leaseId: lease.leaseId }, 'Witness readback failed');
+      }
+    }
+
+    const effects = reconcileActionEffects(declaredEffects, {
+      mechanism: result.mechanism,
+      focusStolen: result.focusStolen,
+      foregroundRestored: result.foregroundRestored,
+    });
+    result = {
+      ...result,
+      effects: result.effects ?? effects,
+      durationMs: result.durationMs ?? durationMs,
+      platformCalls: result.platformCalls ?? platformCalls,
+    };
+
     this._logger?.info(
       {
         leaseId: lease.leaseId,
@@ -880,14 +1155,14 @@ export class ComputerUseHost {
         providerId: device.providerId,
         actionType: action.type,
         ok: result.ok,
-        elapsedMs: Date.now() - actionStart,
+        mechanism: result.mechanism,
+        effects: result.effects,
+        focusStolen: result.focusStolen,
+        verified: result.verified,
+        durationMs: result.durationMs,
+        platformCalls: result.platformCalls,
       },
-      'Computer Use provider.performAction completed',
-    );
-
-    this._logger?.info(
-      { leaseId: lease.leaseId, actionType: action.type, ok: result.ok },
-      'Performed action',
+      'Computer Use action summary',
     );
 
     return result;
@@ -905,6 +1180,7 @@ export class ComputerUseHost {
       this._logger?.debug({ err, leaseId }, 'Error releasing lease from provider');
     }
 
+    this._refs.releaseLease(this._refScope(lease));
     this._leases.releaseLease(ctx, leaseId);
     return true;
   }
@@ -920,6 +1196,7 @@ export class ComputerUseHost {
       this._logger?.warn({ err, leaseId: lease.leaseId }, 'Error stopping lease');
     }
 
+    this._refs.releaseLease(this._refScope(lease));
     this._leases.releaseLease(ctx, lease.leaseId);
     return true;
   }
@@ -936,6 +1213,7 @@ export class ComputerUseHost {
         const provider = this._deviceForLease(lease).provider;
         const ctx: Ctx = { sessionPath: lease.sessionPath, agentId: lease.agentId };
         provider.releaseLease(ctx, lease).catch(() => {});
+        this._refs.releaseLease(this._refScope(lease));
       } catch (err) {
         this._logger?.warn(
           { err, leaseId: lease.leaseId },

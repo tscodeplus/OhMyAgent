@@ -167,6 +167,26 @@ export function createLocalExecRunner(options?: {
  * Embedded single quotes become '\'' so the argument cannot break out of
  * the quoting (prevents command injection over SSH).
  */
+/**
+ * Wrap a runner so an action can report how many process starts / round trips
+ * it needed (`ActionResult.platformCalls`, A7). The wrapper is transparent.
+ */
+export function createCountingExecRunner(base: ExecRunner): {
+  runner: ExecRunner;
+  calls: () => number;
+} {
+  let calls = 0;
+  return {
+    runner: {
+      exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+        calls += 1;
+        return base.exec(command, opts);
+      },
+    },
+    calls: () => calls,
+  };
+}
+
 export function quoteShellArg(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }

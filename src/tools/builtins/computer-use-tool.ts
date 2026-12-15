@@ -1,7 +1,13 @@
 import { Type } from 'typebox';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { ComputerUseHost } from '../../computer-use/computer-host.js';
-import type { ActionResult, Ctx, UIElement } from '../../computer-use/types.js';
+import type {
+  ActionResult,
+  AppStateOptions,
+  Ctx,
+  ElementPageInfo,
+  UIElement,
+} from '../../computer-use/types.js';
 import type { PolicyCenter } from '../../policy/policy-center.js';
 import type { AgentPolicyScope } from '../../policy/types.js';
 import type { Logger } from 'pino';
@@ -41,10 +47,10 @@ async function getStateOrCreateDesktopLease(
   computerUseHost: ComputerUseHost,
   ctx: Ctx,
   log?: { error: (...args: any[]) => void },
-  options?: { fullscreen?: boolean },
+  options?: AppStateOptions,
   selection?: DeviceSelection,
 ): Promise<ScreenState> {
-  const stateOptions: { fullscreen?: boolean; deviceId?: string; platform?: string } = {
+  const stateOptions: AppStateOptions & { deviceId?: string; platform?: string } = {
     ...options,
   };
   if (selection?.deviceId) stateOptions.deviceId = selection.deviceId;
@@ -79,6 +85,32 @@ async function getStateOrCreateDesktopLease(
   }
 }
 
+function formatElementLine(el: UIElement): string {
+  const labelText = truncateField(el.label);
+  const valueText = isSensitiveElement(el) ? '' : truncateField(el.value);
+  const label = labelText ? ` "${labelText}"` : '';
+  const value = valueText ? ` value="${valueText}"` : '';
+  const status = el.enabled ? '' : ' [disabled]';
+  const ref = el.ref ? ` [${el.ref}]` : '';
+  return `  #${el.elementId}${ref}: ${el.role}${label}${value} at (${el.bounds.x},${el.bounds.y},${el.bounds.width},${el.bounds.height})${status}`;
+}
+
+function formatPageInfo(pageInfo: ElementPageInfo | undefined): string[] {
+  if (!pageInfo) return [];
+  const flags = [
+    pageInfo.filtered ? 'filtered' : '',
+    pageInfo.truncated ? 'provider tree truncated' : '',
+  ].filter(Boolean);
+  const suffix = flags.length ? ` [${flags.join(', ')}]` : '';
+  const lines = [
+    `Elements page: ${pageInfo.shown} of ${pageInfo.total} shown (page ${pageInfo.page}, size ${pageInfo.pageSize})${suffix}`,
+  ];
+  if (pageInfo.nextCursor) {
+    lines.push(`Next page: pass cursor="${pageInfo.nextCursor}" (or page=${pageInfo.page + 1})`);
+  }
+  return lines;
+}
+
 function formatScreenState(state: ScreenState): string {
   const lines: string[] = [
     `Screen: ${state.display.width}x${state.display.height}`,
@@ -91,30 +123,23 @@ function formatScreenState(state: ScreenState): string {
     lines.push(`Note: ${state.notice}`);
   }
   lines.push(`Snapshot: ${state.snapshotId}`);
+  const pageInfo = (state as { pageInfo?: ElementPageInfo }).pageInfo;
   if (state.elements.length > 0) {
     const shownElements = state.elements.slice(0, MAX_ELEMENTS_IN_TEXT);
-    const total = state.elements.length;
-    const showing = shownElements.length;
-    if (total > MAX_ELEMENTS_IN_TEXT) {
-      lines.push(
-        '',
-        `Elements (${total}, showing first ${showing} — use element search or paging for more):`,
-      );
-    } else {
-      lines.push('', `Elements (${total}):`);
-    }
+    const total = pageInfo?.total ?? state.elements.length;
+    lines.push('', `Elements (${total}):`);
     for (const el of shownElements) {
-      const labelText = truncateField(el.label);
-      const valueText = isSensitiveElement(el) ? '' : truncateField(el.value);
-      const label = labelText ? ` "${labelText}"` : '';
-      const value = valueText ? ` value="${valueText}"` : '';
-      const status = el.enabled ? '' : ' [disabled]';
+      lines.push(formatElementLine(el));
+    }
+    if (state.elements.length > MAX_ELEMENTS_IN_TEXT) {
       lines.push(
-        `  #${el.elementId}: ${el.role}${label}${value} at (${el.bounds.x},${el.bounds.y},${el.bounds.width},${el.bounds.height})${status}`,
+        `  ...(${state.elements.length - MAX_ELEMENTS_IN_TEXT} more on this page truncated in text; narrow with filter or max_elements)`,
       );
     }
+    lines.push(...formatPageInfo(pageInfo));
   } else {
     lines.push('', 'Elements: (none)');
+    lines.push(...formatPageInfo(pageInfo));
   }
   return lines.join('\n');
 }
@@ -204,6 +229,9 @@ function formatActionOutcome(base: string, result: ActionResult): string {
       lines.push(
         'No immediate screenshot or full element tree is needed; continue unless a new window/menu/dialog appeared, the route was a focus/physical fallback, or the user asks to view the screen.',
       );
+    } else if (result.verified === false && result.verificationReason) {
+      lines.push(`Verification inconclusive: ${result.verificationReason}.`);
+      lines.push('Re-observe with view_screen before relying on this action.');
     } else if (isFallbackRoute(result)) {
       if (result.focusStolen === true) {
         lines.push(
@@ -244,10 +272,11 @@ export function createComputerUseTool(
     label: 'Computer Use',
     description: `GUI automation on the user's desktop. Workflow:
 1. open_app: launch or reuse an app (pass target with its process name, e.g. notepad, firefox, msedge.exe). Launches without stealing the user's foreground window.
-2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id>: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#') plus a screenshot you can analyze. Call it after open_app. Do NOT automatically call view_screen again after every action: when a semantic action succeeds and returns verified readback with observed changes, continue with the next step without a new screenshot or full element tree. Re-observe with view_screen only when (a) verification failed or the result is uncertain, (b) a new window, menu, popup, or dialog appeared, (c) the action used a coordinate, physical-input, or focus/foreground fallback route (the result reports focusStolen or a mechanism such as xdotool/osascript/physical/postmessage), or (d) the user explicitly asks to see the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
-3. Interact using element_ids from the view_screen result:
-   - click / click_point / double_click: click an element (element_id) or a coordinate (x, y).
-   - type_text: type into an input element (pass element_id + text). If you need to type into a text field, first click it, then type_text.
+2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id> [@<snapshot>:eN]: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#', the bracketed token is a retained ref) plus a screenshot you can analyze. Prefer the ref for follow-up actions: it rebinds through the element locator after a tree refresh. Large windows are paged: pass max_elements, depth, filter (role/name/automationId substring), page or the cursor from the previous result; use the find action to search instead of paging blindly. Call it after open_app. Do NOT automatically call view_screen again after every action: when a semantic action succeeds and returns verified readback with observed changes, continue with the next step without a new screenshot or full element tree. Re-observe with view_screen only when (a) verification failed or the result is uncertain, (b) a new window, menu, popup, or dialog appeared, (c) the action used a coordinate, physical-input, or focus/foreground fallback route (the result reports focusStolen or a mechanism such as xdotool/osascript/physical/postmessage), or (d) the user explicitly asks to see the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
+3. Interact using element_ids or refs from the view_screen/find result:
+   - click / click_point / double_click: click an element (element_id or ref) or a coordinate (x, y).
+   - type_text: type into an input element (pass element_id or ref + text). If you need to type into a text field, first click it, then type_text.
+   - find: search the current window by query (name/role/automationId substring) and return matching elements with refs.
    - press_key: send one key, e.g. Enter, Tab, BackSpace, Escape (no element_id needed). While the user is actively typing/moving the mouse, real-key injection may be rejected (USER_ACTIVE) - wait a moment and retry; the foreground is handed back after the key is sent.
 4. send_screenshot: capture the screen and DELIVER the image directly to the user in chat. The image is NOT saved as a file on disk - never search the filesystem for screenshot files. Use it when the user asks for a screenshot or to show what is on screen. Pass fullscreen: true whenever the user asks for the whole screen / desktop / taskbar: without it the capture is limited to the leased app window (a minimized window yields a tiny strip).
 5. focus_app / close_app / scroll / release_control: focus an app window, close an app, scroll an element, or release control.
@@ -271,6 +300,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           Type.Literal('focus_app'),
           Type.Literal('close_app'),
           Type.Literal('view_screen'),
+          Type.Literal('find'),
           Type.Literal('send_screenshot'),
           Type.Literal('click'),
           Type.Literal('click_point'),
@@ -308,6 +338,48 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
       element_id: Type.Optional(
         Type.String({ description: 'Element ID for click/double_click/type_text' }),
       ),
+      ref: Type.Optional(
+        Type.String({
+          description:
+            'Retained element ref from view_screen/find (e.g. "@<snapshot>:e3"). Preferred over element_id: it survives a tree refresh by rebinding through the element locator.',
+        }),
+      ),
+      query: Type.Optional(
+        Type.String({
+          description:
+            'find: case-insensitive substring over element role, name, value or automationId.',
+        }),
+      ),
+      filter: Type.Optional(
+        Type.String({
+          description:
+            'view_screen/find: keep only elements whose role/name/value/automationId contains this substring.',
+        }),
+      ),
+      max_elements: Type.Optional(
+        Type.Number({ description: 'view_screen/find: page size (default from config).' }),
+      ),
+      depth: Type.Optional(
+        Type.Number({
+          description:
+            'view_screen/find: provider tree depth cap (Windows UIA honors it; other providers may ignore it).',
+        }),
+      ),
+      page: Type.Optional(
+        Type.Number({ description: 'view_screen: one-based page of the element list.' }),
+      ),
+      cursor: Type.Optional(
+        Type.String({
+          description:
+            'view_screen: opaque cursor from the previous page result; wins over page. Rejected if it belongs to an older snapshot.',
+        }),
+      ),
+      allow_offscreen: Type.Optional(
+        Type.Boolean({
+          description:
+            'Element actions: allow a target whose bounds are outside the visible display (background semantic action).',
+        }),
+      ),
       x: Type.Optional(Type.Number({ description: 'X coordinate for click_point' })),
       y: Type.Optional(Type.Number({ description: 'Y coordinate for click_point' })),
       text: Type.Optional(Type.String({ description: 'Text for type_text' })),
@@ -336,6 +408,14 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         lease_id?: string;
         refresh?: boolean;
         element_id?: string;
+        ref?: string;
+        query?: string;
+        filter?: string;
+        max_elements?: number;
+        depth?: number;
+        page?: number;
+        cursor?: string;
+        allow_offscreen?: boolean;
         x?: number;
         y?: number;
         text?: string;
@@ -558,7 +638,14 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               computerUseHost,
               ctx,
               options.logger,
-              { fullscreen: params.fullscreen },
+              {
+                fullscreen: params.fullscreen,
+                maxElements: params.max_elements,
+                depth: params.depth,
+                filter: params.filter,
+                page: params.page,
+                cursor: params.cursor,
+              },
               selection,
             );
             activeLeaseId = state.leaseId;
@@ -601,6 +688,50 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                 providerId: state.providerId,
                 elementCount: state.elements.length,
                 fullscreen: Boolean(params.fullscreen),
+              },
+            };
+          }
+
+          case 'find': {
+            if (!params.query) {
+              return {
+                content: [{ type: 'text', text: 'Error: "query" is required for find action' }],
+              };
+            }
+            const state = await getStateOrCreateDesktopLease(
+              computerUseHost,
+              ctx,
+              options.logger,
+              {
+                filter: params.query,
+                maxElements: params.max_elements ?? 50,
+                depth: params.depth,
+              },
+              selection,
+            );
+            activeLeaseId = state.leaseId;
+            const pageInfo = (state as { pageInfo?: ElementPageInfo }).pageInfo;
+            const lines = [
+              `Matches for "${params.query}" (${pageInfo?.total ?? state.elements.length}) in ${state.windowTitle ?? 'window'}:`,
+            ];
+            if (state.elements.length === 0) {
+              lines.push('  (none)');
+            } else {
+              for (const el of state.elements.slice(0, MAX_ELEMENTS_IN_TEXT)) {
+                lines.push(formatElementLine(el));
+              }
+            }
+            lines.push(...formatPageInfo(pageInfo));
+            lines.push('Act on a match with click/type_text by passing its ref or element_id.');
+            return {
+              content: [{ type: 'text', text: lines.join('\n') }],
+              details: {
+                snapshotId: state.snapshotId,
+                leaseId: state.leaseId,
+                deviceId: state.deviceId,
+                providerId: state.providerId,
+                matchCount: pageInfo?.total ?? state.elements.length,
+                pageInfo,
               },
             };
           }
@@ -686,16 +817,21 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           }
 
           case 'click': {
-            if (!params.element_id) {
+            if (!params.element_id && !params.ref) {
               return {
                 content: [
-                  { type: 'text', text: 'Error: "element_id" is required for click action' },
+                  {
+                    type: 'text',
+                    text: 'Error: "element_id" or "ref" is required for click action',
+                  },
                 ],
               };
             }
             const result = await computerUseHost.performAction(ctx, resolvedLeaseId, {
               type: 'click_element',
               elementId: params.element_id,
+              ref: params.ref,
+              allowOffscreen: params.allow_offscreen,
             });
             if (result.ok) {
               return {
@@ -763,12 +899,13 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             // Desktop icons are not UIA elements (the desktop exposes only panes),
             // so a coordinate double-click is the only way to open one.
             const hasPoint = params.x !== undefined && params.y !== undefined;
-            if (!params.element_id && !hasPoint) {
+            const hasElement = Boolean(params.element_id || params.ref);
+            if (!hasElement && !hasPoint) {
               return {
                 content: [
                   {
                     type: 'text',
-                    text: 'Error: "element_id" or both "x" and "y" are required for double_click action',
+                    text: 'Error: "element_id" or both "x" and "y" are required for double_click action (a ref also works)',
                   },
                 ],
               };
@@ -776,8 +913,13 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             const dblResult = await computerUseHost.performAction(
               ctx,
               resolvedLeaseId,
-              params.element_id
-                ? { type: 'double_click', elementId: params.element_id }
+              hasElement
+                ? {
+                    type: 'double_click',
+                    elementId: params.element_id,
+                    ref: params.ref,
+                    allowOffscreen: params.allow_offscreen,
+                  }
                 : { type: 'double_click', x: params.x, y: params.y },
             );
             if (dblResult.ok) {
@@ -819,8 +961,10 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             const result = await computerUseHost.performAction(ctx, resolvedLeaseId, {
               type: 'type_text',
               text: params.text,
-              // 显式定位输入框(可选):模型在 view_screen 后应传 element_id
+              // 显式定位输入框(可选):模型在 view_screen 后应传 element_id/ref
               elementId: params.element_id,
+              ref: params.ref,
+              allowOffscreen: params.allow_offscreen,
             });
             if (result.ok) {
               return {

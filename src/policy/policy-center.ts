@@ -27,8 +27,9 @@ import {
   computerUseApprovalSubjectCandidates,
 } from '../computer-use/app-approval-subject.js';
 import {
-  FOCUS_FALLBACK_APPROVAL_REASON,
+  focusFallbackApprovalReason,
   isComputerUseFocusFallbackAction,
+  resolveComputerUseActionEffects,
 } from '../computer-use/focus-policy.js';
 
 export { type PolicyCenter } from './types.js';
@@ -222,7 +223,7 @@ export class PolicyCenterImpl implements PolicyCenter {
         allowed: false,
         requiresApproval: true,
         approvalKind: 'computer_use_action',
-        reason: FOCUS_FALLBACK_APPROVAL_REASON,
+        reason: focusFallbackApprovalReason(resolveComputerUseActionEffects(input.args).effects),
         resolvedPath,
       };
     }

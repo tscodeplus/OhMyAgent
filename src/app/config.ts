@@ -1013,6 +1013,15 @@ export const configSchema = z.object({
       focusFallbackPolicy: z
         .enum(['require_approval', 'allow', 'allow_without_approval'])
         .default('require_approval'),
+      /** Retained element ref TTL (seconds). */
+      refTtlSeconds: z.coerce.number().int().positive().default(900),
+      /** Post-action witness readback for element actions. */
+      witnessEnabled: z.boolean().default(true),
+      /** Element page size for view_screen when max_elements is omitted. */
+      defaultMaxElements: z.coerce.number().int().positive().default(100),
+      /** UIA connection/transaction timeouts (ms) for the Windows helper. */
+      uiaConnectTimeoutMs: z.coerce.number().int().positive().default(2000),
+      uiaTransactionTimeoutMs: z.coerce.number().int().positive().default(5000),
       /** Named machines; values are normalized by the loader. */
       devices: z.record(z.any()).optional(),
       defaultDevice: z.string().optional(),

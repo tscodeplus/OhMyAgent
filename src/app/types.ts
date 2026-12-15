@@ -691,6 +691,16 @@ export interface ComputerUseConfig {
    * applies).
    */
   focusFallbackPolicy?: ComputerUseFocusFallbackPolicyInput;
+  /** How long a retained element ref stays resolvable (seconds, default 900). */
+  refTtlSeconds?: number;
+  /** Capture a post-action witness readback to verify the change (default true). */
+  witnessEnabled?: boolean;
+  /** Element page size for view_screen when the caller omits max_elements. */
+  defaultMaxElements?: number;
+  /** UIA connection timeout (ms) for the Windows helper. */
+  uiaConnectTimeoutMs?: number;
+  /** UIA transaction timeout (ms) for the Windows helper. */
+  uiaTransactionTimeoutMs?: number;
   /** Named machines; protocol is a per-device implementation detail. */
   devices?: Record<string, ComputerUseDeviceConfig>;
   /** Device used when a tool call does not name one. */

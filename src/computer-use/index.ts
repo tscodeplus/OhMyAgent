@@ -8,6 +8,18 @@ export { ComputerLeaseRegistry } from './lease-registry.js';
 export { ComputerDeviceRegistry, normalizeComputerUsePlatform } from './device-registry.js';
 export type { ComputerUseDevice, DeviceInfo, DeviceSelection } from './device-registry.js';
 export { ComputerProviderRegistry } from './provider-registry.js';
+export { ComputerRefStore, isElementRef, matchElementByLocator } from './ref-store.js';
+export type { RefEntry, RefScope } from './ref-store.js';
+export {
+  declareActionEffects,
+  reconcileActionEffects,
+  effectsRequireFocusFallback,
+  formatActionEffects,
+} from './effects.js';
+export { preflightAction } from './preflight.js';
+export type { PreflightFailure, PreflightResult } from './preflight.js';
+export { captureWitness, diffWitness, verifyActionWitness } from './witness.js';
+export type { WitnessState } from './witness.js';
 
 // Providers
 export { SSHComputerUseProvider } from './providers/ssh-provider.js';
@@ -62,7 +74,10 @@ export type {
   UIElement,
   ActionType,
   Action,
+  ActionEffect,
   ActionResult,
+  AppStateOptions,
+  ElementPageInfo,
   Lease,
   Target,
 } from './types.js';

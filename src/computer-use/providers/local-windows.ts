@@ -20,13 +20,16 @@ import type {
   Lease,
   Target,
   AppState,
+  AppStateOptions,
   UIElement,
   Action,
   ActionResult,
+  ActionEffect,
   ComputerUseCapabilities,
 } from '../types.js';
 import type { Logger } from 'pino';
 import { UiaClient, type UiaRequester, type UiaResult } from '../win-uia/uia-client.js';
+import { declareActionEffects } from '../effects.js';
 
 export interface LocalWindowsProviderOptions {
   logger?: Logger;
@@ -290,11 +293,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     // The resident server is shared; nothing to release per lease.
   }
 
-  async getAppState(
-    _ctx: Ctx,
-    lease: Lease,
-    options?: { fullscreen?: boolean },
-  ): Promise<AppState> {
+  async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     const providerState = lease.providerState as
       { hwnd?: number; windowTitle?: string } | undefined;
 
@@ -323,6 +322,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
 
     const res = await this.client().request('get-app-state', {
       hwnd: providerState?.hwnd ?? lease.windowId,
+      ...(options?.depth !== undefined ? { depth: options.depth } : {}),
     });
     if (!res.ok) {
       throw new Error(`Failed to read Windows app state: ${res.error.message}`);
@@ -370,7 +370,21 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       },
       elements,
       windowTitle: state.windowTitle || providerState?.windowTitle,
+      ...(state.truncated ? { truncated: true } : {}),
     };
+  }
+
+  /**
+   * Declared effects before dispatch. Delegates to the shared table so the
+   * vocabulary stays central; observed mechanism refines it in the host.
+   */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
   }
 
   async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {

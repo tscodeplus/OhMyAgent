@@ -72,6 +72,16 @@ export interface ComputerUseSettings {
   approvalWhitelist: string[];
   /** What to do when an action has to steal focus/foreground or use physical input. */
   focusFallbackPolicy: ComputerUseFocusFallbackPolicy;
+  /** Retained element ref TTL in milliseconds (A3). */
+  refTtlMs: number;
+  /** Post-action witness readback (A5). */
+  witnessEnabled: boolean;
+  /** Element page size when view_screen omits max_elements (A6). */
+  defaultMaxElements: number;
+  /** UIA connection timeout in ms, forwarded to the Windows helper. */
+  uiaConnectTimeoutMs: number;
+  /** UIA transaction timeout in ms, forwarded to the Windows helper. */
+  uiaTransactionTimeoutMs: number;
   /** Devices are the only way to configure Computer Use; there is no global
    *  provider anymore. */
   devices: ComputerUseDeviceSettings[];
@@ -110,6 +120,11 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
       allowedAgents: [],
       approvalWhitelist: [],
       focusFallbackPolicy: 'require_approval',
+      refTtlMs: DEFAULT_REF_TTL_MS,
+      witnessEnabled: true,
+      defaultMaxElements: DEFAULT_MAX_ELEMENTS,
+      uiaConnectTimeoutMs: DEFAULT_UIA_CONNECT_TIMEOUT_MS,
+      uiaTransactionTimeoutMs: DEFAULT_UIA_TRANSACTION_TIMEOUT_MS,
       devices: [],
       defaultDevice: undefined,
     };
@@ -121,9 +136,35 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
     allowedAgents: cfg.allowedAgents ?? [],
     approvalWhitelist: cfg.approvalWhitelist || [],
     focusFallbackPolicy: normalizeFocusFallbackPolicy(cfg.focusFallbackPolicy),
+    refTtlMs: normalizePositiveInt(cfg.refTtlSeconds, DEFAULT_REF_TTL_SECONDS) * 1000,
+    witnessEnabled: cfg.witnessEnabled !== false,
+    defaultMaxElements: normalizePositiveInt(cfg.defaultMaxElements, DEFAULT_MAX_ELEMENTS),
+    uiaConnectTimeoutMs: normalizePositiveInt(
+      cfg.uiaConnectTimeoutMs,
+      DEFAULT_UIA_CONNECT_TIMEOUT_MS,
+    ),
+    uiaTransactionTimeoutMs: normalizePositiveInt(
+      cfg.uiaTransactionTimeoutMs,
+      DEFAULT_UIA_TRANSACTION_TIMEOUT_MS,
+    ),
     devices: normalizeDevices(cfg),
     defaultDevice: cfg.defaultDevice?.trim() || undefined,
   };
+}
+
+export const DEFAULT_REF_TTL_SECONDS = 900;
+export const DEFAULT_REF_TTL_MS = DEFAULT_REF_TTL_SECONDS * 1000;
+export const DEFAULT_MAX_ELEMENTS = 100;
+export const DEFAULT_UIA_CONNECT_TIMEOUT_MS = 2_000;
+export const DEFAULT_UIA_TRANSACTION_TIMEOUT_MS = 5_000;
+
+function normalizePositiveInt(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`computer_use: expected a positive number, got "${String(value)}"`);
+  }
+  return Math.floor(parsed);
 }
 
 function normalizeFocusFallbackPolicy(value: unknown): ComputerUseFocusFallbackPolicy {

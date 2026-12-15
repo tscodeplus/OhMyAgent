@@ -18,6 +18,7 @@ import type {
   UIElement,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
 import type { ComputerUseSSHSettings } from '../settings.js';
 import type { SSHPool } from '../transports/ssh-pool.js';
@@ -31,7 +32,8 @@ import {
   DARWIN_LOCKED_NOTICE,
 } from '../ssh-actions-darwin.js';
 import { readWin32WindowState, performWin32Action } from '../ssh-actions-win32.js';
-import { quoteShellArg } from '../ssh-actions-common.js';
+import { createCountingExecRunner, quoteShellArg } from '../ssh-actions-common.js';
+import { declareActionEffects } from '../effects.js';
 
 function assertSafeAppName(appName: string): void {
   // Spaces allowed — real app names are "Microsoft Edge" / "Google Chrome".
@@ -386,6 +388,19 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   // Action execution
   // -----------------------------------------------------------------------
 
+  /**
+   * Declared effects before dispatch. Delegates to the shared table so the
+   * vocabulary stays central; observed mechanism refines it in the host.
+   */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
+  }
+
   async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {
     const remoteOS = await this._detectRemoteOS();
     const providerState = lease.providerState as { pid?: number; windowId?: string } | undefined;
@@ -395,8 +410,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       // focused app — the pid is embedded in the JXA script.
       const textTargetPath = (providerState as { lastTextTargetPath?: string } | undefined)
         ?.lastTextTargetPath;
+      const counted = createCountingExecRunner(this.sshPool);
       const result = await performDarwinAction(
-        this.sshPool,
+        counted.runner,
         action,
         providerState?.pid,
         textTargetPath,
@@ -408,12 +424,26 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         const path = action.snapshotElement?.elementId ?? action.elementId;
         if (path && lease.providerState) lease.providerState.lastTextTargetPath = path;
       }
-      return result;
+      return result.platformCalls !== undefined
+        ? result
+        : { ...result, platformCalls: counted.calls() };
     }
     if (remoteOS === 'win32') {
-      return performWin32Action(this.sshPool, action, providerState?.windowId || lease.windowId);
+      const counted = createCountingExecRunner(this.sshPool);
+      const result = await performWin32Action(
+        counted.runner,
+        action,
+        providerState?.windowId || lease.windowId,
+      );
+      return result.platformCalls !== undefined
+        ? result
+        : { ...result, platformCalls: counted.calls() };
     }
-    return performLinuxAction(this.sshPool, action);
+    const counted = createCountingExecRunner(this.sshPool);
+    const result = await performLinuxAction(counted.runner, action);
+    return result.platformCalls !== undefined
+      ? result
+      : { ...result, platformCalls: counted.calls() };
   }
 
   // -----------------------------------------------------------------------

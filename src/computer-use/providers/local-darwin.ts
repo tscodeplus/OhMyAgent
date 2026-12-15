@@ -20,8 +20,14 @@ import type {
   AppState,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
-import { createLocalExecRunner, quoteShellArg, type ExecRunner } from '../ssh-actions-common.js';
+import {
+  createCountingExecRunner,
+  createLocalExecRunner,
+  quoteShellArg,
+  type ExecRunner,
+} from '../ssh-actions-common.js';
 import {
   listDarwinApps,
   readDarwinWindowState,
@@ -29,6 +35,7 @@ import {
   DARWIN_LOCKED_NOTICE,
   runSwiftAx,
 } from '../ssh-actions-darwin.js';
+import { declareActionEffects } from '../effects.js';
 
 export class LocalDarwinProvider implements ComputerUseProvider {
   readonly providerId = 'darwin:local';
@@ -173,11 +180,25 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     };
   }
 
+  /**
+   * Declared effects before dispatch. Delegates to the shared table so the
+   * vocabulary stays central; observed mechanism refines it in the host.
+   */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
+  }
+
   async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {
     const providerState = lease.providerState as
       { pid?: number; lastTextTargetPath?: string } | undefined;
+    const counted = createCountingExecRunner(this.runner);
     const result = await performDarwinAction(
-      this.runner,
+      counted.runner,
       action,
       providerState?.pid,
       providerState?.lastTextTargetPath,
@@ -189,7 +210,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
       const path = action.snapshotElement?.elementId ?? action.elementId;
       if (path && lease.providerState) lease.providerState.lastTextTargetPath = path;
     }
-    return result;
+    return result.platformCalls !== undefined
+      ? result
+      : { ...result, platformCalls: counted.calls() };
   }
 }
 

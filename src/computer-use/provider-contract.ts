@@ -7,8 +7,10 @@ import type {
   Lease,
   Target,
   AppState,
+  AppStateOptions,
   Action,
   ActionResult,
+  ActionEffect,
   ComputerUseCapabilities,
 } from './types.js';
 
@@ -29,9 +31,16 @@ export interface ComputerUseProvider {
    * Windows providers honour it natively; providers that only capture a window
    * may ignore it and return their normal state.
    */
-  getAppState(ctx: Ctx, lease: Lease, options?: { fullscreen?: boolean }): Promise<AppState>;
+  getAppState(ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState>;
   performAction(ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult>;
   stop(ctx: Ctx, lease: Lease): Promise<void>;
+
+  /**
+   * Optional: declare the side effects of an action before dispatch. Providers
+   * implement this by delegating to the shared table in `effects.ts` so the
+   * vocabulary stays central. The host falls back to the same table.
+   */
+  declareEffects?(action: Action): ActionEffect[];
 
   /** Optional: close/terminate an app by name. */
   closeApp?(ctx: Ctx, target: string): Promise<void>;

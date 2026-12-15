@@ -79,6 +79,8 @@ export interface AppState {
   windowTitle?: string;
   /** Agent-visible note about the screen state (e.g. screen locked). */
   notice?: string;
+  /** The provider hit its tree cap; the element list is incomplete. */
+  truncated?: boolean;
 }
 
 /**
@@ -103,6 +105,12 @@ export interface ElementLocator {
 
 export interface UIElement {
   elementId: string;
+  /**
+   * Retained reference for this element within the current snapshot
+   * (`@<snapshotId>:eN`). Additive: `elementId` stays the compatibility key and
+   * a ref survives a tree refresh by rebinding through `locator`.
+   */
+  ref?: string;
   role: string; // button, textbox, menu, window, link, combobox, ...
   label?: string;
   value?: string;
@@ -115,6 +123,12 @@ export interface UIElement {
   locator?: ElementLocator;
   /** True for password/secret fields — value must never be included. */
   sensitive?: boolean;
+  /** Toggle state when the provider exposes it (witness field). */
+  checked?: boolean | 'mixed';
+  /** Expand/collapse state when the provider exposes it (witness field). */
+  expanded?: boolean;
+  /** Selection state when the provider exposes it (witness field). */
+  selected?: boolean;
 }
 
 export type ActionType =
@@ -128,9 +142,29 @@ export type ActionType =
   | 'perform_secondary_action'
   | 'stop';
 
+/**
+ * Declared side effect of an action. Providers declare these before dispatch
+ * and report the observed set on {@link ActionResult.effects}; the focus
+ * fallback policy is driven by them instead of an action-type guess.
+ */
+export type ActionEffect =
+  /** Read-only. */
+  | 'observe'
+  /** Background semantic write through the accessibility tree. */
+  | 'semantic_write'
+  /** Sets focus, raises a window, or activates an app. */
+  | 'focus_steal'
+  /** Moves the real pointer. */
+  | 'cursor_move'
+  | 'clipboard_write'
+  /** Synthesizes keyboard/mouse input. */
+  | 'physical_input';
+
 export interface Action {
   type: ActionType;
   elementId?: string;
+  /** Retained reference (`@<snapshotId>:eN`) resolved by the host's RefStore. */
+  ref?: string;
   x?: number;
   y?: number;
   text?: string;
@@ -139,6 +173,10 @@ export interface Action {
   amount?: number;
   snapshotId?: string;
   snapshotElement?: UIElement;
+  /** Declared effects (computed by the host/provider before dispatch). */
+  effects?: ActionEffect[];
+  /** Allow acting on an element whose bounds are outside the visible display. */
+  allowOffscreen?: boolean;
 }
 
 export interface ActionResult {
@@ -168,6 +206,33 @@ export interface ActionResult {
   retryable?: boolean;
   /** Agent-facing recovery hint (stale element, user active, UIPI, ...). */
   suggestion?: string;
+  /** Declared/observed side effects of this action (A1). */
+  effects?: ActionEffect[];
+  /** Wall-clock duration of the provider dispatch in milliseconds (A7). */
+  durationMs?: number;
+  /** Process starts / round trips the provider needed for this action (A7). */
+  platformCalls?: number;
+  /** Why `verified` is false when the witness could not prove the change. */
+  verificationReason?: string;
+}
+
+/** Pagination state for the element list returned by a screen read (A6). */
+export interface ElementPageInfo {
+  /** Elements after filtering. */
+  total: number;
+  /** Elements in this page. */
+  shown: number;
+  /** Zero-based offset of the first element in this page. */
+  offset: number;
+  /** One-based page number. */
+  page: number;
+  pageSize: number;
+  /** Opaque cursor for the next page; absent on the last page. */
+  nextCursor?: string;
+  /** A role/name/automationId filter was applied. */
+  filtered: boolean;
+  /** The provider truncated the tree before filtering. */
+  truncated?: boolean;
 }
 
 export interface Lease {
@@ -185,6 +250,22 @@ export interface Lease {
   allowedActions: ActionType[];
   providerState: Record<string, unknown>;
   lastSnapshotId?: string;
+}
+
+/** Options accepted by {@link ComputerUseProvider.getAppState}. */
+export interface AppStateOptions {
+  /** Capture the whole desktop instead of the leased window. */
+  fullscreen?: boolean;
+  /** Provider tree-walk cap (Windows UIA honors it). */
+  maxElements?: number;
+  /** Provider tree depth cap (Windows UIA honors it). */
+  depth?: number;
+  /** Case-insensitive substring filter over role/name/automationId. */
+  filter?: string;
+  /** One-based page of the (filtered) element list. */
+  page?: number;
+  /** Opaque cursor from a previous page; wins over `page`. */
+  cursor?: string;
 }
 
 export interface Target {

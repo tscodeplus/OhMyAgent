@@ -18,12 +18,14 @@ import type {
   UIElement,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
 import type { ComputerUseNodeSettings } from '../settings.js';
 import { computerUseError } from '../errors.js';
 import { MimicClient, MimicError, type MimicNode } from '../mimic-client.js';
 import { AndroidAdb } from '../android-adb.js';
 import type { Logger } from 'pino';
+import { declareActionEffects } from '../effects.js';
 
 const DEFAULT_DISPLAY = { width: 1080, height: 2400 };
 
@@ -685,5 +687,15 @@ export class NodeComputerUseProvider implements ComputerUseProvider {
       }
       throw err;
     }
+  }
+
+  /** Declared effects before dispatch (shared vocabulary in effects.ts). */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
   }
 }

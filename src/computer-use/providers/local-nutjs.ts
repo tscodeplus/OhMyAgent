@@ -20,9 +20,11 @@ import type {
   UIElement,
   Action,
   ActionResult,
+  ActionEffect,
 } from '../types.js';
 import type { Logger } from 'pino';
 import { Key, Button, Point } from '@nut-tree-fork/shared';
+import { declareActionEffects } from '../effects.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
@@ -632,5 +634,15 @@ export class NutJSProvider implements ComputerUseProvider {
       Shift: Key.LeftShift,
     };
     return map[key] ?? null;
+  }
+
+  /** Declared effects before dispatch (shared vocabulary in effects.ts). */
+  declareEffects(action: Action): ActionEffect[] {
+    return declareActionEffects({
+      platform: this.capabilities.platform,
+      actionType: action.type,
+      hasElement: action.elementId !== undefined || action.snapshotElement !== undefined,
+      hasCoordinates: action.x !== undefined && action.y !== undefined,
+    });
   }
 }

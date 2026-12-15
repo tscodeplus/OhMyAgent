@@ -1559,6 +1559,36 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
             'require_approval',
             'cuCfg.focus_fallback_policy',
           ),
+          refTtlSeconds:
+            cuCfg.ref_ttl_seconds !== undefined
+              ? num(cuCfg.ref_ttl_seconds, 900, 'cuCfg.ref_ttl_seconds')
+              : cuCfg.refTtlSeconds !== undefined
+                ? num(cuCfg.refTtlSeconds, 900, 'cuCfg.refTtlSeconds')
+                : undefined,
+          witnessEnabled:
+            cuCfg.witness_enabled !== undefined
+              ? yamlBool(cuCfg.witness_enabled, true, 'cuCfg.witness_enabled')
+              : cuCfg.witnessEnabled !== undefined
+                ? yamlBool(cuCfg.witnessEnabled, true, 'cuCfg.witnessEnabled')
+                : undefined,
+          defaultMaxElements:
+            cuCfg.default_max_elements !== undefined
+              ? num(cuCfg.default_max_elements, 100, 'cuCfg.default_max_elements')
+              : cuCfg.defaultMaxElements !== undefined
+                ? num(cuCfg.defaultMaxElements, 100, 'cuCfg.defaultMaxElements')
+                : undefined,
+          uiaConnectTimeoutMs:
+            cuCfg.uia_connect_timeout_ms !== undefined
+              ? num(cuCfg.uia_connect_timeout_ms, 2000, 'cuCfg.uia_connect_timeout_ms')
+              : cuCfg.uiaConnectTimeoutMs !== undefined
+                ? num(cuCfg.uiaConnectTimeoutMs, 2000, 'cuCfg.uiaConnectTimeoutMs')
+                : undefined,
+          uiaTransactionTimeoutMs:
+            cuCfg.uia_transaction_timeout_ms !== undefined
+              ? num(cuCfg.uia_transaction_timeout_ms, 5000, 'cuCfg.uia_transaction_timeout_ms')
+              : cuCfg.uiaTransactionTimeoutMs !== undefined
+                ? num(cuCfg.uiaTransactionTimeoutMs, 5000, 'cuCfg.uiaTransactionTimeoutMs')
+                : undefined,
           devices: cuDevices ? mapComputerUseDevices(cuDevices) : undefined,
           defaultDevice: cuCfg.default_device
             ? str(cuCfg.default_device, '', 'cuCfg.default_device')
@@ -2208,6 +2238,15 @@ export function jsConfigToYaml(
         if (cu.approvalWhitelist !== undefined) c.approval_whitelist = cu.approvalWhitelist;
         if (cu.focusFallbackPolicy !== undefined) {
           c.focus_fallback_policy = cu.focusFallbackPolicy;
+        }
+        if (cu.refTtlSeconds !== undefined) c.ref_ttl_seconds = cu.refTtlSeconds;
+        if (cu.witnessEnabled !== undefined) c.witness_enabled = cu.witnessEnabled;
+        if (cu.defaultMaxElements !== undefined) c.default_max_elements = cu.defaultMaxElements;
+        if (cu.uiaConnectTimeoutMs !== undefined) {
+          c.uia_connect_timeout_ms = cu.uiaConnectTimeoutMs;
+        }
+        if (cu.uiaTransactionTimeoutMs !== undefined) {
+          c.uia_transaction_timeout_ms = cu.uiaTransactionTimeoutMs;
         }
         if (cu.devices !== undefined) {
           const devices = toYamlComputerUseDevices(cu.devices);
