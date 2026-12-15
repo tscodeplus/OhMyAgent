@@ -176,13 +176,17 @@ export function createCountingExecRunner(base: ExecRunner): {
   calls: () => number;
 } {
   let calls = 0;
-  return {
-    runner: {
-      exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
-        calls += 1;
-        return base.exec(command, opts);
-      },
+  const runner: ExecRunner & { base: ExecRunner } = {
+    // The wrapped runner, so a caller can key shared state (the resident AX
+    // helper) on the transport instead of on this per-action wrapper.
+    base,
+    exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+      calls += 1;
+      return base.exec(command, opts);
     },
+  };
+  return {
+    runner,
     calls: () => calls,
   };
 }

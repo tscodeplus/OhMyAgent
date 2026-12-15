@@ -26,8 +26,8 @@
 // permission — the tool probes the AX API first so the common
 // no-permission case is still reported.
 
-import { createHash } from 'node:crypto';
 import type { ExecRunner } from './ssh-actions-common.js';
+import { DarwinAxClient, darwinAxPaths } from './darwin-ax-client.js';
 import type { Action, ActionResult, ActionType, AppInfo, UIElement } from './types.js';
 import {
   quoteShellArg,
@@ -95,6 +95,8 @@ const MAC_KEYCODE_RETURN = 36;
 export const SWIFT_AX_TOOL_SOURCE = `import ApplicationServices
 import Foundation
 import CoreGraphics
+import AppKit
+import IOKit
 
 // ================= helpers =================
 
@@ -237,7 +239,14 @@ func cmdSetValue(_ pid: pid_t, _ path: [Int], _ b64: String) {
     let err = AXUIElementSetAttributeValue(target, "AXValue" as CFString, text as CFString)
     if err.rawValue == -25211 { fail("API_DISABLED") }
     if err != AXError.success { fail("SET_VALUE_FAILED") }
-    print(json(["ok": true]))
+    // Read back the value: a successful AXSetValue is not proof the field
+    // accepted it (read-only fields, formatters, secure fields).
+    var out: [String: Any] = ["ok": true]
+    if let readback = ax(target, "AXValue" as CFString) as? String {
+        out["verified"] = readback == text
+        out["observedChanges"] = ["value": readback == text ? "updated" : "unchanged"]
+    }
+    print(json(out))
 }
 
 // ================= confirmfocused =================
@@ -284,6 +293,16 @@ func cmdConfirmPath(_ pid: pid_t, _ path: [Int]) {
 
 // ================= postkey =================
 
+// Value of the app's focused element, for post-action readback. Returns nil
+// when no focused element or no readable value exists.
+func focusedValue(_ app: AXUIElement) -> String? {
+    guard let focused = ax(app, "AXFocusedUIElement" as CFString) else { return nil }
+    let el = focused as! AXUIElement
+    if let s = ax(el, "AXValue" as CFString) as? String { return s }
+    if let n = ax(el, "AXValue" as CFString) as? NSNumber { return n.stringValue }
+    return nil
+}
+
 func cmdPostKey(_ pid: pid_t, _ code: CGKeyCode, _ flags: UInt64, _ repeatCount: Int) {
     let app = AXUIElementCreateApplication(pid)
     if apiDisabled(app) { fail("API_DISABLED") }
@@ -295,10 +314,40 @@ func cmdPostKey(_ pid: pid_t, _ code: CGKeyCode, _ flags: UInt64, _ repeatCount:
         down.flags = CGEventFlags(rawValue: flags)
         up.flags = CGEventFlags(rawValue: flags)
     }
+    let before = focusedValue(app)
     for _ in 0..<repeatCount {
         down.postToPid(pid)
         up.postToPid(pid)
     }
+    let after = focusedValue(app)
+    var out: [String: Any] = ["ok": true]
+    if let a = after {
+        let changed = before != a
+        out["verified"] = changed
+        out["observedChanges"] = ["focusedValue": changed ? "changed" : "unchanged"]
+    }
+    print(json(out))
+}
+
+// Background unicode text posting: keys with no US keycode (CJK, emoji) cannot
+// be expressed as a virtual key code, so the text is attached to the event
+// itself (CGEventKeyboardSetUnicodeString) and still posted into the leased
+// app's queue with CGEventPostToPid — no foreground, no global key stream.
+func cmdPostUnicode(_ pid: pid_t, _ b64: String) {
+    let app = AXUIElementCreateApplication(pid)
+    if apiDisabled(app) { fail("API_DISABLED") }
+    guard let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+        fail("EMPTY_TEXT")
+    }
+    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+        fail("EVENT_CREATE_FAILED")
+    }
+    var utf16 = Array(text.utf16)
+    CGEventKeyboardSetUnicodeString(down, utf16.count, &utf16)
+    CGEventKeyboardSetUnicodeString(up, utf16.count, &utf16)
+    down.postToPid(pid)
+    up.postToPid(pid)
     print(json(["ok": true]))
 }
 
@@ -376,7 +425,52 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
     let err = AXUIElementSetAttributeValue(scrollEl, "AXValue" as CFString, NSNumber(value: clamped))
     if err.rawValue == -25211 { fail("API_DISABLED") }
     if err != AXError.success { fail("SET_VALUE_FAILED") }
-    print(json(["ok": true]))
+    // Read back the scrollbar position: the set can be clamped or ignored.
+    let after = (ax(scrollEl, "AXValue" as CFString) as? NSNumber)?.doubleValue ?? Double.nan
+    var out: [String: Any] = ["ok": true]
+    if !after.isNaN {
+        out["verified"] = after != val
+        out["observedChanges"] = ["scrollValue": after]
+    }
+    print(json(out))
+}
+
+// ================= frontmost / idle / name =================
+
+// The frontmost app's pid, read through the AX system-wide element instead of
+// spawning an osascript process. nil when the AX API is unavailable.
+func frontmostPid() -> pid_t? {
+    let sys = AXUIElementCreateSystemWide()
+    guard let appRef = ax(sys, "AXFocusedApplication" as CFString) else { return nil }
+    var fgPid: pid_t = 0
+    if AXUIElementGetPid(appRef as! AXUIElement, &fgPid) == AXError.success { return fgPid }
+    return nil
+}
+
+func appName(_ pid: pid_t) -> String {
+    if let name = NSRunningApplication(processIdentifier: pid)?.localizedName, !name.isEmpty {
+        return name
+    }
+    return (ax(AXUIElementCreateApplication(pid), "AXTitle" as CFString) as? String) ?? ""
+}
+
+// Seconds since the user's last HID input, straight from IOKit (the number
+// ioreg prints as HIDIdleTime) instead of an ioreg | awk pipeline. -1 when
+// the property cannot be read.
+func userIdleSeconds() -> Double {
+    var iterator: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"), &iterator) == KERN_SUCCESS else {
+        return -1
+    }
+    defer { IOObjectRelease(iterator) }
+    let service = IOIteratorNext(iterator)
+    guard service != 0 else { return -1 }
+    defer { IOObjectRelease(service) }
+    guard let prop = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0) else {
+        return -1
+    }
+    guard let num = prop.takeRetainedValue() as? NSNumber else { return -1 }
+    return num.doubleValue / 1_000_000_000.0
 }
 
 // ================= windowid =================
@@ -408,45 +502,160 @@ func cmdWindowId(_ pid: pid_t) {
     }
 }
 
+// ================= dispatch =================
+
+func dispatch(_ args: [String]) {
+    guard args.count >= 2 else { fail("USAGE") }
+    switch args[1] {
+    case "probe":
+        let sysProbe = AXUIElementCreateSystemWide()
+        let errProbe = axErr(sysProbe, "AXRole" as CFString)
+        print(json(["ok": errProbe == AXError.success]))
+    case "tree":
+        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdTree(pid)
+    case "press":
+        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdPress(pid, parsePath(args[3]))
+    case "setvalue":
+        guard args.count >= 5, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdSetValue(pid, parsePath(args[3]), args[4])
+    case "postkey":
+        guard args.count >= 6, let pid = pid_t(args[2]), let code = CGKeyCode(args[3]),
+              let flags = UInt64(args[4]), let rep = Int(args[5]) else { fail("ARGS") }
+        cmdPostKey(pid, code, flags, rep)
+    case "postunicode":
+        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdPostUnicode(pid, args[3])
+    case "confirmfocused":
+        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdConfirmFocused(pid)
+    case "confirmpath":
+        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdConfirmPath(pid, parsePath(args[3]))
+    case "hitpress":
+        guard args.count >= 5, let pid = pid_t(args[2]), let x = Float(args[3]), let y = Float(args[4]) else { fail("ARGS") }
+        cmdHitPress(pid, x, y)
+    case "scroll":
+        guard args.count >= 6, let pid = pid_t(args[2]), let rep = Int(args[5]) else { fail("ARGS") }
+        cmdScroll(pid, parsePath(args[3]), args[4], rep)
+    case "windowid":
+        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        cmdWindowId(pid)
+    case "frontmost":
+        let fg = frontmostPid() ?? 0
+        let out: [String: Any] = ["ok": fg > 0, "pid": Int(fg), "name": fg > 0 ? appName(fg) : ""]
+        print(json(out))
+    case "idle":
+        print(json(["ok": true, "idleSeconds": userIdleSeconds()]))
+    case "name":
+        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        print(json(["ok": true, "name": appName(pid)]))
+    default:
+        fail("UNKNOWN_CMD")
+    }
+}
+
+// ================= server (resident helper) =================
+
+// One request is handled in a forked child so the command implementations
+// keep their exact one-shot semantics (they print one JSON object and may
+// exit on failure) without ever killing the resident server. The parent
+// forwards the child's stdout as the response line tagged with the request
+// id. No exec, no swiftc, no process startup — the expensive part is gone.
+func runChild(_ argv: [String]) -> String {
+    var fds: [Int32] = [0, 0]
+    guard pipe(&fds) == 0 else { return "" }
+    let pid = fork()
+    if pid == 0 {
+        close(fds[0])
+        dup2(fds[1], STDOUT_FILENO)
+        close(fds[1])
+        setbuf(stdout, nil)
+        dispatch(["oma-ax"] + argv)
+        exit(0)
+    }
+    close(fds[1])
+    let handle = FileHandle(fileDescriptor: fds[0], closeOnDealloc: true)
+    let data = handle.readDataToEndOfFile()
+    var status: Int32 = 0
+    waitpid(pid, &status, 0)
+    return String(data: data, encoding: .utf8) ?? ""
+}
+
+func handleRequest(_ line: String) {
+    guard !line.isEmpty, let data = line.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+    let reqId = (obj["id"] as? Int) ?? 0
+    let ops = (obj["ops"] as? [[String: Any]]) ?? []
+    var results: [Any] = []
+    for op in ops {
+        var argv: [String] = []
+        if let arr = op["argv"] as? [String] {
+            argv = arr
+        } else if let text = op["line"] as? String {
+            argv = text.split(separator: " ").map(String.init)
+        }
+        let out = runChild(argv).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let d = out.data(using: .utf8),
+           let parsed = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+            results.append(parsed)
+        } else {
+            results.append(["ok": false, "error": "NO_OUTPUT"])
+        }
+    }
+    if results.count == 1, var single = results[0] as? [String: Any] {
+        single["id"] = reqId
+        print(json(single))
+    } else {
+        print(json(["id": reqId, "results": results]))
+    }
+    fflush(stdout)
+}
+
+// Polls the request file (the Node client appends one JSON line per request)
+// and answers on stdout (the launcher redirects it to the response file).
+// Complete lines only: a partially written line stays buffered until its
+// newline arrives.
+func runServer(_ requestPath: String) {
+    print(json(["ready": true]))
+    fflush(stdout)
+    var offset: UInt64 = 0
+    var pending = ""
+    var lastActivity = Date()
+    while true {
+        guard let fh = FileHandle(forReadingAtPath: requestPath) else {
+            usleep(100_000)
+            continue
+        }
+        fh.seek(toFileOffset: offset)
+        let data = fh.readDataToEndOfFile()
+        offset = fh.offsetInFile
+        fh.closeFile()
+        if data.isEmpty {
+            // Reclaim an unused helper instead of leaving it behind forever;
+            // the client restarts one lazily on the next request.
+            if Date().timeIntervalSince(lastActivity) > 600 { exit(0) }
+            usleep(50_000)
+            continue
+        }
+        lastActivity = Date()
+        pending += String(data: data, encoding: .utf8) ?? ""
+        while let nl = pending.firstIndex(of: "\n") {
+            let line = String(pending[..<nl])
+            pending = String(pending[pending.index(after: nl)...])
+            handleRequest(line)
+        }
+    }
+}
+
 // ================= main =================
 
-let args = CommandLine.arguments
-guard args.count >= 2 else { fail("USAGE") }
-switch args[1] {
-case "probe":
-    let sysProbe = AXUIElementCreateSystemWide()
-    let errProbe = axErr(sysProbe, "AXRole" as CFString)
-    print(json(["ok": errProbe == AXError.success]))
-case "tree":
-    guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdTree(pid)
-case "press":
-    guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdPress(pid, parsePath(args[3]))
-case "setvalue":
-    guard args.count >= 5, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdSetValue(pid, parsePath(args[3]), args[4])
-case "postkey":
-    guard args.count >= 6, let pid = pid_t(args[2]), let code = CGKeyCode(args[3]),
-          let flags = UInt64(args[4]), let rep = Int(args[5]) else { fail("ARGS") }
-    cmdPostKey(pid, code, flags, rep)
-case "confirmfocused":
-    guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdConfirmFocused(pid)
-case "confirmpath":
-    guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdConfirmPath(pid, parsePath(args[3]))
-case "hitpress":
-    guard args.count >= 5, let pid = pid_t(args[2]), let x = Float(args[3]), let y = Float(args[4]) else { fail("ARGS") }
-    cmdHitPress(pid, x, y)
-case "scroll":
-    guard args.count >= 6, let pid = pid_t(args[2]), let rep = Int(args[5]) else { fail("ARGS") }
-    cmdScroll(pid, parsePath(args[3]), args[4], rep)
-case "windowid":
-    guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
-    cmdWindowId(pid)
-default:
-    fail("UNKNOWN_CMD")
+let cliArgs = CommandLine.arguments
+if cliArgs.count >= 3 && cliArgs[1] == "--server" {
+    runServer(cliArgs[2])
+} else {
+    dispatch(cliArgs)
 }
 `;
 
@@ -456,51 +665,89 @@ interface SwiftAxResult {
   elements?: RawAxElement[];
   truncated?: boolean;
   id?: number;
+  pid?: number;
+  name?: string;
+  idleSeconds?: number;
+  verified?: boolean;
+  observedChanges?: Record<string, unknown>;
 }
 
-const AX_TOOL_HASH = createHash('sha256').update(SWIFT_AX_TOOL_SOURCE).digest('hex').slice(0, 16);
 // The compiled tool is cached under the user's app-support dir, keyed by the
-// source hash — NOT /tmp. /tmp is world-writable (any process can overwrite
-// the binary or trigger a rebuild) and is cleared on reboot, which twice
-// silently regressed the AX layer to an older embedded source during the
-// macOS 15 regression hunt. A hash-named binary is immutable: the embedded
-// source never changes, so the tool is compiled at most once per install
-// and the old mtime-compare dance disappears entirely.
-const AX_TOOL_DIR = '$HOME/Library/Application Support/OhMyAgent';
-const AX_TOOL_SRC = `${AX_TOOL_DIR}/oma-ax-${AX_TOOL_HASH}.swift`;
-const AX_TOOL_BIN = `${AX_TOOL_DIR}/oma-ax-${AX_TOOL_HASH}`;
+// source hash (see darwinAxPaths) — NOT /tmp. /tmp is world-writable (any
+// process can overwrite the binary or trigger a rebuild) and is cleared on
+// reboot, which twice silently regressed the AX layer to an older embedded
+// source during the macOS 15 regression hunt. A hash-named binary is
+// immutable: the embedded source never changes, so the tool is compiled at
+// most once per install and the old mtime-compare dance disappears entirely.
+// The resident helper keeps one process per transport alive (see
+// darwin-ax-client.ts); the same hash-keyed binary backs its one-shot CLI.
 
 /**
- * Run the Swift AX tool through the runner. A normal call is one mkdir +
- * one `-x` check + exec of the hash-keyed binary; only the first call per
- * embedded source compiles (to a per-pid temp, atomically renamed into
- * place so concurrent first calls never interleave a partial binary). A
- * failed compile emits a JSON error, so callers see COMPILE_FAILED instead
- * of a silent null. Returns the parsed JSON result, or null when the
- * command fails or stdout is not valid JSON — callers must treat null as
- * a graceful degradation signal, never throw.
+ * Resident AX clients, one per transport. Keyed by the base runner so a
+ * per-action counting wrapper reuses the same helper process.
+ */
+const darwinAxClients = new WeakMap<object, DarwinAxClient>();
+
+function darwinAxClientKey(runner: ExecRunner): object {
+  const base = (runner as ExecRunner & { base?: ExecRunner }).base;
+  return (base ?? runner) as object;
+}
+
+export function getDarwinAxClient(runner: ExecRunner): DarwinAxClient {
+  const key = darwinAxClientKey(runner);
+  let client = darwinAxClients.get(key);
+  if (!client || client.isStopped) {
+    client = new DarwinAxClient({ source: SWIFT_AX_TOOL_SOURCE });
+    darwinAxClients.set(key, client);
+  }
+  return client;
+}
+
+/**
+ * Run the Swift AX tool through the resident helper. A normal call is one
+ * helper round trip (no swiftc check, no per-action process start): the
+ * helper is compiled once per embedded source and kept alive per transport.
+ * Returns the parsed JSON result, or null when the command fails or emits no
+ * valid JSON — callers must treat null as a graceful degradation signal,
+ * never throw.
  */
 export async function runSwiftAx(
   runner: ExecRunner,
   args: string[],
   timeoutMs = AX_TOOL_TIMEOUT_MS,
 ): Promise<SwiftAxResult | null> {
+  return (await getDarwinAxClient(runner).request(runner, args, {
+    timeoutMs,
+  })) as SwiftAxResult | null;
+}
+
+/** One helper round trip for several subcommands (merged queries, C2). */
+export async function runSwiftAxBatch(
+  runner: ExecRunner,
+  ops: string[][],
+  timeoutMs = AX_TOOL_TIMEOUT_MS,
+): Promise<(SwiftAxResult | null)[]> {
+  const results = await getDarwinAxClient(runner).requestBatch(runner, ops, { timeoutMs });
+  return results as (SwiftAxResult | null)[];
+}
+
+/**
+ * One-shot CLI mode for diagnostics: exec the already-compiled hash-keyed
+ * binary directly, without the resident server. Same JSON contract as the
+ * helper.
+ */
+export async function runSwiftAxOnce(
+  runner: ExecRunner,
+  args: string[],
+  timeoutMs = AX_TOOL_TIMEOUT_MS,
+): Promise<SwiftAxResult | null> {
+  const paths = darwinAxPaths(SWIFT_AX_TOOL_SOURCE);
   try {
-    const srcB64 = Buffer.from(SWIFT_AX_TOOL_SOURCE, 'utf8').toString('base64');
-    const bin = `"${AX_TOOL_BIN}"`;
-    const cmd =
-      `mkdir -p "${AX_TOOL_DIR}" && ` +
-      `( [ -x ${bin} ] || ` +
-      `  { echo ${srcB64} | base64 -d > "${AX_TOOL_SRC}" && ` +
-      `    swiftc -O "${AX_TOOL_SRC}" -o "${AX_TOOL_BIN}.$$" && mv "${AX_TOOL_BIN}.$$" "${AX_TOOL_BIN}" || ` +
-      `    { echo '{"ok":false,"error":"COMPILE_FAILED"}'; exit 1; }; } ) && ` +
-      `${bin} ${args.join(' ')}`;
-    const res = await runner.exec(cmd, { timeoutMs });
+    const res = await runner.exec(`"${paths.binary}" ${args.join(' ')}`, { timeoutMs });
     const trimmed = res.stdout.trim();
     if (!trimmed) return null;
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object') return parsed as SwiftAxResult;
-    return null;
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? (parsed as SwiftAxResult) : null;
   } catch {
     return null;
   }
@@ -703,70 +950,56 @@ export function macActivateAppCommand(pid: number): string {
 }
 
 /**
- * Query whether the process is the frontmost app via System Events.
- * Returns undefined when the query itself fails (TCC or app-not-visible) —
- * callers must not block on an unknown answer.
+ * One helper round trip for the foreground facts the focus guard needs:
+ * frontmost pid/name and user idle seconds (IOHIDIdleTime read natively
+ * inside the helper, no ioreg/osascript processes). Unknown fields are
+ * omitted — callers must never block on an unknown answer.
  */
-async function isAppFrontmost(runner: ExecRunner, pid: number): Promise<boolean | undefined> {
-  try {
-    const res = await runner.exec(
-      `osascript -e 'tell application "System Events" to get frontmost of (first process whose unix id is ${pid})'`,
-    );
-    return res.stdout.trim() === 'true';
-  } catch {
-    return undefined;
+interface ForegroundProbe {
+  frontmostPid?: number;
+  frontmostName?: string;
+  idleSeconds?: number;
+}
+
+async function probeForeground(runner: ExecRunner): Promise<ForegroundProbe> {
+  const [frontmost, idle] = await runSwiftAxBatch(runner, [['frontmost'], ['idle']]);
+  const probe: ForegroundProbe = {};
+  if (typeof frontmost?.pid === 'number' && frontmost.pid > 0) {
+    probe.frontmostPid = frontmost.pid;
   }
+  if (typeof frontmost?.name === 'string' && frontmost.name) {
+    probe.frontmostName = frontmost.name;
+  }
+  if (typeof idle?.idleSeconds === 'number' && idle.idleSeconds >= 0) {
+    probe.idleSeconds = idle.idleSeconds;
+  }
+  return probe;
 }
 
 /**
  * Bring the app to the front and verify it actually became frontmost.
- * Used before degraded synthesized-input fallbacks (`key code` / keystroke)
- * so the keys land in the leased app instead of whatever the user has on
- * top — mirrors the Windows SetForegroundWindow + verification pattern.
+ * Used only before degraded synthesized-input fallbacks (`key code` /
+ * keystroke) so the keys land in the leased app instead of whatever the
+ * user has on top — mirrors the Windows SetForegroundWindow + verification
+ * pattern. The background AX/CGEvent routes never call this (C4).
  */
 async function ensureAppFrontmost(runner: ExecRunner, pid: number): Promise<boolean> {
   try {
     await runner.exec(macActivateAppCommand(pid));
-    const now = await isAppFrontmost(runner, pid);
-    return now === true;
+    const probe = await probeForeground(runner);
+    return probe.frontmostPid === pid;
   } catch {
     return false;
   }
 }
 
 /**
- * The pid of the app currently holding the foreground (System Events query),
+ * The pid of the app currently holding the foreground (helper query),
  * undefined when the query fails (TCC, no frontmost app) — callers must not
  * block on an unknown answer.
  */
 async function getFrontmostPid(runner: ExecRunner): Promise<number | undefined> {
-  try {
-    const res = await runner.exec(
-      `osascript -e 'tell application "System Events" to get unix id of first process whose frontmost is true'`,
-    );
-    const pid = parseInt(res.stdout.trim(), 10);
-    return isNaN(pid) ? undefined : pid;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Whether the user touched the keyboard/mouse within the last 3 seconds
- * (HIDIdleTime via ioreg, seconds). Unknown (command failed / unparseable)
- * means idle — the guard must never block on an unknown answer.
- */
-async function isUserActive(runner: ExecRunner): Promise<boolean> {
-  try {
-    const res = await runner.exec(
-      `ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print $NF/1000000000; exit}'`,
-    );
-    const idleSec = parseFloat(res.stdout.trim());
-    if (isNaN(idleSec)) return false;
-    return idleSec < 3;
-  } catch {
-    return false;
-  }
+  return (await probeForeground(runner)).frontmostPid;
 }
 
 interface FrontmostSwap {
@@ -787,12 +1020,14 @@ interface FrontmostSwap {
  */
 async function requireFrontmostForInput(runner: ExecRunner, pid?: number): Promise<FrontmostSwap> {
   if (pid === undefined || pid <= 0) return { ok: true };
-  const frontmost = await isAppFrontmost(runner, pid);
-  if (frontmost === true) return { ok: true };
-  if (await isUserActive(runner)) {
+  // One helper round trip answers "is the leased app frontmost?" and "is the
+  // user active?" together.
+  const probe = await probeForeground(runner);
+  if (probe.frontmostPid === pid) return { ok: true };
+  if (probe.idleSeconds !== undefined && probe.idleSeconds < 3) {
     return { ok: false, error: 'User is actively using the computer; retry later' };
   }
-  const prevFgPid = await getFrontmostPid(runner);
+  const prevFgPid = probe.frontmostPid;
   if (!(await ensureAppFrontmost(runner, pid))) {
     return { ok: false, error: 'Could not foreground target app' };
   }
@@ -859,22 +1094,14 @@ export const DARWIN_LOCKED_NOTICE =
   'unlocked — ask the user to unlock the Mac; do not attempt to type credentials.';
 
 /**
- * Resolve the CGWindowNumber of the app's largest on-screen window, or
- * undefined when the query fails / the app has no on-screen window. The
- * Swift tool emits {} when the app has no on-screen window (minimized /
- * hidden / no windows) so the caller falls back to a full-screen capture.
- */
-async function getWindowIdForPid(runner: ExecRunner, pid: number): Promise<number | undefined> {
-  const result = await runSwiftAx(runner, ['windowid', String(pid)]);
-  const id = result?.id;
-  return typeof id === 'number' && id > 0 ? id : undefined;
-}
-
-/**
  * Read the current state of the remote macOS desktop: screenshot, front
  * process name and the accessibility (AX) tree. Every step degrades
- * gracefully (never throws): a failed/non-JSON JXA result silently yields
- * an empty element list.
+ * gracefully (never throws): a failed/non-JSON helper result silently
+ * yields an empty element list.
+ *
+ * One helper round trip answers the whole query (C2): frontmost pid/name,
+ * the AX tree, the leased app's name and its CGWindowNumber. Only the
+ * screenshot stays a separate call, and only when it was asked for.
  *
  * @param pid target app pid for the AX tree; 0 (default) = focused app.
  */
@@ -884,87 +1111,58 @@ export async function readDarwinWindowState(
   pid?: number,
   options?: { screenshot?: boolean },
 ): Promise<DarwinWindowState> {
+  const targetPid = pid !== undefined && pid > 0 ? pid : 0;
+  // Frontmost name identifies the locked-screen case (loginwindow); with a
+  // lease pid the app's own name is the title. NOTE: `front process` is NOT
+  // reliable here — on macOS 15 it reports "loginwindow" even when the screen
+  // is unlocked and a real app is frontmost (observed with OhMyAgent:
+  // lsappinfo front + `frontmost is true` said ohmyagent-desktop while
+  // `front process` said loginwindow). The AX frontmost query reflects the
+  // actual focused app (loginwindow only when the lock/login UI really covers
+  // the screen), so lock detection keys on it.
+  const ops: string[][] = [['frontmost'], ['tree', String(targetPid)]];
+  if (targetPid > 0) ops.push(['name', String(targetPid)], ['windowid', String(targetPid)]);
+  const [frontmost, treeResult, nameResult, windowResult] = await runSwiftAxBatch(runner, ops);
+
   // The leased app is launched in the background (open -g) and stays
   // non-frontmost, so a full-screen capture shows whatever IS frontmost
   // (the desktop / the user's app) — never the leased app. When the pid is
   // known, capture the app's own window instead (screencapture -l grabs the
   // window's content even when it is occluded), falling back to the full
-  // screen when no window id can be resolved.
+  // screen when no window id can be resolved. Capture + base64 + cleanup are
+  // one exec: two processes, one round trip.
   let screenshotBase64 = '';
-  // A witness/readback call only needs the tree: skip screencapture, base64
-  // and the temp-file cleanup entirely.
   if (options?.screenshot !== false) {
-    if (pid !== undefined && pid > 0) {
-      const windowId = await getWindowIdForPid(runner, pid);
-      if (windowId) {
-        try {
-          await runner.exec(`screencapture -x -l ${windowId} /tmp/cua_${leaseId}.png`);
-          const b64Result = await runner.exec(`base64 -i /tmp/cua_${leaseId}.png`);
-          screenshotBase64 = b64Result.stdout.trim();
-        } catch {
-          /* window capture failed — full-screen fallback below */
-        }
-      }
-    }
-    if (!screenshotBase64) {
-      try {
-        await runner.exec(`screencapture -x -T0 /tmp/cua_${leaseId}.png`);
-        const b64Result = await runner.exec(`base64 -i /tmp/cua_${leaseId}.png`);
-        screenshotBase64 = b64Result.stdout.trim();
-      } catch {
-        /* screencapture failed */
-      }
-    }
-    await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
-  }
-
-  // Frontmost app name: identifies the locked-screen case (loginwindow) and
-  // is the fallback title when no pid is available. NOTE: `front process`
-  // is NOT reliable here — on macOS 15 it reports "loginwindow" even when
-  // the screen is unlocked and a real app is frontmost (observed with
-  // OhMyAgent: lsappinfo front + `frontmost is true` said ohmyagent-desktop
-  // while `front process` said loginwindow). The frontmost query reflects
-  // the actual top window (loginwindow only when the lock/login UI really
-  // covers the screen), so lock detection keys on it.
-  let windowTitle = '';
-  let locked = false;
-  try {
-    const titleResult = await runner.exec(
-      `osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'`,
-    );
-    windowTitle = truncateStdout(titleResult.stdout.trim());
-    locked = windowTitle.toLowerCase() === 'loginwindow';
-  } catch {
-    /* Non-critical */
-  }
-
-  // With a lease pid, the state should describe the LEASED app (e.g.
-  // "Safari"), not whatever holds the foreground — the background-launched
-  // app is usually not frontmost, and "Finder"/"loginwindow" would mislead
-  // the agent about what the snapshot shows.
-  if (pid !== undefined && pid > 0) {
+    const windowId =
+      typeof windowResult?.id === 'number' && windowResult.id > 0 ? windowResult.id : undefined;
+    const capture =
+      windowId !== undefined ? `screencapture -x -l ${windowId}` : 'screencapture -x -T0';
+    const tmp = `/tmp/cua_${leaseId}.png`;
     try {
-      const nameResult = await runner.exec(
-        `osascript -e 'tell application "System Events" to get name of first process whose unix id is ${pid}'`,
-      );
-      const name = nameResult.stdout.trim();
-      if (name) windowTitle = truncateStdout(name);
+      const b64Result = await runner.exec(`${capture} ${tmp} && base64 -i ${tmp}; rm -f ${tmp}`);
+      screenshotBase64 = b64Result.stdout.trim();
     } catch {
-      /* keep the front-process name */
+      /* screencapture failed */
     }
   }
 
-  // AX tree. runSwiftAx returns null when the tool fails / output is not
+  const frontmostName = typeof frontmost?.name === 'string' ? frontmost.name.trim() : '';
+  let windowTitle = truncateStdout(frontmostName);
+  const locked = frontmostName.toLowerCase() === 'loginwindow';
+  if (targetPid > 0 && typeof nameResult?.name === 'string' && nameResult.name.trim()) {
+    windowTitle = truncateStdout(nameResult.name.trim());
+  }
+
+  // AX tree. The helper returns null when the tool fails / output is not
   // valid JSON — we yield an empty list and surface an axError instead.
   let elements: UIElement[] = [];
   let axError: string | undefined;
-  const treeResult = await runSwiftAx(runner, ['tree', String(pid ?? 0)]);
   if (treeResult?.ok === true && Array.isArray(treeResult.elements)) {
     elements = treeResult.elements.map(mapRawElement);
   } else if (treeResult?.error === 'API_DISABLED') {
     axError = AX_API_DISABLED_MESSAGE;
   } else if (treeResult === null) {
-    // The JXA script itself failed (non-JSON output / exec error) — with
+    // The helper itself failed (non-JSON output / exec error) — with
     // missing Accessibility permission the AX API can reject the process
     // with errors other than API_DISABLED, which aborts the whole script.
     // Surface that instead of reporting a silently empty tree.
@@ -1240,7 +1438,9 @@ export async function performDarwinAction(
             el.elementId,
             textB64,
           ]);
-          if (result?.ok === true) return { ok: true, action: action.type };
+          if (result?.ok === true) {
+            return { ok: true, action: action.type, ...extractActionMeta(result) };
+          }
           // Fall through to activate + keystroke degradation on AX failure.
         }
       }
@@ -1303,8 +1503,7 @@ export async function performDarwinAction(
       }
       // Primary path: background delivery via CGEventPostToPid straight into
       // the leased app's event queue — no foreground requirement, no global
-      // keyboard stream. Only possible with a target pid; keys without a
-      // US-layout keycode (e.g. CJK) skip straight to the fallback.
+      // keyboard stream. Only possible with a target pid.
       if (keyEvent && pid !== undefined && pid > 0) {
         const result = await runSwiftAx(runner, [
           'postkey',
@@ -1313,11 +1512,27 @@ export async function performDarwinAction(
           String(keyEvent.flags),
           '1',
         ]);
-        if (result?.ok === true) return { ok: true, action: action.type };
+        if (result?.ok === true) {
+          return { ok: true, action: action.type, ...extractActionMeta(result) };
+        }
         if (result?.error === 'API_DISABLED') {
           return { ok: false, action: action.type, error: AX_API_DISABLED_MESSAGE };
         }
         // Other JXA failures degrade to synthesized input below.
+      }
+      // Keys without a US-layout keycode (CJK, emoji) are still delivered in
+      // the background: the text rides on the event itself
+      // (CGEventKeyboardSetUnicodeString) and is posted to the leased pid.
+      if (!keyEvent && pid !== undefined && pid > 0) {
+        const b64 = Buffer.from(action.key, 'utf8').toString('base64');
+        const result = await runSwiftAx(runner, ['postunicode', String(pid), b64]);
+        if (result?.ok === true) {
+          return { ok: true, action: action.type, mechanism: 'cgevent:pid' };
+        }
+        if (result?.error === 'API_DISABLED') {
+          return { ok: false, action: action.type, error: AX_API_DISABLED_MESSAGE };
+        }
+        // Unicode delivery failed too — explicit foreground fallback below.
       }
       // Degraded path: System Events key code / keystroke posts into the
       // FRONTMOST app. Ensure the leased app is frontmost first (activate +
@@ -1365,7 +1580,9 @@ export async function performDarwinAction(
             direction,
             String(axRepeat),
           ]);
-          if (result?.ok === true) return { ok: true, action: action.type };
+          if (result?.ok === true) {
+            return { ok: true, action: action.type, ...extractActionMeta(result) };
+          }
           // Fall through to arrow-key degradation on AX failure.
         }
       }
@@ -1388,7 +1605,9 @@ export async function performDarwinAction(
           '0',
           String(repeat),
         ]);
-        if (result?.ok === true) return { ok: true, action: action.type };
+        if (result?.ok === true) {
+          return { ok: true, action: action.type, ...extractActionMeta(result) };
+        }
         if (result?.error === 'API_DISABLED') {
           return { ok: false, action: action.type, error: AX_API_DISABLED_MESSAGE };
         }

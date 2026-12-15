@@ -35,6 +35,7 @@ import {
   performDarwinAction,
   DARWIN_LOCKED_NOTICE,
   runSwiftAx,
+  getDarwinAxClient,
 } from '../ssh-actions-darwin.js';
 import { declareActionEffects } from '../effects.js';
 
@@ -111,15 +112,21 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     let pid: number | undefined;
     if (target.appName) {
       assertSafeAppName(target.appName);
-      // `open -g -a <name>` launches via LaunchServices without activating
-      // the app (--background: the window appears but the foreground is not
-      // stolen). Flag order matters: `open -a -g` misparses `-g` as the `-a`
-      // app-name argument and treats <name> as a file to open (failing with
-      // "Unable to find application named '-g'"). The AX tree is addressed
-      // by pid, so resolve it with an exact process-name match — pgrep -f
-      // would also match the app's helper processes (e.g. "Safari Web
-      // Content"), whose empty AX trees make every action fail.
-      await this.runner.exec(`open -g -a ${quoteShellArg(target.appName)}`);
+      if (target.activateOnly) {
+        // focus_app is the explicit request to bring the app forward: only
+        // this path activates. open_app stays background (open -g).
+        await this.runner.exec(`open -a ${quoteShellArg(target.appName)}`);
+      } else {
+        // `open -g -a <name>` launches via LaunchServices without activating
+        // the app (--background: the window appears but the foreground is not
+        // stolen). Flag order matters: `open -a -g` misparses `-g` as the `-a`
+        // app-name argument and treats <name> as a file to open (failing with
+        // "Unable to find application named '-g'"). The AX tree is addressed
+        // by pid, so resolve it with an exact process-name match — pgrep -f
+        // would also match the app's helper processes (e.g. "Safari Web
+        // Content"), whose empty AX trees make every action fail.
+        await this.runner.exec(`open -g -a ${quoteShellArg(target.appName)}`);
+      }
       for (let i = 0; i < 5 && pid === undefined; i++) {
         await new Promise((resolve) => setTimeout(resolve, 500));
         pid = await resolveAppPid(this.runner, target.appName);
@@ -151,7 +158,8 @@ export class LocalDarwinProvider implements ComputerUseProvider {
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // No cleanup needed for the local provider.
+    // Reclaim the resident AX helper; the next request restarts it lazily.
+    await getDarwinAxClient(this.runner).stop(this.runner);
   }
 
   async stop(_ctx: Ctx, _lease: Lease): Promise<void> {
