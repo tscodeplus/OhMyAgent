@@ -26,6 +26,9 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('34723aff-0c9d-49d0-9896-7ab52df8cd8a');
     expect(script).toContain('Marshal.GetComInterfaceForObject');
     expect(script).toContain('AutoSetFocusPutSlot * IntPtr.Size');
+    expect(script).toContain(
+      'AutoSetFocusPutSlot=59, ConnectionTimeoutPutSlot=61, TransactionTimeoutPutSlot=63',
+    );
     expect(script).toContain('put(p, false)');
     expect(script).toContain('[CuaUia]::FromHandle');
     expect(script).toContain('IUiaInvokePattern');
@@ -51,6 +54,8 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('PutDword(p, vt, ConnectionTimeoutPutSlot');
     expect(script).toContain('PutDword(p, vt, TransactionTimeoutPutSlot');
     expect(script).toContain('[CuaUia]::SetTimeouts(2000, 5000)');
+    // Timeouts are applied before the first helper/element access.
+    expect(script.indexOf('[CuaUia]::SetTimeouts')).toBeLessThan(script.indexOf('function FH'));
     // No managed UIAutomationClient instance is loaded to set them.
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
 
@@ -67,10 +72,23 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('function FindEl($root,$loc)');
     expect(script).toContain('function GE2($req)');
     expect(script).toContain("'TARGET_NOT_FOUND'");
-    // Rebinding is by evidence strength, not a blind DFS index retry.
-    expect(script).toContain('if ($loc.automationId)');
-    expect(script).toContain('if ($loc.nativeId)');
-    expect(script).toContain('if ($loc.indexPath)');
+    // Rebinding collects every match and fails on ambiguity instead of
+    // taking the first DFS hit; strong identity can disambiguate by path.
+    expect(script).toContain('function LocMatch($d,$path,$loc,$mode)');
+    expect(script).toContain('if (-not $loc.name -and -not $loc.value) { return $false }');
+    expect(script).toContain(
+      'if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) }',
+    );
+    expect(script).toContain('$script:LocHits.Count -eq 1');
+    expect(script).toContain('if ($script:LocHits.Count -gt 1 -and $loc.indexPath)');
+    // indexPath is tried first when present.
+    const find = script.slice(
+      script.indexOf('function FindEl($root,$loc)'),
+      script.indexOf('function GE2($req)'),
+    );
+    expect(find.indexOf('if ($loc.indexPath)')).toBeLessThan(
+      find.indexOf('if ($loc.automationId)'),
+    );
   });
 
   it('sets UTF-8 console encodings first (CJK-safe protocol)', () => {
@@ -286,6 +304,7 @@ describe('win-uia server script (PowerShell template)', () => {
     const end = script.indexOf("'close-app'");
     const focus = script.slice(start, end);
     expect(focus).toContain('SetForegroundWindow');
+    expect(focus).toContain('focusStolen=$true;foregroundRestored=$false');
     // press-key's SendKeys fallback (for apps whose UIA elements have no
     // native hwnd, e.g. Chrome/Edge) foregrounds the target first, guarded
     // by a foreground check so keys never land in a wrong window.
@@ -304,7 +323,17 @@ describe('win-uia server script (PowerShell template)', () => {
     // no-focus PostMessage route (keydown/WM_CHAR/keyup) runs first.
     expect(pressKey).toContain('if ($req.focusSteal -ne $true)');
     expect(pressKey).toContain("'FOCUS_REQUIRED'");
-    expect(pressKey).toContain('0x0102');
+    // WM_CHAR carries the character, never the virtual key ('a' -> 0x61, not
+    // the uppercased VK 0x41); Enter/Tab stay WM_KEYDOWN/UP only.
+    expect(pressKey).toContain(
+      "$ch=0; if ($req.key -eq 'Space') { $ch=0x20 } elseif ($req.key.Length -eq 1) { $ch=[int][char]$req.key[0] }",
+    );
+    expect(pressKey).toContain('PostMessage($w,0x0102,[IntPtr]$ch,$z)');
+    expect(pressKey).not.toContain('0x0102,[IntPtr]$vk');
+    // The foreground is restored in a finally block and a failed SendKeys
+    // reports focus evidence instead of silently leaving the target in front.
+    expect(pressKey).toContain('finally {');
+    expect(pressKey).toContain("'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false}");
   });
 
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline

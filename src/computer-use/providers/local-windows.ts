@@ -58,6 +58,11 @@ function pngDimensions(base64: string): { width: number; height: number } | unde
   }
 }
 
+/** A cached tree older than this is dropped even on an idle lease (P2-6). */
+export const WINDOWS_STATE_CACHE_TTL_MS = 5_000;
+/** Bound per provider instance so a session that never releases cannot grow it (P2-8). */
+export const WINDOWS_STATE_CACHE_MAX_ENTRIES = 16;
+
 interface UiaAppStateResult {
   hwnd?: number;
   gen?: number;
@@ -158,10 +163,16 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   private readonly _uiaConnectTimeoutMs?: number;
   private readonly _uiaTransactionTimeoutMs?: number;
   private _client?: UiaRequester;
-  /** B4: one cached tree per lease, invalidated only when a witness proves a change. */
+  /** B4: one cached tree per lease; TTL- and size-bounded, dropped after writes. */
   private readonly _stateCache = new Map<
     string,
-    { hwnd?: string | number; depth?: number; maxElements?: number; state: AppState }
+    {
+      hwnd?: string | number;
+      depth?: number;
+      maxElements?: number;
+      capturedAt: number;
+      state: AppState;
+    }
   >();
 
   constructor(options?: LocalWindowsProviderOptions) {
@@ -364,15 +375,18 @@ export class LocalWindowsProvider implements ComputerUseProvider {
 
     const hwnd = providerState?.hwnd ?? lease.windowId;
     const needScreenshot = options?.screenshot !== false;
+    const fresh = options?.fresh === true;
     const cached = this._stateCache.get(lease.leaseId);
     if (
+      !fresh &&
       cached &&
+      Date.now() - cached.capturedAt <= WINDOWS_STATE_CACHE_TTL_MS &&
       cached.hwnd === hwnd &&
       cached.depth === options?.depth &&
       cached.maxElements === options?.maxElements &&
       (!needScreenshot || cached.state.screenshot)
     ) {
-      // B4: reuse the tree for this lease until a witness proves it changed.
+      // B4: reuse the tree within the TTL; writes and witness reads bypass it.
       this._logger?.debug({ cmd: 'get-app-state', cached: true }, 'Windows CUA round trip');
       return needScreenshot ? cached.state : { ...cached.state, screenshot: undefined };
     }
@@ -441,10 +455,17 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       windowTitle: state.windowTitle || providerState?.windowTitle,
       ...(state.truncated ? { truncated: true } : {}),
     };
+    this._stateCache.delete(lease.leaseId);
+    while (this._stateCache.size >= WINDOWS_STATE_CACHE_MAX_ENTRIES) {
+      const oldest = this._stateCache.keys().next().value;
+      if (oldest === undefined) break;
+      this._stateCache.delete(oldest);
+    }
     this._stateCache.set(lease.leaseId, {
       hwnd,
       depth: options?.depth,
       maxElements: options?.maxElements,
+      capturedAt: Date.now(),
       state: mapped,
     });
     return mapped;
@@ -565,9 +586,10 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   }
 
   /**
-   * Map a helper response and drop the lease's cached tree only when the
-   * witness proves something changed (B4). A failed action may also have
-   * changed the tree, so it invalidates too.
+   * Map a helper response and drop the lease's cached tree after every
+   * write-capable action (all except stop). A witness-backed change is not
+   * special-cased: unproven writes can change the UI too, and the host's
+   * witness readback bypasses the cache with `fresh: true`.
    */
   private _after(
     lease: Lease,
@@ -576,11 +598,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     startedAt: number,
   ): ActionResult {
     const result = this._toResult(action, res, startedAt);
-    const changed =
-      result.verified === true ||
-      result.focusStolen === true ||
-      (result.observedChanges !== undefined && Object.keys(result.observedChanges).length > 0);
-    if (!result.ok || changed) this._stateCache.delete(lease.leaseId);
+    if (action !== 'stop') this._stateCache.delete(lease.leaseId);
     return result;
   }
 
@@ -593,6 +611,12 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         error: res.error?.message ?? 'UIA action failed',
         platformCalls: 1,
         durationMs,
+        ...(typeof res.error?.focusStolen === 'boolean'
+          ? { focusStolen: res.error.focusStolen }
+          : {}),
+        ...(typeof res.error?.foregroundRestored === 'boolean'
+          ? { foregroundRestored: res.error.foregroundRestored }
+          : {}),
         ...errorRecovery(res.error?.code),
       };
     }

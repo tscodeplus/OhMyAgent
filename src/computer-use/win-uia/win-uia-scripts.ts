@@ -599,7 +599,7 @@ function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
 # sets AutoSetFocus=false on that same instance before ElementFromHandle or any
 # pattern call. Physical PostMessage/SendKeys/coordinate fallbacks remain
 # separate and report their own foreground effects.
-function OE($id,$code,$msg) { OJ @{id=$id;ok=$false;error=@{code=$code;message=$msg}} }
+function OE($id,$code,$msg,$extra) { $e=@{code=$code;message=$msg}; if ($null -ne $extra) { foreach ($k in $extra.Keys) { $e[$k]=$extra[$k] } }; OJ @{id=$id;ok=$false;error=$e} }
 function OK($id,$r) { OJ @{id=$id;ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
@@ -721,38 +721,50 @@ function RootFor($req) {
   if ($req.elementId -and $req.elementId -match '^win-(-?\d+):') { return [IntPtr][int64]$matches[1] }
   return $S.Hwnd
 }
-function LocWalk($el,$depth,$path,$loc,$mode) {
-  if ($null -eq $el -or $depth -gt $S.MaxD) { return $null }
+function LocMatch($d,$path,$loc,$mode) {
+  switch ($mode) {
+    1 { return ([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
+    2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; return $m }
+    3 { if (-not $loc.name -and -not $loc.value) { return $false }; $m=$true; if ($loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) }; return $m }
+    4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; return $m }
+  }
+  return $false
+}
+function LocCollect($el,$depth,$path,$loc,$mode) {
+  if ($null -eq $el -or $depth -gt $S.MaxD) { return }
   $d=[CuaUia]::Describe($el)
-  if ($null -eq $d) { return $null }
+  if ($null -eq $d) { return }
   $actions=@($d.actions); $area=[int]$d.area
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
-    $m=$false
-    switch ($mode) {
-      1 { $m=([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
-      2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId) }
-      3 { $m=([string]$d.role -eq [string]$loc.role); if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) } }
-      4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) } }
-    }
-    if ($m) { return $el }
+    if (LocMatch $d $path $loc $mode) { $script:LocHits.Add(@{el=$el;path=$path}) | Out-Null }
   }
   $childTrunc=$false
   $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
   $ci=0
   foreach ($child in $children) {
-    $r=LocWalk $child ($depth+1) ($path+$ci) $loc $mode
-    if ($null -ne $r) { return $r }
+    LocCollect $child ($depth+1) ($path+$ci) $loc $mode
     $ci++
+  }
+}
+# A locator evidence class is usable only when it resolves to exactly one
+# element; duplicates are ambiguous and never silently take the first DFS hit.
+function LocUniq($root,$loc,$mode) {
+  $script:LocHits=New-Object System.Collections.ArrayList
+  LocCollect (FH $root) 0 @() $loc $mode
+  if ($script:LocHits.Count -eq 1) { return $script:LocHits[0].el }
+  if ($script:LocHits.Count -gt 1 -and $loc.indexPath) {
+    $byPath=@($script:LocHits | Where-Object { (@($_.path) -join '/') -eq (@($loc.indexPath) -join '/') })
+    if ($byPath.Count -eq 1) { return $byPath[0].el }
   }
   return $null
 }
 function FindEl($root,$loc) {
   if ($null -eq $loc -or [int64]$root -eq 0) { return $null }
-  $el=FH $root
-  if ($loc.automationId) { $r=LocWalk $el 0 @() $loc 1; if ($r) { return $r } }
-  if ($loc.nativeId) { $r=LocWalk $el 0 @() $loc 2; if ($r) { return $r } }
-  if ($loc.role -or $loc.name) { $r=LocWalk $el 0 @() $loc 3; if ($r) { return $r } }
-  if ($loc.indexPath) { $r=LocWalk $el 0 @() $loc 4; if ($r) { return $r } }
+  # indexPath is the most discriminating evidence: try it first when present.
+  if ($loc.indexPath) { $r=LocUniq $root $loc 4; if ($r) { return $r } }
+  if ($loc.automationId) { $r=LocUniq $root $loc 1; if ($r) { return $r } }
+  if ($loc.nativeId) { $r=LocUniq $root $loc 2; if ($r) { return $r } }
+  if ($loc.name -or $loc.value) { $r=LocUniq $root $loc 3; if ($r) { return $r } }
   return $null
 }
 function GE2($req) {
@@ -993,13 +1005,20 @@ if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetF
 $fg=$N::GetForegroundWindow()
 if ($fg -ne $hwnd) { OE $id 'SERVER_ERROR' 'Could not foreground target window' }
 else {
-try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk) } catch { OE $id 'SERVER_ERROR' 'SendKeys failed'; break }
+$sent=$false
+try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
-# the target before handing the foreground back to the user's window.
-Start-Sleep -m 200
+# the target before handing the foreground back to the user's window. The
+# restore runs on both success and failure.
+if ($sent) { Start-Sleep -m 200 }
 RestoreFg $prevFg $hwnd
+}
+if (-not $sent) { OE $id 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
+else {
 $fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
 OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
+}
 }
 }
 }
@@ -1013,7 +1032,7 @@ elseif ([int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
 if (UipiBlocked $w) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
 else {
 $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
-if ($req.key -eq 'Space' -or $req.key.Length -eq 1) { $N::PostMessage($w,0x0102,[IntPtr]$vk,$z) > $null }
+$ch=0; if ($req.key -eq 'Space') { $ch=0x20 } elseif ($req.key.Length -eq 1) { $ch=[int][char]$req.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,0x0102,[IntPtr]$ch,$z) > $null }
 $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
 OK $id @{key=$req.key;mechanism='postmessage:keyboard';focusStolen=$false}
 }
@@ -1044,13 +1063,20 @@ if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetF
 $fg=$N::GetForegroundWindow()
 if ($fg -ne $hwnd) { OE $id 'SERVER_ERROR' 'Could not foreground target window' }
 else {
-try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk) } catch { OE $id 'SERVER_ERROR' 'SendKeys failed'; break }
+$sent=$false
+try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
-# the target before handing the foreground back to the user's window.
-Start-Sleep -m 200
+# the target before handing the foreground back to the user's window. The
+# restore runs on both success and failure.
+if ($sent) { Start-Sleep -m 200 }
 RestoreFg $prevFg $hwnd
+}
+if (-not $sent) { OE $id 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
+else {
 $fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
 OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
+}
 }
 }
 }
@@ -1209,7 +1235,9 @@ $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCu
 if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
 }
 }
-OK $id @{hwnd=[int64]$hwnd;title=(Ttl $hwnd)}
+# Explicit user-requested focus: no restore is attempted, so report the
+# steal honestly instead of leaving the aggregate metrics blind.
+OK $id @{hwnd=[int64]$hwnd;title=(Ttl $hwnd);focusStolen=$true;foregroundRestored=$false}
 }
 }
 }
@@ -1539,7 +1567,7 @@ function FH($h) { [CuaUia]::FromHandle($h) }
 $png=[System.Drawing.Imaging.ImageFormat]::Png
 $cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
-function OE($code,$msg) { OJ @{ok=$false;error=@{code=$code;message=$msg}} }
+function OE($code,$msg,$extra) { $e=@{code=$code;message=$msg}; if ($null -ne $extra) { foreach ($k in $extra.Keys) { $e[$k]=$extra[$k] } }; OJ @{ok=$false;error=$e} }
 function OK($r) { OJ @{ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
@@ -1720,38 +1748,50 @@ function ElByIdx($el,$depth,$want,[ref]$n) {
 function FocEl($root,$depth) { [CuaUia]::Focused($root) }
 # B2: rebind a stale DFS index through locator evidence
 # (automationId -> nativeId -> role+name+value -> indexPath).
-function LocWalk($el,$depth,$path,$loc,$mode) {
-  if ($null -eq $el -or $depth -gt $MaxD) { return $null }
+function LocMatch($d,$path,$loc,$mode) {
+  switch ($mode) {
+    1 { return ([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
+    2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; return $m }
+    3 { if (-not $loc.name -and -not $loc.value) { return $false }; $m=$true; if ($loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) }; return $m }
+    4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) }; return $m }
+  }
+  return $false
+}
+function LocCollect($el,$depth,$path,$loc,$mode) {
+  if ($null -eq $el -or $depth -gt $MaxD) { return }
   $d=[CuaUia]::Describe($el)
-  if ($null -eq $d) { return $null }
+  if ($null -eq $d) { return }
   $actions=@($d.actions); $area=[int]$d.area
   if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
-    $m=$false
-    switch ($mode) {
-      1 { $m=([string]$loc.automationId -ne '' -and [string]$d.automationId -eq [string]$loc.automationId) }
-      2 { $m=([int64]$loc.nativeId -ne 0 -and [int64]$d.nativeId -eq [int64]$loc.nativeId) }
-      3 { $m=([string]$d.role -eq [string]$loc.role); if ($m -and $loc.name) { $m=([string]$d.label -eq [string]$loc.name) }; if ($m -and $loc.value) { $m=([string]$d.value -eq [string]$loc.value) } }
-      4 { $m=((@($loc.indexPath) -join '/') -eq ($path -join '/')); if ($m -and $loc.role) { $m=([string]$d.role -eq [string]$loc.role) } }
-    }
-    if ($m) { return $el }
+    if (LocMatch $d $path $loc $mode) { $script:LocHits.Add(@{el=$el;path=$path}) | Out-Null }
   }
   $childTrunc=$false
   $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
   $ci=0
   foreach ($child in $children) {
-    $r=LocWalk $child ($depth+1) ($path+$ci) $loc $mode
-    if ($null -ne $r) { return $r }
+    LocCollect $child ($depth+1) ($path+$ci) $loc $mode
     $ci++
+  }
+}
+# A locator evidence class is usable only when it resolves to exactly one
+# element; duplicates are ambiguous and never silently take the first DFS hit.
+function LocUniq($root,$loc,$mode) {
+  $script:LocHits=New-Object System.Collections.ArrayList
+  LocCollect (FH $root) 0 @() $loc $mode
+  if ($script:LocHits.Count -eq 1) { return $script:LocHits[0].el }
+  if ($script:LocHits.Count -gt 1 -and $loc.indexPath) {
+    $byPath=@($script:LocHits | Where-Object { (@($_.path) -join '/') -eq (@($loc.indexPath) -join '/') })
+    if ($byPath.Count -eq 1) { return $byPath[0].el }
   }
   return $null
 }
 function FindEl($root,$loc) {
   if ($null -eq $loc -or [int64]$root -eq 0) { return $null }
-  $el=FH $root
-  if ($loc.automationId) { $r=LocWalk $el 0 @() $loc 1; if ($r) { return $r } }
-  if ($loc.nativeId) { $r=LocWalk $el 0 @() $loc 2; if ($r) { return $r } }
-  if ($loc.role -or $loc.name) { $r=LocWalk $el 0 @() $loc 3; if ($r) { return $r } }
-  if ($loc.indexPath) { $r=LocWalk $el 0 @() $loc 4; if ($r) { return $r } }
+  # indexPath is the most discriminating evidence: try it first when present.
+  if ($loc.indexPath) { $r=LocUniq $root $loc 4; if ($r) { return $r } }
+  if ($loc.automationId) { $r=LocUniq $root $loc 1; if ($r) { return $r } }
+  if ($loc.nativeId) { $r=LocUniq $root $loc 2; if ($r) { return $r } }
+  if ($loc.name -or $loc.value) { $r=LocUniq $root $loc 3; if ($r) { return $r } }
   return $null
 }
 function LocFrom($req) {
@@ -1903,7 +1943,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
   if ($null -eq $doc -and [int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
     if (UipiBlocked $w) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
     $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
-    if ($R.key -eq 'Space' -or $R.key.Length -eq 1) { $N::PostMessage($w,0x0102,[IntPtr]$vk,$z) > $null }
+    $ch=0; if ($R.key -eq 'Space') { $ch=0x20 } elseif ($R.key.Length -eq 1) { $ch=[int][char]$R.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,0x0102,[IntPtr]$ch,$z) > $null }
     $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
     OK @{key=$R.key}
   } else {
@@ -1932,12 +1972,16 @@ Walk (FH $HWND) 0 ([ref]0) @()
       }
       $fg=$N::GetForegroundWindow()
       if ($fg -ne $hwnd) { OE 'SERVER_ERROR' 'Could not foreground target window'; break }
-      try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk) } catch { OE 'SERVER_ERROR' 'SendKeys failed'; break }
-      # SendKeys is async (SendInput enqueues and returns): let the key reach
-      # the target before handing the foreground back to the user's window.
-      Start-Sleep -m 200
-      RestoreFg $prevFg $hwnd
-      OK @{key=$R.key}
+      $sent=$false
+      try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+      finally {
+        # SendKeys is async (SendInput enqueues and returns): let the key reach
+        # the target before handing the foreground back. Restore on failure too.
+        if ($sent) { Start-Sleep -m 200 }
+        RestoreFg $prevFg $hwnd
+      }
+      if (-not $sent) { OE 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
+      else { OK @{key=$R.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=($N::GetForegroundWindow() -eq $prevFg)} }
     }
   }
 }`,
