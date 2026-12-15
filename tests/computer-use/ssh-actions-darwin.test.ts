@@ -630,11 +630,12 @@ describe('SSHComputerUseProvider macOS support', () => {
     });
     expect(result.ok).toBe(true);
     const calls = execFn.mock.calls.map((c) => c[0] as string);
-    expect(
-      calls.some((c) =>
-        c.includes('set frontmost of (first process whose unix id is 4242) to true'),
-      ),
-    ).toBe(true);
+    const activation = calls.find((c) =>
+      c.includes('set frontmost of (first process whose unix id is 4242) to true'),
+    );
+    expect(activation).toBeDefined();
+    // Activation and its frontmost verification share one SSH round trip.
+    expect(activation).toContain('"frontmost"');
     expect(calls[calls.length - 1]).toContain('key code 36');
   });
 

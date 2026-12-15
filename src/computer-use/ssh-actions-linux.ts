@@ -17,15 +17,17 @@ import type { ExecRunner, ActionResultMeta } from './ssh-actions-common.js';
 import type {
   Action,
   ActionResult,
-  ActionEffect,
   AppInfo,
   ComputerUseCapabilities,
   UIElement,
   WindowInfo,
 } from './types.js';
-import { quoteShellArg, truncateStdout, errorRecoveryForCode } from './ssh-actions-common.js';
+import { truncateStdout, errorRecoveryForCode, runSectionedCommand } from './ssh-actions-common.js';
+import type { SectionOutput } from './ssh-actions-common.js';
 import {
   LinuxAtspiHelper,
+  buildAtspiOnceRequestCommand,
+  parseAtspiHelperOutput,
   type AtspiHelperResponse,
   type AtspiHelperWitness,
 } from './linux-atspi-helper.js';
@@ -435,42 +437,58 @@ export async function readLinuxWindowState(
   const session = options?.session;
   const helper = options?.helper ?? new LinuxAtspiHelper({ runner });
 
-  // 1. Capture a screenshot (skipped for tree-only witness reads).
+  // 1. Capture a screenshot (skipped for tree-only witness reads). Capture,
+  // encode and cleanup are one round trip: the temp file only lives between
+  // the steps and the marker tells capture failure apart from encode failure.
   let screenshotBase64 = '';
   if (options?.screenshot !== false) {
-    let screenshotTaken = false;
+    const tmp = `/tmp/cua_${leaseId}.png`;
+    const shotCommand =
+      `( scrot -z ${tmp} 2>/dev/null || import -window root ${tmp} 2>/dev/null ) && echo '@@OMA_SHOT:1' || echo '@@OMA_SHOT:0'; ` +
+      `base64 -w0 ${tmp} 2>/dev/null; rm -f ${tmp}`;
     try {
-      await runner.exec(`scrot -z /tmp/cua_${leaseId}.png`);
-      screenshotTaken = true;
-    } catch {
-      try {
-        await runner.exec(`import -window root /tmp/cua_${leaseId}.png`);
-        screenshotTaken = true;
-      } catch {
+      const shot = await runner.exec(shotCommand, { timeoutMs: 15_000 });
+      const captured = shot.stdout.includes('@@OMA_SHOT:1');
+      const encoded = shot.stdout.replace(/@@OMA_SHOT:[01]\n?/, '').trim();
+      if (!captured) {
         warnings.push('scrot/import is unavailable: no screenshot was captured.');
-      }
-    }
-    if (screenshotTaken) {
-      try {
-        const b64Result = await runner.exec(`base64 -w0 /tmp/cua_${leaseId}.png`);
-        screenshotBase64 = b64Result.stdout.trim();
-      } catch {
+      } else if (!encoded) {
         warnings.push('base64 failed: the screenshot could not be encoded.');
+      } else {
+        screenshotBase64 = encoded;
       }
-      await runner.exec(`rm -f /tmp/cua_${leaseId}.png`).catch(() => {});
+    } catch {
+      warnings.push('scrot/import is unavailable: no screenshot was captured.');
     }
   }
 
-  // 2. Window owner pid (AT-SPI targets the app by pid when known).
-  let appTarget: string | number | undefined;
+  // 2. Window owner pid + display geometry in ONE round trip (both are
+  // independent read-only X11 queries).
   const safeWid = safeWindowId(windowId);
-  if (safeWid) {
+  const canXdotool = !session || session.tools.xdotool;
+  let appTarget: string | number | undefined;
+  let screenWidth = 0;
+  let screenHeight = 0;
+  let x11: Map<string, SectionOutput> = new Map();
+  if (canXdotool) {
     try {
-      const pidResult = await runner.exec(`xdotool getwindowpid ${safeWid}`);
-      const parsedPid = parseInt(pidResult.stdout.trim(), 10);
-      if (!isNaN(parsedPid)) appTarget = parsedPid;
+      x11 = await runSectionedCommand(
+        runner,
+        [
+          ...(safeWid ? [{ id: 'pid', command: `xdotool getwindowpid ${safeWid}` }] : []),
+          { id: 'display', command: 'xdotool getdisplaygeometry' },
+        ],
+        { timeoutMs: 10_000 },
+      );
     } catch {
       /* Non-critical */
+    }
+    const parsedPid = parseInt(x11.get('pid')?.stdout.trim() ?? '', 10);
+    if (!isNaN(parsedPid)) appTarget = parsedPid;
+    const displayParts = (x11.get('display')?.stdout ?? '').trim().split(/\s+/);
+    if (displayParts.length >= 2) {
+      screenWidth = parseInt(displayParts[0], 10) || 0;
+      screenHeight = parseInt(displayParts[1], 10) || 0;
     }
   }
 
@@ -481,27 +499,34 @@ export async function readLinuxWindowState(
     warnings.push(atspiDiagnostic(state));
   }
 
-  // 4. Window title/geometry from AT-SPI metadata, xdotool only as fallback.
+  // 4. Window title/geometry from AT-SPI metadata; xdotool only as a
+  // fallback, and then both queries share ONE round trip.
   let windowTitle = state.window?.title ?? '';
   let windowWidth = state.window?.bounds?.width ?? 0;
   let windowHeight = state.window?.bounds?.height ?? 0;
-  if (!windowTitle || windowWidth <= 0 || windowHeight <= 0) {
-    const titleCommand = safeWid
-      ? `xdotool getwindowname ${safeWid}`
-      : 'xdotool getactivewindow getwindowname';
-    const geoCommand = safeWid
-      ? `xdotool getwindowgeometry --shell ${safeWid}`
-      : 'xdotool getactivewindow getwindowgeometry --shell';
+  if ((!windowTitle || windowWidth <= 0 || windowHeight <= 0) && canXdotool) {
     try {
-      const titleResult = await runner.exec(titleCommand);
-      if (!windowTitle) windowTitle = truncateStdout(titleResult.stdout.trim());
-    } catch {
-      /* Non-critical */
-    }
-    if (windowWidth <= 0 || windowHeight <= 0) {
-      try {
-        const geoResult = await runner.exec(geoCommand);
-        for (const line of geoResult.stdout.trim().split('\n')) {
+      const fallback = await runSectionedCommand(
+        runner,
+        [
+          {
+            id: 'title',
+            command: safeWid
+              ? `xdotool getwindowname ${safeWid}`
+              : 'xdotool getactivewindow getwindowname',
+          },
+          {
+            id: 'geo',
+            command: safeWid
+              ? `xdotool getwindowgeometry --shell ${safeWid}`
+              : 'xdotool getactivewindow getwindowgeometry --shell',
+          },
+        ],
+        { timeoutMs: 10_000 },
+      );
+      if (!windowTitle) windowTitle = truncateStdout(fallback.get('title')?.stdout.trim() ?? '');
+      if (windowWidth <= 0 || windowHeight <= 0) {
+        for (const line of (fallback.get('geo')?.stdout ?? '').trim().split('\n')) {
           const eqIdx = line.indexOf('=');
           if (eqIdx === -1) continue;
           const key = line.slice(0, eqIdx);
@@ -509,39 +534,28 @@ export async function readLinuxWindowState(
           if (key === 'WIDTH') windowWidth = parseInt(value, 10) || windowWidth;
           else if (key === 'HEIGHT') windowHeight = parseInt(value, 10) || windowHeight;
         }
-      } catch {
-        /* Use defaults */
       }
+    } catch {
+      /* Use defaults */
     }
   }
   if (windowWidth <= 0) windowWidth = 1920;
   if (windowHeight <= 0) windowHeight = 1080;
 
   // 5. Full display geometry (needed to sanity-check coordinates).
-  let screenWidth = windowWidth;
-  let screenHeight = windowHeight;
-  if (!session || session.tools.xdotool) {
-    try {
-      const displayGeo = await runner.exec('xdotool getdisplaygeometry');
-      const parts = displayGeo.stdout.trim().split(/\s+/);
-      if (parts.length >= 2) {
-        screenWidth = parseInt(parts[0], 10) || screenWidth;
-        screenHeight = parseInt(parts[1], 10) || screenHeight;
-      }
-    } catch {
-      /* fallback */
-    }
-  } else {
+  if (!canXdotool) {
     warnings.push('xdotool is unavailable: display geometry could not be read.');
   }
+  const resolvedScreenWidth = screenWidth || windowWidth;
+  const resolvedScreenHeight = screenHeight || windowHeight;
 
   return {
     screenshotBase64,
     windowTitle,
     width: windowWidth,
     height: windowHeight,
-    screenWidth,
-    screenHeight,
+    screenWidth: resolvedScreenWidth,
+    screenHeight: resolvedScreenHeight,
     elements,
     ...(warnings.length > 0 ? { warnings } : {}),
   };
@@ -652,13 +666,7 @@ export async function readLinuxAccessibilityTree(
 
 /** Currently active X11 window id, undefined when the query fails. */
 export async function getActiveWindowId(runner: ExecRunner): Promise<string | undefined> {
-  try {
-    const result = await runner.exec('xdotool getactivewindow');
-    const value = result.stdout.trim();
-    return WINDOW_ID_RE.test(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
+  return (await readFocusSnapshot(runner)).activeWindowId;
 }
 
 /**
@@ -671,13 +679,42 @@ export async function isLinuxUserActive(
   thresholdMs: number = USER_ACTIVE_MS,
 ): Promise<boolean> {
   if (thresholdMs <= 0) return false;
+  const idleMs = (await readFocusSnapshot(runner)).idleMs;
+  if (idleMs === undefined) return false;
+  return idleMs < thresholdMs;
+}
+
+interface FocusSnapshot {
+  /** Active X11 window id, undefined when xdotool is unavailable. */
+  activeWindowId?: string;
+  /** Milliseconds since the last input, undefined when xprintidle is unavailable. */
+  idleMs?: number;
+}
+
+/**
+ * Read the active window and the user's idle time in ONE round trip: the
+ * focus guard always needs both, and two SSH round trips per check was the
+ * dominant cost of every foreground fallback.
+ */
+async function readFocusSnapshot(runner: ExecRunner): Promise<FocusSnapshot> {
   try {
-    const result = await runner.exec('xprintidle');
-    const idleMs = parseInt(result.stdout.trim(), 10);
-    if (isNaN(idleMs)) return false;
-    return idleMs < thresholdMs;
+    const sections = await runSectionedCommand(
+      runner,
+      [
+        { id: 'active', command: 'xdotool getactivewindow 2>/dev/null' },
+        { id: 'idle', command: 'xprintidle 2>/dev/null' },
+      ],
+      { timeoutMs: 10_000 },
+    );
+    const activeRaw = sections.get('active')?.stdout.trim() ?? '';
+    const idleRaw = sections.get('idle')?.stdout.trim() ?? '';
+    const idleMs = parseInt(idleRaw, 10);
+    return {
+      activeWindowId: WINDOW_ID_RE.test(activeRaw) ? activeRaw : undefined,
+      ...(isNaN(idleMs) ? {} : { idleMs }),
+    };
   } catch {
-    return false;
+    return {};
   }
 }
 
@@ -691,44 +728,62 @@ interface FocusSwap {
   alreadyActive: boolean;
 }
 
-/** Activate a window, verifying that it really became active. */
+/**
+ * Activate a window and verify it in ONE round trip: activation is followed
+ * by a read-back of the active window inside the same shell invocation.
+ */
 async function activateWindow(runner: ExecRunner, windowId: string): Promise<boolean> {
   try {
-    await runner.exec(
-      `xdotool windowactivate --sync ${windowId} 2>/dev/null || xdotool windowfocus ${windowId}`,
+    const sections = await runSectionedCommand(
+      runner,
+      [
+        {
+          id: 'activate',
+          command: `xdotool windowactivate --sync ${windowId} 2>/dev/null || xdotool windowfocus ${windowId} 2>/dev/null`,
+        },
+        { id: 'active', command: 'xdotool getactivewindow 2>/dev/null' },
+      ],
+      { timeoutMs: 10_000 },
     );
+    return sections.get('active')?.stdout.trim() === windowId;
   } catch {
     return false;
   }
-  return (await getActiveWindowId(runner)) === windowId;
 }
 
 /**
  * Ensure synthesized input reaches the leased window: no-op when it is
  * already active; otherwise refuse while the user is active, then activate
  * and verify. Mirrors the macOS `requireFrontmostForInput` and the Windows
- * USER_ACTIVE guard.
+ * USER_ACTIVE guard. Active-window and idle probes share one round trip.
  */
 async function focusForInput(
   runner: ExecRunner,
   windowId: string,
   userActiveMs?: number,
 ): Promise<FocusSwap> {
-  const active = await getActiveWindowId(runner);
-  if (active === windowId) return { ok: true, alreadyActive: true };
-  if (await isLinuxUserActive(runner, userActiveMs ?? USER_ACTIVE_MS)) {
+  const snapshot = await readFocusSnapshot(runner);
+  if (snapshot.activeWindowId === windowId) return { ok: true, alreadyActive: true };
+  const threshold = userActiveMs ?? USER_ACTIVE_MS;
+  if (threshold > 0 && snapshot.idleMs !== undefined && snapshot.idleMs < threshold) {
     return { ok: false, error: 'USER_ACTIVE', alreadyActive: false };
   }
   if (!(await activateWindow(runner, windowId))) {
-    return { ok: false, error: 'FOCUS_FAILED', alreadyActive: false, previousWindowId: active };
+    return {
+      ok: false,
+      error: 'FOCUS_FAILED',
+      alreadyActive: false,
+      previousWindowId: snapshot.activeWindowId,
+    };
   }
-  return { ok: true, alreadyActive: false, previousWindowId: active };
+  return { ok: true, alreadyActive: false, previousWindowId: snapshot.activeWindowId };
 }
 
 /**
  * Hand the foreground back after an agent-initiated activation, but only
  * while the target still holds it — a third window means the user/OS
- * switched, never yank it away.
+ * switched, never yank it away. The check and the hand-back run in ONE round
+ * trip; the marker reports whether the restore really happened.
  */
 async function restoreForeground(
   runner: ExecRunner,
@@ -736,12 +791,13 @@ async function restoreForeground(
   previousWindowId?: string,
 ): Promise<boolean> {
   if (!previousWindowId || previousWindowId === targetWindowId) return false;
-  if ((await getActiveWindowId(runner)) !== targetWindowId) return false;
+  const command =
+    `if [ "$(xdotool getactivewindow 2>/dev/null)" = "${targetWindowId}" ]; then ` +
+    `if ( xdotool windowactivate ${previousWindowId} 2>/dev/null || xdotool windowfocus ${previousWindowId} 2>/dev/null ); then echo '@@OMA_RESTORED:1'; else echo '@@OMA_RESTORED:0'; fi; ` +
+    `else echo '@@OMA_RESTORED:0'; fi`;
   try {
-    await runner.exec(
-      `xdotool windowactivate ${previousWindowId} 2>/dev/null || xdotool windowfocus ${previousWindowId}`,
-    );
-    return true;
+    const result = await runner.exec(command, { timeoutMs: 10_000 });
+    return result.stdout.includes('@@OMA_RESTORED:1');
   } catch {
     return false;
   }
@@ -974,9 +1030,38 @@ async function performPressKey(
   // the focus fallback would deliver the key twice.
   const before = await readKeyWitness(helper, target);
   if (before) {
-    const xsend = await runCommand(runner, `xdotool key --window ${windowId} "${key}"`);
-    if (xsend.ok) {
-      const after = await readKeyWitness(helper, target);
+    let xsendOk = false;
+    let after: AtspiHelperWitness | undefined;
+    if (helper.resident) {
+      // A resident helper request is not an SSH round trip; keep the two
+      // steps separate so the witness is read only after a successful send.
+      const xsend = await runCommand(runner, `xdotool key --window ${windowId} "${key}"`);
+      xsendOk = xsend.ok;
+      if (xsendOk) after = await readKeyWitness(helper, target);
+    } else {
+      // One-shot transport: inject and read the witness back in ONE SSH
+      // round trip (the shell runs both commands and the sections keep their
+      // outputs apart).
+      try {
+        const sections = await runSectionedCommand(
+          runner,
+          [
+            { id: 'xsend', command: `xdotool key --window ${windowId} "${key}"` },
+            {
+              id: 'witness',
+              command: buildAtspiOnceRequestCommand('witness', { target }),
+            },
+          ],
+          { timeoutMs: 20_000 },
+        );
+        xsendOk = sections.get('xsend')?.exitCode === 0;
+        const parsed = parseAtspiHelperOutput(sections.get('witness')?.stdout ?? '');
+        after = parsed?.ok ? parsed.witness : undefined;
+      } catch {
+        xsendOk = false;
+      }
+    }
+    if (xsendOk) {
       const changes = after ? witnessChanges(before, after) : undefined;
       if (changes) {
         return {

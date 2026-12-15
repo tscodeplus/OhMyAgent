@@ -1,12 +1,15 @@
 // src/computer-use/ssh-actions-win32.ts
 //
 // Windows window-state reading and action execution over SSH.
-// Primary path: stateless UIA (UI Automation) one-shot scripts —
-// powershell.exe is spawned per action (no resident helper on the remote),
-// executes a single command against the accessibility tree and prints one
-// JSON line. All interaction is control-level (InvokePattern / ValuePattern
-// / ScrollPattern / PostMessage) — the user's mouse, keyboard, focus and
-// clipboard are never touched. Coordinate actions (click_point and
+// Primary path: stateless UIA (UI Automation) one-shot scripts. Each action is
+// ONE SSH round trip: powershell.exe reads the generated script from stdin and
+// executes a single command against the accessibility tree, printing one JSON
+// line (mechanism `ssh:win32:oneshot`). A resident remote helper is not used:
+// the SSH transport holds no persistent command channel, and the stdin path
+// already removes the per-action file-materialization round trips that were
+// the dominant cost. All interaction is control-level (InvokePattern /
+// ValuePattern / ScrollPattern / PostMessage) — the user's mouse, keyboard,
+// focus and clipboard are never touched. Coordinate actions (click_point and
 // double_click without an element) use the PostMessage click chain (deepest
 // child + WS_EX_NOACTIVATE guard), so they never move the real cursor or
 // steal the foreground either.
@@ -14,11 +17,7 @@
 import type { ExecRunner } from './ssh-actions-common.js';
 import { extractActionMeta, errorRecoveryForCode } from './ssh-actions-common.js';
 import type { Action, ActionResult, UIElement } from './types.js';
-import {
-  buildWinUiaOnceScript,
-  buildWinUiaOnceRunCommand,
-  buildWinUiaOnceWriteCommands,
-} from './win-uia/win-uia-scripts.js';
+import { buildWinUiaOnceScript, buildWinUiaOnceStdinCommand } from './win-uia/win-uia-scripts.js';
 import type { WinUiaOnceCommand, WinUiaOncePayload } from './win-uia/win-uia-scripts.js';
 
 export interface Win32WindowState {
@@ -93,12 +92,15 @@ function onceErrorToMessage(once: OnceResult, fallback: string): string {
   return `${fallback}: ${typeof message === 'string' && message ? message : String(code ?? 'unknown')}`;
 }
 
+/** Mechanism tag for the stateless PowerShell path (one SSH round trip). */
+export const SSH_WIN32_ONESHOT_MECHANISM = 'ssh:win32:oneshot';
+
 /**
  * Map a stateless one-shot UIA result to the shared ActionResult shape,
  * preserving any witness/effect meta the script reports (mechanism,
  * focusStolen, verified, observedChanges, ...) and attaching structured
  * recovery hints for known error codes. The one-shot script does not report a
- * fine-grained mechanism, so the SSH platform tag is the stable default;
+ * fine-grained mechanism, so the SSH one-shot tag is the stable default;
  * script-emitted meta (including a more specific mechanism) overrides it.
  */
 function mapWin32ActionResult(
@@ -110,7 +112,7 @@ function mapWin32ActionResult(
     return {
       ok: true,
       action: actionType,
-      mechanism: 'ssh:win32',
+      mechanism: SSH_WIN32_ONESHOT_MECHANISM,
       ...extractActionMeta(once.result),
     };
   }
@@ -119,14 +121,16 @@ function mapWin32ActionResult(
     ok: false,
     action: actionType,
     error: onceErrorToMessage(once, fallbackError),
-    mechanism: 'ssh:win32',
+    mechanism: SSH_WIN32_ONESHOT_MECHANISM,
     ...errorRecoveryForCode(code),
   };
 }
 
 /**
- * Execute a single stateless UIA command: materialize the script on the
- * remote host (chunked, base64), run it, parse the single JSON line.
+ * Execute a single stateless UIA command in ONE SSH round trip: the script
+ * travels on stdin (powershell reads it in full, then executes), so neither
+ * the action nor its readback pays the chunked file-materialization round
+ * trips of the two-stage path.
  */
 async function runWin32Once(
   runner: ExecRunner,
@@ -134,19 +138,11 @@ async function runWin32Once(
   payload: WinUiaOncePayload,
 ): Promise<OnceResult> {
   const script = buildWinUiaOnceScript(cmd, payload);
-  for (const writeCmd of buildWinUiaOnceWriteCommands(script)) {
-    try {
-      await runner.exec(writeCmd, { timeoutMs: 15_000 });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        error: { code: 'SERVER_ERROR', message: `failed to write UIA script: ${message}` },
-      };
-    }
-  }
   try {
-    const res = await runner.exec(buildWinUiaOnceRunCommand(), { timeoutMs: 15_000 });
+    const res = await runner.exec(buildWinUiaOnceStdinCommand(), {
+      timeoutMs: 15_000,
+      stdin: script,
+    });
     const line = res.stdout.split('\n').find((l) => l.trim().startsWith('{'));
     if (!line) {
       return {

@@ -732,6 +732,22 @@ export async function runSwiftAxBatch(
 }
 
 /**
+ * Run a shell command and a helper request that observes its effect in ONE
+ * SSH round trip (e.g. activate the app, then read the frontmost pid).
+ */
+export async function runSwiftAxWithPrefix(
+  runner: ExecRunner,
+  prefixCommand: string,
+  ops: string[][],
+  timeoutMs = AX_TOOL_TIMEOUT_MS,
+): Promise<(SwiftAxResult | null)[]> {
+  const results = await getDarwinAxClient(runner).requestWithPrefix(runner, prefixCommand, ops, {
+    timeoutMs,
+  });
+  return results as (SwiftAxResult | null)[];
+}
+
+/**
  * One-shot CLI mode for diagnostics: exec the already-compiled hash-keyed
  * binary directly, without the resident server. Same JSON contract as the
  * helper.
@@ -985,9 +1001,10 @@ async function probeForeground(runner: ExecRunner): Promise<ForegroundProbe> {
  */
 async function ensureAppFrontmost(runner: ExecRunner, pid: number): Promise<boolean> {
   try {
-    await runner.exec(macActivateAppCommand(pid));
-    const probe = await probeForeground(runner);
-    return probe.frontmostPid === pid;
+    // Activation and its verification share one SSH round trip: the helper
+    // request runs right after osascript in the same invocation.
+    const [probe] = await runSwiftAxWithPrefix(runner, macActivateAppCommand(pid), [['frontmost']]);
+    return probe?.pid === pid;
   } catch {
     return false;
   }

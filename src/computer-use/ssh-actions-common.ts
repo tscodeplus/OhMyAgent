@@ -7,7 +7,7 @@
 // and the local accessibility providers (local-linux / local-darwin, which
 // run the very same commands through child_process).
 
-import { exec } from 'node:child_process';
+import { exec, spawn } from 'node:child_process';
 import type { ActionResult } from './types.js';
 
 /**
@@ -109,12 +109,23 @@ export interface ExecResult {
 }
 
 /**
+ * Options for one command run. `stdin` is written to the remote/local
+ * process before it is closed, which lets a long script (the Windows one-shot
+ * UIA script is ~40KB) travel in one invocation instead of being materialized
+ * through several chunked write commands.
+ */
+export interface ExecOptions {
+  timeoutMs?: number;
+  stdin?: string;
+}
+
+/**
  * Minimal command runner consumed by the per-platform action modules.
  * SSHPool satisfies it structurally; `createLocalExecRunner()` produces the
  * local equivalent.
  */
 export interface ExecRunner {
-  exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult>;
+  exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
 }
 
 /**
@@ -137,26 +148,78 @@ export function createLocalExecRunner(options?: {
   const displayPrefix = options?.display ? `DISPLAY=${options.display} ` : '';
   const maxBuffer = options?.maxBufferBytes ?? 64 * 1024 * 1024;
   return {
-    exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+    exec(command: string, opts?: ExecOptions): Promise<ExecResult> {
+      if (opts?.stdin === undefined) {
+        return new Promise((resolve, reject) => {
+          exec(
+            displayPrefix + command,
+            { timeout: opts?.timeoutMs, maxBuffer },
+            (err, stdout, stderr) => {
+              if (err) {
+                const cause = err as Error & { code?: number | string; killed?: boolean };
+                const reason = cause.killed
+                  ? `timed out after ${opts?.timeoutMs ?? 0}ms`
+                  : cause.code !== undefined
+                    ? `exit code ${cause.code}`
+                    : cause.message;
+                const detail = (stderr || stdout || '').trim();
+                reject(new Error(`local exec failed (${reason})${detail ? `: ${detail}` : ''}`));
+                return;
+              }
+              resolve({ stdout, stderr, exitCode: 0 });
+            },
+          );
+        });
+      }
+      // stdin path: exec() cannot feed a child, so spawn through the shell
+      // with the same command semantics (timeout kill, buffered output).
       return new Promise((resolve, reject) => {
-        exec(
-          displayPrefix + command,
-          { timeout: opts?.timeoutMs, maxBuffer },
-          (err, stdout, stderr) => {
-            if (err) {
-              const cause = err as Error & { code?: number | string; killed?: boolean };
-              const reason = cause.killed
-                ? `timed out after ${opts?.timeoutMs ?? 0}ms`
-                : cause.code !== undefined
-                  ? `exit code ${cause.code}`
-                  : cause.message;
-              const detail = (stderr || stdout || '').trim();
-              reject(new Error(`local exec failed (${reason})${detail ? `: ${detail}` : ''}`));
+        const child = spawn(displayPrefix + command, { shell: true });
+        let stdout = '';
+        let stderr = '';
+        let timedOut = false;
+        let settled = false;
+        const timer = opts.timeoutMs
+          ? setTimeout(() => {
+              timedOut = true;
+              child.kill('SIGTERM');
+            }, opts.timeoutMs)
+          : undefined;
+        const settle = (fn: () => void): void => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          fn();
+        };
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString();
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderr += chunk.toString();
+        });
+        child.on('error', (err) => {
+          settle(() => reject(new Error(`local exec failed: ${err.message}`)));
+        });
+        child.on('close', (code) => {
+          settle(() => {
+            if (timedOut) {
+              reject(new Error(`local exec failed (timed out after ${opts.timeoutMs ?? 0}ms)`));
               return;
             }
-            resolve({ stdout, stderr, exitCode: 0 });
-          },
-        );
+            if (code === 0) {
+              resolve({ stdout, stderr, exitCode: 0 });
+              return;
+            }
+            const detail = (stderr || stdout || '').trim();
+            reject(
+              new Error(
+                `local exec failed (exit code ${code ?? -1})${detail ? `: ${detail}` : ''}`,
+              ),
+            );
+          });
+        });
+        child.stdin?.on('error', () => {});
+        child.stdin?.end(opts.stdin);
       });
     },
   };
@@ -193,6 +256,89 @@ export function createCountingExecRunner(base: ExecRunner): {
 
 export function quoteShellArg(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+// ---------------------------------------------------------------------------
+// Sectioned commands
+// ---------------------------------------------------------------------------
+
+const SECTION_BEGIN = '__OMA_SECTION_BEGIN__';
+const SECTION_END = '__OMA_SECTION_END__';
+/** Marker prefixes of a sectioned command's stdout (exported for callers/tests that parse raw output). */
+export const SECTION_MARKERS = { begin: SECTION_BEGIN, end: SECTION_END } as const;
+const SECTION_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+/** One command inside a sectioned shell invocation. */
+export interface SectionSpec {
+  id: string;
+  command: string;
+}
+
+/** Captured stdout and exit status of one section. */
+export interface SectionOutput {
+  stdout: string;
+  exitCode: number;
+}
+
+/**
+ * Compose several shell commands into ONE invocation, delimiting each
+ * command's output with fixed markers and recording its exit status. This is
+ * how an SSH action batches the commands that must run in order (probe, act,
+ * read back) without paying one SSH round trip per command. Every command
+ * runs even when an earlier one fails, so the caller always sees all
+ * sections; stdout/stderr of a section are merged.
+ */
+export function buildSectionedCommand(sections: SectionSpec[]): string {
+  return sections
+    .map((section) => {
+      if (!SECTION_ID_RE.test(section.id)) {
+        throw new Error(`Invalid section id: '${section.id}'`);
+      }
+      return (
+        `printf '%s\\n' '${SECTION_BEGIN}${section.id}'; ` +
+        `( ${section.command} ) 2>&1; ` +
+        `printf '%s\\n' '${SECTION_END}${section.id}:'$?`
+      );
+    })
+    .join('; ');
+}
+
+/** Parse a sectioned command's stdout into per-section results. */
+export function parseSectionOutput(stdout: string): Map<string, SectionOutput> {
+  const out = new Map<string, SectionOutput>();
+  let current: { id: string; lines: string[] } | undefined;
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith(SECTION_BEGIN)) {
+      current = { id: line.slice(SECTION_BEGIN.length).trim(), lines: [] };
+      continue;
+    }
+    if (line.startsWith(SECTION_END)) {
+      const rest = line.slice(SECTION_END.length);
+      const sep = rest.lastIndexOf(':');
+      const id = sep === -1 ? rest : rest.slice(0, sep);
+      const rc = sep === -1 ? 0 : parseInt(rest.slice(sep + 1), 10);
+      if (current && current.id === id) {
+        out.set(id, {
+          stdout: current.lines.join('\n'),
+          exitCode: Number.isNaN(rc) ? 0 : rc,
+        });
+      }
+      current = undefined;
+      continue;
+    }
+    if (current) current.lines.push(line);
+  }
+  return out;
+}
+
+/** Run several commands in one runner invocation and return their sections. */
+export async function runSectionedCommand(
+  runner: ExecRunner,
+  sections: SectionSpec[],
+  opts?: ExecOptions,
+): Promise<Map<string, SectionOutput>> {
+  const result = await runner.exec(buildSectionedCommand(sections), opts);
+  return parseSectionOutput(result.stdout);
 }
 
 /**

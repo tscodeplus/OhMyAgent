@@ -2,6 +2,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { SSHComputerUseProvider } from '../../src/computer-use/providers/ssh-provider.js';
 import type { ComputerUseSSHSettings } from '../../src/computer-use/settings.js';
 import type { Ctx, Lease } from '../../src/computer-use/types.js';
+import { SECTION_MARKERS } from '../../src/computer-use/ssh-actions-common.js';
+
+/** One section of a batched shell command's stdout (marker format). */
+function section(id: string, stdout: string, exitCode = 0): string {
+  return `${SECTION_MARKERS.begin}${id}\n${stdout}\n${SECTION_MARKERS.end}${id}:${exitCode}`;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -39,7 +45,12 @@ function createMockSSHPool(
   // desktop and pretend the leased window is focused.
   const allResponses: Record<string, { stdout: string; stderr: string; exitCode: number }> = {
     XDG_SESSION_TYPE: { stdout: X11_SESSION_PROBE, stderr: '', exitCode: 0 },
-    'xdotool getactivewindow': { stdout: '0x12345678', stderr: '', exitCode: 0 },
+    // The focus probe batches the active window and the idle time.
+    'xdotool getactivewindow': {
+      stdout: [section('active', '0x12345678'), section('idle', '60000')].join('\n'),
+      stderr: '',
+      exitCode: 0,
+    },
     ...responses,
   };
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
@@ -171,13 +182,17 @@ describe('SSHComputerUseProvider', () => {
   it('getAppState returns AppState with screenshot, display info, and window title', async () => {
     const { provider, mockPool } = createProvider({
       responses: {
-        'scrot -z': { stdout: '', stderr: '', exitCode: 0 },
-        'base64 -w0': {
-          stdout: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk',
+        // Capture + base64 + cleanup share one invocation.
+        'scrot -z': {
+          stdout: '@@OMA_SHOT:1\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk',
           stderr: '',
           exitCode: 0,
         },
-        'xdotool getdisplaygeometry': { stdout: '1920 1080', stderr: '', exitCode: 0 },
+        'xdotool getdisplaygeometry': {
+          stdout: [section('pid', '12345'), section('display', '1920 1080')].join('\n'),
+          stderr: '',
+          exitCode: 0,
+        },
         python3: {
           stdout: JSON.stringify({
             ok: true,

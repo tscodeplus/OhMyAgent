@@ -7,9 +7,11 @@ import {
 import {
   buildWinUiaOnceScript,
   buildWinUiaOnceRunCommand,
+  buildWinUiaOnceStdinCommand,
   buildWinUiaOnceWriteCommands,
 } from '../../src/computer-use/win-uia/win-uia-scripts.js';
 import type { SSHPool } from '../../src/computer-use/transports/ssh-pool.js';
+import { createCountingExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 import type { UIElement } from '../../src/computer-use/types.js';
 
 // ---------------------------------------------------------------------------
@@ -36,11 +38,9 @@ function createMockSSHPool(responses: Record<string, Response>) {
   return { pool: pool as unknown as SSHPool, execMock: execFn };
 }
 
-/** Decode the base64 chunks written by buildWinUiaOnceWriteCommands. */
-function decodeWrittenScripts(calls: ReadonlyArray<readonly unknown[]>): string {
-  const all = calls.map((call) => call[0] as string).join('\n');
-  const b64s = [...all.matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)].map((m) => m[1]);
-  return b64s.map((b) => Buffer.from(b, 'base64').toString('utf8')).join('');
+/** Scripts sent on stdin by the single-round-trip Windows path. */
+function sentScripts(calls: ReadonlyArray<readonly unknown[]>): string {
+  return calls.map((call) => (call[1] as { stdin?: string } | undefined)?.stdin ?? '').join('');
 }
 
 function snapshotElement(overrides: Partial<UIElement> = {}): UIElement {
@@ -205,8 +205,17 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
   });
 });
 
-describe('one-shot script execution (two-stage write + run)', () => {
-  it('write commands are chunked base64 and the run command executes the fixed temp path', () => {
+describe('one-shot script templates', () => {
+  it('stdin command is short and executes the script read from stdin', () => {
+    const command = buildWinUiaOnceStdinCommand();
+    expect(command).toContain('-ExecutionPolicy Bypass');
+    expect(command).toContain('[Console]::In.ReadToEnd()');
+    expect(command).toContain('Invoke-Expression');
+    // The ~40KB script never appears on the command line.
+    expect(command.length).toBeLessThan(500);
+  });
+
+  it('two-stage write commands stay chunked and materialize the fixed temp path', () => {
     const script = buildWinUiaOnceScript('get-app-state', { screenshot: true });
     const writes = buildWinUiaOnceWriteCommands(script);
     expect(writes.length).toBeGreaterThanOrEqual(1);
@@ -220,7 +229,10 @@ describe('one-shot script execution (two-stage write + run)', () => {
     expect(run).toContain('-ExecutionPolicy Bypass');
     expect(run).toContain('win-uia-once.ps1');
     // round-trip: the written bytes decode back to the exact script
-    const decoded = decodeWrittenScripts(writes.map((w) => [w] as unknown[]));
+    const b64s = [...writes.join('\n').matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)].map(
+      (m) => m[1],
+    );
+    const decoded = b64s.map((b) => Buffer.from(b, 'base64').toString('utf8')).join('');
     expect(decoded).toBe(script);
   });
 });
@@ -234,7 +246,7 @@ describe('readWin32WindowState', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': { stdout: STATE_JSON, stderr: '', exitCode: 0 },
+      'Invoke-Expression': { stdout: STATE_JSON, stderr: '', exitCode: 0 },
     });
 
     const state = await readWin32WindowState(pool, 'lease-1', '0x3039'); // 0x3039 = 12345
@@ -260,7 +272,7 @@ describe('readWin32WindowState', () => {
     expect(state.elements[1].role).toBe('textbox');
 
     // The run command must carry the leased hwnd (parsed from the windowId).
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='get-app-state'");
     expect(written).toContain('hwnd=12345');
   });
@@ -269,11 +281,11 @@ describe('readWin32WindowState', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': { stdout: STATE_JSON, stderr: '', exitCode: 0 },
+      'Invoke-Expression': { stdout: STATE_JSON, stderr: '', exitCode: 0 },
     });
 
     await readWin32WindowState(pool, 'lease-1');
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain('hwnd=0'); // script resolves GetForegroundWindow
   });
 
@@ -281,7 +293,7 @@ describe('readWin32WindowState', () => {
     const { pool } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': {
+      'Invoke-Expression': {
         stdout: '{"ok":false,"error":{"code":"SERVER_ERROR","message":"boom"}}',
         stderr: '',
         exitCode: 0,
@@ -305,7 +317,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -313,8 +325,8 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({ ok: true, action: 'click_element', mechanism: 'ssh:win32' });
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    expect(result).toEqual({ ok: true, action: 'click_element', mechanism: 'ssh:win32:oneshot' });
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='click-element'");
     expect(written).toContain("elementId='win-12345:1:5'"); // located by DFS index
     expect(written).toContain('ElByIdx');
@@ -326,11 +338,27 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(raw).not.toContain('SendKeys');
   });
 
+  it('runs one action in a single SSH round trip', async () => {
+    const { pool } = createMockSSHPool({
+      'Invoke-Expression': { stdout: '{"ok":true,"result":{}}', stderr: '', exitCode: 0 },
+    });
+    const counted = createCountingExecRunner(pool);
+
+    const result = await performWin32Action(counted.runner, {
+      type: 'click_element',
+      snapshotElement: snapshotElement(),
+    });
+
+    expect(result.ok).toBe(true);
+    // One exec == one SSH round trip: the script travels on stdin.
+    expect(counted.calls()).toBe(1);
+  });
+
   it('click_element maps ELEMENT_STALE_TREE to a readable error', async () => {
     const { pool } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': {
+      'Invoke-Expression': {
         stdout: '{"ok":false,"error":{"code":"ELEMENT_STALE_TREE","message":"Stale element"}}',
         stderr: '',
         exitCode: 0,
@@ -344,7 +372,7 @@ describe('performWin32Action (UIA stateless)', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toContain('stale accessibility tree');
-    expect(result.mechanism).toBe('ssh:win32');
+    expect(result.mechanism).toBe('ssh:win32:oneshot');
     expect(result.retryable).toBe(true);
     expect(result.suggestion).toContain('refresh the snapshot');
   });
@@ -353,7 +381,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': {
+      'Invoke-Expression': {
         stdout:
           '{"ok":true,"result":{"mechanism":"postmessage:click","focusStolen":true,"foregroundRestored":true,"verified":true,"observedChanges":{"clicked":true}}}',
         stderr: '',
@@ -378,7 +406,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -387,7 +415,7 @@ describe('performWin32Action (UIA stateless)', () => {
     });
 
     expect(result.ok).toBe(true);
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='click-point'");
     expect(written).toContain('x=140'); // bounds center
     expect(written).toContain('y=215');
@@ -397,7 +425,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -406,8 +434,8 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement({ role: 'textbox' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'type_text', mechanism: 'ssh:win32' });
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    expect(result).toEqual({ ok: true, action: 'type_text', mechanism: 'ssh:win32:oneshot' });
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='type-text'");
     expect(written).toContain('[CuaUia]::SetValue($el,$text)');
     expect(written).toContain('ScintillaSetText');
@@ -423,13 +451,13 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, { type: 'type_text', text: 'hi' }, '0x10f4');
 
     expect(result.ok).toBe(true);
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='type-text'");
     expect(written).toContain('hwnd=4340');
     expect(written).toContain('FocEl');
@@ -444,13 +472,13 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, { type: 'press_key', key: 'Return' }, '0x10f4');
 
-    expect(result).toEqual({ ok: true, action: 'press_key', mechanism: 'ssh:win32' });
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    expect(result).toEqual({ ok: true, action: 'press_key', mechanism: 'ssh:win32:oneshot' });
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='press-key'");
     expect(written).toContain('hwnd=4340');
     expect(written).toContain('PostMessage');
@@ -480,7 +508,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -490,8 +518,8 @@ describe('performWin32Action (UIA stateless)', () => {
       snapshotElement: snapshotElement({ elementId: 'win-12345:1:9' }),
     });
 
-    expect(result).toEqual({ ok: true, action: 'scroll', mechanism: 'ssh:win32' });
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    expect(result).toEqual({ ok: true, action: 'scroll', mechanism: 'ssh:win32:oneshot' });
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='scroll'");
     expect(written).toContain("elementId='win-12345:1:9'");
     expect(written).toContain("direction='down'");
@@ -503,7 +531,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -512,7 +540,7 @@ describe('performWin32Action (UIA stateless)', () => {
     });
 
     expect(result.ok).toBe(true);
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='click-element'");
   });
 
@@ -520,7 +548,7 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool, execMock } = createMockSSHPool({
       AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
       WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
-      'win-uia-once.ps1': okRun,
+      'Invoke-Expression': okRun,
     });
 
     const result = await performWin32Action(pool, {
@@ -530,7 +558,7 @@ describe('performWin32Action (UIA stateless)', () => {
     });
 
     expect(result.ok).toBe(true);
-    const written = decodeWrittenScripts(execMock.mock.calls);
+    const written = sentScripts(execMock.mock.calls);
     expect(written).toContain("cmd='double-click'");
     expect(written).toContain('x=300');
     expect(written).toContain('y=400');

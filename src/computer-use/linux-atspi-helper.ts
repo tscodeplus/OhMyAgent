@@ -195,8 +195,7 @@ export class LinuxAtspiHelper {
     args: Record<string, unknown> | undefined,
     timeoutMs: number,
   ): Promise<AtspiHelperResponse> {
-    const payload = JSON.stringify({ id: 0, op, args: args ?? {} });
-    const command = `printf '%s\\n' ${quoteShellArg(payload)} | python3 -u -c '${PY_ATSPI_HELPER}'`;
+    const command = buildAtspiOnceRequestCommand(op, args);
     let stdout: string;
     try {
       const result = await this.runner.exec(command, { timeoutMs });
@@ -205,17 +204,14 @@ export class LinuxAtspiHelper {
       const message = err instanceof Error ? err.message : String(err);
       return { ok: false, error: 'HELPER_EXEC_FAILED', detail: message };
     }
+    const parsed = parseAtspiHelperOutput(stdout);
+    if (parsed) return parsed;
     const lines = stdout
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
-    const last = lines[lines.length - 1];
-    if (!last) return { ok: false, error: 'HELPER_EMPTY_OUTPUT' };
-    try {
-      return toResponse(JSON.parse(last));
-    } catch {
-      return { ok: false, error: 'HELPER_BAD_OUTPUT', detail: last.slice(0, 500) };
-    }
+    if (lines.length === 0) return { ok: false, error: 'HELPER_EMPTY_OUTPUT' };
+    return { ok: false, error: 'HELPER_BAD_OUTPUT', detail: lines[lines.length - 1].slice(0, 500) };
   }
 
   private requestResident(
@@ -309,6 +305,36 @@ export class LinuxAtspiHelper {
     }
     this.pending.clear();
   }
+}
+
+/**
+ * One-shot helper invocation for the transports without a persistent
+ * channel (SSH): one JSON request on stdin, the JSON response on stdout.
+ * Exported so an action can embed it in a larger sectioned shell command
+ * (e.g. inject a key, then read the witness back, in one SSH round trip).
+ */
+export function buildAtspiOnceRequestCommand(op: string, args?: Record<string, unknown>): string {
+  const payload = JSON.stringify({ id: 0, op, args: args ?? {} });
+  return `printf '%s\\n' ${quoteShellArg(payload)} | python3 -u -c '${PY_ATSPI_HELPER}'`;
+}
+
+/**
+ * Parse the helper's stdout: the last line that is a JSON object.
+ * Returns undefined for empty/no-JSON output. Non-protocol noise (warnings)
+ * before the response is ignored.
+ */
+export function parseAtspiHelperOutput(stdout: string): AtspiHelperResponse | undefined {
+  const lines = stdout.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]?.trim();
+    if (!line || !line.startsWith('{')) continue;
+    try {
+      return toResponse(JSON.parse(line));
+    } catch {
+      // Keep scanning: a shell warning may share the stream.
+    }
+  }
+  return undefined;
 }
 
 /**

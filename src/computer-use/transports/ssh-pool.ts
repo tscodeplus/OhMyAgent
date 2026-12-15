@@ -53,6 +53,27 @@ export interface ExecResult {
   exitCode: number;
 }
 
+/** Options for one pooled command. */
+export interface SSHExecOptions {
+  timeoutMs?: number;
+  /** Written to the remote process's stdin, then stdin is closed. */
+  stdin?: string;
+}
+
+/** Transport counters for observability (one entry per real operation). */
+export interface SSHPoolStats {
+  /** exec() calls (each is at least one SSH round trip). */
+  commands: number;
+  /** SSH processes spawned, including retries and recovery attempts. */
+  attempts: number;
+  /** Retries after a non-fatal remote exit code. */
+  retries: number;
+  /** ControlMaster resets after a broken multiplexed connection. */
+  reconnects: number;
+  /** Commands killed by the per-command timeout. */
+  timeouts: number;
+}
+
 export interface HealthCheckResult {
   reachable: boolean;
   deps: {
@@ -82,6 +103,20 @@ export class SSHTimeoutError extends Error {
 
 const FATAL_EXIT_CODES = new Set([255, 127, 126]);
 const DISPLAY_PATTERN = /^:[0-9]+(?:\.[0-9]+)?$/;
+/**
+ * OpenSSH multiplexing failures: the shared master died or its control socket
+ * is stale. Exit 255 alone is also "host unreachable", so the message must
+ * name the mux layer before the socket is discarded and retried.
+ */
+const CONTROL_MASTER_FAILURE_RE =
+  /mux_client|control socket|controlpath|multiplexing master|master died|broken pipe/i;
+
+function isControlMasterFailure(error: unknown): boolean {
+  if (!(error instanceof SSHExitError) || error.exitCode !== 255) return false;
+  return (
+    CONTROL_MASTER_FAILURE_RE.test(error.stderr) || CONTROL_MASTER_FAILURE_RE.test(error.message)
+  );
+}
 
 /**
  * Resolve a private, user-owned directory (0700) for SSH ControlMaster
@@ -137,6 +172,13 @@ export class SSHPool {
     reject: (err: unknown) => void;
     timer?: ReturnType<typeof setTimeout>;
   }> = [];
+  private readonly counters: SSHPoolStats = {
+    commands: 0,
+    attempts: 0,
+    retries: 0,
+    reconnects: 0,
+    timeouts: 0,
+  };
 
   constructor(config: SSHPoolConfig, logger?: Logger) {
     this.config = {
@@ -230,43 +272,73 @@ export class SSHPool {
    * Execute a command on the remote host via SSH.
    * Automatically reuses SSH connections via ControlMaster.
    * Prepends DISPLAY environment variable to the command.
-   * Retries on transient failures up to retryCount times.
+   * Retries on transient failures up to retryCount times, and recovers once
+   * from a broken ControlMaster by discarding the stale control socket and
+   * reconnecting.
    */
-  async exec(command: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  async exec(command: string, opts?: SSHExecOptions): Promise<ExecResult> {
     if (this.destroyed) {
       throw new Error('SSHPool has been destroyed');
     }
 
     const timeoutMs = opts?.timeoutMs ?? this.config.commandTimeoutMs;
     const fullCommand = `DISPLAY=${this.config.display} ${command}`;
+    this.counters.commands++;
 
     await this.acquireConnection();
 
     try {
-      for (let attempt = 0; ; attempt++) {
-        if (attempt > 0) {
-          this.logger?.debug({ attempt, command }, 'ssh-pool retrying command');
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-        }
-
-        try {
-          return await this.execOnce(fullCommand, timeoutMs);
-        } catch (err) {
-          const error = err instanceof Error ? err : new Error(String(err));
-
-          if (error instanceof SSHExitError && !FATAL_EXIT_CODES.has(error.exitCode)) {
-            // Non-fatal exit code — retry if attempts remain
-            if (attempt < this.config.retryCount) {
-              continue;
-            }
-          }
-
-          // Fatal exit code, timeout, process error, or out of retries
-          throw error;
-        }
+      try {
+        return await this.execWithRetries(fullCommand, timeoutMs, opts?.stdin);
+      } catch (err) {
+        if (!isControlMasterFailure(err)) throw err;
+        // The multiplexed master died mid-command. A fresh connection is the
+        // only fix; retry exactly once so a genuinely unreachable host still
+        // fails fast instead of looping.
+        this.logger?.warn(
+          { host: this.config.host, stderr: (err as SSHExitError).stderr.slice(0, 500) },
+          'ssh-pool control master is broken; reconnecting once',
+        );
+        await this.resetControlMaster('broken-control-master');
+        return await this.execWithRetries(fullCommand, timeoutMs, opts?.stdin);
       }
     } finally {
       this.releaseConnection();
+    }
+  }
+
+  /** Transport counters; a snapshot, safe to log after any command. */
+  getStats(): SSHPoolStats {
+    return { ...this.counters };
+  }
+
+  private async execWithRetries(
+    fullCommand: string,
+    timeoutMs: number,
+    stdin?: string,
+  ): Promise<ExecResult> {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) {
+        this.counters.retries++;
+        this.logger?.debug({ attempt, command: fullCommand }, 'ssh-pool retrying command');
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+
+      try {
+        return await this.execOnce(fullCommand, timeoutMs, stdin);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+
+        if (error instanceof SSHExitError && !FATAL_EXIT_CODES.has(error.exitCode)) {
+          // Non-fatal exit code — retry if attempts remain
+          if (attempt < this.config.retryCount) {
+            continue;
+          }
+        }
+
+        // Fatal exit code, timeout, process error, or out of retries
+        throw error;
+      }
     }
   }
 
@@ -395,18 +467,19 @@ export class SSHPool {
     }
   }
 
-  private execOnce(fullCommand: string, timeoutMs: number): Promise<ExecResult> {
+  private execOnce(fullCommand: string, timeoutMs: number, stdin?: string): Promise<ExecResult> {
     const args = this.buildSSHArgs(fullCommand);
-    return this.spawnSSH(args, timeoutMs);
+    return this.spawnSSH(args, timeoutMs, stdin);
   }
 
-  private spawnSSH(args: string[], timeoutMs: number): Promise<ExecResult> {
+  private spawnSSH(args: string[], timeoutMs: number, stdin?: string): Promise<ExecResult> {
     // Fast-fail when the pool has been destroyed
     if (this.destroyed) {
       return Promise.reject(new Error('SSHPool has been destroyed'));
     }
 
     return new Promise((resolve, reject) => {
+      this.counters.attempts++;
       const child = spawn('ssh', args, {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -427,6 +500,7 @@ export class SSHPool {
 
       const timer = setTimeout(() => {
         timedOut = true;
+        this.counters.timeouts++;
         this.logger?.debug({ args }, 'ssh-pool command timed out');
         child.kill('SIGTERM');
 
@@ -473,7 +547,30 @@ export class SSHPool {
 
       child.on('error', onError);
       child.on('close', onClose);
+
+      if (stdin !== undefined) {
+        // The remote command may exit before reading stdin; its exit status is
+        // the real error, an EPIPE on stdin is not.
+        child.stdin?.on('error', () => {});
+        child.stdin?.write(stdin);
+        child.stdin?.end();
+      }
     });
+  }
+
+  /**
+   * Discard the shared ControlMaster socket so the next ssh command opens a
+   * fresh master (ControlMaster=auto). Used after a broken multiplexed
+   * connection and by the heartbeat reset.
+   */
+  private async resetControlMaster(reason: string): Promise<void> {
+    this.counters.reconnects++;
+    this.logger?.debug({ host: this.config.host, reason }, 'ssh-pool resetting control master');
+    try {
+      await unlink(this.resolvedControlPath);
+    } catch {
+      // File may not exist.
+    }
   }
 
   private startHeartbeat(): void {
@@ -509,11 +606,7 @@ export class SSHPool {
         this.consecutiveHeartbeatFailures = 0;
 
         // Clean up control socket and check connection status to force reconnection
-        try {
-          await unlink(this.resolvedControlPath);
-        } catch {
-          // File may not exist
-        }
+        await this.resetControlMaster('heartbeat-failures');
 
         // Attempt a fresh connection check to trigger ControlMaster re-init
         try {

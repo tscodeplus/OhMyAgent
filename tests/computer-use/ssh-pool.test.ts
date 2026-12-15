@@ -22,6 +22,7 @@ function createMockProcess(
   const emitter = new EventEmitter() as any;
   emitter.stdout = new EventEmitter();
   emitter.stderr = new EventEmitter();
+  emitter.stdin = { write: vi.fn(), end: vi.fn(), on: vi.fn() };
   emitter.kill = vi.fn(() => {
     if (emitCloseOnKill) {
       emitter.emit('close', exitCode);
@@ -104,6 +105,38 @@ describe('SSHPool', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
+  it('writes stdin and closes it (long scripts travel in one invocation)', async () => {
+    pool = createPool();
+    const proc = createMockProcess('ok', '', 0, 0);
+    (spawn as any).mockImplementation(() => proc);
+
+    await pool.exec('powershell.exe -Command -', { stdin: 'script body' });
+
+    expect(proc.stdin.write).toHaveBeenCalledWith('script body');
+    expect(proc.stdin.end).toHaveBeenCalled();
+    expect(pool.getStats().commands).toBe(1);
+  });
+
+  it('recovers once from a broken ControlMaster', async () => {
+    pool = createPool();
+    (spawn as any)
+      .mockImplementationOnce(() =>
+        createMockProcess(
+          '',
+          'mux_client_request_session: read from master failed: Broken pipe',
+          255,
+          0,
+        ),
+      )
+      .mockImplementationOnce(() => createMockProcess('recovered', '', 0, 0));
+
+    const result = await pool.exec('echo hi');
+
+    expect(result.stdout).toBe('recovered');
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(pool.getStats().reconnects).toBe(1);
+  });
+
   it('command timeout', async () => {
     pool = createPool({ commandTimeoutMs: 100 });
 
@@ -119,6 +152,7 @@ describe('SSHPool', () => {
 
     await expect(pool.exec('sleep 100')).rejects.toThrow(SSHTimeoutError);
     expect(emitter.kill).toHaveBeenCalled();
+    expect(pool.getStats().timeouts).toBe(1);
   });
 
   // -----------------------------------------------------------------------

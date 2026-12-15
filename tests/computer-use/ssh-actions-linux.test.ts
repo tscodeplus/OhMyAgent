@@ -11,6 +11,7 @@ import {
   type AtspiHelperProcess,
   type AtspiHelperSpawner,
 } from '../../src/computer-use/linux-atspi-helper.js';
+import { SECTION_MARKERS } from '../../src/computer-use/ssh-actions-common.js';
 import type { ExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 import type { UIElement } from '../../src/computer-use/types.js';
 
@@ -19,6 +20,11 @@ import type { UIElement } from '../../src/computer-use/types.js';
 // ---------------------------------------------------------------------------
 
 type Response = { stdout: string; stderr: string; exitCode: number };
+
+/** One section of a batched shell command's stdout (marker format). */
+function section(id: string, stdout: string, exitCode = 0): string {
+  return `${SECTION_MARKERS.begin}${id}\n${stdout}\n${SECTION_MARKERS.end}${id}:${exitCode}`;
+}
 
 /** Substring-matched exec mock (same style as ssh-provider.test.ts). */
 function createMockRunner(responses: Record<string, Response> = {}) {
@@ -46,18 +52,25 @@ function createFocusRunner(options?: {
   const response = (stdout: string): Response => ({ stdout, stderr: '', exitCode: 0 });
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
     commands.push(cmd);
-    if (cmd === 'xdotool getactivewindow') return response(active);
+    // Restore: conditional on the target still holding the foreground.
+    const restore = cmd.match(/= "([^"]+)" \]; then if \( xdotool windowactivate (\S+)/);
+    if (restore) {
+      if (active === restore[1]) {
+        active = restore[2];
+        return response('@@OMA_RESTORED:1');
+      }
+      return response('@@OMA_RESTORED:0');
+    }
     const sync = cmd.match(/xdotool windowactivate --sync (\S+)/);
     if (sync) {
       active = sync[1];
-      return response('');
+      return response([section('activate', ''), section('active', active)].join('\n'));
     }
-    const restore = cmd.match(/xdotool windowactivate (\S+)/);
-    if (restore) {
-      active = restore[1];
-      return response('');
+    if (cmd.includes('xdotool getactivewindow') && cmd.includes('xprintidle')) {
+      return response(section('active', active) + section('idle', options?.idleMs ?? '60000'));
     }
-    if (cmd.includes('xprintidle')) return response(options?.idleMs ?? '60000');
+    if (cmd.includes('xdotool getactivewindow')) return response(section('active', active));
+    if (cmd.includes('xprintidle')) return response(section('idle', options?.idleMs ?? '60000'));
     if (cmd.includes('python3')) {
       return response(options?.python ?? '{"ok":false,"error":"NO_EDITABLE_TEXT"}');
     }
@@ -360,18 +373,51 @@ describe('readLinuxWindowState', () => {
     const all = execMock.mock.calls.map((c) => c[0] as string).join('\n');
     expect(all).not.toContain('getwindowname');
     expect(all).not.toContain('getwindowgeometry');
+    // pid + display geometry share one batched invocation.
+    const meta = execMock.mock.calls
+      .map((c) => c[0] as string)
+      .filter((c) => c.includes('xdotool getwindowpid'));
+    expect(meta).toHaveLength(1);
+    expect(meta[0]).toContain('xdotool getdisplaygeometry');
+  });
+
+  it('captures, encodes and cleans up the screenshot in one round trip', async () => {
+    const { runner, execMock } = createMockRunner({
+      'scrot -z': {
+        stdout: '@@OMA_SHOT:1\niVBORw0KGgo',
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const state = await readLinuxWindowState(runner, 'lease-1');
+
+    expect(state.screenshotBase64).toBe('iVBORw0KGgo');
+    const shot = execMock.mock.calls
+      .map((c) => c[0] as string)
+      .filter((c) => c.includes('scrot -z'));
+    expect(shot).toHaveLength(1);
+    expect(shot[0]).toContain('base64 -w0');
+    expect(shot[0]).toContain('rm -f');
   });
 
   it('falls back to xdotool metadata when the AT-SPI state fails', async () => {
     const { runner } = createMockRunner({
       python3: { stdout: '{"ok":false,"error":"NO_DBUS"}', stderr: '', exitCode: 0 },
-      'xdotool getwindowname': { stdout: 'Fallback Title', stderr: '', exitCode: 0 },
-      'xdotool getwindowgeometry': {
-        stdout: 'WIDTH=640\nHEIGHT=480',
+      // pid + display share one batched invocation; title + geometry share the
+      // fallback invocation.
+      'xdotool getwindowpid': {
+        stdout: [section('pid', '42'), section('display', '1920 1080')].join('\n'),
         stderr: '',
         exitCode: 0,
       },
-      'xdotool getdisplaygeometry': { stdout: '1920 1080', stderr: '', exitCode: 0 },
+      'xdotool getwindowname': {
+        stdout: [section('title', 'Fallback Title'), section('geo', 'WIDTH=640\nHEIGHT=480')].join(
+          '\n',
+        ),
+        stderr: '',
+        exitCode: 0,
+      },
     });
 
     const state = await readLinuxWindowState(runner, 'lease-1', '0x04000007', {
@@ -619,6 +665,27 @@ describe('performLinuxAction', () => {
     expect(active()).toBe('0x111');
   });
 
+  it('focus swap reads active+idle once, verifies activation once and restores once', async () => {
+    const { runner, commands } = createFocusRunner();
+
+    await performLinuxAction(
+      runner,
+      { type: 'type_text', text: 'hi', snapshotElement: snapshotElement({ role: 'textbox' }) },
+      { windowId: '0x222' },
+    );
+
+    const probes = commands.filter(
+      (c) => c.includes('xdotool getactivewindow') && c.includes('xprintidle'),
+    );
+    expect(probes).toHaveLength(1);
+    const activations = commands.filter(
+      (c) => c.includes('xdotool windowactivate --sync') && c.includes('xdotool getactivewindow'),
+    );
+    expect(activations).toHaveLength(1);
+    const restores = commands.filter((c) => c.includes('@@OMA_RESTORED'));
+    expect(restores).toHaveLength(1);
+  });
+
   it('type_text without an element or window id refuses to type into unknown focus', async () => {
     const { runner } = createMockRunner();
 
@@ -630,7 +697,11 @@ describe('performLinuxAction', () => {
 
   it('press_key with the target already focused injects without stealing focus', async () => {
     const { runner, execMock } = createMockRunner({
-      'xdotool getactivewindow': { stdout: '0x222', stderr: '', exitCode: 0 },
+      'xdotool getactivewindow': {
+        stdout: [section('active', '0x222'), section('idle', '60000')].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
     });
 
     const result = await performLinuxAction(
@@ -652,7 +723,11 @@ describe('performLinuxAction', () => {
   it('press_key tries no-focus XSendEvent first and honors a positive witness', async () => {
     let witnessCalls = 0;
     const { runner, execMock } = createMockRunner({
-      'xdotool getactivewindow': { stdout: '0x111', stderr: '', exitCode: 0 },
+      'xdotool getactivewindow': {
+        stdout: [section('active', '0x111'), section('idle', '60000')].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
     });
     const { spawner } = createFakeSpawner((req) => {
       if (req.op !== 'witness') return { ok: true };
@@ -678,9 +753,71 @@ describe('performLinuxAction', () => {
     });
     expect(result.observedChanges).toEqual({ focusedValue: 'ab' });
     const commands = execMock.mock.calls.map((c) => c[0] as string);
-    expect(commands[0]).toBe('xdotool getactivewindow');
+    expect(commands[0]).toContain('xdotool getactivewindow');
     expect(commands[1]).toBe('xdotool key --window 0x222 "a"');
     expect(commands.some((c) => c.includes('windowactivate'))).toBe(false);
+  });
+
+  it('press_key batches the no-focus injection and its witness into one one-shot round trip', async () => {
+    let witnessCalls = 0;
+    const commands: string[] = [];
+    const exec = vi.fn().mockImplementation(async (cmd: string) => {
+      commands.push(cmd);
+      if (cmd.includes('__OMA_SECTION_BEGIN__witness')) {
+        // The batched injection + read-back: the shell runs both commands.
+        return {
+          stdout: [
+            section('xsend', ''),
+            section(
+              'witness',
+              JSON.stringify({ ok: true, witness: { focusedValue: 'ab', focusedPath: '/0/1' } }),
+            ),
+          ].join('\n'),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes('python3')) {
+        witnessCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            witness: { focusedValue: 'a', focusedPath: '/0/1' },
+          }),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes('xdotool getactivewindow')) {
+        return {
+          stdout: [section('active', '0x111'), section('idle', '60000')].join('\n'),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    const runner: ExecRunner = { exec };
+    // No spawner: the SSH one-shot transport.
+    const helper = new LinuxAtspiHelper({ runner });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'a' },
+      { windowId: '0x222', helper },
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      mechanism: 'xdotool:xsend-event',
+      focusStolen: false,
+      verified: true,
+    });
+    // The key injection and the post-injection witness share one SSH exec.
+    const combined = commands.filter((c) => c.includes('xdotool key --window'));
+    expect(combined).toHaveLength(1);
+    expect(combined[0]).toContain('python3');
+    expect(combined[0]).toContain('__OMA_SECTION_BEGIN__witness');
   });
 
   it('press_key falls back to focus + inject + restore when the witness does not change', async () => {
@@ -712,8 +849,11 @@ describe('performLinuxAction', () => {
 
   it('press_key refuses to steal the foreground while the user is active', async () => {
     const { runner } = createMockRunner({
-      'xdotool getactivewindow': { stdout: '0x111', stderr: '', exitCode: 0 },
-      xprintidle: { stdout: '10', stderr: '', exitCode: 0 },
+      'xdotool getactivewindow': {
+        stdout: [section('active', '0x111'), section('idle', '10')].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
     });
     const { spawner } = createFakeSpawner(() => ({
       ok: true,

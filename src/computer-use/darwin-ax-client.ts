@@ -51,6 +51,16 @@ export interface DarwinAxRequester {
     ops: string[][],
     opts?: DarwinAxRequestOptions,
   ): Promise<(DarwinAxResponse | null)[]>;
+  /**
+   * Run a shell command and the helper request that must observe its effect
+   * in ONE runner invocation (used for activate-then-verify).
+   */
+  requestWithPrefix(
+    runner: ExecRunner,
+    prefixCommand: string,
+    ops: string[][],
+    opts?: DarwinAxRequestOptions,
+  ): Promise<(DarwinAxResponse | null)[]>;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -233,8 +243,22 @@ export class DarwinAxClient implements DarwinAxRequester {
     ops: string[][],
     opts: DarwinAxRequestOptions = {},
   ): Promise<(DarwinAxResponse | null)[]> {
-    const run = (): Promise<(DarwinAxResponse | null)[]> =>
-      this._runBatch(runner, ops, opts.timeoutMs ?? this.requestTimeoutMs);
+    return this.enqueue(() => this._runBatch(runner, ops, opts.timeoutMs ?? this.requestTimeoutMs));
+  }
+
+  async requestWithPrefix(
+    runner: ExecRunner,
+    prefixCommand: string,
+    ops: string[][],
+    opts: DarwinAxRequestOptions = {},
+  ): Promise<(DarwinAxResponse | null)[]> {
+    return this.enqueue(() =>
+      this._runBatch(runner, ops, opts.timeoutMs ?? this.requestTimeoutMs, prefixCommand),
+    );
+  }
+
+  /** Serialize one request on the FIFO chain (the helper handles one at a time). */
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
     const queued = this.chain.then(run, run);
     this.chain = queued.then(
       () => undefined,
@@ -258,6 +282,7 @@ export class DarwinAxClient implements DarwinAxRequester {
     runner: ExecRunner,
     ops: string[][],
     timeoutMs: number,
+    prefixCommand?: string,
   ): Promise<(DarwinAxResponse | null)[]> {
     const nulls = ops.map(() => null);
     if (this.stopped || ops.length === 0) return nulls;
@@ -270,8 +295,13 @@ export class DarwinAxClient implements DarwinAxRequester {
       ops: ops.map((argv) => ({ line: argv.join(' '), argv })),
     };
     try {
+      const requestCommand = buildDarwinAxRequestCommand(
+        this.paths,
+        JSON.stringify(request),
+        this.consumedLines,
+      );
       const res = await runner.exec(
-        buildDarwinAxRequestCommand(this.paths, JSON.stringify(request), this.consumedLines),
+        prefixCommand ? `${prefixCommand}; ${requestCommand}` : requestCommand,
         { timeoutMs },
       );
       this.consumedLines += 1;
