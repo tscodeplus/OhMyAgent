@@ -25,6 +25,9 @@ export const ATSPI_HELPER_TIMEOUT_MS = 15_000;
 /** Restarts allowed after crashes before the helper gives up. */
 const MAX_CONSECUTIVE_RESTARTS = 3;
 
+/** How long close() waits for the helper to exit after SIGTERM/SIGKILL. */
+const HELPER_EXIT_WAIT_MS = 1000;
+
 /** Version advertised by the python server (`ping`). */
 export const ATSPI_HELPER_VERSION = 1;
 
@@ -148,7 +151,6 @@ export class LinuxAtspiHelper {
   private readonly spawner?: AtspiHelperSpawner;
   private readonly timeoutMs: number;
   private process?: AtspiHelperProcess;
-  private buffer = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private consecutiveRestarts = 0;
@@ -163,6 +165,14 @@ export class LinuxAtspiHelper {
   /** Number of protocol requests issued (for platformCalls telemetry). */
   get requests(): number {
     return this.requestCount;
+  }
+
+  /**
+   * Reset the crash budget. Called when a lease starts: a transient DBus
+   * hiccup must not disable AT-SPI for the provider's whole lifetime.
+   */
+  resetRestartBudget(): void {
+    this.consecutiveRestarts = 0;
   }
 
   /** True when a resident python process is currently alive. */
@@ -187,7 +197,24 @@ export class LinuxAtspiHelper {
     const current = this.process;
     this.process = undefined;
     this.rejectPending(new Error('AT-SPI helper closed'));
-    current?.kill();
+    if (!current) return;
+    // Wait for the exit (bounded): the spawner escalates to SIGKILL, and a
+    // returned close must not leave the python helper behind.
+    const exited = new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const off = current.onExit(() => {
+        if (timer !== undefined) clearTimeout(timer);
+        off();
+        resolve();
+      });
+      timer = setTimeout(() => {
+        off();
+        resolve();
+      }, HELPER_EXIT_WAIT_MS);
+      timer.unref?.();
+    });
+    current.kill();
+    await exited;
   }
 
   private async requestOnce(
@@ -209,13 +236,21 @@ export class LinuxAtspiHelper {
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
-    const last = lines[lines.length - 1];
-    if (!last) return { ok: false, error: 'HELPER_EMPTY_OUTPUT' };
-    try {
-      return toResponse(JSON.parse(last));
-    } catch {
-      return { ok: false, error: 'HELPER_BAD_OUTPUT', detail: last.slice(0, 500) };
+    if (lines.length === 0) return { ok: false, error: 'HELPER_EMPTY_OUTPUT' };
+    // Scan from the end: a shell/SSH banner or trailing noise may surround the
+    // JSON response, and the response is the last well-formed line.
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        return toResponse(JSON.parse(lines[i]));
+      } catch {
+        // Keep looking for a parseable line.
+      }
     }
+    return {
+      ok: false,
+      error: 'HELPER_BAD_OUTPUT',
+      detail: lines[lines.length - 1].slice(0, 500),
+    };
   }
 
   private requestResident(
@@ -262,7 +297,6 @@ export class LinuxAtspiHelper {
     }
     const proc = this.spawner(PY_ATSPI_HELPER);
     this.process = proc;
-    this.buffer = '';
     proc.onLine((line) => this.handleLine(line));
     proc.onExit((code, signal) => this.handleExit(proc, code, signal));
     return proc;
@@ -288,7 +322,6 @@ export class LinuxAtspiHelper {
   private handleExit(proc: AtspiHelperProcess, code: number | null, signal: string | null): void {
     if (this.process !== proc) return;
     this.process = undefined;
-    this.buffer = '';
     this.consecutiveRestarts += 1;
     const stderr = proc.stderrTail?.().trim();
     const reason = `AT-SPI helper exited (${code ?? signal ?? 'unknown'})${stderr ? `: ${stderr}` : ''}`;
@@ -331,6 +364,22 @@ export function createLocalAtspiSpawner(options?: {
     let buffer = '';
     let stderr = '';
     let exited = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearKillTimer = (): void => {
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+    // Gateway exit must not orphan the python helper.
+    const killOnProcessExit = (): void => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    };
+    process.once('exit', killOnProcessExit);
 
     const emitExit = (code: number | null, signal: string | null): void => {
       if (exited) return;
@@ -351,10 +400,24 @@ export function createLocalAtspiSpawner(options?: {
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr = `${stderr}${chunk.toString()}`.slice(-4000);
     });
-    child.on('exit', (code, signal) => emitExit(code, signal));
+    child.on('exit', (code, signal) => {
+      clearKillTimer();
+      process.removeListener('exit', killOnProcessExit);
+      emitExit(code, signal);
+    });
     child.on('error', (err) => {
       stderr = `${stderr}\nspawn error: ${err.message}`.trim();
       emitExit(null, null);
+    });
+    // A write after the child died surfaces as an async stream 'error'; without
+    // a handler it is uncaught and shuts the gateway down (AGENTS.md).
+    child.stdin?.on('error', (err: Error) => {
+      stderr = `${stderr}\nstdin error: ${err.message}`.trim();
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
     });
 
     return {
@@ -370,10 +433,25 @@ export function createLocalAtspiSpawner(options?: {
         return () => exitHandlers.delete(handler);
       },
       kill(): void {
+        if (exited) return;
         try {
           child.kill('SIGTERM');
         } catch {
           // Already gone.
+        }
+        // A python process stuck in a DBus call can ignore SIGTERM; escalate
+        // so it cannot linger while a new helper is spawned.
+        if (killTimer === undefined) {
+          killTimer = setTimeout(() => {
+            if (!exited) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // Already gone.
+              }
+            }
+          }, 500);
+          killTimer.unref?.();
         }
       },
       stderrTail(): string {
@@ -860,6 +938,30 @@ def _op_scroll(pyatspi, desktop, args):
     except Exception:
         return {"ok": False, "error": "SCROLL_FAILED"}
 
+def _find_focused(obj, depth, pyatspi):
+    if depth > 40:
+        return None
+    try:
+        if obj.get_state().contains(pyatspi.STATE_FOCUSED):
+            return obj
+    except Exception:
+        pass
+    try:
+        n = obj.get_child_count()
+    except Exception:
+        n = 0
+    for i in range(n):
+        try:
+            child = obj.get_child_at_index(i)
+        except Exception:
+            continue
+        if child is None:
+            continue
+        found = _find_focused(child, depth + 1, pyatspi)
+        if found is not None:
+            return found
+    return None
+
 def _op_witness(pyatspi, desktop, args):
     data = {
         "focusedPath": "",
@@ -868,10 +970,20 @@ def _op_witness(pyatspi, desktop, args):
         "focusedValue": "",
         "windowTitle": "",
     }
-    try:
-        node = pyatspi.Registry.getFocused()
-    except Exception:
-        node = None
+    node = None
+    arg = args.get("target")
+    if arg is not None:
+        # Scope the witness to the leased app: a change in any other app
+        # must never count as delivery to the target. No fallback to the
+        # focused app here - an unresolved target has no witness.
+        target = _pick_app(_apps(desktop), arg)
+        if target is not None:
+            node = _find_focused(target[1], 0, pyatspi)
+    else:
+        try:
+            node = pyatspi.Registry.getFocused()
+        except Exception:
+            node = None
     if node is None:
         return {"ok": True, "witness": data}
     data["focusedPath"] = _path_of(node)

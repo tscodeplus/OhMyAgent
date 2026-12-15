@@ -77,12 +77,25 @@ const EMPTY_TOOLS: LinuxSessionCapabilities['tools'] = {
  * session with no tools so callers can degrade instead of silently assuming
  * X11.
  */
-export async function detectLinuxSession(runner: ExecRunner): Promise<LinuxSessionCapabilities> {
+export async function detectLinuxSession(
+  runner: ExecRunner,
+  options?: {
+    /**
+     * DISPLAY to report instead of the shell environment. Local callers pass
+     * the real process DISPLAY because their runner injects a default (:0).
+     */
+    display?: string;
+  },
+): Promise<LinuxSessionCapabilities> {
+  const displayExpr =
+    options?.display !== undefined ? JSON.stringify(options.display) : '"${DISPLAY:-}"';
   const probe = [
     'echo "SESSION=${XDG_SESSION_TYPE:-}"',
     'echo "WAYLAND=${WAYLAND_DISPLAY:-}"',
-    'echo "DISPLAY=${DISPLAY:-}"',
+    'echo "WAYLANDSOCK=$(ls /run/user/$(id -u)/wayland-* 2>/dev/null | head -n 1)"',
+    `echo "DISPLAY=${displayExpr}"`,
     'for t in xdotool wmctrl scrot import python3 xprintidle; do printf "%s=%s\\n" "$t" "$(command -v $t)"; done',
+    'python3 -c "import pyatspi" 2>/dev/null && echo "PYATSPI=ok" || echo "PYATSPI=missing"',
   ].join('; ');
 
   let stdout = '';
@@ -109,10 +122,18 @@ export async function detectLinuxSession(runner: ExecRunner): Promise<LinuxSessi
 
   const sessionRaw = (values.get('SESSION') ?? '').toLowerCase();
   const waylandDisplay = values.get('WAYLAND') ?? '';
+  const waylandSocket = values.get('WAYLANDSOCK') ?? '';
   const display = values.get('DISPLAY') ?? '';
   let sessionType: LinuxSessionType = 'unknown';
-  if (sessionRaw.includes('wayland') || waylandDisplay) sessionType = 'wayland';
-  else if (sessionRaw.includes('x11') || display) sessionType = 'x11';
+  // A Wayland socket is authoritative even when the environment was stripped
+  // (systemd service) and DISPLAY was injected by the runner.
+  if (sessionRaw.includes('wayland') || waylandDisplay || waylandSocket) {
+    sessionType = 'wayland';
+  } else if (sessionRaw.includes('x11')) {
+    sessionType = 'x11';
+  } else if (display) {
+    sessionType = 'x11';
+  }
 
   const tools = {
     xdotool: Boolean(values.get('xdotool')),
@@ -124,12 +145,13 @@ export async function detectLinuxSession(runner: ExecRunner): Promise<LinuxSessi
   };
 
   const xwayland = sessionType === 'wayland' && Boolean(display);
+  const pyatspiOk = values.get('PYATSPI') === 'ok' || (!values.has('PYATSPI') && tools.python3);
   const physicalInput: LinuxSessionCapabilities['physicalInput'] =
     sessionType === 'wayland'
-      ? xwayland
+      ? xwayland && tools.xdotool
         ? 'xwayland-only'
         : 'unavailable'
-      : tools.xdotool
+      : display && tools.xdotool
         ? 'full'
         : 'unavailable';
 
@@ -163,7 +185,7 @@ export async function detectLinuxSession(runner: ExecRunner): Promise<LinuxSessi
     ...(display ? { display } : {}),
     tools,
     physicalInput,
-    atspi: tools.python3 ? 'expected' : 'unavailable',
+    atspi: pyatspiOk ? 'expected' : 'unavailable',
     notes,
   };
 }
@@ -301,9 +323,20 @@ const USER_ACTIVE_MS = 3000;
 /** Window ids come from wmctrl (hex) or xdotool (decimal); nothing else. */
 const WINDOW_ID_RE = /^(?:0x[0-9a-fA-F]+|\d+)$/;
 
-function safeWindowId(windowId: string | undefined): string | undefined {
+/**
+ * Canonical decimal window id. wmctrl prints hex (`0x04000007`) while
+ * xdotool prints decimal (`67108871`), so every comparison (activation
+ * verification, restore, press_key) must normalize first or it never matches.
+ */
+export function normalizeWindowId(windowId: string | undefined): string | undefined {
   if (!windowId) return undefined;
-  return WINDOW_ID_RE.test(windowId.trim()) ? windowId.trim() : undefined;
+  const trimmed = windowId.trim();
+  if (!WINDOW_ID_RE.test(trimmed)) return undefined;
+  try {
+    return BigInt(trimmed).toString(10);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -463,7 +496,7 @@ export async function readLinuxWindowState(
 
   // 2. Window owner pid (AT-SPI targets the app by pid when known).
   let appTarget: string | number | undefined;
-  const safeWid = safeWindowId(windowId);
+  const safeWid = normalizeWindowId(windowId);
   if (safeWid) {
     try {
       const pidResult = await runner.exec(`xdotool getwindowpid ${safeWid}`);
@@ -654,8 +687,7 @@ export async function readLinuxAccessibilityTree(
 export async function getActiveWindowId(runner: ExecRunner): Promise<string | undefined> {
   try {
     const result = await runner.exec('xdotool getactivewindow');
-    const value = result.stdout.trim();
-    return WINDOW_ID_RE.test(value) ? value : undefined;
+    return normalizeWindowId(result.stdout.trim());
   } catch {
     return undefined;
   }
@@ -741,10 +773,12 @@ async function restoreForeground(
     await runner.exec(
       `xdotool windowactivate ${previousWindowId} 2>/dev/null || xdotool windowfocus ${previousWindowId}`,
     );
-    return true;
   } catch {
     return false;
   }
+  // The WM may refuse the activation: only claim a restore when the readback
+  // proves the previous window is active again.
+  return (await getActiveWindowId(runner)) === previousWindowId;
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +800,12 @@ async function readKeyWitness(
 ): Promise<AtspiHelperWitness | undefined> {
   const response = await helper.request('witness', { target: target ?? null });
   return response.ok ? response.witness : undefined;
+}
+
+/** True when the witness carries at least one observable field. */
+function hasWitnessBaseline(witness: AtspiHelperWitness | undefined): boolean {
+  if (!witness) return false;
+  return WITNESS_FIELDS.some((field) => witness[field] !== undefined && witness[field] !== '');
 }
 
 /** Changed witness fields only; undefined when nothing changed. */
@@ -885,6 +925,13 @@ async function runForegroundCommand(
   const swap = await focusForInput(runner, windowId, context.userActiveMs);
   if (!swap.ok) {
     const userActive = swap.error === 'USER_ACTIVE';
+    // Activation can partially succeed even when verification failed: if the
+    // target really is active now, hand the foreground back before failing.
+    const becameActive =
+      swap.error === 'FOCUS_FAILED' && (await getActiveWindowId(runner)) === windowId;
+    const restored = becameActive
+      ? await restoreForeground(runner, windowId, swap.previousWindowId)
+      : false;
     return {
       ok: false,
       action: action.type,
@@ -896,7 +943,8 @@ async function runForegroundCommand(
         ? 'The user is actively using the computer; wait for input to settle and retry.'
         : 'The window manager refused the activation; check that the window still exists and retry.',
       mechanism: 'xdotool:foreground',
-      focusStolen: false,
+      focusStolen: becameActive,
+      ...(becameActive ? { foregroundRestored: restored } : {}),
       ...extra,
     };
   }
@@ -912,7 +960,9 @@ async function runForegroundCommand(
     ...(outcome.error ? { error: outcome.error } : {}),
     mechanism: 'xdotool:foreground',
     focusStolen,
-    ...(focusStolen && swap.previousWindowId ? { foregroundRestored: restored } : {}),
+    // Always report the hand-back outcome when focus was taken, even when the
+    // previous window was unknown (false = not restored).
+    ...(focusStolen ? { foregroundRestored: restored } : {}),
     ...extra,
   };
   if (!outcome.ok) {
@@ -939,7 +989,7 @@ async function performPressKey(
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
 
   const helper = context.helper ?? new LinuxAtspiHelper({ runner });
-  const windowId = safeWindowId(context.windowId);
+  const windowId = normalizeWindowId(context.windowId);
   const active = await getActiveWindowId(runner);
 
   // No leased window, or it already holds the focus: plain injection is
@@ -966,17 +1016,20 @@ async function performPressKey(
   }
 
   // 1. No-focus XSendEvent, verified by a witness. Toolkits often ignore
-  //    synthetic events, so a witness is what distinguishes "delivered" from
-  //    "silently dropped" before we escalate to a focus swap.
-  const target = context.pid ?? windowId;
-  // Only attempt XSendEvent when a witness can judge it: without one the
-  // event may be silently ignored (most toolkits ignore synthetic keys) and
-  // the focus fallback would deliver the key twice.
-  const before = await readKeyWitness(helper, target);
-  if (before) {
+  //    synthetic events, so only attempt it when the target app exposes a
+  //    witness baseline that can distinguish "delivered" from "dropped".
+  // The witness is only meaningful when scoped to the leased app's pid: an
+  // unscoped witness would describe whatever the user has focused.
+  const witnessTarget = context.pid;
+  const readWitness = (): Promise<AtspiHelperWitness | undefined> =>
+    witnessTarget !== undefined
+      ? readKeyWitness(helper, witnessTarget)
+      : Promise.resolve(undefined);
+  const before = await readWitness();
+  if (before && hasWitnessBaseline(before)) {
     const xsend = await runCommand(runner, `xdotool key --window ${windowId} "${key}"`);
     if (xsend.ok) {
-      const after = await readKeyWitness(helper, target);
+      const after = await readWitness();
       const changes = after ? witnessChanges(before, after) : undefined;
       if (changes) {
         return {
@@ -989,29 +1042,91 @@ async function performPressKey(
           effects: ['physical_input'],
         };
       }
+      // The event may have been delivered without an observable witness
+      // change (Return/Escape, values past the read cap, async processing).
+      // Re-injecting the same key could submit/dismiss twice, so stop and let
+      // the caller retry deliberately.
+      return {
+        ok: false,
+        action: action.type,
+        error:
+          'UNVERIFIED_XSEND_EVENT: the no-focus key event was sent but the witness did not confirm delivery',
+        mechanism: 'xdotool:xsend-event',
+        focusStolen: false,
+        verified: false,
+        retryable: true,
+        suggestion:
+          'The key may already have been delivered. Re-observe the screen before retrying; a focus-based retry requires an explicit decision.',
+        effects: ['physical_input'],
+      };
     }
+    // The command itself failed: nothing was delivered, so the focus path is
+    // safe.
   }
 
-  // 2. Focus the target, inject, restore the previous foreground.
-  logDegraded('press_key: XSendEvent was not witnessed; focusing the target window');
-  const focused = await runForegroundCommand(
-    runner,
-    action,
-    windowId,
-    `xdotool key "${key}"`,
-    context,
-    { effects: ['focus_steal', 'physical_input'] },
-  );
-  if (!focused.ok || !before) return focused;
-  const after = await readKeyWitness(helper, target);
-  const changes = after ? witnessChanges(before, after) : undefined;
-  return changes
-    ? { ...focused, verified: true, observedChanges: changes }
-    : {
-        ...focused,
-        verified: false,
-        verificationReason: 'the key press produced no witness change',
-      };
+  // 2. Focus the target, re-baseline the witness after the swap (activation
+  //    alone can change the focused descendant), then inject and restore.
+  logDegraded('press_key: XSendEvent unavailable or not witnessed; focusing the target window');
+  const swap = await focusForInput(runner, windowId, context.userActiveMs);
+  if (!swap.ok) {
+    const userActive = swap.error === 'USER_ACTIVE';
+    const becameActive =
+      swap.error === 'FOCUS_FAILED' && (await getActiveWindowId(runner)) === windowId;
+    const restored = becameActive
+      ? await restoreForeground(runner, windowId, swap.previousWindowId)
+      : false;
+    return {
+      ok: false,
+      action: action.type,
+      error: userActive
+        ? 'USER_ACTIVE: the user is actively using the computer; retry later'
+        : 'FOCUS_FAILED: could not bring the target window to the foreground',
+      retryable: userActive,
+      suggestion: userActive
+        ? 'The user is actively using the computer; wait for input to settle and retry.'
+        : 'The window manager refused the activation; check that the window still exists and retry.',
+      mechanism: 'xdotool:foreground',
+      focusStolen: becameActive,
+      ...(becameActive ? { foregroundRestored: restored } : {}),
+      effects: ['focus_steal', 'physical_input'],
+    };
+  }
+
+  const baseline = await readWitness();
+  const baselineUsable = baseline !== undefined && hasWitnessBaseline(baseline);
+  const outcome = await runCommand(runner, `xdotool key "${key}"`);
+  // Read the witness while the target still holds the focus: after the
+  // hand-back the target app loses its focused descendant, which would look
+  // like a witness change caused by the key.
+  const after = baselineUsable ? await readWitness() : undefined;
+  const focusStolen = !swap.alreadyActive;
+  const restored = swap.alreadyActive
+    ? false
+    : await restoreForeground(runner, windowId, swap.previousWindowId);
+  const changes = baselineUsable && baseline && after ? witnessChanges(baseline, after) : undefined;
+  return {
+    ok: outcome.ok,
+    action: action.type,
+    ...(outcome.error ? { error: outcome.error } : {}),
+    mechanism: 'xdotool:foreground',
+    focusStolen,
+    ...(focusStolen ? { foregroundRestored: restored } : {}),
+    effects: ['focus_steal', 'physical_input'],
+    ...(changes
+      ? { verified: true, observedChanges: changes }
+      : {
+          verified: false,
+          verificationReason: baselineUsable
+            ? 'the key press produced no witness change'
+            : 'no witness baseline for the target app',
+        }),
+    ...(outcome.ok
+      ? {}
+      : {
+          retryable: true,
+          suggestion: 'Synthetic input failed; verify the window still exists and retry.',
+        }),
+  };
 }
 
 async function performTypeText(
@@ -1046,7 +1161,7 @@ async function performTypeText(
   }
 
   // Keyboard fallback: never type into whatever happens to have focus.
-  const windowId = safeWindowId(context.windowId);
+  const windowId = normalizeWindowId(context.windowId);
   const blocked = inputBlockedReason(context.session);
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
   if (!windowId) {
@@ -1169,7 +1284,7 @@ async function performDoubleClick(
       action: action.type,
       mechanism: 'atspi:action',
       effects: ['semantic_write'],
-      verified: true,
+      // No witness for two action invocations: report success, not proof.
     };
   }
 

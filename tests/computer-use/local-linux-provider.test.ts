@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { LocalLinuxProvider } from '../../src/computer-use/providers/local-linux.js';
-import { LinuxAtspiHelper } from '../../src/computer-use/linux-atspi-helper.js';
+import {
+  LinuxAtspiHelper,
+  type AtspiHelperProcess,
+  type AtspiHelperSpawner,
+} from '../../src/computer-use/linux-atspi-helper.js';
 import type { ExecRunner, ExecResult } from '../../src/computer-use/ssh-actions-common.js';
 import type { Ctx, Lease } from '../../src/computer-use/types.js';
 
@@ -90,6 +94,60 @@ function makeLease(overrides?: Partial<Lease>): Lease {
     providerState: { pid: 1234, windowId: '0x04000007' },
     ...overrides,
   };
+}
+
+interface FakeProcess extends AtspiHelperProcess {
+  written: Array<Record<string, unknown>>;
+  killed: boolean;
+}
+
+/** Resident helper double: records requests and answers from a fixed table. */
+function createFakeHelper(runner: ExecRunner): {
+  helper: LinuxAtspiHelper;
+  processes: FakeProcess[];
+} {
+  const processes: FakeProcess[] = [];
+  const spawner: AtspiHelperSpawner = () => {
+    const lineHandlers = new Set<(line: string) => void>();
+    const exitHandlers = new Set<(code: number | null, signal: string | null) => void>();
+    const proc: FakeProcess = {
+      written: [],
+      killed: false,
+      write(data: string): void {
+        for (const line of data.split('\n').filter(Boolean)) {
+          const req = JSON.parse(line) as Record<string, unknown>;
+          proc.written.push(req);
+          const body =
+            req.op === 'state'
+              ? {
+                  ok: true,
+                  elements: [],
+                  window: { title: 'Fake', bounds: { x: 0, y: 0, width: 100, height: 100 } },
+                }
+              : { ok: true };
+          const payload = JSON.stringify({ id: req.id, ...body });
+          queueMicrotask(() => {
+            for (const handler of lineHandlers) handler(payload);
+          });
+        }
+      },
+      onLine(handler: (line: string) => void): () => void {
+        lineHandlers.add(handler);
+        return () => lineHandlers.delete(handler);
+      },
+      onExit(handler: (code: number | null, signal: string | null) => void): () => void {
+        exitHandlers.add(handler);
+        return () => exitHandlers.delete(handler);
+      },
+      kill(): void {
+        proc.killed = true;
+        for (const handler of exitHandlers) handler(0, 'SIGTERM');
+      },
+    };
+    processes.push(proc);
+    return proc;
+  };
+  return { helper: new LinuxAtspiHelper({ runner, spawner }), processes };
 }
 
 // ---------------------------------------------------------------------------
@@ -215,7 +273,8 @@ describe('LocalLinuxProvider', () => {
     // Read-only metadata by id — no windowactivate / activation anywhere.
     const all = commands.join('\n');
     expect(all).not.toContain('windowactivate');
-    expect(all).toContain('xdotool getwindowpid 0x04000007');
+    // wmctrl lease ids are hex; xdotool is addressed with the normalized decimal id.
+    expect(all).toContain('xdotool getwindowpid 67108871');
   });
 
   it('getAppState with screenshot:false skips scrot and base64', async () => {
@@ -250,6 +309,32 @@ describe('LocalLinuxProvider', () => {
     expect(py).toContain('DO_ACTION_FAILED');
     expect(py).toContain('/0');
     expect(py).not.toContain('xdotool');
+  });
+
+  it('reuses one resident helper across state/action and closes it on stop', async () => {
+    const { runner } = createMockRunner({
+      'xdotool getwindowpid': { stdout: '1234' },
+    });
+    const { helper, processes } = createFakeHelper(runner);
+    const provider = new LocalLinuxProvider({ runner, helper });
+    const lease = makeLease();
+
+    await provider.getAppState(DEFAULT_CTX, lease);
+    await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_element',
+      snapshotElement: {
+        elementId: '/0',
+        role: 'button',
+        bounds: { x: 0, y: 0, width: 10, height: 10 },
+        enabled: true,
+      },
+    });
+
+    expect(processes).toHaveLength(1);
+    expect(processes[0].written.map((r) => r.op)).toEqual(['state', 'click']);
+
+    await provider.stop(DEFAULT_CTX, lease);
+    expect(processes[0].killed).toBe(true);
   });
 
   it('type_text targets the element via AT-SPI setTextContents (no xdotool type)', async () => {

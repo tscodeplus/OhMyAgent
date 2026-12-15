@@ -93,6 +93,8 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   private static readonly OS_CACHE_TTL_MS = 5 * 60 * 1000;
   /** Cached X11/Wayland capability probe for the remote Linux host (D3). */
   private _linuxSession?: Promise<LinuxSessionCapabilities>;
+  /** Timestamp of the cached Linux probe, invalidated on the OS TTL. */
+  private _linuxSessionDetectedAt = 0;
 
   constructor(options: { sshPool: SSHPool; ssh: ComputerUseSSHSettings; logger?: Logger }) {
     this.sshPool = options.sshPool;
@@ -467,7 +469,14 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
 
   /** Probe the remote Linux session once (X11 vs Wayland, installed tools). */
   private _linuxSessionCaps(): Promise<LinuxSessionCapabilities> {
-    if (!this._linuxSession) this._linuxSession = detectLinuxSession(this.sshPool);
+    const now = Date.now();
+    if (
+      !this._linuxSession ||
+      now - this._linuxSessionDetectedAt > SSHComputerUseProvider.OS_CACHE_TTL_MS
+    ) {
+      this._linuxSessionDetectedAt = now;
+      this._linuxSession = detectLinuxSession(this.sshPool);
+    }
     return this._linuxSession;
   }
 
