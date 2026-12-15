@@ -20,11 +20,30 @@ const BASE_SSH: ComputerUseSSHSettings = {
 
 const DEFAULT_CTX: Ctx = { sessionPath: '/test', agentId: 'test-agent' };
 
+const X11_SESSION_PROBE = [
+  'SESSION=x11',
+  'WAYLAND=',
+  'DISPLAY=:0',
+  'xdotool=/usr/bin/xdotool',
+  'wmctrl=/usr/bin/wmctrl',
+  'scrot=/usr/bin/scrot',
+  'import=/usr/bin/import',
+  'python3=/usr/bin/python3',
+  'xprintidle=/usr/bin/xprintidle',
+].join('\n');
+
 function createMockSSHPool(
   responses: Record<string, { stdout: string; stderr: string; exitCode: number }>,
 ) {
+  // The Linux session probe runs before actions; default it to a full X11
+  // desktop and pretend the leased window is focused.
+  const allResponses: Record<string, { stdout: string; stderr: string; exitCode: number }> = {
+    XDG_SESSION_TYPE: { stdout: X11_SESSION_PROBE, stderr: '', exitCode: 0 },
+    'xdotool getactivewindow': { stdout: '0x12345678', stderr: '', exitCode: 0 },
+    ...responses,
+  };
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
-    for (const [pattern, response] of Object.entries(responses)) {
+    for (const [pattern, response] of Object.entries(allResponses)) {
       if (cmd.includes(pattern)) return response;
     }
     return { stdout: '', stderr: '', exitCode: 0 };
@@ -158,18 +177,20 @@ describe('SSHComputerUseProvider', () => {
           stderr: '',
           exitCode: 0,
         },
-        'xdotool getwindowname': {
-          stdout: 'Firefox - Mozilla',
-          stderr: '',
-          exitCode: 0,
-        },
-        'xdotool getwindowgeometry --shell': {
-          stdout: 'WIDTH=1024\nHEIGHT=768\nX=0\nY=0\nSCREEN=0',
-          stderr: '',
-          exitCode: 0,
-        },
         'xdotool getdisplaygeometry': { stdout: '1920 1080', stderr: '', exitCode: 0 },
-        'python3 -c': { stdout: 'ATSPI_OK', stderr: '', exitCode: 0 },
+        python3: {
+          stdout: JSON.stringify({
+            ok: true,
+            elements: [],
+            window: {
+              title: 'Firefox - Mozilla',
+              pid: 12345,
+              bounds: { x: 0, y: 0, width: 1024, height: 768 },
+            },
+          }),
+          stderr: '',
+          exitCode: 0,
+        },
       },
     });
 
@@ -191,9 +212,9 @@ describe('SSHComputerUseProvider', () => {
     // xdotool windowactivate (focus stealing) nor getactivewindow.
     const allCmds = mockPool.exec.mock.calls.map((call) => call[0]).join('\n');
     expect(allCmds).not.toContain('windowactivate');
-    expect(allCmds).not.toContain('getactivewindow');
-    expect(allCmds).toContain('xdotool getwindowname 0x12345678');
-    expect(allCmds).toContain('xdotool getwindowgeometry --shell 0x12345678');
+    // AT-SPI metadata is authoritative: no separate xdotool title/geometry.
+    expect(allCmds).not.toContain('xdotool getwindowname');
+    expect(allCmds).not.toContain('xdotool getwindowgeometry');
   });
 
   it('performAction click_element with tree element uses AT-SPI doAction (no mouse movement)', async () => {

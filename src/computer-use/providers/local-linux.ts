@@ -28,68 +28,91 @@ import {
   quoteShellArg,
   type ExecRunner,
 } from '../ssh-actions-common.js';
-import { listLinuxApps, readLinuxWindowState, performLinuxAction } from '../ssh-actions-linux.js';
+import {
+  detectLinuxSession,
+  linuxProviderCapabilities,
+  listLinuxApps,
+  performLinuxAction,
+  readLinuxWindowState,
+  type LinuxSessionCapabilities,
+} from '../ssh-actions-linux.js';
+import { LinuxAtspiHelper, createLocalAtspiSpawner } from '../linux-atspi-helper.js';
 import { declareActionEffects } from '../effects.js';
 
 export class LocalLinuxProvider implements ComputerUseProvider {
   readonly providerId = 'linux:local';
 
-  // Same capabilities as the SSH linux branch: element actions and text
-  // input go through the AT-SPI tree (semantic, no foreground requirement);
-  // press_key is pidScoped (xdotool key) and may still need the target
-  // foregrounded.
-  readonly capabilities = normalizeComputerProviderCapabilities({
-    platform: 'linux',
-    observationModes: ['vision-native'],
-    screenshot: true,
-    accessibilityTree: true,
-    elementActions: 'semantic',
-    elementDoubleClick: true,
-    backgroundControl: 'partial',
-    pointClick: 'allowed',
-    drag: 'unsupported',
-    textInput: 'semantic',
-    keyboardInput: 'pidScoped',
-    requiresForegroundForInput: false,
-    nativeCursor: false,
-    isolated: false,
-  });
-
   private readonly runner: ExecRunner;
   private readonly logger?: Logger;
+  /**
+   * Resident AT-SPI session for this provider: one pyatspi process serves
+   * every tree read/action instead of one per command (D2).
+   */
+  private readonly helper: LinuxAtspiHelper;
+  /** Probed X11/Wayland capabilities; undefined until the first probe. */
+  private session?: LinuxSessionCapabilities;
 
-  constructor(options?: { logger?: Logger; runner?: ExecRunner }) {
+  constructor(options?: {
+    logger?: Logger;
+    runner?: ExecRunner;
+    /** Injectable resident AT-SPI helper (tests use a one-shot mock). */
+    helper?: LinuxAtspiHelper;
+  }) {
     this.logger = options?.logger;
     // The action layer talks to the X11 desktop (xdotool, wmctrl) and the
     // AT-SPI bus. When OhMyAgent runs outside a desktop session (systemd,
     // SSH) DISPLAY is not exported — default to ':0', the common case.
-    this.runner =
-      options?.runner ?? createLocalExecRunner({ display: process.env.DISPLAY || ':0' });
+    const display = process.env.DISPLAY || ':0';
+    this.runner = options?.runner ?? createLocalExecRunner({ display });
+    this.helper =
+      options?.helper ??
+      new LinuxAtspiHelper({
+        runner: this.runner,
+        spawner: createLocalAtspiSpawner({ display }),
+      });
+  }
+
+  /**
+   * Capabilities depend on the probed session (X11 vs Wayland, installed
+   * tools), so they are computed on demand instead of frozen at
+   * construction. Without a probe the X11-first defaults apply.
+   */
+  get capabilities() {
+    return normalizeComputerProviderCapabilities(linuxProviderCapabilities(this.session));
   }
 
   async getStatus(_ctx: Ctx): Promise<ProviderStatus> {
     try {
-      // Mirror the SSH health check: the X11 toolchain must be present.
-      const result = await this.runner.exec('which xdotool && which scrot && echo OK', {
-        timeoutMs: 10_000,
-      });
-      const ok = result.stdout.includes('OK');
+      const session = await this.ensureSession();
+      const atspi = session.tools.python3;
+      const input = session.physicalInput !== 'unavailable';
       return {
         providerId: this.providerId,
-        available: ok,
-        permissions: [],
-        message: ok ? undefined : 'xdotool/scrot not found — install xdotool and scrot',
+        // AT-SPI semantic control keeps working on Wayland even when
+        // xdotool/XTEST cannot inject input, so either channel is enough.
+        available: atspi || input,
+        permissions: [
+          { name: 'accessibility', granted: atspi },
+          { name: 'x11-input', granted: input },
+        ],
+        message: session.notes.length > 0 ? session.notes.join(' ') : undefined,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.logger?.debug({ err: message }, 'LocalLinuxProvider: toolchain probe failed');
+      this.logger?.debug({ err: message }, 'LocalLinuxProvider: session probe failed');
       return {
         providerId: this.providerId,
         available: false,
         permissions: [],
-        message: `Linux X11 tools unavailable: ${message}`,
+        message: `Linux session unavailable: ${message}`,
       };
     }
+  }
+
+  /** Probe the session once and reuse it for capabilities and actions. */
+  private async ensureSession(): Promise<LinuxSessionCapabilities> {
+    if (!this.session) this.session = await detectLinuxSession(this.runner);
+    return this.session;
   }
 
   async listApps(_ctx: Ctx): Promise<AppInfo[]> {
@@ -97,6 +120,7 @@ export class LocalLinuxProvider implements ComputerUseProvider {
   }
 
   async createLease(ctx: Ctx, target: Target): Promise<Lease> {
+    const session = await this.ensureSession();
     let windowId: string | undefined;
     let pid: number | undefined;
     const appName = target.appName;
@@ -161,27 +185,27 @@ export class LocalLinuxProvider implements ComputerUseProvider {
       providerState: {
         pid,
         windowId,
-        display: process.env.DISPLAY || ':0',
+        display: session.display ?? process.env.DISPLAY ?? ':0',
       },
     };
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // No cleanup needed for the local provider.
+    // The resident AT-SPI helper outlives a single lease; it is closed in stop().
   }
 
   async stop(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // No persistent process to stop.
+    await this.helper.close();
   }
 
   async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
     const providerState = lease.providerState as { pid?: number; windowId?: string } | undefined;
-    const st = await readLinuxWindowState(
-      this.runner,
-      lease.leaseId,
-      providerState?.windowId,
-      options,
-    );
+    const session = await this.ensureSession();
+    const st = await readLinuxWindowState(this.runner, lease.leaseId, providerState?.windowId, {
+      ...(options ?? {}),
+      helper: this.helper,
+      session,
+    });
     if (st.elements.length === 0) {
       this.logger?.warn(
         { windowId: providerState?.windowId },
@@ -201,6 +225,7 @@ export class LocalLinuxProvider implements ComputerUseProvider {
       },
       elements: st.elements,
       windowTitle: st.windowTitle || undefined,
+      ...(st.warnings && st.warnings.length > 0 ? { notice: st.warnings.join(' ') } : {}),
     };
   }
 
@@ -217,12 +242,22 @@ export class LocalLinuxProvider implements ComputerUseProvider {
     });
   }
 
-  async performAction(_ctx: Ctx, _lease: Lease, action: Action): Promise<ActionResult> {
+  async performAction(_ctx: Ctx, lease: Lease, action: Action): Promise<ActionResult> {
+    const session = await this.ensureSession();
+    const providerState = lease.providerState as { pid?: number; windowId?: string } | undefined;
     const counted = createCountingExecRunner(this.runner);
-    const result = await performLinuxAction(counted.runner, action);
-    return result.platformCalls !== undefined
-      ? result
-      : { ...result, platformCalls: counted.calls() };
+    const helperCallsBefore = this.helper.requests;
+    const result = await performLinuxAction(counted.runner, action, {
+      windowId: providerState?.windowId,
+      pid: providerState?.pid,
+      session,
+      helper: this.helper,
+    });
+    const helperCalls = this.helper.requests - helperCallsBefore;
+    return {
+      ...result,
+      platformCalls: (result.platformCalls ?? counted.calls()) + helperCalls,
+    };
   }
 }
 

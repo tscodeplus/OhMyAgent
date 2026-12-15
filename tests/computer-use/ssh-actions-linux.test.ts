@@ -1,9 +1,17 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   readLinuxAccessibilityTree,
+  readLinuxWindowState,
   performLinuxAction,
+  detectLinuxSession,
+  linuxProviderCapabilities,
 } from '../../src/computer-use/ssh-actions-linux.js';
-import type { SSHPool } from '../../src/computer-use/transports/ssh-pool.js';
+import {
+  LinuxAtspiHelper,
+  type AtspiHelperProcess,
+  type AtspiHelperSpawner,
+} from '../../src/computer-use/linux-atspi-helper.js';
+import type { ExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 import type { UIElement } from '../../src/computer-use/types.js';
 
 // ---------------------------------------------------------------------------
@@ -12,28 +20,60 @@ import type { UIElement } from '../../src/computer-use/types.js';
 
 type Response = { stdout: string; stderr: string; exitCode: number };
 
-/** Substring-matched SSH pool mock (same style as ssh-provider.test.ts). */
-function createMockSSHPool(responses: Record<string, Response>) {
+/** Substring-matched exec mock (same style as ssh-provider.test.ts). */
+function createMockRunner(responses: Record<string, Response> = {}) {
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
     for (const [pattern, response] of Object.entries(responses)) {
       if (cmd.includes(pattern)) return response;
     }
     return { stdout: '', stderr: '', exitCode: 0 };
   });
-  const pool = {
-    exec: execFn,
-    healthCheck: vi.fn().mockResolvedValue({
-      reachable: true,
-      deps: { xdotool: true, scrot: true },
-    }),
-    destroy: vi.fn(),
-  };
-  return { pool: pool as unknown as SSHPool, execMock: execFn };
+  const runner: ExecRunner = { exec: execFn };
+  return { runner, execMock: execFn };
+}
+
+/**
+ * Exec mock with a real active-window value: activation and restore are
+ * verified by reading it back, so a static mock would make them fail.
+ */
+function createFocusRunner(options?: {
+  initialActive?: string;
+  idleMs?: string;
+  python?: string;
+}): { runner: ExecRunner; commands: string[]; active: () => string } {
+  let active = options?.initialActive ?? '0x111';
+  const commands: string[] = [];
+  const response = (stdout: string): Response => ({ stdout, stderr: '', exitCode: 0 });
+  const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+    commands.push(cmd);
+    if (cmd === 'xdotool getactivewindow') return response(active);
+    const sync = cmd.match(/xdotool windowactivate --sync (\S+)/);
+    if (sync) {
+      active = sync[1];
+      return response('');
+    }
+    const restore = cmd.match(/xdotool windowactivate (\S+)/);
+    if (restore) {
+      active = restore[1];
+      return response('');
+    }
+    if (cmd.includes('xprintidle')) return response(options?.idleMs ?? '60000');
+    if (cmd.includes('python3')) {
+      return response(options?.python ?? '{"ok":false,"error":"NO_EDITABLE_TEXT"}');
+    }
+    return response('');
+  });
+  return { runner: { exec: execFn }, commands, active: () => active };
 }
 
 const TREE_JSON = JSON.stringify({
   ok: true,
   truncated: false,
+  window: {
+    title: 'Editor',
+    pid: 42,
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+  },
   elements: [
     {
       path: '/0/2',
@@ -106,22 +146,112 @@ function snapshotElement(overrides: Partial<UIElement> = {}): UIElement {
   };
 }
 
+/**
+ * In-memory resident helper process. `respond` returns the response body for
+ * a request (the id is added automatically) or undefined to stay silent.
+ */
+class FakeHelperProcess implements AtspiHelperProcess {
+  readonly written: Array<Record<string, unknown>> = [];
+  killed = false;
+  private lineHandlers = new Set<(line: string) => void>();
+  private exitHandlers = new Set<(code: number | null, signal: string | null) => void>();
+  private stderr = '';
+
+  constructor(
+    private readonly respond: (req: Record<string, unknown>) => Record<string, unknown> | undefined,
+  ) {}
+
+  write(data: string): void {
+    for (const line of data.split('\n').filter(Boolean)) {
+      const req = JSON.parse(line) as Record<string, unknown>;
+      this.written.push(req);
+      const body = this.respond(req);
+      if (body === undefined) continue;
+      const payload = JSON.stringify({ id: req.id, ...body });
+      queueMicrotask(() => {
+        for (const handler of this.lineHandlers) handler(payload);
+      });
+    }
+  }
+
+  onLine(handler: (line: string) => void): () => void {
+    this.lineHandlers.add(handler);
+    return () => this.lineHandlers.delete(handler);
+  }
+
+  onExit(handler: (code: number | null, signal: string | null) => void): () => void {
+    this.exitHandlers.add(handler);
+    return () => this.exitHandlers.delete(handler);
+  }
+
+  kill(): void {
+    this.killed = true;
+  }
+
+  stderrTail(): string {
+    return this.stderr;
+  }
+
+  crash(message = 'segfault'): void {
+    this.stderr = message;
+    for (const handler of this.exitHandlers) handler(1, null);
+  }
+}
+
+function createFakeSpawner(
+  respond: (req: Record<string, unknown>) => Record<string, unknown> | undefined,
+): { spawner: AtspiHelperSpawner; processes: FakeHelperProcess[] } {
+  const processes: FakeHelperProcess[] = [];
+  return {
+    processes,
+    spawner: () => {
+      const proc = new FakeHelperProcess(respond);
+      processes.push(proc);
+      return proc;
+    },
+  };
+}
+
+const X11_SESSION_PROBE = [
+  'SESSION=x11',
+  'WAYLAND=',
+  'DISPLAY=:0',
+  'xdotool=/usr/bin/xdotool',
+  'wmctrl=/usr/bin/wmctrl',
+  'scrot=/usr/bin/scrot',
+  'import=/usr/bin/import',
+  'python3=/usr/bin/python3',
+  'xprintidle=/usr/bin/xprintidle',
+].join('\n');
+
+const WAYLAND_SESSION_PROBE = [
+  'SESSION=wayland',
+  'WAYLAND=wayland-0',
+  'DISPLAY=:0',
+  'xdotool=/usr/bin/xdotool',
+  'wmctrl=/usr/bin/wmctrl',
+  'scrot=/usr/bin/scrot',
+  'import=/usr/bin/import',
+  'python3=/usr/bin/python3',
+  'xprintidle=/usr/bin/xprintidle',
+].join('\n');
+
 // ---------------------------------------------------------------------------
 // readLinuxAccessibilityTree
 // ---------------------------------------------------------------------------
 
 describe('readLinuxAccessibilityTree', () => {
   it('parses AT-SPI JSON and maps roles/paths/actions/bounds', async () => {
-    const { pool, execMock } = createMockSSHPool({
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: TREE_JSON, stderr: '', exitCode: 0 },
     });
 
-    const elements = await readLinuxAccessibilityTree(pool);
+    const elements = await readLinuxAccessibilityTree(runner);
 
     expect(execMock).toHaveBeenCalledTimes(1);
     const cmd = execMock.mock.calls[0][0] as string;
-    expect(cmd).toContain('python3');
-    expect(cmd).toContain('python3 -c');
+    expect(cmd).toContain('python3 -u -c');
+    expect(cmd).toContain('"op":"state"');
 
     expect(elements).toHaveLength(7);
     expect(elements[0]).toEqual({
@@ -155,47 +285,164 @@ describe('readLinuxAccessibilityTree', () => {
   });
 
   it('returns [] for non-JSON output (legacy pyatspi probe)', async () => {
-    const { pool } = createMockSSHPool({
-      'python3 -c': { stdout: 'ATSPI_OK', stderr: '', exitCode: 0 },
+    const { runner } = createMockRunner({
+      python3: { stdout: 'ATSPI_OK', stderr: '', exitCode: 0 },
     });
 
-    const elements = await readLinuxAccessibilityTree(pool);
-
-    expect(elements).toEqual([]);
+    expect(await readLinuxAccessibilityTree(runner)).toEqual([]);
   });
 
   it('returns [] for {"ok":false} output and for missing elements', async () => {
-    const { pool } = createMockSSHPool({
+    const { runner } = createMockRunner({
       python3: { stdout: '{"ok":false,"error":"NO_DBUS"}', stderr: '', exitCode: 0 },
     });
+    expect(await readLinuxAccessibilityTree(runner)).toEqual([]);
 
-    expect(await readLinuxAccessibilityTree(pool)).toEqual([]);
-
-    const { pool: pool2 } = createMockSSHPool({
+    const { runner: runner2 } = createMockRunner({
       python3: { stdout: 'not json at all', stderr: '', exitCode: 0 },
     });
-    expect(await readLinuxAccessibilityTree(pool2)).toEqual([]);
+    expect(await readLinuxAccessibilityTree(runner2)).toEqual([]);
   });
 
   it('never throws when exec fails', async () => {
     const execFn = vi.fn().mockRejectedValue(new Error('SSH command exited with code 1'));
-    const pool = { exec: execFn } as unknown as SSHPool;
+    const runner: ExecRunner = { exec: execFn };
 
-    const elements = await readLinuxAccessibilityTree(pool);
-
-    expect(elements).toEqual([]);
+    expect(await readLinuxAccessibilityTree(runner)).toEqual([]);
   });
 
-  it('passes appNameOrPid through as a shell-quoted argv', async () => {
-    const { pool, execMock } = createMockSSHPool({
+  it('passes appNameOrPid through as a JSON target', async () => {
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: TREE_JSON, stderr: '', exitCode: 0 },
     });
 
-    await readLinuxAccessibilityTree(pool, 12345);
-    expect(execMock.mock.calls[0][0] as string).toContain("'12345'");
+    await readLinuxAccessibilityTree(runner, 12345);
+    expect(execMock.mock.calls[0][0] as string).toContain('"target":12345');
 
-    await readLinuxAccessibilityTree(pool, 'firefox');
-    expect(execMock.mock.calls[1][0] as string).toContain("'firefox'");
+    await readLinuxAccessibilityTree(runner, 'firefox');
+    expect(execMock.mock.calls[1][0] as string).toContain('"target":"firefox"');
+  });
+
+  it('uses a resident helper when one is provided (no exec per read)', async () => {
+    const { runner, execMock } = createMockRunner();
+    const { spawner, processes } = createFakeSpawner(() => ({
+      ok: true,
+      elements: [{ path: '/0', role: 'push button', bounds: {}, enabled: true }],
+    }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    expect(await readLinuxAccessibilityTree(runner, undefined, helper)).toHaveLength(1);
+    expect(await readLinuxAccessibilityTree(runner, undefined, helper)).toHaveLength(1);
+    expect(processes).toHaveLength(1);
+    expect(execMock).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Window state
+// ---------------------------------------------------------------------------
+
+describe('readLinuxWindowState', () => {
+  it('uses one AT-SPI state request for tree + window metadata', async () => {
+    const { runner, execMock } = createMockRunner({
+      'xdotool getwindowpid': { stdout: '42', stderr: '', exitCode: 0 },
+      python3: { stdout: TREE_JSON, stderr: '', exitCode: 0 },
+    });
+
+    const state = await readLinuxWindowState(runner, 'lease-1', '0x04000007', {
+      screenshot: false,
+    });
+
+    expect(state.windowTitle).toBe('Editor');
+    expect(state.width).toBe(800);
+    expect(state.height).toBe(600);
+    expect(state.elements).toHaveLength(7);
+    const all = execMock.mock.calls.map((c) => c[0] as string).join('\n');
+    expect(all).not.toContain('getwindowname');
+    expect(all).not.toContain('getwindowgeometry');
+  });
+
+  it('falls back to xdotool metadata when the AT-SPI state fails', async () => {
+    const { runner } = createMockRunner({
+      python3: { stdout: '{"ok":false,"error":"NO_DBUS"}', stderr: '', exitCode: 0 },
+      'xdotool getwindowname': { stdout: 'Fallback Title', stderr: '', exitCode: 0 },
+      'xdotool getwindowgeometry': {
+        stdout: 'WIDTH=640\nHEIGHT=480',
+        stderr: '',
+        exitCode: 0,
+      },
+      'xdotool getdisplaygeometry': { stdout: '1920 1080', stderr: '', exitCode: 0 },
+    });
+
+    const state = await readLinuxWindowState(runner, 'lease-1', '0x04000007', {
+      screenshot: false,
+    });
+    expect(state.windowTitle).toBe('Fallback Title');
+    expect(state.width).toBe(640);
+    expect(state.height).toBe(480);
+    expect(state.warnings?.join(' ')).toContain('NO_DBUS');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Session detection / capabilities (D3)
+// ---------------------------------------------------------------------------
+
+describe('detectLinuxSession', () => {
+  it('detects an X11 session with the full toolchain', async () => {
+    const { runner } = createMockRunner({
+      XDG_SESSION_TYPE: { stdout: X11_SESSION_PROBE, stderr: '', exitCode: 0 },
+    });
+
+    const session = await detectLinuxSession(runner);
+
+    expect(session.sessionType).toBe('x11');
+    expect(session.xwayland).toBe(false);
+    expect(session.physicalInput).toBe('full');
+    expect(session.tools.xdotool).toBe(true);
+    expect(session.atspi).toBe('expected');
+    expect(session.notes).toEqual([]);
+  });
+
+  it('detects Wayland with XWayland and degrades input to xwayland-only', async () => {
+    const { runner } = createMockRunner({
+      XDG_SESSION_TYPE: { stdout: WAYLAND_SESSION_PROBE, stderr: '', exitCode: 0 },
+    });
+
+    const session = await detectLinuxSession(runner);
+
+    expect(session.sessionType).toBe('wayland');
+    expect(session.xwayland).toBe(true);
+    expect(session.physicalInput).toBe('xwayland-only');
+    expect(session.notes.join(' ')).toContain('XWayland');
+    const caps = linuxProviderCapabilities(session);
+    expect(caps.keyboardInput).toBe('foreground');
+    expect(caps.pointClick).toBe('requiresForeground');
+    expect(caps.textInput).toBe('semantic');
+    expect(caps.requiresForegroundForInput).toBe(true);
+  });
+
+  it('declares Wayland without XWayland as unavailable input', async () => {
+    const { runner } = createMockRunner({
+      XDG_SESSION_TYPE: {
+        stdout: ['SESSION=wayland', 'WAYLAND=wayland-0', 'DISPLAY='].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const session = await detectLinuxSession(runner);
+    expect(session.physicalInput).toBe('unavailable');
+    expect(linuxProviderCapabilities(session).keyboardInput).toBe('unsupported');
+    expect(linuxProviderCapabilities(session).pointClick).toBe('unsupported');
+  });
+
+  it('never throws when the probe fails', async () => {
+    const runner: ExecRunner = { exec: vi.fn().mockRejectedValue(new Error('boom')) };
+    const session = await detectLinuxSession(runner);
+    expect(session.sessionType).toBe('unknown');
+    expect(session.physicalInput).toBe('unavailable');
+    expect(session.notes.join(' ')).toContain('probe failed');
   });
 });
 
@@ -205,34 +452,34 @@ describe('readLinuxAccessibilityTree', () => {
 
 describe('performLinuxAction', () => {
   it('click_element with tree path invokes python AT-SPI action (no mouse movement)', async () => {
-    const { pool, execMock } = createMockSSHPool({
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: '/0/2/5',
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'click_element',
       mechanism: 'atspi:action',
+      effects: ['semantic_write'],
     });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toContain('python3');
-    expect(cmd).toContain("'/0/2/5'");
-    expect(cmd).not.toContain('xdotool mousemove');
+    expect(cmd).toContain('"path":"/0/2/5"');
     expect(cmd).not.toContain('xdotool');
   });
 
   it('click_element returns ok:false with the python error when no action exists', async () => {
-    const { pool, execMock } = createMockSSHPool({
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: '{"ok":false,"error":"NO_ACTION"}', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: '/0/2/5',
       snapshotElement: snapshotElement(),
@@ -250,34 +497,35 @@ describe('performLinuxAction', () => {
   });
 
   it('click_element reports python failures as readable errors instead of throwing', async () => {
-    const { pool } = createMockSSHPool({
+    const { runner } = createMockRunner({
       python3: { stdout: 'boom', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: '/0/2/5',
       snapshotElement: snapshotElement(),
     });
 
     expect(result.ok).toBe(false);
-    expect(result.error).toContain('invalid JSON');
+    expect(result.error).toContain('HELPER_BAD_OUTPUT');
 
-    const execFn = vi.fn().mockRejectedValue(new Error('SSH command exited with code 1'));
-    const failingPool = { exec: execFn } as unknown as SSHPool;
-    const result2 = await performLinuxAction(failingPool, {
+    const runner2: ExecRunner = {
+      exec: vi.fn().mockRejectedValue(new Error('SSH command exited with code 1')),
+    };
+    const result2 = await performLinuxAction(runner2, {
       type: 'click_element',
       elementId: '/0/2/5',
       snapshotElement: snapshotElement(),
     });
     expect(result2.ok).toBe(false);
-    expect(result2.error).toContain('python script failed');
+    expect(result2.error).toContain('HELPER_EXEC_FAILED');
   });
 
   it('click_element without snapshotElement returns an error', async () => {
-    const { pool } = createMockSSHPool({});
+    const { runner } = createMockRunner();
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: '/0/2/5',
     });
@@ -286,210 +534,359 @@ describe('performLinuxAction', () => {
     expect(result.error).toContain('No snapshotElement');
   });
 
-  it('click_element with non-path element id falls back to xdotool coordinates', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('click_element with a non-AT-SPI element id refuses implicit pointer movement', async () => {
+    const { runner, execMock } = createMockRunner();
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: 'btn-1',
       snapshotElement: snapshotElement({ elementId: 'btn-1' }),
     });
 
-    expect(result).toEqual({
-      ok: true,
-      action: 'click_element',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
-    });
-    expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 140 215 click 1');
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('NO_ATSPI_PATH');
+    expect(result.suggestion).toContain('click_point');
+    expect(execMock).not.toHaveBeenCalled();
   });
 
-  it('click_point keeps the xdotool coordinate click', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('click_point is the explicit coordinate route (cursor_move + physical_input)', async () => {
+    const { runner, execMock } = createMockRunner();
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_point',
       x: 50,
       y: 60,
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'click_point',
-      mechanism: 'xdotool:physical',
+      mechanism: 'xdotool:coordinate',
       focusStolen: true,
+      effects: ['cursor_move', 'physical_input'],
     });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 50 60 click 1');
   });
 
   it('type_text with textbox element uses AT-SPI set_text_contents', async () => {
-    const { pool, execMock } = createMockSSHPool({
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'type_text',
       text: 'hello world',
       snapshotElement: snapshotElement({ role: 'textbox' }),
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'type_text',
       mechanism: 'atspi:action',
+      effects: ['semantic_write'],
     });
     const cmd = execMock.mock.lastCall?.[0] as string;
     expect(cmd).toContain('python3');
-    expect(cmd).toContain("'/0/2/5'");
+    expect(cmd).toContain('"path":"/0/2/5"');
     expect(cmd).toContain('set_text_contents');
-    expect(cmd).toContain("'hello world'");
+    expect(cmd).toContain('hello world');
     expect(cmd).not.toContain('xdotool');
   });
 
-  it('type_text falls back to xdotool type when EditableText is missing', async () => {
-    const { pool, execMock } = createMockSSHPool({
-      python3: { stdout: '{"ok":false,"error":"NO_EDITABLE_TEXT"}', stderr: '', exitCode: 0 },
-    });
+  it('type_text without EditableText focuses the target, types and restores', async () => {
+    const { runner, commands, active } = createFocusRunner();
 
-    const result = await performLinuxAction(pool, {
-      type: 'type_text',
-      text: 'hi',
-      snapshotElement: snapshotElement({ role: 'textbox' }),
-    });
+    const result = await performLinuxAction(
+      runner,
+      {
+        type: 'type_text',
+        text: 'hi',
+        snapshotElement: snapshotElement({ role: 'textbox' }),
+      },
+      { windowId: '0x222' },
+    );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'type_text',
-      mechanism: 'xdotool:physical',
+      mechanism: 'xdotool:foreground',
       focusStolen: true,
+      foregroundRestored: true,
     });
-    const cmd = execMock.mock.lastCall?.[0] as string;
-    expect(cmd).toMatch(/^xdotool type --delay 50 "/);
-    expect(cmd).toContain('hi');
+    expect(commands.some((c) => c.includes('xdotool type --delay 50 "hi"'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool windowactivate --sync 0x222'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool windowactivate 0x111'))).toBe(true);
+    expect(active()).toBe('0x111');
   });
 
-  it('type_text keeps xdotool typing when no element is provided', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('type_text without an element or window id refuses to type into unknown focus', async () => {
+    const { runner } = createMockRunner();
 
-    const result = await performLinuxAction(pool, { type: 'type_text', text: 'a$b' });
+    const result = await performLinuxAction(runner, { type: 'type_text', text: 'a$b' });
 
-    expect(result).toEqual({
-      ok: true,
-      action: 'type_text',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
-    });
-    const cmd = execMock.mock.lastCall?.[0] as string;
-    expect(cmd).toMatch(/^xdotool type --delay 50 "/);
-    expect(cmd).toContain('\\$b');
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('TARGET_REQUIRED');
   });
 
-  it('press_key keeps xdotool key (AT-SPI has no key-synthesis API)', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('press_key with the target already focused injects without stealing focus', async () => {
+    const { runner, execMock } = createMockRunner({
+      'xdotool getactivewindow': { stdout: '0x222', stderr: '', exitCode: 0 },
+    });
 
-    const result = await performLinuxAction(pool, { type: 'press_key', key: 'Return' });
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222' },
+    );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'press_key',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
+      mechanism: 'xdotool:key',
+      focusStolen: false,
+      effects: ['physical_input'],
     });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool key "Return"');
   });
 
-  it('scroll without an element keeps the xdotool wheel click', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('press_key tries no-focus XSendEvent first and honors a positive witness', async () => {
+    let witnessCalls = 0;
+    const { runner, execMock } = createMockRunner({
+      'xdotool getactivewindow': { stdout: '0x111', stderr: '', exitCode: 0 },
+    });
+    const { spawner } = createFakeSpawner((req) => {
+      if (req.op !== 'witness') return { ok: true };
+      witnessCalls += 1;
+      return {
+        ok: true,
+        witness: { focusedValue: witnessCalls === 1 ? 'a' : 'ab', focusedPath: '/0/1' },
+      };
+    });
+    const helper = new LinuxAtspiHelper({ runner, spawner });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'a' },
+      { windowId: '0x222', helper },
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      mechanism: 'xdotool:xsend-event',
+      focusStolen: false,
+      verified: true,
+    });
+    expect(result.observedChanges).toEqual({ focusedValue: 'ab' });
+    const commands = execMock.mock.calls.map((c) => c[0] as string);
+    expect(commands[0]).toBe('xdotool getactivewindow');
+    expect(commands[1]).toBe('xdotool key --window 0x222 "a"');
+    expect(commands.some((c) => c.includes('windowactivate'))).toBe(false);
+  });
+
+  it('press_key falls back to focus + inject + restore when the witness does not change', async () => {
+    const { runner, commands, active } = createFocusRunner();
+    const { spawner } = createFakeSpawner((req) => {
+      if (req.op !== 'witness') return { ok: true };
+      return { ok: true, witness: { focusedValue: 'unchanged', focusedPath: '/0/1' } };
+    });
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', helper },
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      mechanism: 'xdotool:foreground',
+      focusStolen: true,
+      foregroundRestored: true,
+      verified: false,
+    });
+    expect(commands).toContain('xdotool key --window 0x222 "Return"');
+    expect(commands.some((c) => c.includes('xdotool key "Return"'))).toBe(true);
+    expect(commands.some((c) => c.includes('xdotool windowactivate 0x111'))).toBe(true);
+    expect(active()).toBe('0x111');
+  });
+
+  it('press_key refuses to steal the foreground while the user is active', async () => {
+    const { runner } = createMockRunner({
+      'xdotool getactivewindow': { stdout: '0x111', stderr: '', exitCode: 0 },
+      xprintidle: { stdout: '10', stderr: '', exitCode: 0 },
+    });
+    const { spawner } = createFakeSpawner(() => ({
+      ok: true,
+      witness: { focusedValue: 'unchanged' },
+    }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      { windowId: '0x222', helper },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('USER_ACTIVE');
+    expect(result.retryable).toBe(true);
+  });
+
+  it('press_key on Wayland without XWayland is declared unavailable', async () => {
+    const { runner } = createMockRunner();
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      {
+        session: {
+          sessionType: 'wayland',
+          xwayland: false,
+          tools: {
+            xdotool: true,
+            wmctrl: true,
+            scrot: true,
+            importTool: true,
+            python3: true,
+            xprintidle: true,
+          },
+          physicalInput: 'unavailable',
+          atspi: 'expected',
+          notes: [],
+        },
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('INPUT_UNAVAILABLE');
+    expect(result.suggestion).toContain('Wayland');
+  });
+
+  it('press_key without xdotool is a declared tool gap, not a silent failure', async () => {
+    const { runner } = createMockRunner();
+    const result = await performLinuxAction(
+      runner,
+      { type: 'press_key', key: 'Return' },
+      {
+        session: {
+          sessionType: 'x11',
+          xwayland: false,
+          tools: {
+            xdotool: false,
+            wmctrl: true,
+            scrot: true,
+            importTool: true,
+            python3: true,
+            xprintidle: true,
+          },
+          physicalInput: 'unavailable',
+          atspi: 'expected',
+          notes: [],
+        },
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('INPUT_UNAVAILABLE');
+    expect(result.suggestion).toContain('xdotool');
+  });
+
+  it('scroll without an element keeps the xdotool wheel click (physical input)', async () => {
+    const { runner, execMock } = createMockRunner();
+
+    const result = await performLinuxAction(runner, {
       type: 'scroll',
       direction: 'down',
       amount: 2,
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'scroll',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
+      mechanism: 'xdotool:wheel',
+      focusStolen: false,
+      effects: ['physical_input'],
     });
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool click 5 --repeat 2');
   });
 
   it('scroll with a tree element tries AT-SPI first and falls back to xdotool', async () => {
-    const { pool, execMock } = createMockSSHPool({
+    const { runner, execMock } = createMockRunner({
       python3: { stdout: '{"ok":false,"error":"SCROLL_FAILED"}', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'scroll',
       direction: 'up',
       amount: 3,
       snapshotElement: snapshotElement({ role: 'list item', elementId: '/0/9' }),
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'scroll',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
+      mechanism: 'xdotool:wheel',
+      focusStolen: false,
     });
     const calls = execMock.mock.calls;
     expect(calls[0][0] as string).toContain('python3');
-    expect(calls[0][0] as string).toContain("'/0/9'");
-    expect(calls[0][0] as string).toContain("'up'");
+    expect(calls[0][0] as string).toContain('"path":"/0/9"');
+    expect(calls[0][0] as string).toContain('"direction":"up"');
     expect(calls[1][0] as string).toBe('xdotool click 4 --repeat 3');
   });
 
-  it('double_click keeps the xdotool coordinate double click', async () => {
-    const { pool, execMock } = createMockSSHPool({});
+  it('double_click on an AT-SPI element performs two semantic activations', async () => {
+    const { runner, execMock } = createMockRunner({
+      python3: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
+    });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'double_click',
       snapshotElement: snapshotElement(),
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
       action: 'double_click',
-      mechanism: 'xdotool:physical',
-      focusStolen: true,
+      mechanism: 'atspi:action',
+      verified: true,
     });
-    expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 140 215 click --repeat 2 1');
+    expect(execMock).toHaveBeenCalledTimes(2);
+    expect(execMock.mock.calls[0][0] as string).not.toContain('xdotool');
   });
 
-  it('passes through verified/observedChanges meta emitted by the AT-SPI script', async () => {
-    const { pool } = createMockSSHPool({
-      python3: {
-        stdout: JSON.stringify({
-          ok: true,
-          mechanism: 'atspi:action',
-          verified: true,
-          observedChanges: { role: 'check box', checked: true },
-        }),
-        stderr: '',
-        exitCode: 0,
-      },
+  it('double_click with explicit coordinates is the only pointer double-click', async () => {
+    const { runner, execMock } = createMockRunner();
+
+    const result = await performLinuxAction(runner, {
+      type: 'double_click',
+      x: 10,
+      y: 20,
     });
 
-    const result = await performLinuxAction(pool, {
-      type: 'click_element',
-      elementId: '/0/2/5',
-      snapshotElement: snapshotElement({ role: 'checkbox' }),
+    expect(result).toMatchObject({
+      ok: true,
+      mechanism: 'xdotool:coordinate',
+      effects: ['cursor_move', 'physical_input'],
     });
+    expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 10 20 click --repeat 2 1');
+  });
 
-    expect(result.ok).toBe(true);
-    expect(result.mechanism).toBe('atspi:action');
-    expect(result.verified).toBe(true);
-    expect(result.observedChanges).toEqual({ role: 'check box', checked: true });
+  it('double_click without AT-SPI path or coordinates returns a structured error', async () => {
+    const { runner } = createMockRunner();
+    const result = await performLinuxAction(runner, {
+      type: 'double_click',
+      snapshotElement: snapshotElement({ elementId: 'legacy-1' }),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('COORDINATES_REQUIRED');
   });
 
   it('maps a stale AT-SPI path error to retryable recovery guidance', async () => {
-    const { pool } = createMockSSHPool({
+    const { runner } = createMockRunner({
       python3: { stdout: '{"ok":false,"error":"STALE"}', stderr: '', exitCode: 0 },
     });
 
-    const result = await performLinuxAction(pool, {
+    const result = await performLinuxAction(runner, {
       type: 'click_element',
       elementId: '/0/2/99',
       snapshotElement: snapshotElement({ elementId: '/0/2/99' }),
@@ -499,5 +896,64 @@ describe('performLinuxAction', () => {
     expect(result.mechanism).toBe('atspi:action');
     expect(result.retryable).toBe(true);
     expect(result.suggestion).toContain('refresh the snapshot');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resident helper lifecycle (D2)
+// ---------------------------------------------------------------------------
+
+describe('LinuxAtspiHelper', () => {
+  it('reuses one resident process across requests', async () => {
+    const { runner } = createMockRunner();
+    const { spawner, processes } = createFakeSpawner(() => ({ ok: true }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    await helper.request('state', { target: 1 });
+    await helper.request('witness', {});
+    await helper.request('click', { path: '/0' });
+
+    expect(processes).toHaveLength(1);
+    expect(processes[0].written.map((r) => r.op)).toEqual(['state', 'witness', 'click']);
+    expect(helper.requests).toBe(3);
+    await helper.close();
+  });
+
+  it('restarts the helper after a crash and rejects pending work', async () => {
+    const { runner } = createMockRunner();
+    const { spawner, processes } = createFakeSpawner(() => ({ ok: true }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    await helper.request('state');
+    expect(processes).toHaveLength(1);
+    processes[0].crash('bus died');
+    await expect(helper.request('state')).resolves.toMatchObject({ ok: true });
+    expect(processes).toHaveLength(2);
+    await helper.close();
+  });
+
+  it('times out a stuck request, kills the process and surfaces the op', async () => {
+    const { runner } = createMockRunner();
+    const { spawner, processes } = createFakeSpawner(() => undefined);
+    const helper = new LinuxAtspiHelper({ runner, spawner, timeoutMs: 20 });
+
+    await expect(helper.request('state')).rejects.toThrow(/timed out after 20ms \(op: state\)/);
+    expect(processes[0].killed).toBe(true);
+  });
+
+  it('returns DBUS diagnostics instead of a bare error', async () => {
+    const { runner } = createMockRunner();
+    const { spawner } = createFakeSpawner(() => ({
+      ok: false,
+      error: 'NO_DBUS',
+      diagnostic: 'the AT-SPI bus is unreachable',
+    }));
+    const helper = new LinuxAtspiHelper({ runner, spawner });
+
+    const response = await helper.request('state');
+    expect(response.ok).toBe(false);
+    expect(response.error).toBe('NO_DBUS');
+    expect(response.diagnostic).toContain('AT-SPI bus');
+    await helper.close();
   });
 });
