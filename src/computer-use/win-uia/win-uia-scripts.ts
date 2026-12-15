@@ -5,14 +5,15 @@
 //
 // The helper is a long-lived powershell.exe process that reads one JSON
 // command per line on stdin and writes one JSON response per line on stdout.
-// It loads UIAutomationClient.dll / UIAutomationTypes.dll (bundled with
-// Windows 10+) via Add-Type, so no C# toolchain or npm native dependency is
-// needed. All interaction is control-level (InvokePattern / ValuePattern /
-// ScrollPattern) — the user's mouse, keyboard, focus and clipboard are never
-// touched. launch-app starts minimized and restores without activating;
-// press-key's SendKeys fallback foregrounds only at low input activity
-// (frequency-based guard; an idle wireless poke is filtered out) and returns
-// the foreground. Explicit exceptions: `click-point`, `focus-app`.
+// It compiles a small raw IUIAutomation2 COM interop assembly with the Windows
+// SDK/COM interfaces already present in Windows 10+, so no managed
+// UIAutomationClient/UIAutomationTypes automation instance is used. The raw
+// CUIAutomation8 instance has AutoSetFocus=false; semantic pattern calls do
+// not call SetFocus or SetForegroundWindow. launch-app starts minimized and
+// restores without activating; press-key's SendKeys fallback foregrounds only
+// at low input activity (frequency-based guard; an idle wireless poke is
+// filtered out) and returns the foreground. Explicit physical/foreground routes
+// are `click-point`, `double-click`, `press-key` fallback and `focus-app`.
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -52,6 +53,372 @@ export const UIA_MAX_ELEMENTS = 300;
 export const UIA_MAX_DEPTH = 20;
 
 // ---------------------------------------------------------------------------
+// Raw IUIAutomation2 COM interop
+// ---------------------------------------------------------------------------
+//
+// This C# block is compiled by the generated PowerShell helper. It creates the
+// exact CUIAutomation8 instance used for every raw tree/element/pattern call,
+// sets IUIAutomation2.AutoSetFocus=false on that instance, and exposes a small
+// facade to PowerShell. IIDs and vtable order come from the Windows 10 SDK
+// UIAutomationClient.idl / UIAutomationClient.h (10.0.26100.0). The script must
+// stay pure ASCII and must not contain PowerShell single quotes inside this
+// single-quoted Add-Type string.
+const UIA_RAW_INTEROP = String.raw`
+[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaAutomation {
+ [return: MarshalAs(UnmanagedType.Bool)] bool CompareElements(IUiaElement el1, IUiaElement el2);
+ [return: MarshalAs(UnmanagedType.Bool)] bool CompareRuntimeIds([MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_I4)] int[] runtimeId1, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_I4)] int[] runtimeId2);
+ IUiaElement GetRootElement();
+ IUiaElement ElementFromHandle(IntPtr hwnd);
+ IUiaElement ElementFromPoint(UiaPoint pt);
+ IUiaElement GetFocusedElement();
+ IUiaElement GetRootElementBuildCache(IntPtr cacheRequest);
+ IUiaElement ElementFromHandleBuildCache(IntPtr hwnd, IntPtr cacheRequest);
+ IUiaElement ElementFromPointBuildCache(UiaPoint pt, IntPtr cacheRequest);
+ IUiaElement GetFocusedElementBuildCache(IntPtr cacheRequest);
+ IUiaTreeWalker CreateTreeWalker(IntPtr condition);
+ IUiaTreeWalker get_ControlViewWalker();
+ IUiaTreeWalker get_ContentViewWalker();
+ IUiaTreeWalker get_RawViewWalker();
+}
+[ComImport, Guid("34723aff-0c9d-49d0-9896-7ab52df8cd8a"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaAutomation2 : IUiaAutomation { }
+[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaTreeWalker {
+ IUiaElement GetParentElement(IUiaElement element);
+ IUiaElement GetFirstChildElement(IUiaElement element);
+ IUiaElement GetLastChildElement(IUiaElement element);
+ IUiaElement GetNextSiblingElement(IUiaElement element);
+}
+[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaElement {
+ void SetFocus();
+ [return: MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_I4)] int[] GetRuntimeId();
+ IUiaElement FindFirst(int scope, IntPtr condition);
+ IntPtr FindAll(int scope, IntPtr condition);
+ IntPtr FindFirstBuildCache(int scope, IntPtr condition, IntPtr cacheRequest);
+ IntPtr FindAllBuildCache(int scope, IntPtr condition, IntPtr cacheRequest);
+ IUiaElement BuildUpdatedCache(IntPtr cacheRequest);
+ object GetCurrentPropertyValue(int propertyId);
+ object GetCurrentPropertyValueEx(int propertyId, [MarshalAs(UnmanagedType.Bool)] bool ignoreDefaultValue);
+ object GetCachedPropertyValue(int propertyId);
+ object GetCachedPropertyValueEx(int propertyId, [MarshalAs(UnmanagedType.Bool)] bool ignoreDefaultValue);
+ [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPatternAs(int patternId, ref Guid riid);
+ [return: MarshalAs(UnmanagedType.IUnknown)] object GetCachedPatternAs(int patternId, ref Guid riid);
+ [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int patternId);
+ [return: MarshalAs(UnmanagedType.IUnknown)] object GetCachedPattern(int patternId);
+ IUiaElement GetCachedParent();
+ IntPtr GetCachedChildren();
+ int get_CurrentProcessId();
+ int get_CurrentControlType();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentLocalizedControlType();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentName();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentAcceleratorKey();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentAccessKey();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentHasKeyboardFocus();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsKeyboardFocusable();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsEnabled();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentAutomationId();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentClassName();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentHelpText();
+ int get_CurrentCulture();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsControlElement();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsContentElement();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsPassword();
+ IntPtr get_CurrentNativeWindowHandle();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentItemType();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsOffscreen();
+ int get_CurrentOrientation();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentFrameworkId();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsRequiredForForm();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentItemStatus();
+ UiaRect get_CurrentBoundingRectangle();
+}
+[ComImport, Guid("fb377fbe-8ea6-46d5-9c73-6499642d3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaInvokePattern { void Invoke(); }
+[ComImport, Guid("a8efa66a-0fda-421a-9194-38021f3578ea"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaSelectionItemPattern {
+ void Select();
+ void AddToSelection();
+ void RemoveFromSelection();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsSelected();
+}
+[ComImport, Guid("94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaTogglePattern {
+ void Toggle();
+ int get_CurrentToggleState();
+}
+[ComImport, Guid("619be086-1f4e-4ee4-bafa-210128738730"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaExpandCollapsePattern {
+ void Expand();
+ void Collapse();
+ int get_CurrentExpandCollapseState();
+}
+[ComImport, Guid("88f4d42a-e881-459d-a77c-73bbbb7e02dc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaScrollPattern {
+ void Scroll(int horizontalAmount, int verticalAmount);
+ void SetScrollPercent(double horizontalPercent, double verticalPercent);
+ double get_CurrentHorizontalScrollPercent();
+ double get_CurrentVerticalScrollPercent();
+}
+[ComImport, Guid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaValuePattern {
+ void SetValue([MarshalAs(UnmanagedType.BStr)] string value);
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentValue();
+}
+[ComImport, Guid("59213f4f-7346-49e5-b120-80555987a148"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaRangeValuePattern {
+ void SetValue(double value);
+ double get_CurrentValue();
+ [return: MarshalAs(UnmanagedType.Bool)] bool get_CurrentIsReadOnly();
+ double get_CurrentMaximum();
+ double get_CurrentMinimum();
+ double get_CurrentLargeChange();
+ double get_CurrentSmallChange();
+}
+[ComImport, Guid("828055ad-355b-4435-86d5-3b51c14a9b1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaLegacyPattern {
+ void Select(int flagsSelect);
+ void DoDefaultAction();
+ void SetValue([MarshalAs(UnmanagedType.BStr)] string value);
+ int get_CurrentChildId();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentName();
+ [return: MarshalAs(UnmanagedType.BStr)] string get_CurrentValue();
+}
+[ComImport, Guid("e22ad333-b25f-460c-83d0-0581107395c9"), ClassInterface(ClassInterfaceType.None)]
+public class CUIAutomation8 { }
+public struct UiaPoint { public int X; public int Y; }
+public struct UiaRect { public int L; public int T; public int R; public int B; }
+[UnmanagedFunctionPointer(CallingConvention.StdCall)]
+internal delegate int PutBoolDelegate(IntPtr self, [MarshalAs(UnmanagedType.Bool)] bool value);
+public static class CuaUia {
+ private const int InvokeId=10000, ValueId=10002, RangeId=10003, ScrollId=10004, ExpandId=10005, SelectionId=10010, ToggleId=10015, LegacyId=10018;
+ private const int DocumentTypeId=50030;
+ private static IUiaAutomation2 _uia;
+ private static IUiaTreeWalker _walker;
+ public static void Init() {
+  if (_uia != null) return;
+  IUiaAutomation2 uia=(IUiaAutomation2)new CUIAutomation8();
+  IntPtr p=Marshal.GetComInterfaceForObject(uia, typeof(IUiaAutomation2));
+  try {
+   IntPtr vt=Marshal.ReadIntPtr(p);
+   IntPtr slot=Marshal.ReadIntPtr(vt, 59 * IntPtr.Size);
+   PutBoolDelegate put=(PutBoolDelegate)Marshal.GetDelegateForFunctionPointer(slot, typeof(PutBoolDelegate));
+   int hr=put(p, false);
+   if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+  } finally { Marshal.Release(p); }
+  _uia=uia;
+  _walker=uia.get_RawViewWalker();
+ }
+ public static object FromHandle(IntPtr hwnd) { Init(); return _uia.ElementFromHandle(hwnd); }
+ public static object Focused(object root) { Init(); return FindFocused(AsElement(root), 0); }
+ public static object Document(object root) { Init(); int nodes=0; return FindControlType(AsElement(root), DocumentTypeId, 0, ref nodes); }
+ public static object Parent(object input) { return ParentElement(AsElement(input)); }
+ public static object[] Children(object input, int max, out bool truncated) {
+  Init(); truncated=false; var list=new List<object>(); IUiaElement el=AsElement(input);
+  if (el==null || max <= 0) return list.ToArray();
+  IUiaElement child=null;
+  try { child=_walker.GetFirstChildElement(el); } catch { return list.ToArray(); }
+  int count=0;
+  while (child != null) {
+   if (count >= max) { truncated=true; break; }
+   list.Add(child); count++;
+   IUiaElement next=null;
+   try { next=_walker.GetNextSiblingElement(child); } catch { break; }
+   child=next;
+  }
+  return list.ToArray();
+ }
+ private static IUiaElement ParentElement(IUiaElement el) { Init(); if (el==null) return null; try { return _walker.GetParentElement(el); } catch { return null; } }
+ // PowerShell passes IUnknown-only RCWs as System.__ComObject/PSObject. The
+ // PS binder does not QI those for custom ComImport interfaces, so public
+ // facade methods accept object and perform the RCW/PSObject cast in C#.
+ private static IUiaElement AsElement(object o) {
+  if (o==null) return null;
+  IUiaElement direct=o as IUiaElement;
+  if (direct != null) return direct;
+  try {
+   Type t=o.GetType();
+   System.Reflection.PropertyInfo bp=t.GetProperty("BaseObject");
+   if (bp != null) {
+    object b=bp.GetValue(o, null);
+    if (b != null && !object.ReferenceEquals(b,o)) {
+     IUiaElement wrapped=b as IUiaElement;
+     if (wrapped != null) return wrapped;
+     o=b;
+    }
+   }
+  } catch { }
+  IntPtr p=IntPtr.Zero;
+  try {
+   p=Marshal.GetComInterfaceForObject(o, typeof(IUiaElement));
+   if (p != IntPtr.Zero) {
+    object rcw=Marshal.GetObjectForIUnknown(p);
+    IUiaElement via=rcw as IUiaElement;
+    if (via != null) return via;
+   }
+  } catch { } finally {
+   if (p != IntPtr.Zero) { try { Marshal.Release(p); } catch { } }
+  }
+  return null;
+ }
+ public static string Role(object input) {
+  IUiaElement el=AsElement(input); if (el==null) return "";
+  int ct=SafeInt(() => el.get_CurrentControlType());
+  switch (ct) {
+   case 50000: return "button";
+   case 50002: return "checkbox";
+   case 50003: return "combobox";
+   case 50004: return "textbox";
+   case 50005: return "hyperlink";
+   case 50007: return "listitem";
+   case 50029: return "dataitem";
+   case 50019: return "tabitem";
+   case 50013: return "radiobutton";
+   case 50024: return "treeitem";
+   case 50015: return "slider";
+   case 50014: return "scrollbar";
+   case 50030: return "document";
+   case 50032: return "window";
+   case 50020: return "text";
+   default: return "control" + ct.ToString();
+  }
+ }
+ public static Hashtable Describe(object input) {
+  IUiaElement el=AsElement(input);
+  if (el==null) return null;
+  try { if (el.get_CurrentIsOffscreen()) return null; } catch { return null; }
+  UiaRect r=SafeRect(() => el.get_CurrentBoundingRectangle());
+  int width=r.R-r.L; int height=r.B-r.T;
+  if (width < 0 || height < 0) { width=0; height=0; }
+  string name=SafeString(() => el.get_CurrentName());
+  if (string.IsNullOrEmpty(name)) name=LegacyName(el);
+  var d=new Hashtable();
+  d["role"]=Role(el); d["label"]=name ?? "";
+  d["x"]=r.L; d["y"]=r.T; d["width"]=width; d["height"]=height; d["area"]=width*height;
+  d["enabled"]=SafeBool(() => el.get_CurrentIsEnabled());
+  d["focused"]=SafeBool(() => el.get_CurrentHasKeyboardFocus());
+  d["sensitive"]=SafeBool(() => el.get_CurrentIsPassword());
+  d["automationId"]=SafeString(() => el.get_CurrentAutomationId());
+  d["nativeId"]=SafeLong(() => el.get_CurrentNativeWindowHandle().ToInt64());
+  d["actions"]=Actions(el);
+  return d;
+ }
+ public static string[] Actions(object el) {
+  var a=new List<string>();
+  if (AsPattern<IUiaInvokePattern>(el, InvokeId) != null) a.Add("Invoke");
+  if (AsPattern<IUiaSelectionItemPattern>(el, SelectionId) != null) a.Add("SelectionItem");
+  if (AsPattern<IUiaTogglePattern>(el, ToggleId) != null) a.Add("Toggle");
+  if (AsPattern<IUiaExpandCollapsePattern>(el, ExpandId) != null) a.Add("ExpandCollapse");
+  if (AsPattern<IUiaScrollPattern>(el, ScrollId) != null) a.Add("Scroll");
+  if (AsPattern<IUiaRangeValuePattern>(el, RangeId) != null) a.Add("RangeValue");
+  if (AsPattern<IUiaValuePattern>(el, ValueId) != null) a.Add("Value");
+  return a.ToArray();
+ }
+ public static bool Invoke(object el) { var p=AsPattern<IUiaInvokePattern>(el, InvokeId); if (p==null) return false; try { p.Invoke(); return true; } catch { return false; } }
+ public static bool Select(object el) { var p=AsPattern<IUiaSelectionItemPattern>(el, SelectionId); if (p==null) return false; try { p.Select(); return true; } catch { return false; } }
+ public static bool Toggle(object el) { var p=AsPattern<IUiaTogglePattern>(el, ToggleId); if (p==null) return false; try { p.Toggle(); return true; } catch { return false; } }
+ public static bool Expand(object el) { var p=AsPattern<IUiaExpandCollapsePattern>(el, ExpandId); if (p==null) return false; try { p.Expand(); return true; } catch { return false; } }
+ public static bool RangeIncrement(object el) {
+  var p=AsPattern<IUiaRangeValuePattern>(el, RangeId); if (p==null) return false;
+  try { double cur=p.get_CurrentValue(); double step=p.get_CurrentSmallChange(); if (step <= 0 || double.IsNaN(step)) step=1; p.SetValue(cur+step); return true; } catch { return false; }
+ }
+ public static double RangeValue(object el) {
+  var p=AsPattern<IUiaRangeValuePattern>(el, RangeId); if (p==null) return double.NaN;
+  try { return p.get_CurrentValue(); } catch { return double.NaN; }
+ }
+ public static bool LegacyDefault(object el) { var p=AsPattern<IUiaLegacyPattern>(el, LegacyId); if (p==null) return false; try { p.DoDefaultAction(); return true; } catch { return false; } }
+ public static bool SetValue(object el, string text) {
+  if (el==null) return false; text=text ?? "";
+  var v=AsPattern<IUiaValuePattern>(el, ValueId);
+  if (v!=null) { try { v.SetValue(text); return true; } catch { } }
+  var l=AsPattern<IUiaLegacyPattern>(el, LegacyId);
+  if (l!=null) {
+    try {
+      l.SetValue(text);
+      string after=null; bool read=false;
+      try { after=l.get_CurrentValue(); read=true; } catch { }
+      if (!read || after==null || after==text) return true;
+      // Scintilla/MSAA can accept put_accValue as S_OK without implementing it.
+      // A readable empty/mismatched Legacy value means the edit did not change;
+      // report failure so the Win32 WM_SETTEXT fallback can perform the write.
+      return false;
+    } catch { }
+  }
+  return false;
+ }
+ public static string Value(object el) {
+  var v=AsPattern<IUiaValuePattern>(el, ValueId);
+  if (v!=null) { try { return v.get_CurrentValue(); } catch { } }
+  var l=AsPattern<IUiaLegacyPattern>(el, LegacyId);
+  if (l!=null) { try { return l.get_CurrentValue(); } catch { } }
+  return null;
+ }
+ public static bool IsPassword(object input) { IUiaElement el=AsElement(input); return el != null && SafeBool(() => el.get_CurrentIsPassword()); }
+ public static IntPtr NativeHandle(object input) { IUiaElement el=AsElement(input); if (el==null) return IntPtr.Zero; try { return el.get_CurrentNativeWindowHandle(); } catch { return IntPtr.Zero; } }
+ public static int SelectionState(object el) { var p=AsPattern<IUiaSelectionItemPattern>(el, SelectionId); if (p==null) return -1; try { return p.get_CurrentIsSelected() ? 1 : 0; } catch { return -1; } }
+ public static int ToggleState(object el) { var p=AsPattern<IUiaTogglePattern>(el, ToggleId); if (p==null) return -1; try { return p.get_CurrentToggleState(); } catch { return -1; } }
+ public static int ExpandState(object el) { var p=AsPattern<IUiaExpandCollapsePattern>(el, ExpandId); if (p==null) return -1; try { return p.get_CurrentExpandCollapseState(); } catch { return -1; } }
+ public static bool Scroll(object start, string direction, int amount, out double verticalPercent, out double horizontalPercent) {
+  Init(); verticalPercent=0; horizontalPercent=0; IUiaElement cur=AsElement(start); IUiaScrollPattern sp=null;
+  while (cur != null) { sp=AsPattern<IUiaScrollPattern>(cur, ScrollId); if (sp != null) break; cur=ParentElement(cur); }
+  if (sp==null) return false;
+  int horizontal=2, vertical=2;
+  if (direction=="up") vertical=1;
+  else if (direction=="down") vertical=4;
+  else if (direction=="left") horizontal=1;
+  else if (direction=="right") horizontal=4;
+  try {
+   for (int i=0; i<amount; i++) sp.Scroll(horizontal, vertical);
+   try { horizontalPercent=sp.get_CurrentHorizontalScrollPercent(); } catch { }
+   try { verticalPercent=sp.get_CurrentVerticalScrollPercent(); } catch { }
+   return true;
+  } catch { return false; }
+ }
+ private static string LegacyName(IUiaElement el) { var p=AsPattern<IUiaLegacyPattern>(el, LegacyId); if (p==null) return ""; try { return p.get_CurrentName() ?? ""; } catch { return ""; } }
+ private static T AsPattern<T>(object input, int id) where T : class {
+  IUiaElement el=AsElement(input);
+  if (el==null) return null;
+  try { object p=el.GetCurrentPattern(id); return p as T; } catch { return null; }
+ }
+ private static IUiaElement FindFocused(IUiaElement el, int depth) {
+  if (el==null || depth > 20) return null;
+  if (SafeBool(() => el.get_CurrentHasKeyboardFocus())) return el;
+  IUiaElement child=null;
+  try { child=_walker.GetFirstChildElement(el); } catch { return null; }
+  while (child != null) {
+   IUiaElement found=FindFocused(child, depth+1);
+   if (found != null) return found;
+   IUiaElement next=null;
+   try { next=_walker.GetNextSiblingElement(child); } catch { break; }
+   child=next;
+  }
+  return null;
+ }
+ private static IUiaElement FindControlType(IUiaElement el, int typeId, int depth, ref int nodes) {
+  if (el==null || depth > 32 || nodes > 5000) return null;
+  nodes++;
+  if (SafeInt(() => el.get_CurrentControlType()) == typeId) return el;
+  IUiaElement child=null;
+  try { child=_walker.GetFirstChildElement(el); } catch { return null; }
+  while (child != null && nodes <= 5000) {
+   IUiaElement found=FindControlType(child, typeId, depth+1, ref nodes);
+   if (found != null) return found;
+   IUiaElement next=null;
+   try { next=_walker.GetNextSiblingElement(child); } catch { break; }
+   child=next;
+  }
+  return null;
+ }
+ private static string SafeString(Func<string> f) { try { return f() ?? ""; } catch { return ""; } }
+ private static bool SafeBool(Func<bool> f) { try { return f(); } catch { return false; } }
+ private static int SafeInt(Func<int> f) { try { return f(); } catch { return 0; } }
+ private static long SafeLong(Func<long> f) { try { return f(); } catch { return 0; } }
+ private static UiaRect SafeRect(Func<UiaRect> f) { try { UiaRect r=f(); if (r.R < r.L || r.B < r.T) return new UiaRect(); return r; } catch { return new UiaRect(); } }
+}
+`;
+
+// ---------------------------------------------------------------------------
 // PowerShell server script template
 // ---------------------------------------------------------------------------
 
@@ -76,8 +443,8 @@ export function buildWinUiaServerScript(): string {
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference='Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -TypeDefinition 'using System;using System.Collections;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text; ${UIA_RAW_INTEROP}'
 Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;
 public struct CuaRect { public int L; public int T; public int R; public int B; }
 public struct CuaPoint { public int X; public int Y; }
@@ -118,46 +485,28 @@ public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 $z=[IntPtr]::Zero
 $N=[CuaNative]
 $C=[Console]
-$pi=[System.Windows.Automation.InvokePattern]::Pattern
-$psi=[System.Windows.Automation.SelectionItemPattern]::Pattern
-$pt=[System.Windows.Automation.TogglePattern]::Pattern
-$pe=[System.Windows.Automation.ExpandCollapsePattern]::Pattern
-$ps=[System.Windows.Automation.ScrollPattern]::Pattern
-$pr=[System.Windows.Automation.RangeValuePattern]::Pattern
-$pv=[System.Windows.Automation.ValuePattern]::Pattern
-# SetFocusPattern/LegacyIAccessiblePattern classes are absent on some .NET
-# Framework builds (observed on Win11 + PS 5.1) - focus via the
-# AutomationElement.SetFocus() method, which exists everywhere.
-$pl=$null; try { $pl=[System.Windows.Automation.LegacyIAccessiblePattern]::Pattern } catch {}
-$si=[System.Windows.Automation.ScrollAmount]::SmallIncrement
-$sd=[System.Windows.Automation.ScrollAmount]::SmallDecrement
-$sn=[System.Windows.Automation.ScrollAmount]::NoAmount
-$tw=[System.Windows.Automation.TreeWalker]::RawViewWalker
-function FH($h) { [System.Windows.Automation.AutomationElement]::FromHandle($h) }
+function FH($h) { [CuaUia]::FromHandle($h) }
 $png=[System.Drawing.Imaging.ImageFormat]::Png
 $rx='\.exe$'
 $cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
-# IUIAutomation2 AutoSetFocus=false is intentionally NOT set in this managed
-# System.Windows.Automation path. The managed client owns its internal
-# CUIAutomation COM instance, and IUIAutomation2.AutoSetFocus is a per-instance
-# property: a side-channel CoCreateInstance(CUIAutomation8) +
-# SetAutoSetFocus($false) would configure a DIFFERENT COM object and leave these
-# managed pattern calls unchanged. Routing every call through raw IUIAutomation2
-# (as agent-desktop does) is a large helper rewrite / sidecar, explicitly out of
-# scope. Focus-free delivery here instead relies on the Shield (EnableWindow)
-# self-activation suppressor plus RestoreFg hand-back; explicit SetForegroundWindow,
-# physical keyboard and coordinate PostMessage/fallback routes report
-# focusStolen / foregroundRestored in their OK results. See reference doc 5B/6.2.
+# All active UIA tree, element and pattern operations go through CuaUia's raw
+# IUIAutomation2 instance. Init creates CUIAutomation8, QIs IUIAutomation2, and
+# sets AutoSetFocus=false on that same instance before ElementFromHandle or any
+# pattern call. Physical PostMessage/SendKeys/coordinate fallbacks remain
+# separate and report their own foreground effects.
 function OE($id,$code,$msg) { OJ @{id=$id;ok=$false;error=@{code=$code;message=$msg}} }
 function OK($id,$r) { OJ @{id=$id;ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
 function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[int]$b.Width;height=[int]$b.Height} }
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
-function SM($h,$t) { $N::SendMessage($h,0x000C,$z,$t) -ne $z }
+function SM($h,$t) {
+  $c=ClassName $h
+  if ($c -like 'Scintilla*') { return $false }
+  $N::SendMessage($h,0x000C,$z,$t) -ne $z
+}
 function HW($h) { if ($h -and [int64]$h -ne 0) { return [IntPtr][int64]$h }; $z }
-function FTRY($el,$pat,$m) { try { $x=$el.GetCurrentPattern($pat); $x.$m(); $true } catch { $false } }
 function ClassName($h) { $sb=[System.Text.StringBuilder]::new(256); $n=$N::GetClassName($h,$sb,256); if ($n -gt 0) { $sb.ToString() } else { '' } }
 function SelfActHost($h) {
   if ([int64]$h -eq 0) { return $false }
@@ -276,21 +625,7 @@ function Shot($h) {
   $b64=[Convert]::ToBase64String($ms.ToArray()); $ms.Dispose(); $g.Dispose(); $bmp.Dispose()
   $b64
 }
-function Role($el) {
-  $pn=$el.Current.ControlType.ProgrammaticName
-  if ($pn -match 'ControlType\.(.+)$') { $pn=$matches[1] }
-  $rm=@{Edit='textbox';Button='button';CheckBox='checkbox';ComboBox='combobox';ListItem='listitem';DataItem='dataitem';TabItem='tabitem';RadioButton='radiobutton';TreeItem='treeitem';Slider='slider';ScrollBar='scrollbar';Hyperlink='hyperlink';Window='window';Text='text'}
-  if ($rm.ContainsKey($pn)) { return $rm[$pn] }
-  $pn.ToLowerInvariant()
-}
-function Acts($el) {
-  $a=@()
-  foreach ($p in $el.GetSupportedPatterns()) {
-    $n=$p.ProgrammaticName
-    foreach ($t in @('Invoke','SelectionItem','Toggle','ExpandCollapse','Scroll','RangeValue','Value')) { if ($n.Contains($t)) { $a+=$t; break } }
-  }
-  $a
-}
+function Role($el) { [CuaUia]::Role($el) }
 function Vk($k) {
   $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20}
   if ($m.ContainsKey($k)) { return $m[$k] }
@@ -306,25 +641,24 @@ function SK($k) {
   return $null
 }
 function Walk($el,$depth,[ref]$idx) {
+  if ($null -eq $el) { return }
   if ($depth -gt $S.MaxD -or $S.N -ge $S.MaxE) { $S.Trunc=$true; return }
-  $cu=$el.Current
-  try { if ($cu.IsOffscreen) { return } } catch { return }
-  # Rect.Empty has Width/Height = -Infinity; [int] conversion throws, so
-  # always guard before converting bounds.
-  $rect=$cu.BoundingRectangle
-  $bx=0;$by=0;$bw=0;$bh=0
-  if ($null -ne $rect -and -not $rect.IsEmpty) { $bx=[int]$rect.X;$by=[int]$rect.Y;$bw=[int]$rect.Width;$bh=[int]$rect.Height }
-  $area=$bw*$bh
-  $name=$cu.Name; $patterns=$el.GetSupportedPatterns()
-  if (-not (-not $patterns -and -not $name -and $area -eq 0)) {
+  $d=[CuaUia]::Describe($el)
+  if ($null -eq $d) { return }
+  $bx=[int]$d.x;$by=[int]$d.y;$bw=[int]$d.width;$bh=[int]$d.height;$area=[int]$d.area
+  $actions=@($d.actions)
+  if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($S.Hwnd):$($S.Gen):$($idx.Value)"; $idx.Value++
     if ($S.Cache.Count -lt $S.MaxE) { $S.Cache[$eid]=$el }
-    $label=$name
-    if (-not $label) { try { $label=$el.GetCurrentPattern($pl).Current.Name } catch { $label='' } }
-    $S.N++; $S.List += @{elementId=$eid;role=(Role $el);label=$label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$cu.IsEnabled;focused=$cu.HasKeyboardFocus;sensitive=$cu.IsPassword;automationId=$cu.AutomationId;nativeId=$cu.NativeWindowHandle;actions=@(Acts $el)}
+    $S.N++; $S.List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;automationId=$d.automationId;nativeId=$d.nativeId;actions=$actions}
   }
-  $c=0
-  foreach ($child in $el.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) { if ($c -ge 20) { $S.Trunc=$true; break }; Walk $child ($depth+1) $idx; $c++; if ($S.N -ge $S.MaxE) { $S.Trunc=$true; break } }
+  $childTrunc=$false
+  $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
+  if ($childTrunc) { $S.Trunc=$true }
+  foreach ($child in $children) {
+    Walk $child ($depth+1) $idx
+    if ($S.N -ge $S.MaxE) { $S.Trunc=$true; break }
+  }
 }
 $S=@{Cache=@{};Hwnd=$z;Gen=0;N=0;Trunc=$false;List=@();MaxD=20;MaxE=300}
 
@@ -356,42 +690,33 @@ OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $h
 $el=GE $req
 if (-not $el) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
 else {
-# Hosts like Chrome self-foreground asynchronously after UIA pattern
-# calls; capture the foreground and hand it back once the click lands.
-$prevFg=$N::GetForegroundWindow()
+# AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
+# SetFocus/Legacy Select here: placing caret focus is an explicit physical/
+# foreground fallback, not a no-focus semantic pattern action.
 $ok=Shield $S.Hwnd {
 $r=$false
 switch ($cm[(Role $el)]) {
-'FOC' { try { $el.SetFocus(); $r=$true } catch {}; if (-not $r) { $r=FTRY $el $pl 'Select' } }
-'INV' { $r=FTRY $el $pi 'Invoke'; if (-not $r) { $r=FTRY $el $pl 'DoDefaultAction' } }
-'SEL' { $r=FTRY $el $psi 'Select'; if (-not $r) { $r=FTRY $el $pi 'Invoke' } }
-'TOG' { $r=FTRY $el $pt 'Toggle' }
-'EXP' { $r=FTRY $el $pe 'Expand'; if (-not $r) { $r=FTRY $el $pi 'Invoke' } }
-'RNG' { try { $rv=$el.GetCurrentPattern($pr); $sc=$rv.Current.SmallChange; if ($sc -le 0) { $sc=1 }; $rv.SetValue($rv.Current.Value+$sc); $r=$true } catch {} }
-'DD' { $r=FTRY $el $pl 'DoDefaultAction' }
+'FOC' { $r=$false }
+'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
+'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+'TOG' { $r=[CuaUia]::Toggle($el) }
+'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+'RNG' { $r=[CuaUia]::RangeIncrement($el) }
+'DD' { $r=[CuaUia]::LegacyDefault($el) }
 }
 $r
 }
-Start-Sleep -m 250
-RestoreFg $prevFg $S.Hwnd
-# Foreground evidence after the hand-back: true when the foreground is at
-# (or was restored to) the previous window; false only when a third window
-# took over and RestoreFg deliberately did not yank it.
-$fr=($prevFg -ne $z -and $prevFg -ne $S.Hwnd -and $N::GetForegroundWindow() -eq $prevFg)
 if ($ok) {
-# Post-action witness: re-read the pattern state the action just wrote.
-# Best-effort only - a readback failure must not fail the already-done click.
-$mech=$null; $fs=$false; $v=$null; $ch=$null
-$null = switch ($cm[(Role $el)]) {
-'FOC' { $mech='foreground:setfocus'; $fs=$true }
-'INV' { $mech='uia:InvokePattern'; $fs=$false }
-'SEL' { $mech='uia:SelectionItemPattern'; $fs=$false; try { $sp2=$el.GetCurrentPattern($psi); $v=[bool]$sp2.Current.IsSelected; $ch=@{selected=$v} } catch {} }
-'TOG' { $mech='uia:TogglePattern'; $fs=$false; try { $tp2=$el.GetCurrentPattern($pt); $ts=[int]$tp2.Current.ToggleState; $v=$true; $ch=@{toggleState=$ts} } catch {} }
-'EXP' { $mech='uia:ExpandCollapsePattern'; $fs=$false; try { $ep2=$el.GetCurrentPattern($pe); $es=[int]$ep2.Current.ExpandCollapseState; $v=$true; $ch=@{expandCollapseState=$es} } catch {} }
-'RNG' { $mech='uia:RangeValuePattern'; $fs=$false; try { $rv2=$el.GetCurrentPattern($pr); $v=$true; $ch=@{value=[double]$rv2.Current.Value} } catch {} }
-default { $mech='uia:pattern'; $fs=$false }
+$mech=$null; $v=$null; $ch=$null
+switch ($cm[(Role $el)]) {
+'INV' { $mech='uia:InvokePattern' }
+'SEL' { $mech='uia:SelectionItemPattern'; $st=[CuaUia]::SelectionState($el); if ($st -ge 0) { $v=($st -eq 1); $ch=@{selected=$v} } }
+'TOG' { $mech='uia:TogglePattern'; $ts=[CuaUia]::ToggleState($el); $v=$true; $ch=@{toggleState=$ts} }
+'EXP' { $mech='uia:ExpandCollapsePattern'; $es=[CuaUia]::ExpandState($el); $v=$true; $ch=@{expandCollapseState=$es} }
+'RNG' { $mech='uia:RangeValuePattern'; $rv=[CuaUia]::RangeValue($el); $v=$true; $ch=@{value=$rv} }
+default { $mech='uia:pattern' }
 }
-OK $id @{clicked=$true;mechanism=$mech;focusStolen=$fs;foregroundRestored=$fr;verified=$v;observedChanges=$ch}
+OK $id @{clicked=$true;mechanism=$mech;focusStolen=$false;foregroundRestored=$false;verified=$v;observedChanges=$ch}
 } else { OE $id 'ELEMENT_NO_ACTION' 'No action' }
 }
 }
@@ -399,31 +724,30 @@ OK $id @{clicked=$true;mechanism=$mech;focusStolen=$fs;foregroundRestored=$fr;ve
 $text=$req.text; $el=GE $req
 if (-not $el -and $req.elementId) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
 else {
+$script:messageFallback=$false
 $ok=Shield $S.Hwnd {
 $r=$false
 if ($el) {
-try { $el.GetCurrentPattern($pv).SetValue($text); $r=$true } catch {}
-if (-not $r) { try { $el.GetCurrentPattern($pl).SetValue($text); $r=$true } catch {} }
-if (-not $r) { try { $w=$el.Current.NativeWindowHandle; if ($w -ne 0 -and -not (UipiBlocked $w)) { $r=SM $w $text } } catch {} }
+$r=[CuaUia]::SetValue($el,$text)
+if (-not $r) { $w=[CuaUia]::NativeHandle($el); if ($w -ne $z -and -not (UipiBlocked $w)) { $r=SM $w $text; if ($r) { $script:messageFallback=$true } } }
 } else {
-# No elementId: set the window's focused element. Never fall back to
-# WM_SETTEXT on the top-level window - that only rewrites the window
-# title and reports a false success (agent says done, nothing typed).
-$fe=$null
-foreach ($e in $S.Cache.Values) { try { if ($e.Current.HasKeyboardFocus) { $fe=$e; break } } catch {} }
+# No elementId: use the raw focused element in the target window. Never
+# WM_SETTEXT the top-level window itself: that only rewrites its title.
+$root=$S.Hwnd; if ($root -eq $z) { $root=$N::GetForegroundWindow() }
+$fe=$null; if ($root -ne $z) { $fe=[CuaUia]::Focused((FH $root)) }
 if ($fe) {
-try { $fe.GetCurrentPattern($pv).SetValue($text); $r=$true } catch {}
-if (-not $r) { try { $fe.GetCurrentPattern($pl).SetValue($text); $r=$true } catch {} }
-if (-not $r) { try { $w=$fe.Current.NativeWindowHandle; if ($w -ne 0 -and -not (UipiBlocked $w)) { $r=SM $w $text } } catch {} }
+$r=[CuaUia]::SetValue($fe,$text)
+if (-not $r) { $w=[CuaUia]::NativeHandle($fe); if ($w -ne $z -and -not (UipiBlocked $w)) { $r=SM $w $text; if ($r) { $script:messageFallback=$true } } }
 }
 }
 $r
 }
 if ($ok) {
-# Post-action value readback. Never echo the value for password/secret
-# fields: verified stays a boolean, observedChanges omits the raw text.
-$mech='uia:ValuePattern'; $fs=$false; $v=$null; $ch=$null
-if ($el) { try { $vp3=$el.GetCurrentPattern($pv); $after=$vp3.Current.Value; $v=($after -eq $text); if (-not $el.Current.IsPassword) { $ch=@{value=$after} } } catch {} }
+# Never echo password/secret values: verified stays a boolean and the
+# readback change object omits the raw text for sensitive elements.
+$mech='uia:ValuePattern'; if ($script:messageFallback) { $mech='sendmessage:settext' }
+$fs=$false; $v=$null; $ch=$null
+if ($el) { $after=[CuaUia]::Value($el); if ($null -ne $after) { $nl=[string][char]10; $cr=[string][char]13; $crlf=$cr+$nl; $afterNorm=([string]$after).Replace($crlf,$nl).Replace($cr,$nl); $textNorm=([string]$text).Replace($crlf,$nl).Replace($cr,$nl); $v=($afterNorm -eq $textNorm); if (-not [CuaUia]::IsPassword($el)) { $ch=@{value=$after} } } }
 OK $id @{typed=$true;mechanism=$mech;focusStolen=$fs;verified=$v;observedChanges=$ch}
 } else { OE $id 'ELEMENT_NO_ACTION' 'No text target' }
 }
@@ -440,27 +764,24 @@ else {
 # silently ignored - false success). Walk the focused element's subtree
 # for the document child and apply Enter/Tab/BackSpace via ValuePattern
 # append instead: no keyboard, no IME, no window structure assumptions.
-$fe=$null
-foreach ($e in $S.Cache.Values) { try { if ($e.Current.HasKeyboardFocus) { $fe=$e; break } } catch {} }
+$rootEl=FH $hwnd
+$fe=[CuaUia]::Focused($rootEl)
 $w=$z
-if ($fe) { try { $w=$fe.Current.NativeWindowHandle } catch { $w=$z } }
-$doc=$null
-try {
-$dc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
-$doc=(FH $hwnd).FindFirst([System.Windows.Automation.TreeScope]::Subtree,$dc)
-} catch {}
+if ($fe) { $w=[CuaUia]::NativeHandle($fe) }
+$doc=[CuaUia]::Document($rootEl)
 if ($null -ne $doc) {
 $vpOk=Shield $hwnd {
 $r=$false
 try {
-$vp2=$doc.GetCurrentPattern($pv)
-$cur2=$vp2.Current.Value
-if ($cur2 -ne $null) {
+$cur2=[CuaUia]::Value($doc)
+if ($null -ne $cur2) {
+$nextVal=$null
 switch ($req.key) {
-'Enter' { $vp2.SetValue($cur2 + [char]10); $r=$true }
-'Tab' { $vp2.SetValue($cur2 + [char]9); $r=$true }
-'BackSpace' { if ($cur2.Length -gt 0) { $vp2.SetValue($cur2.Substring(0,$cur2.Length-1)); $r=$true } }
+'Enter' { $nextVal=$cur2 + [char]10 }
+'Tab' { $nextVal=$cur2 + [char]9 }
+'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
 }
+if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; $r=$true }
 }
 } catch {}
 $r
@@ -469,7 +790,7 @@ if ($vpOk) {
 # Document ValuePattern append (Win11 Notepad): semantic, no foreground.
 # Read back the post-append length as a compact witness (no content echo).
 $dv=$null; $dch=$null
-try { $dvp=$doc.GetCurrentPattern($pv); $dval=[string]$dvp.Current.Value; $dv=$true; $dch=@{ length=$dval.Length } } catch {}
+try { $dval=[string][CuaUia]::Value($doc); $dv=$true; $dch=@{ length=$dval.Length } } catch {}
 OK $id @{key=$req.key;mechanism='uia:ValuePattern';focusStolen=$false;verified=$dv;observedChanges=$dch}
 }
 else {
@@ -560,20 +881,13 @@ $el=GE $req
 if ($req.elementId -and -not $el) { OE $id 'ELEMENT_STALE_TREE' 'Stale element' }
 else {
 if (-not $el) { $hwnd=$S.Hwnd; if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }; try { $el=FH $hwnd } catch {} }
-$sp=$null; $cur=$el
-while ($null -ne $cur -and $null -eq $sp) { try { $sp=$cur.GetCurrentPattern($ps) } catch { $sp=$null }; if ($null -eq $sp) { $cur=$tw.GetParent($cur) } }
-if (-not $sp) { OE $id 'ELEMENT_NO_ACTION' 'No scrollable' }
+$rep=$req.amount; if (-not $rep -or $rep -lt 1) { $rep=1 }
+$vp=0.0; $hp=0.0
+$scrollOk=[CuaUia]::Scroll($el,[string]$req.direction,[int]$rep,[ref]$vp,[ref]$hp)
+if (-not $scrollOk) { OE $id 'ELEMENT_NO_ACTION' 'No scrollable' }
 else {
-$rep=$req.amount; if ($rep -lt 1) { $rep=1 }
-for ($i=0; $i -lt $rep; $i++) {
-switch ($req.direction) {
-'up' { $sp.Scroll($sd,$sn) } 'left' { $sp.Scroll($sn,$sd) }
-'right' { $sp.Scroll($sn,$si) } default { $sp.Scroll($si,$sn) }
-}
-}
-$sv=$null; $sch=$null
-try { $sch=@{ verticalScrollPercent=[double]$sp.Current.VerticalScrollPercent; horizontalScrollPercent=[double]$sp.Current.HorizontalScrollPercent }; $sv=$true } catch {}
-OK $id @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false;verified=$sv;observedChanges=$sch}
+$sch=@{ verticalScrollPercent=$vp; horizontalScrollPercent=$hp }
+OK $id @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false;verified=$true;observedChanges=$sch}
 }
 }
 }
@@ -975,8 +1289,8 @@ const WIN_UIA_ONCE_CORE = String.raw`
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference='Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -TypeDefinition 'using System;using System.Collections;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text; ${UIA_RAW_INTEROP}'
 Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;
 public struct CuaRect { public int L; public int T; public int R; public int B; }
 public struct CuaPoint { public int X; public int Y; }
@@ -1017,22 +1331,7 @@ public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 $z=[IntPtr]::Zero
 $N=[CuaNative]
 $C=[Console]
-$pi=[System.Windows.Automation.InvokePattern]::Pattern
-$psi=[System.Windows.Automation.SelectionItemPattern]::Pattern
-$pt=[System.Windows.Automation.TogglePattern]::Pattern
-$pe=[System.Windows.Automation.ExpandCollapsePattern]::Pattern
-$ps=[System.Windows.Automation.ScrollPattern]::Pattern
-$pr=[System.Windows.Automation.RangeValuePattern]::Pattern
-$pv=[System.Windows.Automation.ValuePattern]::Pattern
-# SetFocusPattern/LegacyIAccessiblePattern classes are absent on some .NET
-# Framework builds (observed on Win11 + PS 5.1) - focus via the
-# AutomationElement.SetFocus() method, which exists everywhere.
-$pl=$null; try { $pl=[System.Windows.Automation.LegacyIAccessiblePattern]::Pattern } catch {}
-$si=[System.Windows.Automation.ScrollAmount]::SmallIncrement
-$sd=[System.Windows.Automation.ScrollAmount]::SmallDecrement
-$sn=[System.Windows.Automation.ScrollAmount]::NoAmount
-$tw=[System.Windows.Automation.TreeWalker]::RawViewWalker
-function FH($h) { [System.Windows.Automation.AutomationElement]::FromHandle($h) }
+function FH($h) { [CuaUia]::FromHandle($h) }
 $png=[System.Drawing.Imaging.ImageFormat]::Png
 $cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
@@ -1042,9 +1341,12 @@ function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText(
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
 function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[int]$b.Width;height=[int]$b.Height} }
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
-function SM($h,$t) { $N::SendMessage($h,0x000C,$z,$t) -ne $z }
+function SM($h,$t) {
+  $c=ClassName $h
+  if ($c -like 'Scintilla*') { return $false }
+  $N::SendMessage($h,0x000C,$z,$t) -ne $z
+}
 function HW($h) { if ($h -and [int64]$h -ne 0) { return [IntPtr][int64]$h }; $z }
-function FTRY($el,$pat,$m) { try { $x=$el.GetCurrentPattern($pat); $x.$m(); $true } catch { $false } }
 function ClassName($h) { $sb=[System.Text.StringBuilder]::new(256); $n=$N::GetClassName($h,$sb,256); if ($n -gt 0) { $sb.ToString() } else { '' } }
 function SelfActHost($h) {
   if ([int64]$h -eq 0) { return $false }
@@ -1154,21 +1456,7 @@ function Shot($h) {
   $b64=[Convert]::ToBase64String($ms.ToArray()); $ms.Dispose(); $g.Dispose(); $bmp.Dispose()
   $b64
 }
-function Role($el) {
-  $pn=$el.Current.ControlType.ProgrammaticName
-  if ($pn -match 'ControlType\.(.+)$') { $pn=$matches[1] }
-  $rm=@{Edit='textbox';Button='button';CheckBox='checkbox';ComboBox='combobox';ListItem='listitem';DataItem='dataitem';TabItem='tabitem';RadioButton='radiobutton';TreeItem='treeitem';Slider='slider';ScrollBar='scrollbar';Hyperlink='hyperlink';Window='window';Text='text'}
-  if ($rm.ContainsKey($pn)) { return $rm[$pn] }
-  $pn.ToLowerInvariant()
-}
-function Acts($el) {
-  $a=@()
-  foreach ($p in $el.GetSupportedPatterns()) {
-    $n=$p.ProgrammaticName
-    foreach ($t in @('Invoke','SelectionItem','Toggle','ExpandCollapse','Scroll','RangeValue','Value')) { if ($n.Contains($t)) { $a+=$t; break } }
-  }
-  $a
-}
+function Role($el) { [CuaUia]::Role($el) }
 function Vk($k) {
   $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20}
   if ($m.ContainsKey($k)) { return $m[$k] }
@@ -1184,65 +1472,46 @@ function SK($k) {
   return $null
 }
 function Walk($el,$depth,[ref]$n) {
+  if ($null -eq $el) { return }
   if ($n.Value -ge $MaxE) { $script:Trunc=$true; return }
   if ($depth -gt $MaxD) { return }
-  $cu=$el.Current
-  try { if ($cu.IsOffscreen) { return } } catch { return }
-  # Rect.Empty has Width/Height = -Infinity; guard before [int] conversion.
-  $rect=$cu.BoundingRectangle
-  $bx=0;$by=0;$bw=0;$bh=0
-  if ($null -ne $rect -and -not $rect.IsEmpty) { $bx=[int]$rect.X;$by=[int]$rect.Y;$bw=[int]$rect.Width;$bh=[int]$rect.Height }
-  $area=$bw*$bh
-  $name=$cu.Name; $patterns=$el.GetSupportedPatterns()
-  if (-not (-not $patterns -and -not $name -and $area -eq 0)) {
+  $d=[CuaUia]::Describe($el)
+  if ($null -eq $d) { return }
+  $bx=[int]$d.x;$by=[int]$d.y;$bw=[int]$d.width;$bh=[int]$d.height;$area=[int]$d.area
+  $actions=@($d.actions)
+  if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     $eid="win-$($HWND):1:$($n.Value)"
-    $label=$name
-    if (-not $label) { try { $label=$el.GetCurrentPattern($pl).Current.Name } catch { $label='' } }
-    $script:List += @{elementId=$eid;role=(Role $el);label=$label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$cu.IsEnabled;focused=$cu.HasKeyboardFocus;sensitive=$cu.IsPassword;actions=@(Acts $el)}
+    $script:List += @{elementId=$eid;role=$d.role;label=$d.label;bounds=@{x=$bx;y=$by;width=$bw;height=$bh};enabled=$d.enabled;focused=$d.focused;sensitive=$d.sensitive;actions=$actions}
     $n.Value++
   }
-  $c=0
-  foreach ($child in $el.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) {
-    if ($c -ge 20) { $script:Trunc=$true; return }
+  $childTrunc=$false
+  $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
+  if ($childTrunc) { $script:Trunc=$true }
+  foreach ($child in $children) {
     Walk $child ($depth+1) $n
     if ($n.Value -ge $MaxE) { $script:Trunc=$true; return }
-    $c++
   }
 }
 function ElByIdx($el,$depth,$want,[ref]$n) {
   if ($null -eq $el) { return $null }
   if ($depth -gt $MaxD) { return $null }
-  $cu=$el.Current
-  try { if ($cu.IsOffscreen) { return $null } } catch { return $null }
-  # Rect.Empty has Width/Height = -Infinity; guard before [int] conversion.
-  $rect=$cu.BoundingRectangle
-  $area=0; if ($null -ne $rect -and -not $rect.IsEmpty) { $area=[int]$rect.Width*[int]$rect.Height }
-  $name=$cu.Name; $patterns=$el.GetSupportedPatterns()
-  if (-not (-not $patterns -and -not $name -and $area -eq 0)) {
+  $d=[CuaUia]::Describe($el)
+  if ($null -eq $d) { return $null }
+  $actions=@($d.actions); $area=[int]$d.area
+  if (-not (-not $actions -and -not $d.label -and $area -eq 0)) {
     if ($n.Value -eq $want) { return $el }
     $n.Value++
   }
-  $c=0
-  foreach ($child in $el.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) {
-    if ($c -ge 20) { return $null }
+  $childTrunc=$false
+  $children=[CuaUia]::Children($el,20,[ref]$childTrunc)
+  foreach ($child in $children) {
     $r=ElByIdx $child ($depth+1) $want $n
     if ($null -ne $r) { return $r }
-    $c++
   }
+  if ($childTrunc) { return $null }
   return $null
 }
-function FocEl($root,$depth) {
-  if ($null -eq $root -or $depth -gt 20) { return $null }
-  try { if ($root.Current.HasKeyboardFocus) { return $root } } catch { return $null }
-  $c=0
-  foreach ($child in $root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) {
-    if ($c -ge 20) { return $null }
-    $r=FocEl $child ($depth+1)
-    if ($null -ne $r) { return $r }
-    $c++
-  }
-  return $null
-}
+function FocEl($root,$depth) { [CuaUia]::Focused($root) }
 `;
 
 /** One branch per command — emitted into the switch only for the requested
@@ -1266,27 +1535,33 @@ const WIN_UIA_ONCE_BRANCHES: Record<WinUiaOnceCommand, string> = {
   if ($R.elementId -notmatch '^win-(-?\\d+):\\d+:(\\d+)$') { OE 'ELEMENT_STALE_TREE' 'Invalid element id'; break }
   $el=ElByIdx (FH ([IntPtr][int64]$matches[1])) 0 ([int]$matches[2]) ([ref]0)
   if (-not $el) { OE 'ELEMENT_STALE_TREE' 'Stale element'; break }
-  # EnableWindow shield around UIA pattern calls: XAML/Chromium hosts
-  # self-foreground while handling them; Chrome completes the activation
-  # asynchronously after the pattern returns, so restore the foreground.
   $HWND=[IntPtr][int64]$matches[1]
-  $prevFg=$N::GetForegroundWindow()
+  # AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
+  # SetFocus/Legacy Select for FOC; caret focus needs an explicit physical route.
   $ok=Shield $HWND {
   $r=$false
   switch ($cm[(Role $el)]) {
-  'FOC' { try { $el.SetFocus(); $r=$true } catch {}; if (-not $r) { $r=FTRY $el $pl 'Select' } }
-  'INV' { $r=FTRY $el $pi 'Invoke'; if (-not $r) { $r=FTRY $el $pl 'DoDefaultAction' } }
-  'SEL' { $r=FTRY $el $psi 'Select'; if (-not $r) { $r=FTRY $el $pi 'Invoke' } }
-  'TOG' { $r=FTRY $el $pt 'Toggle' }
-  'EXP' { $r=FTRY $el $pe 'Expand'; if (-not $r) { $r=FTRY $el $pi 'Invoke' } }
-  'RNG' { try { $rv=$el.GetCurrentPattern($pr); $sc=$rv.Current.SmallChange; if ($sc -le 0) { $sc=1 }; $rv.SetValue($rv.Current.Value+$sc); $r=$true } catch {} }
-  'DD' { $r=FTRY $el $pl 'DoDefaultAction' }
+  'FOC' { $r=$false }
+  'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
+  'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+  'TOG' { $r=[CuaUia]::Toggle($el) }
+  'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+  'RNG' { $r=[CuaUia]::RangeIncrement($el) }
+  'DD' { $r=[CuaUia]::LegacyDefault($el) }
   }
   $r
   }
-  Start-Sleep -m 250
-  RestoreFg $prevFg $HWND
-  if ($ok) { OK @{clicked=$true} } else { OE 'ELEMENT_NO_ACTION' 'No action' }
+  if ($ok) {
+    $mech=switch ($cm[(Role $el)]) {
+      'INV' { 'uia:InvokePattern' }
+      'SEL' { 'uia:SelectionItemPattern' }
+      'TOG' { 'uia:TogglePattern' }
+      'EXP' { 'uia:ExpandCollapsePattern' }
+      'RNG' { 'uia:RangeValuePattern' }
+      default { 'uia:pattern' }
+    }
+    OK @{clicked=$true;mechanism=$mech;focusStolen=$false;foregroundRestored=$false}
+  } else { OE 'ELEMENT_NO_ACTION' 'No action' }
 }`,
   'type-text': `'type-text' {
   $text=''
@@ -1302,26 +1577,22 @@ const WIN_UIA_ONCE_BRANCHES: Record<WinUiaOnceCommand, string> = {
   $ok=$false
   if ($el) {
     $ok=Shield $HWND {
-    $r=$false
-    try { $el.GetCurrentPattern($pv).SetValue($text); $r=$true } catch {}
-    if (-not $r) { try { $el.GetCurrentPattern($pl).SetValue($text); $r=$true } catch {} }
-    if (-not $r) { try { $w=$el.Current.NativeWindowHandle; if ($w -ne 0 -and -not (UipiBlocked $w)) { $r=SM $w $text } } catch {} }
+    $r=[CuaUia]::SetValue($el,$text)
+    if (-not $r) { $w=[CuaUia]::NativeHandle($el); if ($w -ne $z -and -not (UipiBlocked $w)) { $r=SM $w $text } }
     $r
     }
   } else {
-    # No elementId: set the window's focused element. Never fall back to
-    # WM_SETTEXT on the top-level window - that only rewrites the window
-    # title and reports a false success.
+    # No elementId: set the raw focused element in the target window. Never
+    # WM_SETTEXT the top-level window itself: that only rewrites its title.
     $hwnd=HW $R.hwnd
     if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
     if ($hwnd -ne $z) {
       $ok=Shield $hwnd {
-      $fe=FocEl (FH $hwnd) 0
+      $fe=[CuaUia]::Focused((FH $hwnd))
       $r=$false
       if ($fe) {
-        try { $fe.GetCurrentPattern($pv).SetValue($text); $r=$true } catch {}
-        if (-not $r) { try { $fe.GetCurrentPattern($pl).SetValue($text); $r=$true } catch {} }
-        if (-not $r) { try { $w=$fe.Current.NativeWindowHandle; if ($w -ne 0 -and -not (UipiBlocked $w)) { $r=SM $w $text } } catch {} }
+        $r=[CuaUia]::SetValue($fe,$text)
+        if (-not $r) { $w=[CuaUia]::NativeHandle($fe); if ($w -ne $z -and -not (UipiBlocked $w)) { $r=SM $w $text } }
       }
       $r
       }
@@ -1335,33 +1606,26 @@ const WIN_UIA_ONCE_BRANCHES: Record<WinUiaOnceCommand, string> = {
   if ($hwnd -eq $z) { OE 'SERVER_ERROR' 'hwnd required'; break }
   $vk=Vk $R.key
   if ($vk -eq 0) { OE 'SERVER_ERROR' ("Unknown key: " + $R.key); break }
-  $fe=FocEl (FH $hwnd) 0
+  $rootEl=FH $hwnd
+  $fe=[CuaUia]::Focused($rootEl)
   $w=$z
-  if ($fe) { try { $w=$fe.Current.NativeWindowHandle } catch { $w=$z } }
-  # Editable-document detection: Win11 Notepad focuses an inner Pane whose
-  # native window is a XAML child (a real handle, but PostMessage to it is
-  # silently ignored - false success). Find the editor document anywhere in
-  # the window tree (ControlType=Document) and apply Enter/Tab/BackSpace
-  # via ValuePattern append instead: no keyboard, no IME. Window-wide
-  # lookup, not focus-relative - SetFocus can land on the tab-strip Pane,
-  # where a focus-subtree walk finds no document at all.
-  $doc=$null
-  try {
-    $dc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document)
-    $doc=(FH $hwnd).FindFirst([System.Windows.Automation.TreeScope]::Subtree,$dc)
-  } catch {}
+  if ($fe) { $w=[CuaUia]::NativeHandle($fe) }
+  # Editable-document detection uses the same raw IUIAutomation2 tree. Find the
+  # editor document and apply Enter/Tab/BackSpace via ValuePattern append.
+  $doc=[CuaUia]::Document($rootEl)
   if ($null -ne $doc) {
     $vpOk=Shield $hwnd {
     $r=$false
     try {
-      $vp2=$doc.GetCurrentPattern($pv)
-      $cur2=$vp2.Current.Value
-      if ($cur2 -ne $null) {
+      $cur2=[CuaUia]::Value($doc)
+      if ($null -ne $cur2) {
+        $nextVal=$null
         switch ($R.key) {
-          'Enter' { $vp2.SetValue($cur2 + [char]10); $r=$true }
-          'Tab' { $vp2.SetValue($cur2 + [char]9); $r=$true }
-          'BackSpace' { if ($cur2.Length -gt 0) { $vp2.SetValue($cur2.Substring(0,$cur2.Length-1)); $r=$true } }
+          'Enter' { $nextVal=$cur2 + [char]10 }
+          'Tab' { $nextVal=$cur2 + [char]9 }
+          'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
         }
+        if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; $r=$true }
       }
     } catch {}
     $r
@@ -1424,17 +1688,11 @@ const WIN_UIA_ONCE_BRANCHES: Record<WinUiaOnceCommand, string> = {
     if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
     try { $el=FH $hwnd } catch { $el=$null }
   }
-  $sp=$null; $cur=$el
-  while ($null -ne $cur -and $null -eq $sp) { try { $sp=$cur.GetCurrentPattern($ps) } catch { $sp=$null }; if ($null -eq $sp) { $cur=$tw.GetParent($cur) } }
-  if (-not $sp) { OE 'ELEMENT_NO_ACTION' 'No scrollable'; break }
   $rep=$R.amount; if (-not $rep -or $rep -lt 1) { $rep=1 }
-  for ($i=0; $i -lt $rep; $i++) {
-    switch ($R.direction) {
-    'up' { $sp.Scroll($sd,$sn) } 'left' { $sp.Scroll($sn,$sd) }
-    'right' { $sp.Scroll($sn,$si) } default { $sp.Scroll($si,$sn) }
-    }
-  }
-  OK @{scrolled=$true}
+  $vp=0.0; $hp=0.0
+  $scrollOk=[CuaUia]::Scroll($el,[string]$R.direction,[int]$rep,[ref]$vp,[ref]$hp)
+  if (-not $scrollOk) { OE 'ELEMENT_NO_ACTION' 'No scrollable'; break }
+  OK @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false}
 }`,
   'click-point': `'click-point' {
   if ($null -eq $R.x -or $null -eq $R.y) { OE 'SERVER_ERROR' 'x and y required'; break }

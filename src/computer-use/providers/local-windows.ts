@@ -107,6 +107,12 @@ function errorRecovery(code?: string): { retryable?: boolean; suggestion?: strin
         suggestion:
           'The target window is elevated and the helper runs at a lower integrity level; run the helper in the elevated interactive session or target a non-elevated app.',
       };
+    case 'ELEMENT_NO_ACTION':
+      return {
+        retryable: false,
+        suggestion:
+          'The element exposes no performable accessibility action (background caret/focus is not set); use type_text to enter text, or an explicit coordinate/physical click fallback.',
+      };
     case 'TIMEOUT':
     case 'SERVER_CRASHED':
     case 'SERVER_STOPPED':

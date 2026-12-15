@@ -147,8 +147,8 @@ export interface ActionResult {
   error?: string;
   /**
    * Stable delivery mechanism that executed the action, e.g.
-   * `uia:InvokePattern`, `uia:ValuePattern`, `postmessage:click`,
-   * `foreground:setfocus`, `physical:keyboard`, `coordinate:click`.
+   * `uia:InvokePattern`, `uia:ValuePattern`, `sendmessage:settext`,
+   * `postmessage:click`, `physical:keyboard`, `coordinate:click`.
    */
   mechanism?: string;
   /**

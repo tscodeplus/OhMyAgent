@@ -111,11 +111,15 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     );
   });
 
-  it('loads UIA patterns and locates elements by DFS index (ElByIdx)', () => {
+  it('loads raw UIA COM patterns and locates elements by DFS index (ElByIdx)', () => {
     const script = buildWinUiaOnceScript('click-element', { elementId: 'win-12345:1:5' });
-    expect(script).toContain('InvokePattern');
-    expect(script).toContain('ValuePattern');
-    expect(script).toContain('ScrollPattern');
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');
+    expect(script).toContain('IUiaInvokePattern');
+    expect(script).toContain('IUiaValuePattern');
+    expect(script).toContain('IUiaScrollPattern');
+    expect(script).toContain('CUIAutomation8');
+    expect(script).toContain('AutoSetFocus=false');
     expect(script).toContain('ElByIdx');
     // elementId payload embedded verbatim (sanitized digits/colons only)
     expect(script).toContain("elementId='win-12345:1:5'");
@@ -163,10 +167,11 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     expect(script).toContain('hwnd=4340');
   });
 
-  it('type-text embeds the text as base64 and sets ValuePattern', () => {
+  it('type-text embeds the text as base64 and sets it through raw ValuePattern', () => {
     const script = buildWinUiaOnceScript('type-text', { elementId: 'win-12345:1:1', text: 'hi' });
     expect(script).toContain('[Convert]::FromBase64String');
-    expect(script).toContain('GetCurrentPattern($pv).SetValue($text)');
+    expect(script).toContain('[CuaUia]::SetValue($el,$text)');
+    expect(script).not.toContain('GetCurrentPattern($pv)');
     expect(script).toContain(`textB64='${Buffer.from('hi', 'utf8').toString('base64')}'`);
   });
 
@@ -381,7 +386,8 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(result).toEqual({ ok: true, action: 'type_text', mechanism: 'ssh:win32' });
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='type-text'");
-    expect(written).toContain('GetCurrentPattern($pv).SetValue($text)');
+    expect(written).toContain('[CuaUia]::SetValue($el,$text)');
+    expect(written).not.toContain('GetCurrentPattern($pv)');
     expect(written).not.toContain('Clipboard');
     expect(written).not.toContain('SendKeys');
   });

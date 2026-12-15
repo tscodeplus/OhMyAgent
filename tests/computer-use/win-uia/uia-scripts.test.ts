@@ -18,12 +18,33 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain(UIA_HANDSHAKE_MARKER);
   });
 
-  it('loads UIA assemblies and patterns via Add-Type (no native deps)', () => {
-    expect(script).toContain('UIAutomationClient');
-    expect(script).toContain('InvokePattern');
-    expect(script).toContain('ValuePattern');
-    expect(script).toContain('ScrollPattern');
+  it('uses raw IUIAutomation2 COM interop and does not load managed UIA assemblies', () => {
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');
+    expect(script).toContain('CUIAutomation8');
+    expect(script).toContain('e22ad333-b25f-460c-83d0-0581107395c9');
+    expect(script).toContain('34723aff-0c9d-49d0-9896-7ab52df8cd8a');
+    expect(script).toContain('Marshal.GetComInterfaceForObject');
+    expect(script).toContain('59 * IntPtr.Size');
+    expect(script).toContain('put(p, false)');
+    expect(script).toContain('[CuaUia]::FromHandle');
+    expect(script).toContain('IUiaInvokePattern');
+    expect(script).toContain('IUiaValuePattern');
+    expect(script).toContain('IUiaScrollPattern');
     expect(script).toContain('PrintWindow');
+
+    // PowerShell's IUnknown COM binder can hand back System.__ComObject and
+    // fail converting it to a custom ComImport interface. The facade must
+    // accept object at the PS boundary and QI/unwrap inside C#.
+    expect(script).toContain('private static IUiaElement AsElement(object o)');
+    expect(script).toContain('public static Hashtable Describe(object input)');
+    expect(script).toContain('GetProperty("BaseObject")');
+    expect(script).toContain('Marshal.GetComInterfaceForObject(o, typeof(IUiaElement))');
+    const facade = script.slice(
+      script.indexOf('public static class CuaUia'),
+      script.indexOf('private static string SafeString'),
+    );
+    expect(facade).not.toMatch(/public static [^\n]*\(IUiaElement /);
   });
 
   it('sets UTF-8 console encodings first (CJK-safe protocol)', () => {
@@ -44,19 +65,20 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(semantic).not.toContain('SendInput');
   });
 
-  it('click-element focuses textboxes via AutomationElement.SetFocus()', () => {
-    // Edit controls (role textbox) must be focusable — previously they
-    // returned ELEMENT_NO_ACTION so agents could never click into an
-    // address bar or editor. The SetFocusPattern class is absent on some
-    // .NET Framework builds (observed on Win11 + PS 5.1), so we focus via
-    // the AutomationElement.SetFocus() method, which exists everywhere.
+  it('click-element never calls SetFocus for semantic raw UIA actions', () => {
+    // AutoSetFocus=false is the no-focus contract. Explicit caret/keyboard
+    // focus remains a physical/fallback route, not part of Invoke/Value/etc.
     expect(script).toContain("textbox='FOC'");
-    expect(script).toContain('$el.SetFocus()');
-    expect(script).toContain("'FOC' { try { $el.SetFocus(); $r=$true } catch {}");
+    expect(script).not.toContain('$el.SetFocus()');
+    expect(script).not.toContain("FTRY $el $pl 'Select'");
+    expect(script).toContain("'FOC' { $r=$false }");
+    expect(script).toContain('[CuaUia]::Invoke($el)');
+    expect(script).toContain('[CuaUia]::Toggle($el)');
   });
 
-  it('type-text sets the focused element, never the top-level window title', () => {
-    // The SM() helper posts SendMessage(hwnd, 0x000C=WM_SETTEXT, ...).
+  it('type-text uses raw ValuePattern/focused element and never the top-level title', () => {
+    // The SM() helper posts SendMessage(hwnd, 0x000C=WM_SETTEXT, ...) only as
+    // a non-UIA fallback to the focused/native child window.
     expect(script).toContain('SendMessage');
     expect(script).toContain('0x000C');
     const start = script.indexOf("'type-text'");
@@ -64,10 +86,10 @@ describe('win-uia server script (PowerShell template)', () => {
     const type = script.slice(start, end);
     expect(type).not.toContain('SendKeys');
     expect(type).not.toContain('Clipboard');
-    // WM_SETTEXT to the top-level window only rewrites the title and reports
-    // a false success — the fallback must target the focused element.
     expect(type).not.toContain('SM $S.Hwnd $text');
-    expect(type).toContain('HasKeyboardFocus');
+    expect(type).toContain('[CuaUia]::SetValue(');
+    expect(type).toContain('[CuaUia]::Focused(');
+    expect(type).toContain('[CuaUia]::NativeHandle(');
   });
 
   it('launch-app branch does not steal focus or maximize', () => {
@@ -207,10 +229,12 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('$N::GetForegroundWindow() -ne $tgt');
     // PostClick reuses the helper for its own foreground restore.
     expect(script).toContain('RestoreFg $prevFg $root');
-    // click-element also restores: Chrome completes its self-activation
-    // asynchronously after the UIA pattern call, past the EnableWindow
-    // shield window, so the foreground is handed back once the click lands.
-    expect(script).toContain('RestoreFg $prevFg $S.Hwnd');
+    // Semantic raw UIA click must not itself foreground or restore foreground.
+    const clickStart = script.indexOf("'click-element'");
+    const clickEnd = script.indexOf("'type-text'");
+    const semanticClick = script.slice(clickStart, clickEnd);
+    expect(semanticClick).not.toContain('RestoreFg');
+    expect(semanticClick).not.toContain('SetForegroundWindow');
   });
 
   it('focus-app and press-key SendKeys fallback may foreground the target', () => {
@@ -236,23 +260,19 @@ describe('win-uia server script (PowerShell template)', () => {
 
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
-  // Raised from 20KB when the foreground-steal shield + PostMessage click
-  // chain (+~5KB of helpers) landed, to 34KB when launch-app/focus-app
-  // gained path and shortcut resolution, and to 40KB when action
-  // mechanism/focus/foreground witness metadata, readback and AutomationId
-  // locator evidence were added to the action/state responses.
-  it('stays under the 40KB length budget', () => {
-    expect(script.length).toBeLessThan(40_000);
+  // The raw IUIAutomation2 COM interface/facade block is larger than the old
+  // managed pattern variables, so the budget was raised from 40KB to 56KB.
+  it('stays under the 56KB length budget', () => {
+    expect(script.length).toBeLessThan(56_000);
   });
 
-  it('guards against Rect.Empty bounds (Width/Height = -Infinity would throw [int])', () => {
-    // Real-machine trap: some elements report an empty BoundingRectangle;
-    // [int](-Infinity) throws "Value was either too large or too small".
-    expect(script).toContain('IsEmpty');
+  it('guards invalid/empty raw bounding rectangles before conversion', () => {
+    // Raw RECT has no managed Rect.IsEmpty; SafeRect normalizes inverted or
+    // empty bounds before PowerShell converts the coordinates to [int].
+    expect(script).toContain('if (r.R < r.L || r.B < r.T) return new UiaRect();');
     const walk = script.slice(script.indexOf('function Walk'), script.indexOf('while ($true)'));
-    expect(walk).toContain('$bx=0;$by=0;$bw=0;$bh=0');
-    // The [int] conversion may only happen behind the IsEmpty guard.
-    expect(walk.indexOf('IsEmpty')).toBeLessThan(walk.indexOf('[int]$rect.Width'));
+    expect(walk).toContain('$d=[CuaUia]::Describe($el)');
+    expect(walk).toContain('$bx=[int]$d.x;$by=[int]$d.y;$bw=[int]$d.width;$bh=[int]$d.height');
   });
 
   it('uses a blocking ReadLine main loop, not a Peek() poll', () => {
@@ -268,8 +288,12 @@ describe('win-uia server script (PowerShell template)', () => {
   });
 
   it('emits AutomationId and NativeWindowHandle in element JSON (locator evidence)', () => {
-    expect(script).toContain('automationId=$cu.AutomationId');
-    expect(script).toContain('nativeId=$cu.NativeWindowHandle');
+    expect(script).toContain('automationId=$d.automationId');
+    expect(script).toContain('nativeId=$d.nativeId');
+    expect(script).toContain('d["automationId"]=SafeString(() => el.get_CurrentAutomationId())');
+    expect(script).toContain(
+      'd["nativeId"]=SafeLong(() => el.get_CurrentNativeWindowHandle().ToInt64())',
+    );
     // Existing win-{hwnd}:{gen}:{index} id, cache and DFS contract is preserved.
     expect(script).toContain('win-$($S.Hwnd):$($S.Gen):$($idx.Value)');
     expect(script).toContain('$S.Cache[$eid]=$el');
@@ -283,13 +307,18 @@ describe('win-uia server script (PowerShell template)', () => {
       'uia:TogglePattern',
       'uia:ExpandCollapsePattern',
       'uia:ScrollPattern',
-      'foreground:setfocus',
+      'uia:RangeValuePattern',
       'postmessage:click',
       'postmessage:keyboard',
       'physical:keyboard',
     ]) {
       expect(script).toContain(`'${mech}'`);
     }
+    // WM_SETTEXT fallback runs inside a Shield child scope; the flag must be
+    // script-scoped or the mechanism label stays uia:ValuePattern.
+    expect(script).toContain('$script:messageFallback=$false');
+    expect(script).toContain('$script:messageFallback=$true');
+    expect(script).toContain("if ($script:messageFallback) { $mech='sendmessage:settext' }");
     // Declared/observed focus effect and foreground hand-back evidence.
     expect(script).toContain('focusStolen=$true');
     expect(script).toContain('focusStolen=$false');
@@ -303,14 +332,17 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('PostClick $hwnd $req.x $req.y 2');
   });
 
-  it('documents the IUIAutomation2 AutoSetFocus blocker without raw COM interop', () => {
-    // The managed System.Windows.Automation path has no injectable
-    // CUIAutomation8 instance; a side-channel CoCreateInstance would configure
-    // a different object and be inert, so it is intentionally not faked.
-    expect(script).toContain('AutoSetFocus');
-    expect(script).toContain('per-instance');
-    expect(script).not.toContain('ole32.dll');
-    expect(script).not.toContain('ComImport');
+  it('sets AutoSetFocus=false on the exact raw CUIAutomation8 instance used by UIA', () => {
+    expect(script).toContain('IUIAutomation2');
+    expect(script).toContain('CUIAutomation8');
+    expect(script).toContain('AutoSetFocus=false');
+    expect(script).toContain('Marshal.GetComInterfaceForObject(uia, typeof(IUiaAutomation2))');
+    expect(script).toContain('int hr=put(p, false)');
+    // The same static instance feeds FromHandle, tree walking and patterns.
+    expect(script).toContain('return _uia.ElementFromHandle(hwnd)');
+    expect(script).toContain('_walker=uia.get_RawViewWalker()');
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');
   });
 });
 

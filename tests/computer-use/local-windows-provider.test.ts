@@ -419,4 +419,21 @@ describe('LocalWindowsProvider', () => {
     expect(result.retryable).toBe(false);
     expect(result.suggestion).toContain('elevated');
   });
+
+  it('maps ELEMENT_NO_ACTION to non-retryable type/coordinate guidance', async () => {
+    MOCK_RESPONSES['click-element'] = {
+      ok: false,
+      error: { code: 'ELEMENT_NO_ACTION', message: 'No action' },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      elementId: 'win-524318:3:1',
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('No action');
+    expect(result.retryable).toBe(false);
+    expect(result.suggestion).toContain('type_text');
+  });
 });
