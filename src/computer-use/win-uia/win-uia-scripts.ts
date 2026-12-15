@@ -354,6 +354,38 @@ public static class CuaUia {
   if (l!=null) { try { return l.get_CurrentValue(); } catch { } }
   return null;
  }
+ [DllImport("kernel32.dll", SetLastError=true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+ [DllImport("kernel32.dll", SetLastError=true)] private static extern bool CloseHandle(IntPtr handle);
+ [DllImport("kernel32.dll", SetLastError=true)] private static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint allocationType, uint protect);
+ [DllImport("kernel32.dll", SetLastError=true)] private static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint freeType);
+ [DllImport("kernel32.dll", SetLastError=true)] private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] buffer, UIntPtr size, IntPtr bytesWritten);
+ [DllImport("user32.dll", EntryPoint="SendMessageW")] private static extern IntPtr SendMessagePtr(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+ [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+ public static bool ScintillaSetText(IntPtr hwnd, string text) {
+  if (hwnd==IntPtr.Zero) return false;
+  uint pid=0;
+  try { GetWindowThreadProcessId(hwnd, out pid); } catch { return false; }
+  if (pid==0) return false;
+  IntPtr process=OpenProcess(0x28, false, pid); // PROCESS_VM_OPERATION | PROCESS_VM_WRITE
+  if (process==IntPtr.Zero) return false;
+  try {
+   byte[] bytes=System.Text.Encoding.UTF8.GetBytes(text ?? "");
+   int length=bytes.Length+1;
+   byte[] buffer=new byte[length];
+   Array.Copy(bytes, buffer, bytes.Length);
+   buffer[bytes.Length]=0;
+   IntPtr remote=VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)length, 0x3000, 0x04); // MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE
+   if (remote==IntPtr.Zero) return false;
+   try {
+    if (!WriteProcessMemory(process, remote, buffer, (UIntPtr)length, IntPtr.Zero)) return false;
+    try {
+     // SCI_SETTEXT = 2181. Scintilla reads a zero-terminated UTF-8 char* valid in its own process.
+     SendMessagePtr(hwnd, 2181, IntPtr.Zero, remote);
+     return true;
+    } catch { return false; }
+   } finally { VirtualFreeEx(process, remote, UIntPtr.Zero, 0x8000); } // MEM_RELEASE
+  } finally { CloseHandle(process); }
+ }
  public static bool IsPassword(object input) { IUiaElement el=AsElement(input); return el != null && SafeBool(() => el.get_CurrentIsPassword()); }
  public static IntPtr NativeHandle(object input) { IUiaElement el=AsElement(input); if (el==null) return IntPtr.Zero; try { return el.get_CurrentNativeWindowHandle(); } catch { return IntPtr.Zero; } }
  public static int SelectionState(object el) { var p=AsPattern<IUiaSelectionItemPattern>(el, SelectionId); if (p==null) return -1; try { return p.get_CurrentIsSelected() ? 1 : 0; } catch { return -1; } }
@@ -503,7 +535,7 @@ function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
 function SM($h,$t) {
   $c=ClassName $h
-  if ($c -like 'Scintilla*') { return $false }
+  if ($c -like 'Scintilla*') { return [CuaUia]::ScintillaSetText($h,$t) }
   $N::SendMessage($h,0x000C,$z,$t) -ne $z
 }
 function HW($h) { if ($h -and [int64]$h -ne 0) { return [IntPtr][int64]$h }; $z }
@@ -1343,7 +1375,7 @@ function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
 function SM($h,$t) {
   $c=ClassName $h
-  if ($c -like 'Scintilla*') { return $false }
+  if ($c -like 'Scintilla*') { return [CuaUia]::ScintillaSetText($h,$t) }
   $N::SendMessage($h,0x000C,$z,$t) -ne $z
 }
 function HW($h) { if ($h -and [int64]$h -ne 0) { return [IntPtr][int64]$h }; $z }

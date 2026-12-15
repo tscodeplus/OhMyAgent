@@ -387,6 +387,10 @@ describe('performWin32Action (UIA stateless)', () => {
     const written = decodeWrittenScripts(execMock.mock.calls);
     expect(written).toContain("cmd='type-text'");
     expect(written).toContain('[CuaUia]::SetValue($el,$text)');
+    expect(written).toContain('ScintillaSetText');
+    expect(written).toContain('VirtualAllocEx');
+    expect(written).toContain('WriteProcessMemory');
+    expect(written).toContain('2181');
     expect(written).not.toContain('GetCurrentPattern($pv)');
     expect(written).not.toContain('Clipboard');
     expect(written).not.toContain('SendKeys');

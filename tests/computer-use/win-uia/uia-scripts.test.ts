@@ -319,6 +319,15 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('$script:messageFallback=$false');
     expect(script).toContain('$script:messageFallback=$true');
     expect(script).toContain("if ($script:messageFallback) { $mech='sendmessage:settext' }");
+    expect(script).toContain('ScintillaSetText');
+    expect(script).toContain('VirtualAllocEx');
+    expect(script).toContain('WriteProcessMemory');
+    expect(script).toContain('SendMessagePtr');
+    expect(script).toContain('2181');
+    expect(script).toContain(
+      "if ($c -like 'Scintilla*') { return [CuaUia]::ScintillaSetText($h,$t) }",
+    );
+    expect(script).not.toContain("if ($c -like 'Scintilla*') { return $false }");
     // Declared/observed focus effect and foreground hand-back evidence.
     expect(script).toContain('focusStolen=$true');
     expect(script).toContain('focusStolen=$false');
