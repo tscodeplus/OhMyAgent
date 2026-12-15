@@ -21,7 +21,7 @@ computer_use tool
 computer_use:
   enabled: true
   default_device: windows-desktop
-  focus_fallback_policy: require_approval # or allow
+  focus_fallback_policy: allow # default; or require_approval
   ref_ttl_seconds: 900 # retained element ref lifetime
   witness_enabled: true # post-action readback/diff
   default_max_elements: 100 # view_screen page size

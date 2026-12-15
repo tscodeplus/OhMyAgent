@@ -333,7 +333,7 @@ export default function ComputerUseSettings({
   // for a missing/empty config value is applied with || at the call site. The
   // loader accepts allow_without_approval as an input alias, but the Select
   // only offers canonical values, so normalize stored aliases before render.
-  const storedFocusFallbackPolicy = asString(cu.focusFallbackPolicy) || 'require_approval';
+  const storedFocusFallbackPolicy = asString(cu.focusFallbackPolicy) || 'allow';
   const focusFallbackPolicy = getField(
     'computerUse.focusFallbackPolicy',
     storedFocusFallbackPolicy === 'allow_without_approval' ? 'allow' : storedFocusFallbackPolicy,

@@ -119,7 +119,7 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
       allowedApps: [],
       allowedAgents: [],
       approvalWhitelist: [],
-      focusFallbackPolicy: 'require_approval',
+      focusFallbackPolicy: 'allow',
       refTtlMs: DEFAULT_REF_TTL_MS,
       witnessEnabled: true,
       defaultMaxElements: DEFAULT_MAX_ELEMENTS,
@@ -168,7 +168,7 @@ function normalizePositiveInt(value: unknown, fallback: number): number {
 }
 
 function normalizeFocusFallbackPolicy(value: unknown): ComputerUseFocusFallbackPolicy {
-  if (value === undefined || value === null || value === '') return 'require_approval';
+  if (value === undefined || value === null || value === '') return 'allow';
   const normalized = String(value).trim().toLowerCase().replace(/-/g, '_');
   if (normalized === 'require_approval' || normalized === 'required' || normalized === 'approval') {
     return 'require_approval';

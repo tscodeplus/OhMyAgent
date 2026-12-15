@@ -536,7 +536,8 @@ describe('ComputerUseHost — devices', () => {
       false,
     );
     expect(host.isFocusFallbackAction({ action: 'click', element_id: 'win-1:0:1' })).toBe(false);
-    expect(host.focusFallbackApprovalRequired({ action: 'click_point' })).toBe(true);
+    // Default policy is allow: no extra focus-fallback approval.
+    expect(host.focusFallbackApprovalRequired({ action: 'click_point' })).toBe(false);
   });
 
   it('does not require focus fallback approval when policy is allow', () => {

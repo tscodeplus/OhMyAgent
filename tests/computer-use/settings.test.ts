@@ -17,12 +17,12 @@ describe('normalizeComputerUseSettings — devices', () => {
     const settings = normalizeComputerUseSettings({ ...base(), enabled: false });
     expect(settings.devices).toEqual([]);
     expect(settings.defaultDevice).toBeUndefined();
-    expect(settings.focusFallbackPolicy).toBe('require_approval');
+    expect(settings.focusFallbackPolicy).toBe('allow');
   });
 
-  it('defaults focus fallback policy to require_approval', () => {
+  it('defaults focus fallback policy to allow', () => {
     const settings = normalizeComputerUseSettings(base());
-    expect(settings.focusFallbackPolicy).toBe('require_approval');
+    expect(settings.focusFallbackPolicy).toBe('allow');
   });
 
   it('parses allow focus fallback policy and the explicit no-approval alias', () => {

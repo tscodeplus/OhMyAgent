@@ -215,8 +215,7 @@ export class PolicyCenterImpl implements PolicyCenter {
     // without weakening the normal high-risk Computer Use gate.
     if (
       input.toolName === 'computer_use' &&
-      (input.policyScope.computerUseFocusFallbackPolicy ?? 'require_approval') ===
-        'require_approval' &&
+      (input.policyScope.computerUseFocusFallbackPolicy ?? 'allow') === 'require_approval' &&
       isComputerUseFocusFallbackAction(input.args)
     ) {
       return {

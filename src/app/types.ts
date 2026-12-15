@@ -686,9 +686,9 @@ export interface ComputerUseConfig {
   approvalWhitelist: string[];
   /**
    * How to handle an action that has to take foreground/focus or use physical
-   * input. `require_approval` adds an explicit approval gate; `allow` skips
-   * only that extra focus-fallback gate (normal Computer Use/tool policy still
-   * applies).
+   * input. `require_approval` adds an explicit approval gate; `allow` (the
+   * default) skips only that extra focus-fallback gate (normal Computer
+   * Use/tool policy still applies).
    */
   focusFallbackPolicy?: ComputerUseFocusFallbackPolicyInput;
   /** How long a retained element ref stays resolvable (seconds, default 900). */

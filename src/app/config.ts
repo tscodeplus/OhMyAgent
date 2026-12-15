@@ -1012,7 +1012,7 @@ export const configSchema = z.object({
       approvalWhitelist: z.array(z.string()).default([]),
       focusFallbackPolicy: z
         .enum(['require_approval', 'allow', 'allow_without_approval'])
-        .default('require_approval'),
+        .default('allow'),
       /** Retained element ref TTL (seconds). */
       refTtlSeconds: z.coerce.number().int().positive().default(900),
       /** Post-action witness readback for element actions. */

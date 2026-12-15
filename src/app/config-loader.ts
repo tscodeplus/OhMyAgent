@@ -1556,7 +1556,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
           approvalWhitelist: strList(cuCfg.approval_whitelist, '', 'cuCfg.approval_whitelist'),
           focusFallbackPolicy: str(
             cuCfg.focus_fallback_policy ?? cuCfg.focusFallbackPolicy,
-            'require_approval',
+            'allow',
             'cuCfg.focus_fallback_policy',
           ),
           refTtlSeconds:

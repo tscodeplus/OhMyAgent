@@ -123,7 +123,5 @@ export function focusFallbackApprovalRequired(
   policy: ComputerUseFocusFallbackPolicy | undefined,
   args: unknown,
 ): boolean {
-  return (
-    (policy ?? 'require_approval') === 'require_approval' && isComputerUseFocusFallbackAction(args)
-  );
+  return (policy ?? 'allow') === 'require_approval' && isComputerUseFocusFallbackAction(args);
 }

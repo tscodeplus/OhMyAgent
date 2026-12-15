@@ -206,7 +206,7 @@ export class ComputerUseHost {
   // -----------------------------------------------------------------------
 
   getFocusFallbackPolicy(): ComputerUseSettings['focusFallbackPolicy'] {
-    return this._getSettings().focusFallbackPolicy ?? 'require_approval';
+    return this._getSettings().focusFallbackPolicy ?? 'allow';
   }
 
   isFocusFallbackAction(args: unknown): boolean {
