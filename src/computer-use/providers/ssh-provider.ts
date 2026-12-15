@@ -37,6 +37,7 @@ import {
   readDarwinWindowState,
   performDarwinAction,
   DARWIN_LOCKED_NOTICE,
+  getDarwinAxClient,
 } from '../ssh-actions-darwin.js';
 import { readWin32WindowState, performWin32Action } from '../ssh-actions-win32.js';
 import { createCountingExecRunner, quoteShellArg } from '../ssh-actions-common.js';
@@ -286,6 +287,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
     let elements: UIElement[] = [];
 
     if (remoteOS === 'darwin') {
+      // Attach this provider's logger to the resident AX helper (shared per
+      // SSH transport) so compile failures and restarts are visible.
+      getDarwinAxClient(this.sshPool, this.logger);
       const st = await readDarwinWindowState(
         this.sshPool,
         leaseId,
@@ -421,8 +425,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
     const providerState = lease.providerState as { pid?: number; windowId?: string } | undefined;
 
     if (remoteOS === 'darwin') {
+      getDarwinAxClient(this.sshPool, this.logger);
       // AX element actions must target the *leased* app, never the user's
-      // focused app — the pid is embedded in the JXA script.
+      // focused app — the pid is embedded in the helper request.
       const textTargetPath = (providerState as { lastTextTargetPath?: string } | undefined)
         ?.lastTextTargetPath;
       const counted = createCountingExecRunner(this.sshPool);

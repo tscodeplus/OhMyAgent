@@ -36,6 +36,7 @@ import {
   DARWIN_LOCKED_NOTICE,
   runSwiftAx,
   getDarwinAxClient,
+  macActivateAppCommand,
 } from '../ssh-actions-darwin.js';
 import { declareActionEffects } from '../effects.js';
 
@@ -69,6 +70,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     this.logger = options?.logger;
     // macOS needs no DISPLAY prefix.
     this.runner = options?.runner ?? createLocalExecRunner();
+    // Attach the provider logger to the resident AX helper so compile
+    // failures and restarts are visible.
+    getDarwinAxClient(this.runner, this.logger);
   }
 
   async getStatus(_ctx: Ctx): Promise<ProviderStatus> {
@@ -113,9 +117,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     if (target.appName) {
       assertSafeAppName(target.appName);
       if (target.activateOnly) {
-        // focus_app is the explicit request to bring the app forward: only
-        // this path activates. open_app stays background (open -g).
-        await this.runner.exec(`open -a ${quoteShellArg(target.appName)}`);
+        // focus_app brings an already-running app forward: no launch (open
+        // would start it) and no poll loop, just resolve and activate.
+        pid = await resolveAppPid(this.runner, target.appName);
       } else {
         // `open -g -a <name>` launches via LaunchServices without activating
         // the app (--background: the window appears but the foreground is not
@@ -126,13 +130,17 @@ export class LocalDarwinProvider implements ComputerUseProvider {
         // would also match the app's helper processes (e.g. "Safari Web
         // Content"), whose empty AX trees make every action fail.
         await this.runner.exec(`open -g -a ${quoteShellArg(target.appName)}`);
-      }
-      for (let i = 0; i < 5 && pid === undefined; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        pid = await resolveAppPid(this.runner, target.appName);
+        for (let i = 0; i < 5 && pid === undefined; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          pid = await resolveAppPid(this.runner, target.appName);
+        }
       }
     } else {
       pid = target.pid ?? target.processId;
+    }
+    if (target.activateOnly && pid !== undefined) {
+      // The only route that activates: an explicit focus_app.
+      await this.runner.exec(macActivateAppCommand(pid)).catch(() => {});
     }
 
     return {
@@ -158,8 +166,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // Reclaim the resident AX helper; the next request restarts it lazily.
-    await getDarwinAxClient(this.runner).stop(this.runner);
+    // The AX helper is shared by every lease on this transport, and a takeover
+    // releases one lease while the next may already be using it. Leave it
+    // alone: its idle exit (or an explicit stop) owns shutdown. Same as SSH.
   }
 
   async stop(_ctx: Ctx, _lease: Lease): Promise<void> {

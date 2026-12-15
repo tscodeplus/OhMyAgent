@@ -48,6 +48,9 @@ function axBatch(results: Array<Record<string, unknown>>): string {
 
 function createMockSSHPool(responses: Record<string, MockExecResponse>) {
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+    // The resident helper's start command is not an action: answer with the
+    // ready handshake unless a test overrides it explicitly.
+    if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
     for (const [pattern, response] of Object.entries(responses)) {
       if (cmd.includes(pattern)) {
         return typeof response === 'function' ? response(cmd) : response;
@@ -136,6 +139,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     // frontmost first, confirmed frontmost after the activation.
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
       if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
@@ -595,6 +599,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     // code must only be posted once the leased app is confirmed frontmost.
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
@@ -602,7 +607,12 @@ describe('SSHComputerUseProvider macOS support', () => {
       if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
         return {
-          stdout: JSON.stringify({ pid: frontmostChecks >= 2 ? 4242 : 0 }),
+          stdout: JSON.stringify({
+            results: [
+              { pid: frontmostChecks === 1 ? 7777 : frontmostChecks === 2 ? 4242 : 8888 },
+              { idleSeconds: 99 },
+            ],
+          }),
           stderr: '',
           exitCode: 0,
         };
@@ -636,7 +646,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(activation).toBeDefined();
     // Activation and its frontmost verification share one SSH round trip.
     expect(activation).toContain('"frontmost"');
-    expect(calls[calls.length - 1]).toContain('key code 36');
+    expect(calls.some((c) => c.includes('key code 36'))).toBe(true);
   });
 
   it('press_key degradation fails when the leased app cannot be brought frontmost', async () => {
@@ -707,6 +717,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     let frontmostChecks = 0;
     let frontmostPidQueries = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
@@ -766,6 +777,7 @@ describe('SSHComputerUseProvider macOS support', () => {
     // leased app — so the restore must not fire.
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
       if (cmd.includes('postkey ')) {
         return { stdout: '{"ok":false,"error":"PERFORM_FAILED"}', stderr: '', exitCode: 0 };
@@ -977,6 +989,9 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     const runner = {
       exec: vi.fn().mockImplementation(async (cmd: string) => {
         calls.push(cmd);
+        // The resident helper start answers with its ready handshake; the
+        // probe request answers with the tool result.
+        if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
         return { stdout: '{"ok":true}', stderr: '', exitCode: 0 };
       }),
     };
@@ -1030,13 +1045,20 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
   });
 
   it('unicode key falls back to synthesized keystroke (focus steal declared) when background delivery fails', async () => {
+    let frontmostChecks = 0;
     const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
-        '"frontmost"': {
-          stdout: JSON.stringify({ pid: 12345 }),
-          stderr: '',
-          exitCode: 0,
+        '"frontmost"': () => {
+          frontmostChecks++;
+          // 1: the user's app before the swap; 2: the leased app after the
+          // activation; 3: still the leased app, so the restore proceeds.
+          const pid = frontmostChecks === 1 ? 7777 : 12345;
+          return {
+            stdout: JSON.stringify({ results: [{ pid }, { idleSeconds: 99 }] }),
+            stderr: '',
+            exitCode: 0,
+          };
         },
         postunicode: {
           stdout: '{"ok":false,"error":"EVENT_CREATE_FAILED"}',
@@ -1054,7 +1076,32 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     // The degraded route is a real focus/physical-input fallback.
     expect(result.mechanism).toBe('osascript:physical');
     expect(result.focusStolen).toBe(true);
-    expect(mockPool.exec.mock.lastCall?.[0]).toContain('keystroke "你"');
+    // A recorded swap always reports the hand-back outcome.
+    expect(result.foregroundRestored).toBe(true);
+    const calls = mockPool.exec.mock.calls.map((c) => c[0] as string);
+    expect(calls.some((c) => c.includes('keystroke "你"'))).toBe(true);
+    expect(calls[calls.length - 1]).toContain('unix id is 7777');
+  });
+
+  it('named keys without a keycode and non-ASCII combos are rejected, never typed as text', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    for (const key of ['PageDown', 'Cmd+你']) {
+      const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+        type: 'press_key',
+        key,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('Unsupported macOS key');
+    }
+    const calls = mockPool.exec.mock.calls.map((c) => c[0] as string);
+    expect(calls.some((c) => c.includes('postunicode'))).toBe(false);
+    expect(calls.some((c) => c.includes('keystroke'))).toBe(false);
+    expect(calls.some((c) => c.includes('set frontmost'))).toBe(false);
   });
 
   it('type_text setvalue passes the AX value readback through', async () => {
@@ -1285,11 +1332,17 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     // frontmost (else the text would land in the user's app).
     let frontmostChecks = 0;
     const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
       if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
       if (cmd.includes('"frontmost"')) {
         frontmostChecks++;
         return {
-          stdout: JSON.stringify({ pid: frontmostChecks >= 2 ? 4242 : 0 }),
+          stdout: JSON.stringify({
+            results: [
+              { pid: frontmostChecks === 1 ? 7777 : frontmostChecks === 2 ? 4242 : 8888 },
+              { idleSeconds: 99 },
+            ],
+          }),
           stderr: '',
           exitCode: 0,
         };
@@ -1318,17 +1371,19 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     });
     expect(result.ok).toBe(true);
     // Degraded keystroke is a physical/focus fallback route: it must flag the
-    // route so the tool layer can advise re-observation (foregroundRestored is
-    // omitted when no previous pid could be resolved for hand-back).
+    // route so the tool layer can advise re-observation. A swap was recorded,
+    // so the hand-back outcome is always reported (false: a third app took the
+    // foreground, so it was not yanked back).
     expect(result.mechanism).toBe('osascript:physical');
     expect(result.focusStolen).toBe(true);
+    expect(result.foregroundRestored).toBe(false);
     const calls = execFn.mock.calls.map((c) => c[0] as string);
     expect(
       calls.some((c) =>
         c.includes('set frontmost of (first process whose unix id is 4242) to true'),
       ),
     ).toBe(true);
-    expect(calls[calls.length - 1]).toContain('keystroke "abc"');
+    expect(calls.some((c) => c.includes('keystroke "abc"'))).toBe(true);
   });
 
   it('type_text degradation fails when the leased app cannot be brought frontmost', async () => {

@@ -73,14 +73,17 @@ const STOP_TIMEOUT_MS = 5_000;
  * cached under the user's app-support dir (not /tmp: world-writable and
  * cleared on reboot, which twice silently regressed the AX layer).
  */
-export function darwinAxPaths(source: string): DarwinAxPaths {
+export function darwinAxPaths(source: string, discriminator?: string): DarwinAxPaths {
   const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
   const dir = '$HOME/Library/Application Support/OhMyAgent';
   const stem = `${dir}/oma-ax-${hash}`;
   // The binary cache is shared (immutable, hash-keyed); the protocol files are
-  // per gateway process so two OhMyAgent instances never fight over one
-  // helper's request/response stream.
-  const session = `${stem}.${process.pid}`;
+  // per gateway process AND per transport: two Darwin clients in one gateway
+  // (two SSH devices on the same Mac, or local + SSH to localhost) must never
+  // share a request/response stream, or they would interleave responses and
+  // double-execute actions.
+  const scope = discriminator ? `${process.pid}-${discriminator}` : `${process.pid}`;
+  const session = `${stem}.${scope}`;
   return {
     dir,
     source: `${stem}.swift`,
@@ -105,6 +108,13 @@ export function buildDarwinAxStartCommand(paths: DarwinAxPaths, source: string):
     `  { echo ${srcB64} | base64 -d > "${paths.source}" && ` +
     `    swiftc -O "${paths.source}" -o "${paths.binary}.$$" && mv "${paths.binary}.$$" "${paths.binary}" || ` +
     `    { echo '{"ok":false,"error":"COMPILE_FAILED"}'; exit 1; }; } ) && ` +
+    // Kill the previous helper before wiping its protocol files: an orphan
+    // that reopens the request file by path could re-execute actions into a
+    // response file nobody reads. Wait for it to actually exit first, and
+    // escalate to SIGKILL if it is stuck in a hung AX call.
+    `if [ -f "${paths.pid}" ]; then old=$(cat "${paths.pid}"); ` +
+    `kill "$old" 2>/dev/null; for i in $(seq 1 50); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done; ` +
+    `if kill -0 "$old" 2>/dev/null; then kill -9 "$old" 2>/dev/null; sleep 0.1; fi; fi; ` +
     `rm -f "${paths.request}" "${paths.response}" "${paths.pid}" && ` +
     `{ nohup ${bin} --server "${paths.request}" > "${paths.response}" 2>/dev/null & ` +
     `  echo $! > "${paths.pid}"; } && ` +
@@ -125,6 +135,11 @@ export function buildDarwinAxRequestCommand(
   responseOffset: number,
 ): string {
   return (
+    // Fail fast when the helper is gone (idle exit / crash): without this the
+    // tail below would wait for a response file that will never grow, for the
+    // whole request timeout.
+    `if [ ! -f "${paths.pid}" ] || ! kill -0 "$(cat "${paths.pid}")" 2>/dev/null; then ` +
+    `echo '{"ok":false,"error":"SERVER_CRASHED"}'; exit 0; fi; ` +
     `printf '%s\\n' ${quoteShellArg(payload)} >> "${paths.request}" && ` +
     `tail -n +${responseOffset + 1} -f "${paths.response}" | head -n 1`
   );
@@ -182,6 +197,11 @@ function sleep(ms: number): Promise<void> {
 export interface DarwinAxClientOptions {
   /** The embedded Swift tool source; the binary cache is keyed by its hash. */
   source: string;
+  /**
+   * Transport/device discriminator included in the protocol file names, so
+   * two Darwin clients in one gateway never share a request/response stream.
+   */
+  discriminator?: string;
   logger?: Logger;
   requestTimeoutMs?: number;
   initialRestartDelayMs?: number;
@@ -192,7 +212,7 @@ export interface DarwinAxClientOptions {
 export class DarwinAxClient implements DarwinAxRequester {
   private readonly source: string;
   private readonly paths: DarwinAxPaths;
-  private readonly logger?: Logger;
+  private logger?: Logger;
   private readonly requestTimeoutMs: number;
   private readonly initialRestartDelayMs: number;
   private readonly maxRestartDelayMs: number;
@@ -210,12 +230,17 @@ export class DarwinAxClient implements DarwinAxRequester {
 
   constructor(options: DarwinAxClientOptions) {
     this.source = options.source;
-    this.paths = options.paths ?? darwinAxPaths(options.source);
+    this.paths = options.paths ?? darwinAxPaths(options.source, options.discriminator);
     this.logger = options.logger;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.initialRestartDelayMs = options.initialRestartDelayMs ?? INITIAL_RESTART_DELAY_MS;
     this.maxRestartDelayMs = options.maxRestartDelayMs ?? MAX_RESTART_DELAY_MS;
     this.restartDelay = this.initialRestartDelayMs;
+  }
+
+  /** Attach the provider logger when the client was created before it. */
+  attachLogger(logger: Logger): void {
+    this.logger = logger;
   }
 
   get isRunning(): boolean {
@@ -267,9 +292,15 @@ export class DarwinAxClient implements DarwinAxRequester {
     return queued;
   }
 
-  /** Kill the helper and stop accepting requests. Idempotent. */
+  /**
+   * Kill the helper and stop accepting requests. Idempotent. Waits for an
+   * in-flight request to settle first: the helper is shared by every lease on
+   * the transport, so stopping it under a concurrent request would fail that
+   * request.
+   */
   async stop(runner: ExecRunner): Promise<void> {
     this.stopped = true;
+    await this.chain.catch(() => undefined);
     this.started = false;
     try {
       await runner.exec(buildDarwinAxStopCommand(this.paths), { timeoutMs: STOP_TIMEOUT_MS });
@@ -286,33 +317,44 @@ export class DarwinAxClient implements DarwinAxRequester {
   ): Promise<(DarwinAxResponse | null)[]> {
     const nulls = ops.map(() => null);
     if (this.stopped || ops.length === 0) return nulls;
-    const start = await this._ensureStarted(runner, timeoutMs);
-    if (!start.ok) {
-      return ops.map(() => start.error ?? null);
+    // One retry: the helper may have idle-exited (or crashed) between
+    // requests; the request command reports SERVER_CRASHED instead of
+    // blocking for the whole timeout, and the retry starts a fresh helper.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const start = await this._ensureStarted(runner, timeoutMs);
+      if (!start.ok) return ops.map(() => start.error ?? null);
+      const request = {
+        id: this.nextId++,
+        ops: ops.map((argv) => ({ line: argv.join(' '), argv })),
+      };
+      try {
+        const requestCommand = buildDarwinAxRequestCommand(
+          this.paths,
+          JSON.stringify(request),
+          this.consumedLines,
+        );
+        const res = await runner.exec(
+          prefixCommand ? `${prefixCommand}; ${requestCommand}` : requestCommand,
+          { timeoutMs },
+        );
+        this.consumedLines += 1;
+        const parsed = parseDarwinAxResponse(res.stdout, ops.length);
+        const helperGone = parsed[0]?.error === 'SERVER_CRASHED';
+        if (helperGone && attempt === 0 && !this.stopped) {
+          this.logger?.debug('macOS AX helper is gone; restarting');
+          this._markCrashed();
+          continue;
+        }
+        return parsed;
+      } catch (err) {
+        // A timeout or transport failure leaves the helper's position in the
+        // response file unknown; restart it rather than risk a desync.
+        this.logger?.warn({ err }, 'macOS AX helper request failed; restarting helper');
+        this._markCrashed();
+        return nulls;
+      }
     }
-    const request = {
-      id: this.nextId++,
-      ops: ops.map((argv) => ({ line: argv.join(' '), argv })),
-    };
-    try {
-      const requestCommand = buildDarwinAxRequestCommand(
-        this.paths,
-        JSON.stringify(request),
-        this.consumedLines,
-      );
-      const res = await runner.exec(
-        prefixCommand ? `${prefixCommand}; ${requestCommand}` : requestCommand,
-        { timeoutMs },
-      );
-      this.consumedLines += 1;
-      return parseDarwinAxResponse(res.stdout, ops.length);
-    } catch (err) {
-      // A timeout or transport failure leaves the helper's position in the
-      // response file unknown; restart it rather than risk a desync.
-      this.logger?.warn({ err }, 'macOS AX helper request failed; restarting helper');
-      this._markCrashed();
-      return nulls;
-    }
+    return nulls;
   }
 
   private async _ensureStarted(
@@ -362,17 +404,25 @@ export class DarwinAxClient implements DarwinAxRequester {
         }
       }
       if (failure) {
+        this.logger?.warn({ failure }, 'macOS AX helper start failed');
         this.lastStartError = failure;
         this.started = false;
         this._markCrashed();
         return false;
       }
-      // A runner that returned without a ready marker (older/degraded
-      // transport) is assumed started: the first request's timeout restarts
-      // it if that was wrong.
+      if (!ready) {
+        // No ready marker: the helper may not be running (or the response file
+        // was not readable yet). Starting anyway would desync the response
+        // offset by one line, so treat it as a failed start.
+        this.logger?.warn('macOS AX helper did not report ready');
+        this.lastStartError = { ok: false, error: 'START_FAILED' };
+        this.started = false;
+        this._markCrashed();
+        return false;
+      }
       this.started = true;
       this.lastStartError = undefined;
-      this.consumedLines = ready ? consumed : 0;
+      this.consumedLines = consumed;
       this.restartDelay = this.initialRestartDelayMs;
       this.backoffUntil = 0;
       return true;

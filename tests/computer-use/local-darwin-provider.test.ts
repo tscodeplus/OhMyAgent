@@ -14,6 +14,8 @@ function createMockRunner(
 ): { runner: ExecRunner; commands: string[] } {
   const commands: string[] = [];
   const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+    // Resident helper start: ready handshake unless a test overrides it.
+    if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
     commands.push(cmd);
     for (const [pattern, response] of Object.entries(responses)) {
       if (cmd.includes(pattern)) {
@@ -184,21 +186,27 @@ describe('LocalDarwinProvider', () => {
 
   it('createLease activates the app only for an explicit focus_app (activateOnly)', async () => {
     const { runner, commands } = createMockRunner({
-      'open -a': { stdout: '' },
       'whose name is "TextEdit"': { stdout: '4242' },
     });
     const provider = new LocalDarwinProvider({ runner });
     await provider.createLease(DEFAULT_CTX, { appName: 'TextEdit', activateOnly: true });
-    // focus_app is the explicit activation request; open_app never activates.
-    expect(commands.some((c) => c === "open -a 'TextEdit'")).toBe(true);
-    expect(commands.some((c) => c.includes('open -g -a'))).toBe(false);
+    // focus_app activates an already-running app: it never launches (no
+    // open) and open_app never activates.
+    expect(commands.some((c) => c.startsWith('open '))).toBe(false);
+    expect(
+      commands.some((c) =>
+        c.includes('set frontmost of (first process whose unix id is 4242) to true'),
+      ),
+    ).toBe(true);
   });
 
-  it('releaseLease stops the resident AX helper', async () => {
-    const { runner, commands } = createMockRunner({ kill: { stdout: '' } });
+  it('releaseLease leaves the transport-shared AX helper running (idle exit owns shutdown)', async () => {
+    const { runner, commands } = createMockRunner({});
     const provider = new LocalDarwinProvider({ runner });
     await provider.releaseLease(DEFAULT_CTX, makeLease());
-    expect(commands.some((c) => c.includes('kill'))).toBe(true);
+    // A takeover releases one lease while the next may already be using the
+    // helper: killing it here would break the concurrent request.
+    expect(commands.some((c) => c.includes('kill'))).toBe(false);
   });
 
   it('getAppState parses the JXA tree into UI elements', async () => {
