@@ -260,6 +260,8 @@ export interface AppStateOptions {
   fullscreen?: boolean;
   /** Capture an image; false skips screencapture/scrot/base64 work (default true). */
   screenshot?: boolean;
+  /** Bypass any provider-side snapshot cache and read the live tree (witness). */
+  fresh?: boolean;
   /** Provider tree-walk cap (Windows UIA honors it). */
   maxElements?: number;
   /** Provider tree depth cap (Windows UIA honors it). */

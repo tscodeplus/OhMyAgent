@@ -112,9 +112,8 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
   it('emits a single JSON line protocol (OK / OE with error code+message)', () => {
     const script = buildWinUiaOnceScript('click-element', { elementId: 'win-12345:1:5' });
     expect(script).toContain('function OK($r) { OJ @{ok=$true;result=$r} }');
-    expect(script).toContain(
-      'function OE($code,$msg) { OJ @{ok=$false;error=@{code=$code;message=$msg}} }',
-    );
+    expect(script).toContain('function OE($code,$msg,$extra)');
+    expect(script).toContain('OJ @{ok=$false;error=$e}');
   });
 
   it('loads raw UIA COM patterns and locates elements by DFS index (ElByIdx)', () => {
@@ -142,6 +141,8 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     expect(script).toContain('indexPath=$path');
     expect(script).toContain('function FindEl($root,$loc)');
     expect(script).toContain('locatorB64=');
+    expect(script).toContain('function LocMatch($d,$path,$loc,$mode)');
+    expect(script).toContain('$script:LocHits.Count -eq 1');
     expect(script).toContain("'TARGET_NOT_FOUND'");
     // The locator travels as base64 JSON, never inside a PS literal.
     expect(script).not.toContain("automationId='okBtn'");
@@ -482,6 +483,10 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(written).toContain("cmd='press-key'");
     expect(written).toContain('hwnd=4340');
     expect(written).toContain('PostMessage');
+    expect(written).toContain(
+      "$ch=0; if ($R.key -eq 'Space') { $ch=0x20 } elseif ($R.key.Length -eq 1) { $ch=[int][char]$R.key[0] }",
+    );
+    expect(written).toContain('0x0102,[IntPtr]$ch');
     // SendKeys fallback is foreground-guarded so keys never land elsewhere,
     // refuses while the user is active, and restores the foreground after.
     expect(written).toContain('SendKeys');

@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { LocalWindowsProvider } from '../../src/computer-use/providers/local-windows.js';
+import {
+  LocalWindowsProvider,
+  WINDOWS_STATE_CACHE_MAX_ENTRIES,
+  WINDOWS_STATE_CACHE_TTL_MS,
+} from '../../src/computer-use/providers/local-windows.js';
 import type { Ctx, Lease } from '../../src/computer-use/types.js';
 
 // ---------------------------------------------------------------------------
@@ -11,7 +15,16 @@ const { requests, MOCK_RESPONSES } = vi.hoisted(() => {
   const requests: Array<{ cmd: string; payload: Record<string, unknown> }> = [];
   const MOCK_RESPONSES: Record<
     string,
-    { ok: boolean; result?: unknown; error?: { code: string; message: string } }
+    {
+      ok: boolean;
+      result?: unknown;
+      error?: {
+        code: string;
+        message: string;
+        focusStolen?: boolean;
+        foregroundRestored?: boolean;
+      };
+    }
   > = {};
   return { requests, MOCK_RESPONSES };
 });
@@ -468,7 +481,7 @@ describe('LocalWindowsProvider', () => {
     expect(result.suggestion).toContain('type_text');
   });
 
-  it('caches the tree per lease and invalidates it when a witness proves a change (B4)', async () => {
+  it('caches within the TTL and invalidates after every write action (B4)', async () => {
     MOCK_RESPONSES['get-app-state'] = {
       ok: true,
       result: {
@@ -486,28 +499,65 @@ describe('LocalWindowsProvider', () => {
     await provider.getAppState(DEFAULT_CTX, lease);
     expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(1);
 
-    // An unproven action leaves the cached tree in place.
-    MOCK_RESPONSES['click-element'] = { ok: true, result: { clicked: true } };
+    // Any write-capable action drops the tree, even without a witness: a
+    // PostMessage key can close a dialog and an Invoke can change the tree.
+    MOCK_RESPONSES['press-key'] = {
+      ok: true,
+      result: { key: 'Enter', mechanism: 'postmessage:keyboard', focusStolen: false },
+    };
     const first = await provider.performAction(DEFAULT_CTX, lease, {
-      type: 'click_element',
-      elementId: 'win-524318:1:0',
+      type: 'press_key',
+      key: 'Enter',
     });
     expect(first.platformCalls).toBe(1);
     expect(typeof first.durationMs).toBe('number');
     await provider.getAppState(DEFAULT_CTX, lease);
-    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(1);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(2);
 
-    // A witness-backed change drops it so the next read is live.
-    MOCK_RESPONSES['click-element'] = {
-      ok: true,
-      result: { clicked: true, verified: true, observedChanges: { toggleState: 1 } },
-    };
-    await provider.performAction(DEFAULT_CTX, lease, {
-      type: 'click_element',
-      elementId: 'win-524318:1:0',
-    });
+    // fresh:true is the host witness readback: it must never be served cached.
     await provider.getAppState(DEFAULT_CTX, lease);
     expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(2);
+    await provider.getAppState(DEFAULT_CTX, lease, { fresh: true });
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(3);
+
+    // releaseLease clears the lease's entry.
+    await provider.releaseLease(DEFAULT_CTX, lease);
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(4);
+  });
+
+  it('expires a cached tree after the TTL and caps the cache size (B4)', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        gen: 1,
+        display: { width: 1, height: 1 },
+        elements: [],
+        screenshot: 'aGVsbG8=',
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+
+    const lease = makeLease();
+    await provider.getAppState(DEFAULT_CTX, lease);
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(1);
+
+    now.mockReturnValue(1_000 + WINDOWS_STATE_CACHE_TTL_MS + 1);
+    await provider.getAppState(DEFAULT_CTX, lease);
+    expect(requests.filter((r) => r.cmd === 'get-app-state')).toHaveLength(2);
+    now.mockReturnValue(1_000 + WINDOWS_STATE_CACHE_TTL_MS + 1);
+
+    // More leases than the cap evicts the oldest entry.
+    for (let i = 0; i <= WINDOWS_STATE_CACHE_MAX_ENTRIES; i++) {
+      await provider.getAppState(DEFAULT_CTX, makeLease({ leaseId: `cap-${i}` }));
+    }
+    const before = requests.filter((r) => r.cmd === 'get-app-state').length;
+    await provider.getAppState(DEFAULT_CTX, makeLease({ leaseId: 'cap-0' }));
+    expect(requests.filter((r) => r.cmd === 'get-app-state').length).toBe(before + 1);
+    now.mockRestore();
   });
 
   it('forwards maxElements and maps indexPath/value locator evidence (B2/B4)', async () => {
@@ -546,6 +596,37 @@ describe('LocalWindowsProvider', () => {
       value: 'hello',
       indexPath: [0, 1, 2],
     });
+  });
+
+  it('maps focus evidence from a failed foreground fallback and locator recovery (B3)', async () => {
+    MOCK_RESPONSES['press-key'] = {
+      ok: false,
+      error: {
+        code: 'SERVER_ERROR',
+        message: 'SendKeys failed',
+        focusStolen: true,
+        foregroundRestored: false,
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+    });
+    expect(result.ok).toBe(false);
+    expect(result.focusStolen).toBe(true);
+    expect(result.foregroundRestored).toBe(false);
+
+    MOCK_RESPONSES['click-element'] = {
+      ok: false,
+      error: { code: 'TARGET_NOT_FOUND', message: 'Element not found' },
+    };
+    const missing = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      elementId: 'win-524318:9:1',
+    });
+    expect(missing.retryable).toBe(true);
+    expect(missing.suggestion).toContain('locator');
   });
 
   it('sends locator evidence for rebinding and gates foreground on focus_steal (B2/B3)', async () => {

@@ -27,6 +27,9 @@ import {
 export interface UiaErrorInfo {
   code: string;
   message: string;
+  /** Focus evidence reported by a foreground fallback that failed. */
+  focusStolen?: boolean;
+  foregroundRestored?: boolean;
 }
 
 export type UiaResult = { ok: true; result: unknown } | { ok: false; error: UiaErrorInfo };

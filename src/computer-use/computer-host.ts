@@ -1134,9 +1134,12 @@ export class ComputerUseHost {
       result.observedChanges === undefined
     ) {
       try {
-        // Witness only needs the tree: skip screenshot capture/base64.
+        // Witness only needs the tree: skip screenshot capture/base64. The
+        // read must bypass the provider cache, or pre/post witnesses would be
+        // served the same tree and could never detect a change.
         const after = await this._readProviderState(ctx, lease, device, {
           screenshot: false,
+          fresh: true,
         });
         platformCalls += 1;
         const target = actionForProvider.snapshotElement;

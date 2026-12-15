@@ -36,6 +36,8 @@ const WIN_UIA_ELEMENT_ID_RE = /^win--?\d+:\d+:\d+$/;
 interface WinUiaError {
   code?: unknown;
   message?: unknown;
+  focusStolen?: unknown;
+  foregroundRestored?: unknown;
 }
 
 interface OnceResult {
@@ -122,6 +124,12 @@ function mapWin32ActionResult(
     action: actionType,
     error: onceErrorToMessage(once, fallbackError),
     mechanism: SSH_WIN32_ONESHOT_MECHANISM,
+    ...(typeof once.error?.focusStolen === 'boolean'
+      ? { focusStolen: once.error.focusStolen }
+      : {}),
+    ...(typeof once.error?.foregroundRestored === 'boolean'
+      ? { foregroundRestored: once.error.foregroundRestored }
+      : {}),
     ...errorRecoveryForCode(code),
   };
 }
