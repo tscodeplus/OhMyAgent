@@ -32,6 +32,7 @@
  */
 
 import type { Logger } from 'pino';
+import type { StageSegment } from '../bots/types.js';
 import type { WorkerJobStatus } from '../memory/repositories/worker-job-repository.js';
 import { i18n } from '../i18n/index.js';
 import { formatElapsed } from './reply-dispatcher-base.js';
@@ -68,6 +69,36 @@ export const PASSIVE_PROGRESS_MAX_MESSAGES = PASSIVE_WINDOW_MAX_MESSAGES - 1;
 export type JobUpdatePhase = 'progress' | 'final';
 
 /**
+ * The structured half of a job update: the task behind `job_xxx`.
+ *
+ * `text` stays the human sentence every channel already sends; this view is what
+ * a channel that can render more than text (the WebUI's job panel) receives on
+ * the same delivery. It is a plain snapshot of the row plus the live progress,
+ * never a reference to it: a delivery may outlive the job's live entry.
+ */
+export interface JobUpdateTaskView {
+  /** Human title of the task. */
+  title: string;
+  /** Head of the chain (the job itself for a fresh dispatch). */
+  rootJobId: string;
+  /** 1 for a fresh dispatch, parent + 1 for a rerun/continue. */
+  round: number;
+  /** Set on the completion. */
+  status?: WorkerJobStatus;
+  elapsedMs: number;
+  /** Current stage, or null when the harness has not reported one. */
+  stage: string | null;
+  /** Stages so far, oldest first. */
+  stageHistory: StageSegment[];
+  /** Ms since the harness last wrote anything. */
+  silenceMs?: number;
+  /** Characters of output produced so far. */
+  outputChars?: number;
+  /** Set on the completion; `null` when the harness never exited. */
+  exitCode?: number | null;
+}
+
+/**
  * How — or whether — to send one update.
  *
  * `skip` exists for one case and is not an error: a passive-window channel whose
@@ -91,6 +122,8 @@ export interface JobUpdateInput {
   triggerMsgId?: string | null;
   /** Epoch ms the dispatch was accepted — the passive window's reference. */
   startedAt: number;
+  /** Structured task view; channels that only push text ignore it. */
+  task?: JobUpdateTaskView;
   /** Test seam; defaults to `Date.now()`. */
   now?: number;
 }
@@ -105,6 +138,8 @@ export interface JobUpdateTarget {
   mode: 'passive' | 'active';
   text: string;
   triggerMsgId?: string;
+  /** The task behind the job, for a channel that renders more than text. */
+  task?: JobUpdateTaskView;
 }
 
 /** Channel-side sender: one text into one chat, honouring `mode` / `triggerMsgId`. */
@@ -150,6 +185,7 @@ export function buildJobUpdateTarget(input: JobUpdateInput): JobUpdateTarget | u
     text: input.text,
   };
   if (mode === 'passive' && input.triggerMsgId) target.triggerMsgId = input.triggerMsgId;
+  if (input.task) target.task = input.task;
   return target;
 }
 

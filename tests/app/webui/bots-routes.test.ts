@@ -365,6 +365,49 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(second.hasMore).toBe(false);
   });
 
+  it('renders a job summary with its task fields, degrading a bad stage log to []', async () => {
+    const { app, jobs } = await setup();
+    jobs.insert({
+      id: 'job_task',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'codex',
+      prompt: 'fix checkout',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      startedAt: 1_000,
+      title: 'Fix checkout',
+      rootJobId: 'job_task',
+      roundNo: 1,
+      stageLog: JSON.stringify([
+        { stage: 'reading', startedAt: 10, endedAt: 20 },
+        { stage: 'running tests', startedAt: 20 },
+      ]),
+    });
+
+    const list = (await app.inject({ method: 'GET', url: '/api/bots/dev/jobs' })).json();
+    expect(list.jobs[0]).toMatchObject({
+      id: 'job_task',
+      title: 'Fix checkout',
+      rootJobId: 'job_task',
+      round: 1,
+      stageHistory: [
+        { stage: 'reading', startedAt: 10, endedAt: 20 },
+        { stage: 'running tests', startedAt: 20 },
+      ],
+    });
+
+    const detail = (await app.inject({ method: 'GET', url: '/api/bots/jobs/job_task' })).json();
+    expect(detail.job).toMatchObject({ title: 'Fix checkout', round: 1 });
+
+    // A truncated/foreign JSON value must not break the board.
+    jobs.update('job_task', { stageLog: 'not json' });
+    const after = (await app.inject({ method: 'GET', url: '/api/bots/jobs/job_task' })).json();
+    expect(after.job.stageHistory).toEqual([]);
+  });
+
   it('serves a job detail with the far-side command line', async () => {
     const { app, jobs } = await setup();
     jobs.insert({
@@ -460,6 +503,8 @@ describe('bot WebUI routes while the layer is on', () => {
       requestedBy: 'ou_owner',
       status: 'success',
       startedAt: 1_000,
+      title: 'Git status',
+      rootJobId: 'job_done',
     });
 
     const body = (
@@ -471,6 +516,11 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(rerun?.prompt).toBe('git status');
     // A rerun is not a resume: the new job starts a fresh harness session.
     expect(rerun?.session_ref).toBeNull();
+    // …but it is the next round of the same task, with a title that says so.
+    expect(rerun?.root_job_id).toBe('job_done');
+    expect(rerun?.round_no).toBe(2);
+    expect(rerun?.title).toContain('Git status');
+    expect(rerun?.title).toContain('2');
   });
 
   it('refuses to continue a job that has no session, and continues one that has', async () => {
@@ -507,6 +557,8 @@ describe('bot WebUI routes while the layer is on', () => {
       requestedBy: 'ou_owner',
       status: 'success',
       startedAt: 2_000,
+      title: 'Investigate the flake',
+      rootJobId: 'job_session',
     });
     jobs.update('job_session', { sessionRef: '019a-session' });
 
@@ -515,6 +567,8 @@ describe('bot WebUI routes while the layer is on', () => {
     ).json();
     expect(body.ok).toBe(true);
     expect(jobs.findById(body.jobId)?.session_ref).toBe('019a-session');
+    expect(jobs.findById(body.jobId)).toMatchObject({ root_job_id: 'job_session', round_no: 2 });
+    expect(jobs.findById(body.jobId)?.title).toContain('Investigate the flake');
   });
 
   it('binds and unbinds a chat, and keeps the config binding flagged', async () => {

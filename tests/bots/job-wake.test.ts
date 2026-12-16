@@ -38,6 +38,10 @@ function row(overrides: Partial<WorkerJobRow> = {}): WorkerJobRow {
     ended_at: 61_000,
     wake_state: null,
     wake_note: null,
+    title: 'Scan PATH',
+    root_job_id: 'job_1',
+    round_no: 1,
+    stage_log: null,
     ...overrides,
   };
 }

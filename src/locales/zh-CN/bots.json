@@ -63,6 +63,10 @@
     "refused": "续接被拦截（{{reason}}）——没有执行。用 /bot job 查看该 job 的记录。",
     "started": "正在续接 job {{id}}（session {{ref}}）——新 job {{job}}，结束后会回到这个会话汇报。"
   },
+  "title": {
+    "continue": "{{title}} · 续跑第 {{round}} 轮",
+    "rerun": "{{title}} · 重跑第 {{round}} 轮"
+  },
   "update": {
     "progress": "⏳ {{id}} · 已跑 {{elapsed}}\n{{line}}",
     "finished": "{{icon}} {{id}} —— {{status}} · {{elapsed}} · 退出码 {{exit}}\n{{lines}}",

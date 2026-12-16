@@ -37,6 +37,7 @@ import {
   formatRejectionHead,
   parseRejectionHead,
   type HarnessAdapter,
+  type StageSegment,
   type WorkerEvent,
   type WorkerRejection,
   type WorkerRejectionReason,
@@ -69,6 +70,10 @@ export const DEFAULT_KILL_GRACE_MS = 5_000;
 const PROBE_TIMEOUT_MS = 20_000;
 /** `max_jobs_per_hour` window. */
 const HOUR_MS = 3_600_000;
+/** Longest stage timeline kept per job (row and live event). */
+const MAX_STAGE_SEGMENTS = 20;
+/** Longest derived job title, ellipsis included. */
+const MAX_JOB_TITLE_CHARS = 60;
 
 /**
  * Output that says the harness cannot authenticate, so the job can never finish.
@@ -123,6 +128,13 @@ export interface WorkerRunInput {
    */
   sessionId?: string | null;
   harness: string;
+  /** One-line human title for the card; derived from the prompt when omitted. */
+  title?: string;
+  /**
+   * The job this one continues (a rerun or a `/bot continue`). The new row takes
+   * that job's root and the next round number, so a board can group the chain.
+   */
+  parentJobId?: string;
   /** Sent on stdin only; never part of a command line (§7.1). */
   prompt: string;
   cwd: string;
@@ -162,6 +174,14 @@ export interface WorkerProgress {
   status?: WorkerJobStatus;
   /** Set on `finished`: the harness's exit code, `null` when it never exited. */
   exitCode?: number | null;
+  /** The current stage (the newest `stageHistory` entry), when one has opened. */
+  stage?: string;
+  /** The stage timeline so far, oldest first (max 20). */
+  stageHistory?: StageSegment[];
+  /** Ms since the harness last wrote anything. */
+  silenceMs?: number;
+  /** Characters of output produced so far. */
+  outputChars?: number;
 }
 
 /**
@@ -190,6 +210,12 @@ export interface WorkerJobUpdateContext {
   triggerMsg: string | null;
   /** Epoch ms the dispatch was accepted. */
   startedAt: number;
+  /** Human title of the job, as the row stored it. */
+  title: string;
+  /** Head of this job's chain (its own id for a fresh dispatch). */
+  rootJobId: string;
+  /** 1 for a fresh dispatch, the parent's round + 1 for a rerun/continue. */
+  round: number;
 }
 
 /**
@@ -299,6 +325,10 @@ interface LiveJob {
    * exit code, which is why they are recorded rather than inferred from it.
    */
   terminatedBy?: 'cancel' | 'timeout' | 'stall' | 'auth' | 'final';
+  /** Stage timeline (ring, newest kept); persisted to `stage_log` on each change. */
+  stages: StageSegment[];
+  /** Epoch ms the current stage opened. */
+  stageStartedAt: number;
 }
 
 function createDeferred(): { promise: Promise<void>; resolve: () => void } {
@@ -311,6 +341,34 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
 
 function createJobId(): string {
   return `job_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+/**
+ * A card title from a prompt: the first non-empty line, without list/markdown
+ * markers, whitespace collapsed, capped at {@link MAX_JOB_TITLE_CHARS}.
+ *
+ * Used when the caller gave no `title` (an exec script, an older caller): a card
+ * that says `job_xxx` tells the operator nothing, while the prompt's first line
+ * is exactly what the job is about. Exported for its own test.
+ */
+export function deriveJobTitle(prompt: string): string {
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return '';
+  const stripped = firstLine
+    // list markers and headings first, so `- **fix**` keeps its words
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/^\d+[.)]\s+/, '')
+    .replace(/^>\s?/, '')
+    // inline emphasis / code markers, then whitespace
+    .replace(/[*_`~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped.length <= MAX_JOB_TITLE_CHARS) return stripped;
+  return `${stripped.slice(0, MAX_JOB_TITLE_CHARS - 1).trimEnd()}…`;
 }
 
 function lockKeyFor(workerId: string, cwd: string): string {
@@ -439,6 +497,7 @@ export class WorkerPlane {
     const slot = this.locks.tryAcquire(lockKey);
     if (slot) this.lockHolders.set(lockKey, { jobId, at: this.now() });
     const startedAt = this.now();
+    const { title, rootJobId, roundNo } = this.taskIdentity(input, jobId);
 
     this.jobs.insert({
       id: jobId,
@@ -454,6 +513,9 @@ export class WorkerPlane {
       triggerMsg: input.triggerMsg ?? null,
       startedAt,
       sessionId: input.sessionId ?? null,
+      title,
+      rootJobId,
+      roundNo,
     });
 
     if (!slot) {
@@ -479,6 +541,8 @@ export class WorkerPlane {
       abort: new AbortController(),
       finished: deferred.promise,
       markFinished: deferred.resolve,
+      stages: [],
+      stageStartedAt: startedAt,
     };
     this.live.set(jobId, state);
 
@@ -486,6 +550,9 @@ export class WorkerPlane {
     // the message that opened the passive window, and the moment the window
     // opened. A refusal above never reaches here — a rejected dispatch is
     // reported to the model, not pushed to the chat (§15.4).
+    // Read back from the inserted row: the sink reports the job as the ledger
+    // recorded it (round and root computed above, title possibly derived).
+    const inserted = this.jobs.findById(jobId);
     const sink = this.jobUpdates?.({
       jobId,
       botId: input.botId,
@@ -496,6 +563,9 @@ export class WorkerPlane {
       chatId: input.chatId,
       triggerMsg: input.triggerMsg ?? null,
       startedAt,
+      title: inserted?.title ?? title,
+      rootJobId: inserted?.root_job_id ?? rootJobId,
+      round: inserted?.round_no ?? roundNo,
     });
 
     const execution = this.executeJob({ jobId, plan, input, state, slot, startedAt, sink });
@@ -881,12 +951,34 @@ export class WorkerPlane {
   }
 
   /**
+   * Task identity for a new row: the caller's title (or the prompt's first
+   * line), the chain's root, and the round.
+   *
+   * Shared by an accepted dispatch and a refused one: a rejection is still a
+   * job the board lists, and a card titled `job_xxx` is what this whole lane is
+   * fixing. A rerun/continue inherits its parent's root and the next round; a
+   * fresh dispatch is its own root at round 1.
+   */
+  private taskIdentity(
+    input: WorkerRunInput,
+    jobId: string,
+  ): { title: string; rootJobId: string; roundNo: number } {
+    const parent = input.parentJobId ? this.jobs.findById(input.parentJobId) : undefined;
+    return {
+      title: input.title?.trim() || deriveJobTitle(input.prompt),
+      rootJobId: parent ? (parent.root_job_id ?? parent.id) : jobId,
+      roundNo: parent ? parent.round_no + 1 : 1,
+    };
+  }
+
+  /**
    * Write the refusal as a `rejected` row (§15.4): a row, not an exception, so
    * the audit trail shows what was asked and why it never ran. The first line of
    * `output_head` is the machine-readable code, the second the prose.
    */
   private recordRejection(jobId: string, input: WorkerRunInput, rejection: WorkerRejection): void {
     const at = this.now();
+    const { title, rootJobId, roundNo } = this.taskIdentity(input, jobId);
     this.jobs.insert({
       id: jobId,
       botId: input.botId,
@@ -900,6 +992,9 @@ export class WorkerPlane {
       status: 'rejected',
       triggerMsg: input.triggerMsg ?? null,
       startedAt: at,
+      title,
+      rootJobId,
+      roundNo,
     });
     this.jobs.update(jobId, {
       endedAt: at,
@@ -1028,16 +1123,57 @@ export class WorkerPlane {
      */
     let finalTimer: ReturnType<typeof setTimeout> | undefined;
 
+    /**
+     * Stage ring: one segment per *changed* progress line, not per tick.
+     *
+     * The throttle emits at most one line per 3 s, but most of those lines repeat
+     * the same stage (a long test run keeps saying "running tests"). A row update
+     * per tick would be pure write amplification; a row update per *change* is
+     * the timeline the WebUI draws. The ring keeps the newest 20, so a chatty
+     * harness cannot grow the JSON column without bound.
+     */
+    const recordStage = (line: string): void => {
+      const stage = line.trim();
+      if (!stage) return;
+      const current = state.stages[state.stages.length - 1];
+      if (current?.stage === stage) return;
+      const at = this.now();
+      if (current) current.endedAt = at;
+      state.stageStartedAt = at;
+      state.stages.push({ stage, startedAt: at });
+      if (state.stages.length > MAX_STAGE_SEGMENTS) state.stages.shift();
+      this.jobs.update(jobId, { stageLog: JSON.stringify(state.stages) });
+    };
+
+    /** Close the open segment at settle time and persist the closed timeline once. */
+    const closeStages = (): void => {
+      const current = state.stages[state.stages.length - 1];
+      if (!current || current.endedAt !== undefined) return;
+      current.endedAt = this.now();
+      this.jobs.update(jobId, { stageLog: JSON.stringify(state.stages) });
+    };
+
     const emit = (
       phase: WorkerProgress['phase'],
       line: string,
       settlement?: { status: WorkerJobStatus; exitCode: number | null },
     ): void => {
+      if (phase === 'running') recordStage(line);
+      const at = this.now();
+      const currentStage = state.stages[state.stages.length - 1];
       const update: WorkerProgress = {
         jobId,
         phase,
         line,
-        elapsedMs: Math.max(0, this.now() - startedAt),
+        elapsedMs: Math.max(0, at - startedAt),
+        ...(currentStage
+          ? {
+              stage: currentStage.stage,
+              stageHistory: state.stages.map((segment) => ({ ...segment })),
+            }
+          : {}),
+        silenceMs: Math.max(0, at - (state.lastOutputAt ?? startedAt)),
+        outputChars: spill.chars,
         ...settlement,
       };
       this.publish(input.onProgress, update);
@@ -1269,7 +1405,9 @@ export class WorkerPlane {
 
     // The completion update carries the whole verdict — status, exit code and the
     // summarised tail — because the chat's result card renders exactly those
-    // rows and cannot read the row itself (§16.4).
+    // rows and cannot read the row itself (§16.4). The stage ring is closed and
+    // persisted first, so the final event carries a timeline with an end time.
+    closeStages();
     emit('finished', plan.adapter.summarize(spill.tail || spill.head) || status, {
       status,
       exitCode: result.exitCode,

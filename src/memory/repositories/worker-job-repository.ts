@@ -69,6 +69,14 @@ export interface WorkerJobRow {
   wake_state: WorkerJobWakeState | null;
   /** Free-form reason for the state — `steered`, `busy`, `no-session`, `stale`… */
   wake_note: string | null;
+  /** One-line human title for the card (v45); NULL on rows from before it. */
+  title: string | null;
+  /** The job at the head of this chain (v45): itself for a fresh dispatch. */
+  root_job_id: string | null;
+  /** 1 for a fresh dispatch, `parent.round_no + 1` for a rerun/continue (v45). */
+  round_no: number;
+  /** JSON `StageSegment[]` (v45) — the stages the harness reported, in order. */
+  stage_log: string | null;
 }
 
 export interface InsertWorkerJobInput {
@@ -88,6 +96,14 @@ export interface InsertWorkerJobInput {
   startedAt?: number;
   /** The dispatching agent session; see `WorkerJobRow.session_id`. */
   sessionId?: string | null;
+  /** Human title; the plane fills it from the prompt when the caller omits it. */
+  title?: string | null;
+  /** Head of the chain; the plane writes the job's own id for a fresh dispatch. */
+  rootJobId?: string | null;
+  /** Defaults to 1. */
+  roundNo?: number;
+  /** JSON `StageSegment[]`; normally written later, on a stage change. */
+  stageLog?: string | null;
 }
 
 /**
@@ -107,6 +123,10 @@ export interface WorkerJobPatch {
   endedAt?: number | null;
   wakeState?: WorkerJobWakeState | null;
   wakeNote?: string | null;
+  title?: string | null;
+  rootJobId?: string | null;
+  roundNo?: number;
+  stageLog?: string | null;
 }
 
 const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
@@ -121,6 +141,10 @@ const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
   ['endedAt', 'ended_at'],
   ['wakeState', 'wake_state'],
   ['wakeNote', 'wake_note'],
+  ['title', 'title'],
+  ['rootJobId', 'root_job_id'],
+  ['roundNo', 'round_no'],
+  ['stageLog', 'stage_log'],
 ];
 
 function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
@@ -147,6 +171,10 @@ function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
     ended_at: raw.ended_at == null ? null : parseEpochMs(raw.ended_at),
     wake_state: (raw.wake_state as WorkerJobWakeState | null) ?? null,
     wake_note: (raw.wake_note as string | null) ?? null,
+    title: (raw.title as string | null) ?? null,
+    root_job_id: (raw.root_job_id as string | null) ?? null,
+    round_no: Number(raw.round_no ?? 1),
+    stage_log: (raw.stage_log as string | null) ?? null,
   };
 }
 
@@ -173,12 +201,12 @@ export class WorkerJobRepository {
            (id, bot_id, worker_id, harness, prompt, cwd, status, exit_code,
             output_head, output_tail, output_full, session_ref, requested_by,
             channel, chat_id, trigger_msg, needs_approval, started_at, ended_at,
-            session_id)
+            session_id, title, root_job_id, round_no, stage_log)
          VALUES
            (@id, @bot_id, @worker_id, @harness, @prompt, @cwd, @status, NULL,
             NULL, NULL, NULL, NULL, @requested_by,
             @channel, @chat_id, @trigger_msg, @needs_approval, @started_at, NULL,
-            @session_id)`,
+            @session_id, @title, @root_job_id, @round_no, @stage_log)`,
       )
       .run({
         id: input.id,
@@ -195,6 +223,10 @@ export class WorkerJobRepository {
         needs_approval: input.needsApproval ? 1 : 0,
         started_at: input.startedAt ?? Date.now(),
         session_id: input.sessionId ?? null,
+        title: input.title ?? null,
+        root_job_id: input.rootJobId ?? null,
+        round_no: input.roundNo ?? 1,
+        stage_log: input.stageLog ?? null,
       });
   }
 
@@ -265,6 +297,34 @@ export class WorkerJobRepository {
                LIMIT ?`,
             )
             .all(botId, before, limit) as Array<Record<string, unknown>>);
+    return rows.map(toWorkerJobRow);
+  }
+
+  /**
+   * Every round of one task, newest first — the board groups a root job's chain.
+   *
+   * The same exclusive `started_at` cursor as {@link listByBot}: rounds are only
+   * ever appended, so a timestamp is enough at a page boundary.
+   */
+  listByRoot(rootJobId: string, limit = 20, before?: number): WorkerJobRow[] {
+    const rows =
+      before === undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM worker_jobs
+               WHERE root_job_id = ?
+               ORDER BY started_at DESC, rowid DESC
+               LIMIT ?`,
+            )
+            .all(rootJobId, limit) as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(
+              `SELECT * FROM worker_jobs
+               WHERE root_job_id = ? AND started_at < ?
+               ORDER BY started_at DESC, rowid DESC
+               LIMIT ?`,
+            )
+            .all(rootJobId, before, limit) as Array<Record<string, unknown>>);
     return rows.map(toWorkerJobRow);
   }
 

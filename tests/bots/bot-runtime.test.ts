@@ -605,6 +605,7 @@ describe('createBotRuntime worker tools', () => {
     const run = runtime!.workerToolsFor('dev', turn).find((tool) => tool.name === 'worker_run')!;
     const result = await run.execute('call-1', {
       harness: 'codex',
+      title: 'Run the tests',
       prompt: 'run the tests',
       cwd: 'E:/Code/shop',
       wait: true,
@@ -634,6 +635,7 @@ describe('createBotRuntime worker tools', () => {
     const run = runtime!.workerToolsFor('dev', guest).find((tool) => tool.name === 'worker_run')!;
     const result = await run.execute('call-1', {
       harness: 'codex',
+      title: 'Run the tests',
       prompt: 'run the tests',
       cwd: 'E:/Code/shop',
     });
@@ -755,6 +757,9 @@ describe('the per-job chat sink', () => {
       chatId: 'g:123',
       triggerMsg: 'om_trigger',
       startedAt: Date.now(),
+      title: 'Run the tests',
+      rootJobId: 'job_7f3a',
+      round: 1,
     })!;
     return { sink, updates };
   }
@@ -848,6 +853,9 @@ describe('the per-job chat sink', () => {
       chatId: 'g:123',
       triggerMsg: 'om_trigger',
       startedAt: Date.now(),
+      title: 'Run the tests',
+      rootJobId: 'job_7f3a',
+      round: 1,
     })!;
 
     await sink({ jobId: 'job_7f3a', phase: 'running', line: 'one', elapsedMs: 1_000 });

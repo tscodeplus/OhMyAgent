@@ -22,8 +22,13 @@ import type {
 } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
-import { WorkerPlane, type WorkerRunInput } from '../../src/bots/worker-plane';
-import { parseRejectionHead } from '../../src/bots/types';
+import {
+  WorkerPlane,
+  deriveJobTitle,
+  type WorkerProgress,
+  type WorkerRunInput,
+} from '../../src/bots/worker-plane';
+import { parseRejectionHead, type StageSegment } from '../../src/bots/types';
 import { OUTPUT_HEAD_CHARS } from '../../src/bots/output-spill';
 import type { WorkerTransport } from '../../src/bots/ssh-transport';
 import { FakeTransport, type FakeScriptSource } from './fake-transport';
@@ -705,6 +710,115 @@ describe('worker plane execution', () => {
     const { plane } = setup({ script: { lines: CODEX_LINES } });
     const result = await plane.run(dispatch({ wait: true, timeoutMs: 1_800_000 }));
     expect(result.status).toBe('success');
+  });
+});
+
+describe('worker plane task identity (v45)', () => {
+  it('derives a card title from the prompt when the caller gave none', async () => {
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const result = await plane.run(
+      dispatch({ wait: true, prompt: '\n# Fix the **checkout** flow\nsecond line' }),
+    );
+
+    expect(repo.findById(result.jobId)?.title).toBe('Fix the checkout flow');
+  });
+
+  it('strips list/markdown markers, collapses whitespace and caps at 60 chars', () => {
+    expect(deriveJobTitle('-   **run**   the tests')).toBe('run the tests');
+    expect(deriveJobTitle('1. do it')).toBe('do it');
+    expect(deriveJobTitle('  \n  ')).toBe('');
+
+    const long = deriveJobTitle('x'.repeat(80));
+    expect(long).toHaveLength(60);
+    expect(long.endsWith('…')).toBe(true);
+  });
+
+  it('keeps the caller title, trimmed, over the prompt', async () => {
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const result = await plane.run(
+      dispatch({ wait: true, title: '  Deploy staging  ', prompt: 'irrelevant' }),
+    );
+
+    expect(repo.findById(result.jobId)?.title).toBe('Deploy staging');
+  });
+
+  it('gives a refused dispatch the same task identity', async () => {
+    const { plane, repo } = setup();
+    const result = await plane.run(dispatch({ cwd: 'C:/Windows', title: 'Install the service' }));
+
+    expect(result.status).toBe('rejected');
+    expect(repo.findById(result.jobId)).toMatchObject({
+      title: 'Install the service',
+      root_job_id: result.jobId,
+      round_no: 1,
+    });
+  });
+
+  it('inherits the root and increments the round from the parent job', async () => {
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const first = await plane.run(dispatch({ wait: true }));
+    const second = await plane.run(dispatch({ wait: true, parentJobId: first.jobId }));
+    const third = await plane.run(dispatch({ wait: true, parentJobId: second.jobId }));
+
+    expect(repo.findById(first.jobId)).toMatchObject({ root_job_id: first.jobId, round_no: 1 });
+    expect(repo.findById(second.jobId)).toMatchObject({ root_job_id: first.jobId, round_no: 2 });
+    expect(repo.findById(third.jobId)).toMatchObject({ root_job_id: first.jobId, round_no: 3 });
+    expect(repo.listByRoot(first.jobId).map((row) => row.id)).toEqual([
+      third.jobId,
+      second.jobId,
+      first.jobId,
+    ]);
+  });
+});
+
+describe('worker plane stage ring (v45)', () => {
+  /** One codex `agent_message` line, which the adapter turns into a stage. */
+  const message = (id: number, text: string): string =>
+    `{"id":"${id}","msg":{"type":"agent_message","message":"${text}"}}`;
+
+  it('records one segment per changed stage, and closes the last one at finish', async () => {
+    const { plane, repo } = setup({
+      progressIntervalMs: 0,
+      script: {
+        lines: [
+          message(1, 'reading files'),
+          message(2, 'running tests'),
+          // The same stage again: a tick, not a change, so no new segment.
+          message(3, 'running tests'),
+          '{"id":"4","msg":{"type":"task_complete"}}',
+        ],
+        exitCode: 0,
+      },
+    });
+    const updates: WorkerProgress[] = [];
+    const result = await plane.run(
+      dispatch({ wait: true, onProgress: (update) => updates.push(update) }),
+    );
+
+    const stages = JSON.parse(repo.findById(result.jobId)!.stage_log!) as StageSegment[];
+    expect(stages.map((segment) => segment.stage)).toEqual(['reading files', 'running tests']);
+    // A settled job has no open segment: the timeline is a history, not a cursor.
+    expect(stages.every((segment) => segment.endedAt !== undefined)).toBe(true);
+
+    const running = updates.filter((update) => update.phase === 'running');
+    expect(running[running.length - 1]?.stage).toBe('running tests');
+    expect(running[running.length - 1]?.stageHistory).toHaveLength(2);
+  });
+
+  it('keeps the newest 20 segments so a chatty harness cannot grow the column', async () => {
+    const { plane, repo } = setup({
+      progressIntervalMs: 0,
+      script: {
+        lines: Array.from({ length: 25 }, (_, i) => message(i, `stage ${i}`)),
+        exitCode: 0,
+      },
+    });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    const stages = JSON.parse(repo.findById(result.jobId)!.stage_log!) as StageSegment[];
+    expect(stages).toHaveLength(20);
+    expect(stages[stages.length - 1]?.stage).toBe('stage 24');
+    expect(stages[0]?.stage).toBe('stage 5');
   });
 });
 
