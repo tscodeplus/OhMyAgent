@@ -12,9 +12,13 @@ import JobCard from './JobCard';
 import type { BotJobSummary } from '../../types/bots';
 
 const fetchBotJobOutput = vi.fn();
+const continueBotJob = vi.fn();
+const rerunBotJob = vi.fn();
 
 vi.mock('../../utils/api', async () => ({
   fetchBotJobOutput: (...args: unknown[]) => fetchBotJobOutput(...args),
+  continueBotJob: (...args: unknown[]) => continueBotJob(...args),
+  rerunBotJob: (...args: unknown[]) => rerunBotJob(...args),
 }));
 
 function job(overrides: Partial<BotJobSummary> = {}): BotJobSummary {
@@ -43,6 +47,7 @@ function job(overrides: Partial<BotJobSummary> = {}): BotJobSummary {
       { stage: 'thinking', startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000 },
       { stage: 'tool:bash', startedAt: Date.now() - 30_000 },
     ],
+    timeoutMs: null,
     ...overrides,
   };
 }
@@ -70,6 +75,10 @@ describe('JobCard', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     fetchBotJobOutput.mockReset();
+    continueBotJob.mockReset();
+    rerunBotJob.mockReset();
+    continueBotJob.mockResolvedValue({ ok: true, jobId: 'job_next' });
+    rerunBotJob.mockResolvedValue({ ok: true, jobId: 'job_next' });
     fetchBotJobOutput.mockResolvedValue({
       enabled: true,
       text: Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n'),
@@ -135,5 +144,34 @@ describe('JobCard', () => {
   it('has no stop control once the job has settled', () => {
     renderCard({ job: job({ status: 'success', endedAt: Date.now() }) });
     expect(screen.queryByRole('button', { name: /长按停止|Long-press/iu })).toBeNull();
+  });
+
+  it('continues a settled job that has a session, then refreshes the board', async () => {
+    vi.useRealTimers();
+    const onRefresh = vi.fn();
+    renderCard({
+      job: job({ status: 'success', endedAt: Date.now(), sessionRef: 'sess_1' }),
+      onRefresh,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Continue session/ }));
+
+    await waitFor(() => expect(continueBotJob).toHaveBeenCalledWith('job_7f3a'));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+  });
+
+  it('offers rerun for a settled job without a session, and no continue', async () => {
+    vi.useRealTimers();
+    const onRefresh = vi.fn();
+    renderCard({
+      job: job({ status: 'error', endedAt: Date.now(), sessionRef: null }),
+      onRefresh,
+    });
+
+    expect(screen.queryByRole('button', { name: /Continue session/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Rerun/ }));
+
+    await waitFor(() => expect(rerunBotJob).toHaveBeenCalledWith('job_7f3a'));
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
   });
 });

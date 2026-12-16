@@ -15,10 +15,11 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Square } from 'lucide-react';
+import { Play, RotateCw, Square } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useLongPress } from '../../utils/useLongPress';
-import { fetchBotJobOutput } from '../../utils/api';
+import { continueBotJob, fetchBotJobOutput, rerunBotJob } from '../../utils/api';
+import { useToast } from '../ui/Toast';
 import {
   stageHistoryFromEvent,
   stageLineFromEvent,
@@ -34,16 +35,20 @@ export interface JobCardProps {
   now: number;
   /** Long-press handler for the stop control; absent when the job cannot be stopped. */
   onStop?: (job: BotJobSummary) => void;
+  /** Called after a continue/rerun settled, so the board can re-read the rows. */
+  onRefresh?: () => void;
   /** Narrows the chrome for the compact "recent completions" rows. */
   compact?: boolean;
 }
 
-export default function JobCard({ job, now, onStop, compact = false }: JobCardProps) {
+export default function JobCard({ job, now, onStop, onRefresh, compact = false }: JobCardProps) {
   const { t } = useTranslation('common');
+  const { showToast } = useToast();
   const [expanded, setExpanded] = useState(false);
   const [tail, setTail] = useState<string[] | null>(null);
   const [tailError, setTailError] = useState(false);
   const [loadingTail, setLoadingTail] = useState(false);
+  const [busy, setBusy] = useState<'continue' | 'rerun' | null>(null);
 
   const event = useBotJobEvent(job.id);
   // The row is the source of truth once it has a stage; until then the socket
@@ -53,7 +58,11 @@ export default function JobCard({ job, now, onStop, compact = false }: JobCardPr
     (job.stageHistory?.length ?? 0) > 0 ? job.stageHistory : stageHistoryFromEvent(event);
 
   const live = isLiveStatus(job.status);
+  const settled = !live;
   const elapsed = jobElapsedMs(job, now);
+  // The detail page's rules, on the card: continue needs a harness session and a
+  // settled job; rerun only needs the job to be over.
+  const canContinue = settled && Boolean(job.sessionRef);
 
   const stopRef = useLongPress(
     useCallback(() => {
@@ -86,6 +95,40 @@ export default function JobCard({ job, now, onStop, compact = false }: JobCardPr
     setExpanded((prev) => !prev);
   }, []);
 
+  const onContinue = useCallback(async () => {
+    if (busy) return;
+    setBusy('continue');
+    try {
+      const result = await continueBotJob(job.id);
+      if (result.ok && result.jobId) showToast(t('bots.job.continueStarted'), 'success');
+      else showToast(t('bots.job.continueRefused'), 'error');
+    } catch (err) {
+      const body = (err as { body?: { code?: string } }).body;
+      showToast(
+        body?.code === 'no_session' ? t('bots.job.continueNoSession') : t('bots.job.actionFailed'),
+        'error',
+      );
+    } finally {
+      setBusy(null);
+      onRefresh?.();
+    }
+  }, [busy, job.id, onRefresh, showToast, t]);
+
+  const onRerun = useCallback(async () => {
+    if (busy) return;
+    setBusy('rerun');
+    try {
+      const result = await rerunBotJob(job.id);
+      if (result.ok && result.jobId) showToast(t('bots.job.rerunStarted'), 'success');
+      else showToast(t('bots.job.rerunRefused'), 'error');
+    } catch {
+      showToast(t('bots.job.actionFailed'), 'error');
+    } finally {
+      setBusy(null);
+      onRefresh?.();
+    }
+  }, [busy, job.id, onRefresh, showToast, t]);
+
   // Fetch on expand, and again when a job that was running here settles: the tail
   // the first fetch saw is not the conclusion, and the card is the surface a user
   // is looking at when a job ends.
@@ -103,6 +146,7 @@ export default function JobCard({ job, now, onStop, compact = false }: JobCardPr
       workerId={job.workerId}
       cwd={job.cwd}
       elapsedMs={elapsed}
+      budgetMs={job.timeoutMs}
       stage={stage}
       stageHistory={stageHistory}
       round={job.round}
@@ -125,6 +169,33 @@ export default function JobCard({ job, now, onStop, compact = false }: JobCardPr
             <Square size={12} />
             <span className="hidden sm:inline">{t('bots.job.stop')}</span>
           </button>
+        ) : canContinue || settled ? (
+          <>
+            {canContinue ? (
+              <button
+                type="button"
+                onClick={() => void onContinue()}
+                disabled={busy !== null}
+                aria-label={t('bots.job.continue')}
+                title={t('bots.job.continue')}
+                className="flex items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-700 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+              >
+                <Play size={12} />
+                <span className="hidden sm:inline">{t('bots.job.continue')}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void onRerun()}
+              disabled={busy !== null}
+              aria-label={t('bots.job.rerun')}
+              title={t('bots.job.rerun')}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-700 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+            >
+              <RotateCw size={12} />
+              <span className="hidden sm:inline">{t('bots.job.rerun')}</span>
+            </button>
+          </>
         ) : undefined
       }
     >

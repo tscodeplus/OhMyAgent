@@ -931,7 +931,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
         text,
         timestamp: Date.now(),
         // The task view is flat on the frame (title/rootJobId/round/status/
-        // elapsedMs/stage/stageHistory/silenceMs/outputChars/exitCode): the UI
+        // elapsedMs/budgetMs/stage/stageHistory/silenceMs/outputChars/exitCode): the UI
         // lane reads exactly those names. `text` stays byte-identical above so
         // the channels that only consume it are unaffected.
         ...(task ?? {}),

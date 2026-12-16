@@ -86,6 +86,8 @@ export interface JobUpdateTaskView {
   /** Set on the completion. */
   status?: WorkerJobStatus;
   elapsedMs: number;
+  /** Wall-clock budget resolved at dispatch (v46); absent when the row has none. */
+  budgetMs?: number;
   /** Current stage, or null when the harness has not reported one. */
   stage: string | null;
   /** Stages so far, oldest first. */

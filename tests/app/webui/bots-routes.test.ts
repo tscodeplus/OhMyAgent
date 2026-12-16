@@ -381,6 +381,7 @@ describe('bot WebUI routes while the layer is on', () => {
       title: 'Fix checkout',
       rootJobId: 'job_task',
       roundNo: 1,
+      timeoutMs: 30_000,
       stageLog: JSON.stringify([
         { stage: 'reading', startedAt: 10, endedAt: 20 },
         { stage: 'running tests', startedAt: 20 },
@@ -393,6 +394,7 @@ describe('bot WebUI routes while the layer is on', () => {
       title: 'Fix checkout',
       rootJobId: 'job_task',
       round: 1,
+      timeoutMs: 30_000,
       stageHistory: [
         { stage: 'reading', startedAt: 10, endedAt: 20 },
         { stage: 'running tests', startedAt: 20 },
@@ -400,7 +402,7 @@ describe('bot WebUI routes while the layer is on', () => {
     });
 
     const detail = (await app.inject({ method: 'GET', url: '/api/bots/jobs/job_task' })).json();
-    expect(detail.job).toMatchObject({ title: 'Fix checkout', round: 1 });
+    expect(detail.job).toMatchObject({ title: 'Fix checkout', round: 1, timeoutMs: 30_000 });
 
     // A truncated/foreign JSON value must not break the board.
     jobs.update('job_task', { stageLog: 'not json' });

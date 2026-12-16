@@ -89,6 +89,8 @@ export interface BotJobSummary {
   round: number;
   /** The stage timeline the plane recorded (v45), oldest first. */
   stageHistory: StageSegment[];
+  /** Resolved wall-clock budget (v46); `null` on rows from before the column. */
+  timeoutMs: number | null;
 }
 
 /** A job plus the fields only the detail page shows. */
@@ -262,6 +264,7 @@ function toJobSummary(row: WorkerJobRow): BotJobSummary {
     rootJobId: row.root_job_id,
     round: row.round_no,
     stageHistory: parseStageHistory(row.stage_log),
+    timeoutMs: row.timeout_ms,
   };
 }
 

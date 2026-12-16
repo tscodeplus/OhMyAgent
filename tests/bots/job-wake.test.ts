@@ -42,6 +42,7 @@ function row(overrides: Partial<WorkerJobRow> = {}): WorkerJobRow {
     root_job_id: 'job_1',
     round_no: 1,
     stage_log: null,
+    timeout_ms: null,
     ...overrides,
   };
 }

@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import type { ActivityEntry, ChatActivity } from '../../state/chat-stream-store';
 import { describeCurrentStep } from '../../state/activity-step';
+import { cn } from '../../lib/utils';
 import type { ToolCall, TurnTrace } from '../../types/session';
 import { describeToolCall, formatToolDuration } from '../../utils/toolLabel';
 import ToolCallCard from './ToolCallCard';
@@ -203,9 +204,18 @@ interface ActivityTraceProps {
    * work into the collapsed summary row.
    */
   defaultExpanded?: boolean;
+  /**
+   * Another card (the L0 task strip) sits directly above this one: drop the top
+   * rounding and border so the two read as one box instead of two stacked ones.
+   */
+  flushTop?: boolean;
 }
 
-export default function ActivityTrace({ activity, defaultExpanded = true }: ActivityTraceProps) {
+export default function ActivityTrace({
+  activity,
+  defaultExpanded = true,
+  flushTop = false,
+}: ActivityTraceProps) {
   const { t } = useTranslation('common');
   const [expanded, setExpanded] = useState(defaultExpanded);
   // The switch is a live setting now: saving it in Settings must reach a strip
@@ -320,7 +330,12 @@ export default function ActivityTrace({ activity, defaultExpanded = true }: Acti
   const currentStep = describeCurrentStep(activity);
 
   return (
-    <div className="rounded-t-xl border-x border-t border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden">
+    <div
+      className={cn(
+        'overflow-hidden border-x border-neutral-300 bg-white dark:border-neutral-800 dark:bg-neutral-900',
+        flushTop ? 'rounded-t-none border-t-0' : 'rounded-t-xl border-t',
+      )}
+    >
       <button
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full items-center gap-2 px-3 py-2 text-sm text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800/60 transition-colors"

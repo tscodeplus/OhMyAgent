@@ -182,6 +182,12 @@ export interface WorkerProgress {
   silenceMs?: number;
   /** Characters of output produced so far. */
   outputChars?: number;
+  /**
+   * Wall-clock budget the job runs under (v46), resolved once at dispatch. The
+   * card draws elapsed/budget from this and never from the log; absent when the
+   * row predates the column.
+   */
+  budgetMs?: number;
 }
 
 /**
@@ -502,6 +508,10 @@ export class WorkerPlane {
     }
 
     const plan = planResult.plan;
+    // The budget is resolved ONCE, here, and both the row and the transport use
+    // this value: a second `resolveTimeoutMs` call in `runTransport` could only
+    // drift from what the card was told the limit is.
+    const timeoutMs = resolveTimeoutMs(input.timeoutMs, plan.bot.policy.max_wall_clock_ms);
     const lockKey = lockKeyFor(plan.workerId, plan.cwd);
     const slot = this.locks.tryAcquire(lockKey);
     if (slot) this.lockHolders.set(lockKey, { jobId, at: this.now() });
@@ -525,6 +535,7 @@ export class WorkerPlane {
       title,
       rootJobId,
       roundNo,
+      timeoutMs,
     });
 
     if (!slot) {
@@ -577,7 +588,16 @@ export class WorkerPlane {
       round: inserted?.round_no ?? roundNo,
     });
 
-    const execution = this.executeJob({ jobId, plan, input, state, slot, startedAt, sink });
+    const execution = this.executeJob({
+      jobId,
+      plan,
+      input,
+      state,
+      slot,
+      startedAt,
+      timeoutMs,
+      sink,
+    });
 
     if (input.wait) {
       await execution;
@@ -1026,9 +1046,11 @@ export class WorkerPlane {
     state: LiveJob;
     slot: (() => void) | undefined;
     startedAt: number;
+    /** Resolved wall-clock budget; the same value stored on the row. */
+    timeoutMs: number;
     sink: WorkerJobUpdateSink | undefined;
   }): Promise<void> {
-    const { jobId, plan, input, state, startedAt, sink } = context;
+    const { jobId, plan, input, state, startedAt, timeoutMs, sink } = context;
     let slot = context.slot;
     try {
       if (!slot) {
@@ -1068,7 +1090,7 @@ export class WorkerPlane {
 
       this.lockHolders.set(lockKeyFor(plan.workerId, plan.cwd), { jobId, at: this.now() });
       this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
-      await this.runTransport(jobId, plan, input, state, sink);
+      await this.runTransport(jobId, plan, input, state, timeoutMs, sink);
     } catch (err) {
       this.logger.error({ err, jobId }, '[bots] worker job failed');
       this.jobs.update(jobId, { status: 'error', endedAt: this.now() });
@@ -1094,10 +1116,10 @@ export class WorkerPlane {
     plan: JobPlan,
     input: WorkerRunInput,
     state: LiveJob,
+    timeoutMs: number,
     sink: WorkerJobUpdateSink | undefined,
   ): Promise<void> {
     const policy = plan.bot.policy;
-    const timeoutMs = resolveTimeoutMs(input.timeoutMs, policy.max_wall_clock_ms);
     const spill = new OutputSpill({
       jobId,
       dir: this.spillDir,
@@ -1185,6 +1207,7 @@ export class WorkerPlane {
           : {}),
         silenceMs: Math.max(0, at - (state.lastOutputAt ?? startedAt)),
         outputChars: spill.chars,
+        budgetMs: timeoutMs,
         ...settlement,
       };
       this.publish(input.onProgress, update);

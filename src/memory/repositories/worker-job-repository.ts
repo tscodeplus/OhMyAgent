@@ -77,6 +77,12 @@ export interface WorkerJobRow {
   round_no: number;
   /** JSON `StageSegment[]` (v45) — the stages the harness reported, in order. */
   stage_log: string | null;
+  /**
+   * Wall-clock budget resolved at dispatch (v46). NULL on rows from before the
+   * column existed and on refusals, which never run: the UI then shows elapsed
+   * time without a bar rather than inventing a limit.
+   */
+  timeout_ms: number | null;
 }
 
 export interface InsertWorkerJobInput {
@@ -104,6 +110,8 @@ export interface InsertWorkerJobInput {
   roundNo?: number;
   /** JSON `StageSegment[]`; normally written later, on a stage change. */
   stageLog?: string | null;
+  /** Resolved wall-clock budget (v46); the plane stores it once at dispatch. */
+  timeoutMs?: number | null;
 }
 
 /**
@@ -127,6 +135,7 @@ export interface WorkerJobPatch {
   rootJobId?: string | null;
   roundNo?: number;
   stageLog?: string | null;
+  timeoutMs?: number | null;
 }
 
 const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
@@ -145,6 +154,7 @@ const PATCH_COLUMNS: ReadonlyArray<readonly [keyof WorkerJobPatch, string]> = [
   ['rootJobId', 'root_job_id'],
   ['roundNo', 'round_no'],
   ['stageLog', 'stage_log'],
+  ['timeoutMs', 'timeout_ms'],
 ];
 
 function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
@@ -175,6 +185,7 @@ function toWorkerJobRow(raw: Record<string, unknown>): WorkerJobRow {
     root_job_id: (raw.root_job_id as string | null) ?? null,
     round_no: Number(raw.round_no ?? 1),
     stage_log: (raw.stage_log as string | null) ?? null,
+    timeout_ms: raw.timeout_ms == null ? null : Number(raw.timeout_ms),
   };
 }
 
@@ -201,12 +212,12 @@ export class WorkerJobRepository {
            (id, bot_id, worker_id, harness, prompt, cwd, status, exit_code,
             output_head, output_tail, output_full, session_ref, requested_by,
             channel, chat_id, trigger_msg, needs_approval, started_at, ended_at,
-            session_id, title, root_job_id, round_no, stage_log)
+            session_id, title, root_job_id, round_no, stage_log, timeout_ms)
          VALUES
            (@id, @bot_id, @worker_id, @harness, @prompt, @cwd, @status, NULL,
             NULL, NULL, NULL, NULL, @requested_by,
             @channel, @chat_id, @trigger_msg, @needs_approval, @started_at, NULL,
-            @session_id, @title, @root_job_id, @round_no, @stage_log)`,
+            @session_id, @title, @root_job_id, @round_no, @stage_log, @timeout_ms)`,
       )
       .run({
         id: input.id,
@@ -227,6 +238,7 @@ export class WorkerJobRepository {
         root_job_id: input.rootJobId ?? null,
         round_no: input.roundNo ?? 1,
         stage_log: input.stageLog ?? null,
+        timeout_ms: input.timeoutMs ?? null,
       });
   }
 

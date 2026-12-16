@@ -183,8 +183,9 @@ export default function App() {
             promises a board that cannot exist; the sidebar entry is what gates
             discovery. */}
         <Route path="/bots" element={<BotsOverview />} />
-        {/* Job-first entry point: chat references link here (they know the job
-            id, not the bot), and JobDetail resolves the rest from the job. */}
+        {/* Job-first entry point: chat references and the dock's L0 rows know a
+            job id but not its bot. JobDetail resolves the rest from the job, and
+            its back link falls back to /bots. */}
         <Route path="/bots/jobs/:jobId" element={<JobDetail />} />
         <Route path="/bots/:botId" element={<BotHome />} />
         <Route path="/bots/:botId/jobs/:jobId" element={<JobDetail />} />

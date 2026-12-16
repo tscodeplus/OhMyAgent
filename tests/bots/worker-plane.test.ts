@@ -508,13 +508,20 @@ describe('worker plane execution', () => {
 
   it('times a job out at the request ceiling', async () => {
     const { plane, repo, transport } = setup({ script: { hang: true } });
-    const result = await plane.run(dispatch({ wait: true, timeoutMs: 30 }));
+    const updates: WorkerProgress[] = [];
+    const result = await plane.run(
+      dispatch({ wait: true, timeoutMs: 30, onProgress: (update) => updates.push(update) }),
+    );
 
     expect(result.status).toBe('timeout');
     expect(transport.terminated[0]).toBe(true);
     const row = repo.findById(result.jobId)!;
     expect(row.status).toBe('timeout');
     expect(row.output_tail).toContain('wall clock limit');
+    // The resolved budget is stored once and is the same number the kill used
+    // and the card was shown: no second computation that could drift.
+    expect(row.timeout_ms).toBe(30);
+    expect(updates[0]?.budgetMs).toBe(30);
   });
 
   /**

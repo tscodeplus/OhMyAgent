@@ -88,6 +88,7 @@ const detail: BotJobDetail = {
     { stage: 'thinking', startedAt: 1_700_000_000_000, endedAt: 1_700_000_010_000 },
     { stage: 'tool:bash', startedAt: 1_700_000_010_000, endedAt: 1_700_000_050_000 },
   ],
+  timeoutMs: null,
 };
 
 describe('JobNoticeCard', () => {

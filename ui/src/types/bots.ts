@@ -65,6 +65,8 @@ export interface BotJobSummary {
   round: number;
   /** Stage timeline, oldest first; the last segment may still be running. */
   stageHistory: StageSegment[];
+  /** Wall-clock budget resolved at dispatch; `null` on rows from before v46. */
+  timeoutMs: number | null;
 }
 
 /** A job plus what only the detail page shows. */
@@ -180,6 +182,8 @@ export interface BotJobEvent {
   status?: string;
   /** Wall clock of the job when the frame was sent. */
   elapsedMs?: number;
+  /** Wall-clock budget of the job (v46), for an honest elapsed/budget bar. */
+  budgetMs?: number;
   /** Current stage, e.g. `tool:bash`; `null` between stages. */
   stage?: string | null;
   /** Stage timeline, oldest first. */

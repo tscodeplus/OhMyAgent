@@ -33,9 +33,21 @@ function clip(text: string): string {
   return oneLine.length > MAX_LABEL_CHARS ? `${oneLine.slice(0, MAX_LABEL_CHARS - 1)}…` : oneLine;
 }
 
+/**
+ * Tools whose call *is* a task: the model's `title` names it, and the prompt
+ * behind it is the body, not the subject of the row. Without this preference a
+ * `worker_run` trace row reads as an anonymous tool called with a long prompt.
+ */
+const TITLE_FIRST_TOOLS = new Set(['worker_run', 'worker_exec']);
+
 export function describeToolCall(name: string, args: unknown): string {
   if (!args || typeof args !== 'object') return '';
   const record = args as Record<string, unknown>;
+
+  if (TITLE_FIRST_TOOLS.has(name)) {
+    const title = record.title;
+    if (typeof title === 'string' && title.trim()) return clip(title);
+  }
 
   for (const key of LABEL_KEYS) {
     const value = record[key];
