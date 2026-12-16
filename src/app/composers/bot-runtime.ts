@@ -226,6 +226,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
           request.elapsedMs,
           request.jobId,
           request.status,
+          request.title,
         ) ?? false,
       alreadyAnswered: (jobId) => plane.wasAnswered(jobId),
       recordWake: (jobId, state, note) =>
@@ -262,6 +263,7 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
           guardKind: 'job_result',
           guardElapsedMs: request.elapsedMs,
           guardId: request.jobId,
+          guardTitle: request.title,
         });
         return lastAssistantText(agent);
       },

@@ -116,6 +116,8 @@ type GuardSegment = {
    * source left.
    */
   status?: string;
+  /** Human title of the task, so the wake note can name it instead of its id. */
+  title?: string;
 };
 
 /**
@@ -734,6 +736,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
           const guardText = extractUserText(msg.content).trim();
           const guardId = (msg as { ohmyagentGuardId?: string }).ohmyagentGuardId;
           const guardStatus = (msg as { ohmyagentGuardStatus?: string }).ohmyagentGuardStatus;
+          const guardTitle = (msg as { ohmyagentGuardTitle?: string }).ohmyagentGuardTitle;
           pendingGuards.push({
             type: 'guard',
             kind: guardKind,
@@ -743,6 +746,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             ...(guardId ? { id: guardId } : {}),
             ...(typeof guardElapsedMs === 'number' ? { elapsedMs: guardElapsedMs } : {}),
             ...(guardStatus ? { status: guardStatus } : {}),
+            ...(guardTitle ? { title: guardTitle } : {}),
           });
           // The notice happened HERE, not before whatever the model does next.
           // Carrying it into the next assistant group made history read as if

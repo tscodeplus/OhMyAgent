@@ -39,6 +39,8 @@ import type {
 /** Facts a wake needs; all but the tail are row columns. */
 export interface JobWakeRequest {
   jobId: string;
+  /** Human title of the task, so the wake notice can name it instead of its id. */
+  title: string;
   sessionId: string;
   channel: string;
   chatId: string;
@@ -185,6 +187,7 @@ export function createJobWaker(
     }
     const request: JobWakeRequest = {
       jobId,
+      title: row.title ?? row.id,
       sessionId: row.session_id,
       channel: row.channel,
       chatId: row.chat_id,

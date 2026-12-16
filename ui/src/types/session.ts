@@ -145,6 +145,8 @@ export interface MessageSegment {
   elapsedMs?: number;
   /** Verdict of the job a `job_result` notice reports (`success`, `error`, …). */
   status?: string;
+  /** Human title of the task, so the notice names it instead of leading with its id. */
+  title?: string;
 }
 
 export interface MessageApproval {

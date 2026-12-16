@@ -52,6 +52,15 @@ describe('TaskCard', () => {
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1000000');
   });
 
+  it('hides the silence hint once the job is settled', () => {
+    const { rerender } = render(<TaskCard jobId="job_1" status="running" silenceMs={40_000} />);
+    expect(screen.getByText('No output for 40s')).toBeInTheDocument();
+
+    rerender(<TaskCard jobId="job_1" status="success" silenceMs={40_000} />);
+    // A finished job cannot be quiet: the same number would read as a stall.
+    expect(screen.queryByText('No output for 40s')).toBeNull();
+  });
+
   it('keeps the stage timeline collapsed until asked, then lists its segments', () => {
     render(
       <TaskCard

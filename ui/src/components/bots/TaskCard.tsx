@@ -23,7 +23,7 @@ import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronRight, Clock, Info } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { formatGuardDuration } from '../../utils/format-duration';
-import { jobStatusBadgeClass, jobStatusKey, shortenCwd } from './botsModel';
+import { isLiveStatus, jobStatusBadgeClass, jobStatusKey, shortenCwd } from './botsModel';
 import type { BotJobStatus, StageSegment } from '../../types/bots';
 
 /** Fraction of the budget after which the bar switches to a warning tone. */
@@ -151,8 +151,11 @@ export default function TaskCard({
   const nearBudget = budgetRatio !== null && budgetRatio >= BUDGET_WARNING_RATIO;
   const roundLabel =
     typeof round === 'number' && round > 0 ? t('bots.task.round', { round }) : null;
+  // Only a live job can be "quiet": on a settled card the same number means
+  // "nothing happened at the very end", which reads as a stalled task that is
+  // actually finished.
   const silenceLabel =
-    typeof silenceMs === 'number' && silenceMs > 0
+    !(status && !isLiveStatus(status)) && typeof silenceMs === 'number' && silenceMs > 0
       ? t('bots.task.silence', { duration: formatGuardDuration(silenceMs) })
       : null;
   const meta = (

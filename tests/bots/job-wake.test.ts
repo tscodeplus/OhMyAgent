@@ -69,6 +69,7 @@ describe('formatJobWakeText', () => {
   it('gives the verdict, the tail and what to do next', () => {
     const text = formatJobWakeText({
       jobId: 'job_1',
+      title: 'task job_1',
       sessionId: 'webui:p1',
       channel: 'webui',
       chatId: 'webui:p1',
@@ -91,6 +92,7 @@ describe('formatJobWakeText', () => {
   it('says so when a job produced nothing at all', () => {
     const text = formatJobWakeText({
       jobId: 'job_2',
+      title: 'task job_2',
       sessionId: 's',
       channel: 'feishu',
       chatId: 'oc_1',
@@ -368,6 +370,7 @@ describe('formatJobWakeText on an interrupted job', () => {
   it('says the outcome is unknown rather than reporting a failure', () => {
     const text = formatJobWakeText({
       jobId: 'job_9',
+      title: 'task job_9',
       sessionId: 'webui:p1',
       channel: 'webui',
       chatId: 'webui:p1',
@@ -388,6 +391,7 @@ describe('formatJobWakeText on an interrupted job', () => {
     // "outcome unknown" would send them to check a worker that never received it.
     const text = formatJobWakeText({
       jobId: 'job_queued',
+      title: 'task job_queued',
       sessionId: 'webui:proj',
       channel: 'webui',
       chatId: 'webui:proj',

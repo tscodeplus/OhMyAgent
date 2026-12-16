@@ -112,6 +112,11 @@ export interface AgentServiceOptions {
    * by wording.
    */
   guardId?: string;
+  /**
+   * Human title of the task the guard notice reports. Persisted with the note so
+   * the transcript can name the task instead of leading with `job_xxx`.
+   */
+  guardTitle?: string;
   /** Factory to create a fresh channel-specific dispatcher for followUp (/steer, /btw). */
   replyDispatcherFactory?: () => ReplyDispatcher;
   /** Channel identifier for channel-aware features (e.g. cron delivery, approval UI routing). */
@@ -1135,6 +1140,7 @@ export class AgentService {
         options?.guardKind,
         options?.guardElapsedMs,
         options?.guardId,
+        options?.guardTitle,
       );
       runtime.turnElapsed = Date.now() - turnStart;
 
@@ -1303,6 +1309,7 @@ export class AgentService {
     guardKind?: 'job_result',
     guardElapsedMs?: number,
     guardId?: string,
+    guardTitle?: string,
   ): Promise<void> {
     // A system-injected opening message (a job completion wake) is marked so the
     // persister keeps it out of the transcript as a user bubble (§16.3).
@@ -1316,6 +1323,7 @@ export class AgentService {
             ? { ohmyagentGuardElapsedMs: guardElapsedMs }
             : {}),
           ...(guardId ? { ohmyagentGuardId: guardId } : {}),
+          ...(guardTitle ? { ohmyagentGuardTitle: guardTitle } : {}),
         }
       : input;
     const timeoutMs = this.turnTimeoutMs;
@@ -1837,6 +1845,7 @@ export class AgentService {
     elapsedMs?: number,
     guardId?: string,
     status?: string,
+    title?: string,
   ): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime?.turnActive) return false;
@@ -1848,6 +1857,7 @@ export class AgentService {
       ...(typeof elapsedMs === 'number' ? { ohmyagentGuardElapsedMs: elapsedMs } : {}),
       ...(guardId ? { ohmyagentGuardId: guardId } : {}),
       ...(status ? { ohmyagentGuardStatus: status } : {}),
+      ...(title ? { ohmyagentGuardTitle: title } : {}),
     });
     // Publish the card NOW, not when the model gets around to reading the notice.
     // The steering queue is drained at a round boundary, which can be minutes

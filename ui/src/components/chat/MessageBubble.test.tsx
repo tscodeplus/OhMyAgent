@@ -179,4 +179,54 @@ describe('task anchors', () => {
     // A reference, not a second task card: nothing to expand here.
     expect(screen.queryByRole('button', { name: /job_9/ })).toBeNull();
   });
+
+  it('names the task from the persisted guard title instead of its id', () => {
+    render(
+      <MemoryRouter>
+        <MessageBubble
+          message={msg({
+            id: 'g-title',
+            content: 'answered',
+            segments: [
+              {
+                type: 'guard',
+                kind: 'job_result',
+                text: '[system] job finished',
+                id: 'job_9',
+                title: 'deploy the shop',
+                elapsedMs: 1_000,
+              },
+              { type: 'text', content: 'answered' },
+            ],
+          })}
+        />
+      </MemoryRouter>,
+    );
+
+    const link = screen.getByRole('link', { name: /Open task/ });
+    expect(link.textContent).toContain('deploy the shop');
+    expect(link.textContent).not.toContain('job_9');
+  });
+
+  it('drops the wake reference when the same row already anchors the task', () => {
+    render(
+      <MemoryRouter>
+        <MessageBubble
+          message={msg({
+            id: 'g-dup',
+            content: 'answered',
+            segments: [
+              { type: 'guard', kind: 'job_result', text: '[system] job finished', id: 'job_1' },
+              { type: 'text', content: 'answered' },
+            ],
+            tasks: [{ jobId: 'job_1', title: 'deploy the shop' }],
+          })}
+        />
+      </MemoryRouter>,
+    );
+
+    // The anchor card is the record; the reference would be the same task twice.
+    expect(screen.queryByRole('link', { name: /Open task/ })).toBeNull();
+    expect(screen.getByText('deploy the shop')).toBeInTheDocument();
+  });
 });

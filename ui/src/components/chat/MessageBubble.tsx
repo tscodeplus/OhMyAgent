@@ -377,18 +377,22 @@ function GuardNote({
  */
 function JobTaskRef({
   jobId,
+  title: titleHint,
   elapsedMs,
   status,
   fallbackText,
 }: {
   jobId: string;
+  title?: string;
   elapsedMs?: number;
   status?: string;
   fallbackText?: string;
 }) {
   const { t } = useTranslation('common');
   const live = useBotJobEvent(jobId);
-  const title = live?.title;
+  // The persisted title survives a reload; the live frame only fills the gap
+  // for a row written before the title was carried.
+  const title = titleHint ?? live?.title;
   const verdict = live?.status ?? status;
   const duration = typeof live?.elapsedMs === 'number' ? live.elapsedMs : elapsedMs;
   const statusWord = verdict ? t(`bots.jobStatus.${verdict}`, { defaultValue: verdict }) : null;
@@ -397,22 +401,15 @@ function JobTaskRef({
       to={`/bots/jobs/${encodeURIComponent(jobId)}`}
       title={fallbackText}
       aria-label={`${t('guardKinds.job_resultOpen')}: ${title ?? jobId}`}
-      className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 transition-colors hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+      className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1 text-xs text-neutral-500 transition-colors hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200"
     >
-      <Info size={13} className="shrink-0" />
-      {statusWord ? (
-        <span className="shrink-0 rounded bg-neutral-200 px-1 py-0.5 text-[10px] font-medium dark:bg-neutral-700">
-          {statusWord}
-        </span>
-      ) : null}
+      <Info size={12} className="shrink-0" />
+      <span className="min-w-0 truncate">{title ?? jobId}</span>
+      {statusWord ? <span className="shrink-0">· {statusWord}</span> : null}
       {typeof duration === 'number' ? (
-        <span className="shrink-0 tabular-nums text-neutral-400 dark:text-neutral-500">
-          {formatGuardDuration(duration)}
-        </span>
+        <span className="shrink-0 tabular-nums">· {formatGuardDuration(duration)}</span>
       ) : null}
-      <span className="shrink-0 font-mono">{jobId}</span>
-      {title ? <span className="min-w-0 truncate">{title}</span> : null}
-      <ChevronRight size={12} className="ml-auto shrink-0 opacity-60" />
+      <ChevronRight size={11} className="shrink-0 opacity-60" />
     </Link>
   );
 }
@@ -789,13 +786,19 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                       // notice knows its job id, so it opens into that job's row
                       // and log instead of being a sentence with a tooltip.
                       seg.kind === 'job_result' && seg.id ? (
-                        <JobTaskRef
-                          key={`guard-${seg.id}`}
-                          jobId={seg.id}
-                          elapsedMs={seg.elapsedMs}
-                          status={seg.status}
-                          fallbackText={seg.text}
-                        />
+                        // One task, one card: when this row already anchors the
+                        // task (the dispatch and the wake landed together), the
+                        // reference would be the same thing twice.
+                        message.tasks?.some((task) => task.jobId === seg.id) ? null : (
+                          <JobTaskRef
+                            key={`guard-${seg.id}`}
+                            jobId={seg.id}
+                            title={seg.title}
+                            elapsedMs={seg.elapsedMs}
+                            status={seg.status}
+                            fallbackText={seg.text}
+                          />
+                        )
                       ) : (
                         <GuardNote
                           key={seg.id ? `guard-${seg.id}` : `guard-${i}`}
