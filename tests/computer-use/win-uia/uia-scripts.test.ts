@@ -321,6 +321,9 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('Alt=0x12;Shift=0x10;Ctrl=0x11');
     expect(script).toContain('0x0104');
     expect(script).toContain("menuitem='EXP';menubar='EXP'");
+    // TOKEN_MANDATORY_LABEL: the SID follows the PSID+DWORD header, never at
+    // offset 0 (a wrong offset silently disables the whole UIPI guard).
+    expect(script).toContain('int sidOff=(IntPtr.Size==8)?16:8;');
     expect(script).toContain('public static bool Collapse(object el)');
     expect(script).toContain('if ($es -eq 1) { $r=[CuaUia]::Collapse($el) }');
     expect(script).toContain('clickCount');
