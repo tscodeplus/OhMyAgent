@@ -179,6 +179,15 @@ export interface Action {
   effects?: ActionEffect[];
   /** Allow acting on an element whose bounds are outside the visible display. */
   allowOffscreen?: boolean;
+  /**
+   * Keep the target window in the foreground after this action so the next
+   * action in the same chain (e.g. type_text then press_key Enter) reaches it.
+   * Only meaningful for actions that declare focus_steal/physical_input
+   * (click_point, double_click, press_key, drag); semantic actions ignore it.
+   * The host hands the foreground back on the next restoring action or on
+   * stop/release.
+   */
+  keepForeground?: boolean;
 }
 
 export interface ActionResult {
@@ -200,6 +209,12 @@ export interface ActionResult {
   focusStolen?: boolean;
   /** True when an agent-initiated foreground activation was handed back. */
   foregroundRestored?: boolean;
+  /**
+   * True when the target was deliberately left in the foreground
+   * (keep_foreground): the foreground is handed back by the next restoring
+   * action or on stop/release.
+   */
+  foregroundRetained?: boolean;
   /** True when post-action readback confirmed the intended state change. */
   verified?: boolean;
   /** Structured post-action observations (value/toggle/selection/expand/...). */

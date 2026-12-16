@@ -95,6 +95,7 @@ interface UiaActionMeta {
   mechanism?: string;
   focusStolen?: boolean;
   foregroundRestored?: boolean;
+  foregroundRetained?: boolean;
   verified?: boolean;
   observedChanges?: Record<string, unknown>;
   retryable?: boolean;
@@ -341,6 +342,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   async releaseLease(_ctx: Ctx, lease: Lease): Promise<void> {
     // The resident server is shared; only the per-lease tree cache is ours.
     this._stateCache.delete(lease.leaseId);
+    await this._restorePendingForeground(lease);
   }
 
   async getAppState(_ctx: Ctx, lease: Lease, options?: AppStateOptions): Promise<AppState> {
@@ -508,31 +510,35 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           elementId,
           ...(locator ? { locator } : {}),
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'click_point': {
         if (action.x === undefined || action.y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
-        const providerState = lease.providerState as { hwnd?: number } | undefined;
+        const providerState = lease.providerState as
+          { hwnd?: number; foregroundToRestore?: number } | undefined;
         const res = await this.client().request('click-point', {
           x: action.x,
           y: action.y,
           ...(providerState?.hwnd ? { hwnd: providerState.hwnd } : {}),
+          ...this._foregroundPayload(action, providerState),
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'double_click': {
         if (action.x === undefined || action.y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
-        const providerState = lease.providerState as { hwnd?: number } | undefined;
+        const providerState = lease.providerState as
+          { hwnd?: number; foregroundToRestore?: number } | undefined;
         const res = await this.client().request('double-click', {
           x: action.x,
           y: action.y,
           ...(providerState?.hwnd ? { hwnd: providerState.hwnd } : {}),
+          ...this._foregroundPayload(action, providerState),
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'type_text': {
         if (!action.text) {
@@ -543,13 +549,14 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           ...(locator ? { locator } : {}),
           text: action.text,
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'press_key': {
         if (!action.key) {
           return { ok: false, action: action.type, error: 'key is required' };
         }
-        const providerState = lease.providerState as { hwnd?: number } | undefined;
+        const providerState = lease.providerState as
+          { hwnd?: number; foregroundToRestore?: number } | undefined;
         const hwnd = providerState?.hwnd;
         if (!hwnd) {
           return { ok: false, action: action.type, error: 'No target window for press_key' };
@@ -561,8 +568,9 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           hwnd,
           key: action.key,
           focusSteal,
+          ...this._foregroundPayload(action, providerState),
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'scroll': {
         const res = await this.client().request('scroll', {
@@ -571,7 +579,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           direction: action.direction ?? 'down',
           amount: action.amount ?? 3,
         });
-        return this._after(lease, action.type, res, startedAt);
+        return this._after(lease, action, res, startedAt);
       }
       case 'stop':
         return { ok: true, action: 'stop' };
@@ -587,8 +595,45 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     }
   }
 
-  async stop(_ctx: Ctx, _lease: Lease): Promise<void> {
+  async stop(_ctx: Ctx, lease: Lease): Promise<void> {
     // The resident server stays up for other sessions; idle-exits on its own.
+    await this._restorePendingForeground(lease);
+  }
+
+  /**
+   * Hand the foreground back when a keep_foreground chain ends without a
+   * restoring action. Cleanup never throws: a failed restore must not fail
+   * the release/stop path.
+   */
+  private async _restorePendingForeground(lease: Lease): Promise<void> {
+    const state = lease.providerState as { foregroundToRestore?: number } | undefined;
+    const hwnd = state?.foregroundToRestore;
+    if (!hwnd) return;
+    delete state.foregroundToRestore;
+    try {
+      const res = await this.client().request('restore-foreground', { hwnd });
+      if (!res.ok) {
+        this._logger?.debug(
+          { hwnd, error: res.error.message },
+          'restore-foreground failed; leaving the foreground unchanged',
+        );
+      }
+    } catch (err) {
+      this._logger?.debug(
+        { err, hwnd },
+        'restore-foreground failed; leaving the foreground unchanged',
+      );
+    }
+  }
+
+  /** keep_foreground for the next chain action, otherwise a pending hand-back. */
+  private _foregroundPayload(
+    action: Action,
+    state?: { foregroundToRestore?: number },
+  ): { keepForeground?: boolean; restoreTo?: number } {
+    if (action.keepForeground === true) return { keepForeground: true };
+    const pending = state?.foregroundToRestore;
+    return typeof pending === 'number' && pending !== 0 ? { restoreTo: pending } : {};
   }
 
   /**
@@ -597,14 +642,22 @@ export class LocalWindowsProvider implements ComputerUseProvider {
    * special-cased: unproven writes can change the UI too, and the host's
    * witness readback bypasses the cache with `fresh: true`.
    */
-  private _after(
-    lease: Lease,
-    action: Action['type'],
-    res: UiaResult,
-    startedAt: number,
-  ): ActionResult {
-    const result = this._toResult(action, res, startedAt);
-    if (action !== 'stop') this._stateCache.delete(lease.leaseId);
+  private _after(lease: Lease, action: Action, res: UiaResult, startedAt: number): ActionResult {
+    const result = this._toResult(action.type, res, startedAt);
+    if (res.ok && res.result && typeof res.result === 'object') {
+      const raw = res.result as {
+        foregroundRetained?: unknown;
+        foregroundBefore?: unknown;
+        foregroundRestored?: unknown;
+      };
+      const state = lease.providerState as { foregroundToRestore?: number } | undefined;
+      if (raw.foregroundRetained === true && typeof raw.foregroundBefore === 'number' && state) {
+        state.foregroundToRestore = raw.foregroundBefore;
+      } else if (raw.foregroundRestored === true && state) {
+        delete state.foregroundToRestore;
+      }
+    }
+    if (action.type !== 'stop') this._stateCache.delete(lease.leaseId);
     return result;
   }
 
@@ -636,6 +689,9 @@ export class LocalWindowsProvider implements ComputerUseProvider {
       ...(typeof r.focusStolen === 'boolean' ? { focusStolen: r.focusStolen } : {}),
       ...(typeof r.foregroundRestored === 'boolean'
         ? { foregroundRestored: r.foregroundRestored }
+        : {}),
+      ...(typeof r.foregroundRetained === 'boolean'
+        ? { foregroundRetained: r.foregroundRetained }
         : {}),
       ...(typeof r.verified === 'boolean' ? { verified: r.verified } : {}),
       ...(r.observedChanges && typeof r.observedChanges === 'object'

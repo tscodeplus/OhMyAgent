@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildWinUiaServerScript,
+  buildWinUiaOnceScript,
   writeUiaServerScript,
   UIA_HANDSHAKE_MARKER,
   UIA_SERVER_SCRIPT_PATH,
@@ -336,13 +337,58 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(pressKey).toContain("'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false}");
   });
 
+  it('supports keep_foreground chains and an explicit foreground hand-back', () => {
+    // keep_foreground leaves the target in front; the next action without it
+    // restores to the window recorded before the chain started.
+    expect(script).toContain('$req.keepForeground');
+    expect(script).toContain('foregroundRetained=$true;foregroundBefore=[int64]$prevFg');
+    expect(script).toContain('$req.restoreTo');
+    expect(script).toContain('RestoreFg ([IntPtr][int64]$req.restoreTo) $hwnd');
+    // Coordinate routes activate first (guarded) and skip PostClick's restore.
+    expect(script).toContain('function Activate($hwnd,$th)');
+    expect(script).toContain("'USER_ACTIVE' 'User is actively using the computer; retry later'");
+    expect(script).toContain("'FOCUS_BLOCKED' 'Could not foreground target window'");
+    expect(script).toContain('PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0)');
+    expect(script).toContain('PostClick $hwnd $req.x $req.y 2 ($keepFg -or $restoreTo -ne 0)');
+    // Explicit hand-back command in the resident command loop.
+    expect(script).toContain("'restore-foreground' {");
+    expect(script).toContain('OK $id @{restored=($N::GetForegroundWindow() -eq $hwnd)}');
+  });
+
+  it('one-shot template supports keep_foreground, restoreTo and restore-foreground', () => {
+    const press = buildWinUiaOnceScript('press-key', {
+      hwnd: 4340,
+      key: 'Enter',
+      keepForeground: true,
+    });
+    expect(press).toContain('keepForeground=$true');
+    expect(press).toContain('$R.keepForeground');
+    expect(press).toContain('foregroundRetained=$true;foregroundBefore=[int64]$prevFg');
+
+    const withRestore = buildWinUiaOnceScript('press-key', { hwnd: 4340, key: 'Enter' });
+    expect(withRestore).toContain('$R.restoreTo');
+    expect(withRestore).toContain('RestoreFg ([IntPtr][int64]$R.restoreTo) $hwnd');
+
+    const click = buildWinUiaOnceScript('click-point', {
+      x: 10,
+      y: 20,
+      keepForeground: true,
+    });
+    expect(click).toContain('PostClick $hwnd $R.x $R.y 1 ($keepFg -or $restoreTo -ne 0)');
+
+    const restore = buildWinUiaOnceScript('restore-foreground', { hwnd: 4340 });
+    expect(restore).toContain("'restore-foreground' {");
+    expect(restore).toContain('OK @{restored=$restored}');
+  });
+
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
   // The raw IUIAutomation2 COM interface/facade block is larger than the old
-  // managed pattern variables; locator rebinding and raw timeout slots grew
-  // it further, so the budget was raised from 56KB to 64KB.
-  it('stays under the 64KB length budget', () => {
-    expect(script.length).toBeLessThan(64_000);
+  // managed pattern variables; locator rebinding, raw timeout slots and the
+  // keep_foreground activation/restore branches grew it further, so the budget
+  // was raised from 64KB to 68KB.
+  it('stays under the 68KB length budget', () => {
+    expect(script.length).toBeLessThan(68_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {

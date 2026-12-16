@@ -105,6 +105,25 @@ describe('Windows CUA helper server', () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  it('allows the restore-foreground hand-back command', async () => {
+    const fake = new FakeUia();
+    fake.response = { ok: true, result: { restored: true } };
+    const { url } = await start(fake);
+
+    const response = await authedFetch(`${url}/v1/request`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cmd: 'restore-foreground', payload: { hwnd: 42 } }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, result: { restored: true } });
+    expect(fake.calls[0]).toMatchObject({
+      cmd: 'restore-foreground',
+      payload: { hwnd: 42 },
+    });
+  });
+
   it('passes UIA errors through as a successful HTTP response', async () => {
     const fake = new FakeUia();
     fake.response = { ok: false, error: { code: 'ELEMENT_STALE_TREE', message: 'stale' } };

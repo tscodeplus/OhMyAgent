@@ -672,11 +672,26 @@ function RestoreFg($prev,$tgt) {
   $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($prev,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
   if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($prev) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
 }
+# Foreground a target for an explicit keep-foreground chain: the same guarded
+# SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
+# Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
+function Activate($hwnd,$th) {
+  if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
+  if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { return 'USER_ACTIVE' }
+  $N::SetForegroundWindow($hwnd) > $null
+  $fg=$N::GetForegroundWindow()
+  if ($fg -ne $hwnd) {
+    $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
+    if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+  }
+  if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
+  return 'OK'
+}
 # Background coordinate click via PostMessage: walk to the deepest child at
 # the point (so the top-level frame does not activate itself), hold
 # WS_EX_NOACTIVATE on the root for the burst, then restore the previous
 # foreground window if the target stole it anyway.
-function PostClick($hwnd,$x,$y,$count) {
+function PostClick($hwnd,$x,$y,$count,$noRestore) {
   $cur=$hwnd
   for ($i=0; $i -lt 16; $i++) {
     $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -706,7 +721,7 @@ function PostClick($hwnd,$x,$y,$count) {
     Start-Sleep -m 30
   }
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
-  RestoreFg $prevFg $root
+  if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
 }
 function GE($req) {
@@ -1012,11 +1027,17 @@ finally {
 # the target before handing the foreground back to the user's window. The
 # restore runs on both success and failure.
 if ($sent) { Start-Sleep -m 200 }
-RestoreFg $prevFg $hwnd
+if ($req.keepForeground -ne $true) {
+if ([int64]$req.restoreTo -ne 0) { RestoreFg ([IntPtr][int64]$req.restoreTo) $hwnd } else { RestoreFg $prevFg $hwnd }
+}
 }
 if (-not $sent) { OE $id 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
+elseif ($req.keepForeground -eq $true) {
+OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRetained=$true;foregroundBefore=[int64]$prevFg}
+}
 else {
 $fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
+if ([int64]$req.restoreTo -ne 0) { $fr=($N::GetForegroundWindow() -eq [IntPtr][int64]$req.restoreTo) }
 OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
 }
 }
@@ -1070,11 +1091,17 @@ finally {
 # the target before handing the foreground back to the user's window. The
 # restore runs on both success and failure.
 if ($sent) { Start-Sleep -m 200 }
-RestoreFg $prevFg $hwnd
+if ($req.keepForeground -ne $true) {
+if ([int64]$req.restoreTo -ne 0) { RestoreFg ([IntPtr][int64]$req.restoreTo) $hwnd } else { RestoreFg $prevFg $hwnd }
+}
 }
 if (-not $sent) { OE $id 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
+elseif ($req.keepForeground -eq $true) {
+OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRetained=$true;foregroundBefore=[int64]$prevFg}
+}
 else {
 $fr=($prevFg -ne $z -and $prevFg -ne $hwnd -and $N::GetForegroundWindow() -eq $prevFg)
+if ([int64]$req.restoreTo -ne 0) { $fr=($N::GetForegroundWindow() -eq [IntPtr][int64]$req.restoreTo) }
 OK $id @{key=$req.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
 }
 }
@@ -1258,10 +1285,23 @@ else {
 # policy v1), even though PostClick delivers it background via PostMessage
 # with WS_EX_NOACTIVATE and hands the foreground back if a host self-activates.
 $pcPrev=$N::GetForegroundWindow()
-PostClick $hwnd $req.x $req.y 1 > $null
-$pcFg=$N::GetForegroundWindow()
-$pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $pcFg -eq $pcPrev)
-OK $id @{clicked=$true;mechanism='postmessage:click';focusStolen=$true;foregroundRestored=$pcRestored}
+$keepFg=($req.keepForeground -eq $true)
+$restoreTo=[int64]$req.restoreTo
+if ($keepFg) {
+$th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+$act=Activate $hwnd $th
+if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
+}
+PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0) > $null
+$pcRes=@{clicked=$true;mechanism='postmessage:click';focusStolen=$true}
+if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
+else {
+if ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $pcRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+else { $pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $N::GetForegroundWindow() -eq $pcPrev) }
+$pcRes.foregroundRestored=$pcRestored
+}
+OK $id $pcRes
 }
 }
 }
@@ -1275,11 +1315,36 @@ elseif (UipiBlocked $hwnd) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; i
 else {
 # Coordinate double-click: same PostMessage/NOACTIVATE + restore evidence as click-point.
 $pcPrev=$N::GetForegroundWindow()
-PostClick $hwnd $req.x $req.y 2 > $null
-$pcFg=$N::GetForegroundWindow()
-$pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $pcFg -eq $pcPrev)
-OK $id @{clicked=$true;mechanism='postmessage:click';focusStolen=$true;foregroundRestored=$pcRestored}
+$keepFg=($req.keepForeground -eq $true)
+$restoreTo=[int64]$req.restoreTo
+if ($keepFg) {
+$th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+$act=Activate $hwnd $th
+if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
+PostClick $hwnd $req.x $req.y 2 ($keepFg -or $restoreTo -ne 0) > $null
+$pcRes=@{clicked=$true;mechanism='postmessage:click';focusStolen=$true}
+if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
+else {
+if ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $pcRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+else { $pcRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $N::GetForegroundWindow() -eq $pcPrev) }
+$pcRes.foregroundRestored=$pcRestored
+}
+OK $id $pcRes
+}
+}
+}
+'restore-foreground' {
+$hwnd=HW $req.hwnd
+if ($hwnd -eq $z -or $N::GetAncestor($hwnd,2) -eq $z) { OK $id @{restored=$false} }
+else {
+$N::SetForegroundWindow($hwnd) > $null
+if ($N::GetForegroundWindow() -ne $hwnd) {
+$fgPid=0; $fgTid=$N::GetWindowThreadProcessId($N::GetForegroundWindow(),[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
+if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+}
+OK $id @{restored=($N::GetForegroundWindow() -eq $hwnd)}
 }
 }
 'quit' { OK $id @{bye=$true}; exit 0 }
@@ -1350,6 +1415,7 @@ export const WIN_UIA_ONCE_COMMANDS = [
   'scroll',
   'click-point',
   'double-click',
+  'restore-foreground',
 ] as const;
 export type WinUiaOnceCommand = (typeof WIN_UIA_ONCE_COMMANDS)[number];
 
@@ -1373,6 +1439,10 @@ export interface WinUiaOncePayload {
   userActiveMs?: number;
   /** Foreground fallback is policy-approved (declared focus_steal effect). */
   focusSteal?: boolean;
+  /** Keep the target in front for the next action instead of handing it back. */
+  keepForeground?: boolean;
+  /** Window to hand the foreground back to (a previous keepForeground action). */
+  restoreTo?: number;
   x?: number;
   y?: number;
   depth?: number;
@@ -1517,6 +1587,9 @@ function buildOnceRequestLiteral(cmd: WinUiaOnceCommand, payload: WinUiaOncePayl
   if (payload.userActiveMs !== undefined) parts.push(num('userActiveMs', payload.userActiveMs));
   if (payload.focusSteal !== undefined)
     parts.push(`focusSteal=${payload.focusSteal ? '$true' : '$false'}`);
+  if (payload.keepForeground !== undefined)
+    parts.push(`keepForeground=${payload.keepForeground ? '$true' : '$false'}`);
+  if (payload.restoreTo !== undefined) parts.push(num('restoreTo', payload.restoreTo));
   if (payload.x !== undefined) parts.push(num('x', payload.x));
   if (payload.y !== undefined) parts.push(num('y', payload.y));
   if (payload.depth !== undefined) parts.push(num('depth', payload.depth));
@@ -1658,11 +1731,26 @@ function RestoreFg($prev,$tgt) {
   $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($prev,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
   if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($prev) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
 }
+# Foreground a target for an explicit keep-foreground chain: the same guarded
+# SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
+# Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
+function Activate($hwnd,$th) {
+  if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
+  if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { return 'USER_ACTIVE' }
+  $N::SetForegroundWindow($hwnd) > $null
+  $fg=$N::GetForegroundWindow()
+  if ($fg -ne $hwnd) {
+    $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
+    if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+  }
+  if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
+  return 'OK'
+}
 # Background coordinate click via PostMessage: walk to the deepest child at
 # the point (so the top-level frame does not activate itself), hold
 # WS_EX_NOACTIVATE on the root for the burst, then restore the previous
 # foreground window if the target stole it anyway.
-function PostClick($hwnd,$x,$y,$count) {
+function PostClick($hwnd,$x,$y,$count,$noRestore) {
   $cur=$hwnd
   for ($i=0; $i -lt 16; $i++) {
     $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -1692,7 +1780,7 @@ function PostClick($hwnd,$x,$y,$count) {
     Start-Sleep -m 30
   }
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
-  RestoreFg $prevFg $root
+  if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
 }
 function Shot($h) {
@@ -1996,10 +2084,17 @@ Walk (FH $HWND) 0 ([ref]0) @()
         # SendKeys is async (SendInput enqueues and returns): let the key reach
         # the target before handing the foreground back. Restore on failure too.
         if ($sent) { Start-Sleep -m 200 }
-        RestoreFg $prevFg $hwnd
+        if ($R.keepForeground -ne $true) {
+          if ([int64]$R.restoreTo -ne 0) { RestoreFg ([IntPtr][int64]$R.restoreTo) $hwnd } else { RestoreFg $prevFg $hwnd }
+        }
       }
       if (-not $sent) { OE 'SERVER_ERROR' 'SendKeys failed' @{focusStolen=$true;foregroundRestored=$false} }
-      else { OK @{key=$R.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=($N::GetForegroundWindow() -eq $prevFg)} }
+      elseif ($R.keepForeground -eq $true) { OK @{key=$R.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRetained=$true;foregroundBefore=[int64]$prevFg} }
+      else {
+        $fr=($N::GetForegroundWindow() -eq $prevFg)
+        if ([int64]$R.restoreTo -ne 0) { $fr=($N::GetForegroundWindow() -eq [IntPtr][int64]$R.restoreTo) }
+        OK @{key=$R.key;mechanism='physical:keyboard';focusStolen=$true;foregroundRestored=$fr}
+      }
     }
   }
 }`,
@@ -2029,8 +2124,20 @@ Walk (FH $HWND) 0 ([ref]0) @()
   if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
   if ($hwnd -eq $z) { OE 'SERVER_ERROR' 'No target window for click-point'; break }
   if (UipiBlocked $hwnd) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
-  PostClick $hwnd $R.x $R.y 1 > $null
-  OK @{clicked=$true}
+  $pcPrev=$N::GetForegroundWindow()
+  $keepFg=($R.keepForeground -eq $true)
+  $restoreTo=[int64]$R.restoreTo
+  if ($keepFg) {
+    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+    $act=Activate $hwnd $th
+    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+    if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
+  }
+  PostClick $hwnd $R.x $R.y 1 ($keepFg -or $restoreTo -ne 0) > $null
+  $pcRes=@{clicked=$true}
+  if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
+  elseif ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $pcRes.foregroundRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+  OK $pcRes
 }`,
   'double-click': `'double-click' {
   if ($null -eq $R.x -or $null -eq $R.y) { OE 'SERVER_ERROR' 'x and y required'; break }
@@ -2038,7 +2145,32 @@ Walk (FH $HWND) 0 ([ref]0) @()
   if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
   if ($hwnd -eq $z) { OE 'SERVER_ERROR' 'No target window for double-click'; break }
   if (UipiBlocked $hwnd) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
-  PostClick $hwnd $R.x $R.y 2 > $null
-  OK @{clicked=$true}
+  $pcPrev=$N::GetForegroundWindow()
+  $keepFg=($R.keepForeground -eq $true)
+  $restoreTo=[int64]$R.restoreTo
+  if ($keepFg) {
+    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+    $act=Activate $hwnd $th
+    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+    if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
+  }
+  PostClick $hwnd $R.x $R.y 2 ($keepFg -or $restoreTo -ne 0) > $null
+  $pcRes=@{clicked=$true}
+  if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
+  elseif ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $pcRes.foregroundRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+  OK $pcRes
+}`,
+  'restore-foreground': `'restore-foreground' {
+  $hwnd=HW $R.hwnd
+  $restored=$false
+  if ($hwnd -ne $z -and $N::GetAncestor($hwnd,2) -ne $z) {
+    $N::SetForegroundWindow($hwnd) > $null
+    if ($N::GetForegroundWindow() -ne $hwnd) {
+      $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($N::GetForegroundWindow(),[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
+      if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+    }
+    $restored=($N::GetForegroundWindow() -eq $hwnd)
+  }
+  OK @{restored=$restored}
 }`,
 };

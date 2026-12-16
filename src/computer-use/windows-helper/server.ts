@@ -34,6 +34,7 @@ export const WINDOWS_HELPER_COMMANDS = new Set([
   'close-app',
   'click-point',
   'double-click',
+  'restore-foreground',
 ]);
 
 const MAX_BODY_BYTES = 1024 * 1024;

@@ -228,6 +228,9 @@ function formatActionOutcome(base: string, result: ActionResult): string {
   if (result.foregroundRestored !== undefined) {
     route.push(`foregroundRestored=${result.foregroundRestored}`);
   }
+  if (result.foregroundRetained !== undefined) {
+    route.push(`foregroundRetained=${result.foregroundRetained}`);
+  }
   if (route.length > 0) lines.push(`Route: ${route.join(' · ')}`);
   if (result.ok) {
     if (result.verified === true) {
@@ -257,6 +260,11 @@ function formatActionOutcome(base: string, result: ActionResult): string {
     if (result.foregroundRestored === true) {
       lines.push(
         'The previous foreground window was restored after the fallback input; a following key action will not reach the target unless it is focused again.',
+      );
+    }
+    if (result.foregroundRetained === true) {
+      lines.push(
+        'The target window was kept in front for the next action of the chain; the foreground is handed back on stop/release or by the next action without keep_foreground.',
       );
     }
   } else {
@@ -392,6 +400,12 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             'Element actions: allow a target whose bounds are outside the visible display (background semantic action).',
         }),
       ),
+      keep_foreground: Type.Optional(
+        Type.Boolean({
+          description:
+            'click_point/double_click/press_key: keep the target window in front for the next actions of the chain (e.g. click an address bar, type, then Enter). The foreground is handed back on stop/release or when the next action runs without keep_foreground.',
+        }),
+      ),
       x: Type.Optional(Type.Number({ description: 'X coordinate for click_point' })),
       y: Type.Optional(Type.Number({ description: 'Y coordinate for click_point' })),
       text: Type.Optional(Type.String({ description: 'Text for type_text' })),
@@ -428,6 +442,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         page?: number;
         cursor?: string;
         allow_offscreen?: boolean;
+        keep_foreground?: boolean;
         x?: number;
         y?: number;
         text?: string;
@@ -884,6 +899,9 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               type: 'click_point',
               x: params.x,
               y: params.y,
+              ...(params.keep_foreground !== undefined
+                ? { keepForeground: params.keep_foreground }
+                : {}),
             });
             if (ptResult.ok) {
               return {
@@ -932,8 +950,18 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                     elementId: params.element_id,
                     ref: params.ref,
                     allowOffscreen: params.allow_offscreen,
+                    ...(params.keep_foreground !== undefined
+                      ? { keepForeground: params.keep_foreground }
+                      : {}),
                   }
-                : { type: 'double_click', x: params.x, y: params.y },
+                : {
+                    type: 'double_click',
+                    x: params.x,
+                    y: params.y,
+                    ...(params.keep_foreground !== undefined
+                      ? { keepForeground: params.keep_foreground }
+                      : {}),
+                  },
             );
             if (dblResult.ok) {
               return {
@@ -1011,6 +1039,9 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             const result = await computerUseHost.performAction(ctx, resolvedLeaseId, {
               type: 'press_key',
               key: params.key,
+              ...(params.keep_foreground !== undefined
+                ? { keepForeground: params.keep_foreground }
+                : {}),
             });
             if (result.ok) {
               return {

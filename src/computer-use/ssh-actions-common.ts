@@ -21,6 +21,7 @@ export type ActionResultMeta = Pick<
   | 'mechanism'
   | 'focusStolen'
   | 'foregroundRestored'
+  | 'foregroundRetained'
   | 'verified'
   | 'observedChanges'
   | 'retryable'
@@ -49,6 +50,9 @@ export function extractActionMeta(parsed: unknown): ActionResultMeta {
   if (typeof parsed.focusStolen === 'boolean') meta.focusStolen = parsed.focusStolen;
   if (typeof parsed.foregroundRestored === 'boolean') {
     meta.foregroundRestored = parsed.foregroundRestored;
+  }
+  if (typeof parsed.foregroundRetained === 'boolean') {
+    meta.foregroundRetained = parsed.foregroundRetained;
   }
   if (typeof parsed.verified === 'boolean') meta.verified = parsed.verified;
   if (typeof parsed.retryable === 'boolean') meta.retryable = parsed.retryable;

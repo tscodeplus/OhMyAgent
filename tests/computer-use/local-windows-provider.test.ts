@@ -663,4 +663,73 @@ describe('LocalWindowsProvider', () => {
     });
     expect(requests[2].payload).toMatchObject({ key: 'Enter', focusSteal: false });
   });
+
+  it('forwards keep_foreground to physical actions', async () => {
+    MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'Enter' } };
+    MOCK_RESPONSES['click-point'] = { ok: true, result: { clicked: true } };
+    const provider = new LocalWindowsProvider();
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+      effects: ['focus_steal', 'physical_input'],
+      keepForeground: true,
+    });
+    expect(requests[0].payload).toMatchObject({ keepForeground: true });
+    expect(requests[0].payload.restoreTo).toBeUndefined();
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_point',
+      x: 10,
+      y: 20,
+      keepForeground: true,
+    });
+    expect(requests[1].payload).toMatchObject({ keepForeground: true });
+  });
+
+  it('stores a retained foreground and hands it back on the next action', async () => {
+    MOCK_RESPONSES['press-key'] = {
+      ok: true,
+      result: { key: 'Enter', foregroundRetained: true, foregroundBefore: 111 },
+    };
+    const lease = makeLease();
+    const provider = new LocalWindowsProvider();
+
+    const kept = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'press_key',
+      key: 'Enter',
+      effects: ['focus_steal', 'physical_input'],
+      keepForeground: true,
+    });
+    expect(kept.foregroundRetained).toBe(true);
+    expect(lease.providerState.foregroundToRestore).toBe(111);
+
+    MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'a', foregroundRestored: true } };
+    await provider.performAction(DEFAULT_CTX, lease, { type: 'press_key', key: 'a' });
+    expect(requests[1].payload).toMatchObject({ restoreTo: 111 });
+    expect(lease.providerState.foregroundToRestore).toBeUndefined();
+  });
+
+  it('hands a retained foreground back on release', async () => {
+    MOCK_RESPONSES['click-point'] = {
+      ok: true,
+      result: { clicked: true, foregroundRetained: true, foregroundBefore: 222 },
+    };
+    const lease = makeLease();
+    const provider = new LocalWindowsProvider();
+
+    await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_point',
+      x: 1,
+      y: 2,
+      keepForeground: true,
+    });
+    await provider.releaseLease(DEFAULT_CTX, lease);
+
+    expect(requests[requests.length - 1]).toEqual({
+      cmd: 'restore-foreground',
+      payload: { hwnd: 222 },
+    });
+    expect(lease.providerState.foregroundToRestore).toBeUndefined();
+  });
 });

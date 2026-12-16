@@ -204,6 +204,26 @@ describe('buildWinUiaOnceScript (stateless UIA)', () => {
     expect(() => buildWinUiaOnceScript('click-point', { x: 'NaN' } as never)).toThrow();
     expect(() => buildWinUiaOnceScript('unknown-cmd' as never, {})).toThrow();
   });
+
+  it('supports keepForeground/restoreTo and the restore-foreground command', () => {
+    const keep = buildWinUiaOnceScript('press-key', {
+      hwnd: 4340,
+      key: 'Enter',
+      keepForeground: true,
+    });
+    expect(keep).toContain('keepForeground=$true');
+    expect(keep).toContain('$R.keepForeground');
+    expect(keep).toContain('foregroundRetained=$true;foregroundBefore=[int64]$prevFg');
+
+    const restoreTo = buildWinUiaOnceScript('click-point', { x: 1, y: 2, restoreTo: 987 });
+    expect(restoreTo).toContain('restoreTo=987');
+    expect(restoreTo).toContain('RestoreFg ([IntPtr]$restoreTo) $hwnd');
+
+    const restore = buildWinUiaOnceScript('restore-foreground', { hwnd: 4340 });
+    expect(restore).toContain("cmd='restore-foreground'");
+    expect(restore).toContain("'restore-foreground' {");
+    expect(restore).toContain('OK @{restored=$restored}');
+  });
 });
 
 describe('one-shot script templates', () => {
@@ -507,6 +527,29 @@ describe('performWin32Action (UIA stateless)', () => {
     const { pool } = createMockSSHPool({});
     const result = await performWin32Action(pool, { type: 'press_key', key: 'Shift+X' });
     expect(result.ok).toBe(false);
+  });
+
+  it('forwards keep_foreground on physical actions and reports the retention', async () => {
+    const { pool, execMock } = createMockSSHPool({
+      'Invoke-Expression': {
+        stdout:
+          '{"ok":true,"result":{"key":"Enter","foregroundRetained":true,"foregroundBefore":111}}',
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performWin32Action(
+      pool,
+      { type: 'press_key', key: 'Enter', keepForeground: true },
+      '0x10f4',
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.foregroundRetained).toBe(true);
+    expect(result.suggestion).toContain('cannot hand the foreground back automatically');
+    const written = sentScripts(execMock.mock.calls);
+    expect(written).toContain('keepForeground=$true');
   });
 
   it('scroll uses ScrollPattern with element + direction/amount payload', async () => {

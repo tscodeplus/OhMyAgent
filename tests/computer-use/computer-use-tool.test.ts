@@ -268,6 +268,37 @@ describe('createComputerUseTool', () => {
     expect(extractText(result)).toContain('Pressed key "Return"');
   });
 
+  it('exposes keep_foreground and carries it into the action', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+    const properties = (tool.parameters as any).properties;
+    expect(properties.keep_foreground).toBeDefined();
+
+    await tool.execute('call-1', {
+      action: 'press_key',
+      key: 'Enter',
+      keep_foreground: true,
+    });
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'press_key',
+      key: 'Enter',
+      keepForeground: true,
+    });
+
+    await tool.execute('call-2', {
+      action: 'click_point',
+      x: 10,
+      y: 20,
+      keep_foreground: true,
+    });
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'click_point',
+      x: 10,
+      y: 20,
+      keepForeground: true,
+    });
+  });
+
   it('scroll dispatches scroll action to host.performAction', async () => {
     const host = createMockHost();
     const tool = createTool(host);

@@ -109,14 +109,21 @@ function mapWin32ActionResult(
   actionType: Action['type'],
   once: OnceResult,
   fallbackError: string,
+  keepForeground = false,
 ): ActionResult {
   if (once.ok) {
-    return {
+    const mapped: ActionResult = {
       ok: true,
       action: actionType,
       mechanism: SSH_WIN32_ONESHOT_MECHANISM,
       ...extractActionMeta(once.result),
     };
+    if (keepForeground) {
+      mapped.suggestion =
+        mapped.suggestion ??
+        'keep_foreground left the target in front. The stateless one-shot transport cannot hand the foreground back automatically: focus the user window when the chain ends.';
+    }
+    return mapped;
   }
   const code = typeof once.error?.code === 'string' ? once.error.code : undefined;
   return {
@@ -305,9 +312,14 @@ async function runWin32ClickPoint(
   actionType: Action['type'],
   x: number,
   y: number,
+  keepForeground = false,
 ): Promise<ActionResult> {
-  const once = await runWin32Once(runner, 'click-point', { x, y });
-  return mapWin32ActionResult(actionType, once, 'UIA click failed');
+  const once = await runWin32Once(runner, 'click-point', {
+    x,
+    y,
+    ...(keepForeground ? { keepForeground: true } : {}),
+  });
+  return mapWin32ActionResult(actionType, once, 'UIA click failed', keepForeground);
 }
 
 /** Coordinate double-click via the PostMessage chain (WM_LBUTTONDBLCLK). */
@@ -316,9 +328,14 @@ async function runWin32DoubleClick(
   actionType: Action['type'],
   x: number,
   y: number,
+  keepForeground = false,
 ): Promise<ActionResult> {
-  const once = await runWin32Once(runner, 'double-click', { x, y });
-  return mapWin32ActionResult(actionType, once, 'UIA double-click failed');
+  const once = await runWin32Once(runner, 'double-click', {
+    x,
+    y,
+    ...(keepForeground ? { keepForeground: true } : {}),
+  });
+  return mapWin32ActionResult(actionType, once, 'UIA double-click failed', keepForeground);
 }
 
 /**
@@ -365,7 +382,13 @@ export async function performWin32Action(
     }
 
     case 'click_point': {
-      return runWin32ClickPoint(runner, action.type, action.x ?? 0, action.y ?? 0);
+      return runWin32ClickPoint(
+        runner,
+        action.type,
+        action.x ?? 0,
+        action.y ?? 0,
+        action.keepForeground === true,
+      );
     }
 
     case 'type_text': {
@@ -413,8 +436,14 @@ export async function performWin32Action(
         key: action.key,
         hwnd,
         focusSteal: action.effects?.includes('focus_steal') === true,
+        ...(action.keepForeground === true ? { keepForeground: true } : {}),
       });
-      return mapWin32ActionResult(action.type, once, 'UIA press failed');
+      return mapWin32ActionResult(
+        action.type,
+        once,
+        'UIA press failed',
+        action.keepForeground === true,
+      );
     }
 
     case 'scroll': {
@@ -447,9 +476,16 @@ export async function performWin32Action(
           action.type,
           Math.round(b.x + b.width / 2),
           Math.round(b.y + b.height / 2),
+          action.keepForeground === true,
         );
       }
-      return runWin32DoubleClick(runner, action.type, action.x ?? 0, action.y ?? 0);
+      return runWin32DoubleClick(
+        runner,
+        action.type,
+        action.x ?? 0,
+        action.y ?? 0,
+        action.keepForeground === true,
+      );
     }
 
     case 'stop':
