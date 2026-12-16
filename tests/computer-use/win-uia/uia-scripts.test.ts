@@ -269,7 +269,9 @@ describe('win-uia server script (PowerShell template)', () => {
     // cbSize is fixed at 8 (two uint). The old top-level reference threw
     // "找不到类型 [LASTINPUTINFO]" at runtime and the guard never worked.
     expect(script).toContain("New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8");
-    expect(script).toContain('(InputEventsIn 1000) -gt 2');
+    expect(script).toContain('function WaitUserIdle($maxWaitMs)');
+    expect(script).toContain('(InputEventsIn 1000) -le 2');
+    expect(script).toContain('-not (WaitUserIdle 2000)');
     expect(script).toContain('function RestoreFg($prev,$tgt)');
     expect(script).toContain('$N::GetForegroundWindow() -ne $tgt');
     // PostClick reuses the helper for its own foreground restore.
@@ -348,6 +350,9 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('function Activate($hwnd,$th)');
     // Foreground lock: an ALT tap unlocks the next SetForegroundWindow.
     expect(script).toContain('keybd_event(0x12,0,0');
+    // Transient user activity is waited out (bounded) before refusing.
+    expect(script).toContain('function WaitUserIdle($maxWaitMs)');
+    expect(script).toContain('-not (WaitUserIdle 2000)');
     expect(script).toContain("'USER_ACTIVE' 'User is actively using the computer; retry later'");
     expect(script).toContain("'FOCUS_BLOCKED' 'Could not foreground target window'");
     expect(script).toContain('PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0)');

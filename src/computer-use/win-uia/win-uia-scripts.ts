@@ -664,6 +664,18 @@ function InputEventsIn($ms) {
   }
   return $inputCount
 }
+# Bounded wait for the user to stop typing before a foreground/physical input:
+# transient activity (a key just pressed) should not fail an otherwise valid
+# action, but a busy user must still be respected. Returns $true when idle.
+function WaitUserIdle($maxWaitMs) {
+  if ((InputEventsIn 1000) -le 2) { return $true }
+  $waited=0
+  while ($waited -lt $maxWaitMs) {
+    Start-Sleep -m 200; $waited+=200
+    if ((InputEventsIn 1000) -le 2) { return $true }
+  }
+  return $false
+}
 # Return the foreground to the window that held it before an agent-initiated
 # activation. Only restores when the current foreground is exactly the window
 # we activated - a third window means the user/OS switched, never yank it.
@@ -678,7 +690,7 @@ function RestoreFg($prev,$tgt) {
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
 function Activate($hwnd,$th) {
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
-  if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { return 'USER_ACTIVE' }
+  if ($th -gt 0 -and -not (WaitUserIdle 2000)) { return 'USER_ACTIVE' }
   $N::SetForegroundWindow($hwnd) > $null
   $fg=$N::GetForegroundWindow()
   if ($fg -ne $hwnd) {
@@ -1017,7 +1029,7 @@ if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key rout
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
 }
 $N::SetForegroundWindow($hwnd) > $null
 $fg=$N::GetForegroundWindow()
@@ -1081,7 +1093,7 @@ if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key rout
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
 }
 $N::SetForegroundWindow($hwnd) > $null
 $fg=$N::GetForegroundWindow()
@@ -1731,6 +1743,18 @@ function InputEventsIn($ms) {
   }
   return $inputCount
 }
+# Bounded wait for the user to stop typing before a foreground/physical input:
+# transient activity (a key just pressed) should not fail an otherwise valid
+# action, but a busy user must still be respected. Returns $true when idle.
+function WaitUserIdle($maxWaitMs) {
+  if ((InputEventsIn 1000) -le 2) { return $true }
+  $waited=0
+  while ($waited -lt $maxWaitMs) {
+    Start-Sleep -m 200; $waited+=200
+    if ((InputEventsIn 1000) -le 2) { return $true }
+  }
+  return $false
+}
 # Return the foreground to the window that held it before an agent-initiated
 # activation. Only restores when the current foreground is exactly the window
 # we activated - a third window means the user/OS switched, never yank it.
@@ -1745,7 +1769,7 @@ function RestoreFg($prev,$tgt) {
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
 function Activate($hwnd,$th) {
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
-  if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { return 'USER_ACTIVE' }
+  if ($th -gt 0 -and -not (WaitUserIdle 2000)) { return 'USER_ACTIVE' }
   $N::SetForegroundWindow($hwnd) > $null
   $fg=$N::GetForegroundWindow()
   if ($fg -ne $hwnd) {
@@ -2084,7 +2108,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
       $prevFg=$N::GetForegroundWindow()
       if ($prevFg -ne $hwnd) {
         $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-        if ($th -gt 0 -and (InputEventsIn 1000) -gt 2) { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+        if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
       }
       $N::SetForegroundWindow($hwnd) > $null
       $fg=$N::GetForegroundWindow()
