@@ -57,11 +57,29 @@ describe('BotsLiveBridge', () => {
         phase: 'progress',
         text: 'job_7f3a · 12m\n正在跑测试 (4/7)',
         timestamp: 1_700_000_000_000,
+        title: 'fix the build',
+        rootJobId: 'job_root',
+        round: 2,
+        status: 'running',
+        elapsedMs: 720_000,
+        stage: 'tool:bash',
+        stageHistory: [{ stage: 'thinking', startedAt: 1, endedAt: 2 }],
+        silenceMs: 15_000,
+        outputChars: 1_204,
       });
     });
 
     const event = getBotJobEvent('job_7f3a');
     expect(event?.phase).toBe('progress');
+    // The structured half is kept as sent: the card prefers it to the text.
+    expect(event).toMatchObject({
+      title: 'fix the build',
+      rootJobId: 'job_root',
+      round: 2,
+      stage: 'tool:bash',
+      silenceMs: 15_000,
+      outputChars: 1_204,
+    });
     expect(progressLineFromEvent(event?.text)).toBe('正在跑测试 (4/7)');
     // The notifying half is what schedules the debounced refetch.
     expect(listener).toHaveBeenCalledTimes(1);

@@ -26,8 +26,49 @@ import JobCard from './JobCard';
 import BotChatPanel from './BotChatPanel';
 import BotsEmptyState from './BotsEmptyState';
 import { useBotsLiveRefresh } from './useBotsLiveRefresh';
-import { isLiveStatus, jobStatusKey } from './botsModel';
+import { groupJobFamilies, isLiveStatus, jobStatusKey } from './botsModel';
 import type { BotBoardPayload, BotBinding, BotJobSummary } from '../../types/bots';
+
+/**
+ * One zone of the board, grouped into task families.
+ *
+ * Rounds of the same task (a continue, a rerun, a retry) are one thing to a
+ * reader, so they share a header that names the task and its newest round; the
+ * individual cards keep their own round badge. A single-job family has no
+ * header to add — the card already says everything.
+ */
+function JobFamilyList({
+  jobs,
+  now,
+  onStop,
+  compact = false,
+}: {
+  jobs: BotJobSummary[];
+  now: number;
+  onStop?: (job: BotJobSummary) => void;
+  compact?: boolean;
+}) {
+  const { t } = useTranslation('common');
+  return (
+    <div className="space-y-2">
+      {groupJobFamilies(jobs).map((family) => (
+        <div key={family.key} className="space-y-1">
+          {family.jobs.length > 1 ? (
+            <div className="flex items-center gap-2 px-1 text-[11px] text-neutral-500 dark:text-neutral-400">
+              <span className="min-w-0 truncate font-medium">{family.title ?? family.key}</span>
+              <span className="shrink-0 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] dark:bg-neutral-800">
+                {t('bots.task.round', { round: family.round })}
+              </span>
+            </div>
+          ) : null}
+          {family.jobs.map((job) => (
+            <JobCard key={job.id} job={job} now={now} onStop={onStop} compact={compact} />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export default function BotHome() {
   const { botId = '' } = useParams();
@@ -208,9 +249,7 @@ export default function BotHome() {
                 </span>
               </h2>
               <div className="space-y-2">
-                {board.needsApproval.map((job) => (
-                  <JobCard key={job.id} job={job} now={now} onStop={onStop} />
-                ))}
+                <JobFamilyList jobs={board.needsApproval} now={now} onStop={onStop} />
               </div>
             </section>
           )}
@@ -230,9 +269,7 @@ export default function BotHome() {
               </p>
             ) : (
               <div className="space-y-2">
-                {board.running.map((job) => (
-                  <JobCard key={job.id} job={job} now={now} onStop={onStop} />
-                ))}
+                <JobFamilyList jobs={board.running} now={now} onStop={onStop} />
               </div>
             )}
           </section>
@@ -256,9 +293,7 @@ export default function BotHome() {
                   </p>
                 ) : (
                   <>
-                    {recentAll.map((job) => (
-                      <JobCard key={job.id} job={job} now={now} compact />
-                    ))}
+                    <JobFamilyList jobs={recentAll} now={now} compact />
                     {hasOlderRecent && (
                       <button
                         type="button"

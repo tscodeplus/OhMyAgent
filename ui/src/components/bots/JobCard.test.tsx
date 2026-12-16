@@ -36,6 +36,13 @@ function job(overrides: Partial<BotJobSummary> = {}): BotJobSummary {
     progressLine: '正在跑测试 (4/7)',
     rejection: null,
     outputBytes: 5_000,
+    title: 'fix the build',
+    rootJobId: 'job_root',
+    round: 2,
+    stageHistory: [
+      { stage: 'thinking', startedAt: Date.now() - 60_000, endedAt: Date.now() - 30_000 },
+      { stage: 'tool:bash', startedAt: Date.now() - 30_000 },
+    ],
     ...overrides,
   };
 }
@@ -78,8 +85,9 @@ describe('JobCard', () => {
     vi.clearAllMocks();
   });
 
-  it('shows one progress line, no output body, and the harness/cwd facts', () => {
+  it('shows the title, one progress line, no output body, and the harness/cwd facts', () => {
     renderCard();
+    expect(screen.getByText('fix the build')).toBeInTheDocument();
     expect(screen.getByText('正在跑测试 (4/7)')).toBeInTheDocument();
     expect(screen.getByText('codex')).toBeInTheDocument();
     expect(screen.getByText('E:/Code/shop')).toBeInTheDocument();
@@ -106,7 +114,7 @@ describe('JobCard', () => {
     // faked clock — only the long-press test needs one.
     vi.useRealTimers();
     renderCard();
-    fireEvent.click(screen.getByText('正在跑测试 (4/7)'));
+    fireEvent.click(screen.getByRole('button', { name: /fix the build/ }));
 
     await waitFor(() => expect(fetchBotJobOutput).toHaveBeenCalled());
     // The tail is requested from the end of the log, not from byte 0.

@@ -14,6 +14,27 @@ export function isLiveStatus(status: BotJobStatus): boolean {
   return status === 'queued' || status === 'running';
 }
 
+const JOB_STATUSES: readonly BotJobStatus[] = [
+  'queued',
+  'running',
+  'success',
+  'error',
+  'timeout',
+  'cancelled',
+  'orphaned',
+  'rejected',
+];
+
+/**
+ * Narrow a string from the wire (a socket frame, a transcript segment) to a status.
+ *
+ * The server may grow a status the UI does not know yet; an unknown one must
+ * render as text, not be forced into the wrong badge or tone.
+ */
+export function asJobStatus(value: string | null | undefined): BotJobStatus | undefined {
+  return JOB_STATUSES.find((status) => status === value);
+}
+
 /**
  * i18n key for a status.
  *
@@ -95,4 +116,64 @@ export function tailLines(text: string | null | undefined, max: number): string[
 export function jobElapsedMs(job: BotJobSummary, now: number): number {
   const end = job.endedAt ?? now;
   return Math.max(0, end - job.startedAt);
+}
+
+/**
+ * A cwd narrowed for a card's meta row.
+ *
+ * Cards are narrow and a workspace path is not: keeping the drive (or the leading
+ * segment) plus the last two components says *where* without wrapping the line.
+ * A path that already fits is returned untouched.
+ */
+export function shortenCwd(cwd: string | null | undefined, max = 40): string {
+  if (!cwd) return '';
+  if (cwd.length <= max) return cwd;
+  const parts = cwd.split(/[\\/]+/).filter((part) => part.length > 0);
+  const head = parts.length > 2 && /^[A-Za-z]:$/.test(parts[0] ?? '') ? `${parts[0]}/…` : '…';
+  const tail = parts.slice(-2).join('/');
+  const candidate = tail ? `${head}/${tail}` : head;
+  return candidate.length <= max ? candidate : `…${cwd.slice(-(max - 1))}`;
+}
+
+/** One task family: a root job and the rounds dispatched from it. */
+export interface JobFamily {
+  /** `rootJobId` when the row has one, else the job's own id. */
+  key: string;
+  /** The newest title the family reported. */
+  title: string | null;
+  /** Highest round in the family — what the board's family header shows. */
+  round: number;
+  /** Newest round first. */
+  jobs: BotJobSummary[];
+}
+
+/**
+ * Group a board zone into task families.
+ *
+ * A round is the same task dispatched again (continue, rerun, a retry), and the
+ * server links them through `rootJobId`. Without this the board interleaves the
+ * rounds of different tasks and a reader cannot tell a retry from a new job. A
+ * row from a server that does not send `rootJobId` is its own family, so the
+ * grouping degrades to the flat list instead of dropping rows.
+ *
+ * Family order follows first appearance (the zones are already newest-first);
+ * members are sorted by round, then start time, descending.
+ */
+export function groupJobFamilies(jobs: BotJobSummary[]): JobFamily[] {
+  const groups = new Map<string, BotJobSummary[]>();
+  for (const job of jobs) {
+    const key = job.rootJobId ?? job.id;
+    const members = groups.get(key);
+    if (members) members.push(job);
+    else groups.set(key, [job]);
+  }
+  return [...groups.entries()].map(([key, members]) => {
+    const sorted = [...members].sort((a, b) => b.round - a.round || b.startedAt - a.startedAt);
+    return {
+      key,
+      title: sorted.find((job) => job.title)?.title ?? null,
+      round: Math.max(0, ...sorted.map((job) => job.round)),
+      jobs: sorted,
+    };
+  });
 }

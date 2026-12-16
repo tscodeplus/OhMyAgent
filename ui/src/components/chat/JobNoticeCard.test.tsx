@@ -13,19 +13,42 @@ vi.mock('../../utils/api', () => ({
 
 const liveState = vi.hoisted(() => ({
   event: undefined as
-    { jobId: string; phase: 'progress' | 'final'; text: string; timestamp: number } | undefined,
+    | {
+        jobId: string;
+        phase: 'progress' | 'final';
+        text: string;
+        timestamp: number;
+        title?: string;
+        round?: number;
+        status?: string;
+        elapsedMs?: number;
+        stage?: string | null;
+        stageHistory?: Array<{ stage: string; startedAt: number; endedAt?: number }>;
+        silenceMs?: number;
+        outputChars?: number;
+      }
+    | undefined,
 }));
 
 vi.mock('../../state/bot-progress', () => ({
   useBotJobEvent: () => liveState.event,
-  // The real helper's contract: the last non-empty line of the frame.
-  progressLineFromEvent: (text: string) => {
-    const lines = text
+  // The real helper's contract: structured stage first, then the last non-empty
+  // line of a legacy frame.
+  stageLineFromEvent: (event: { stage?: string | null; text: string } | undefined) => {
+    if (!event) return null;
+    if (event.stage) return event.stage;
+    const lines = event.text
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
     return lines.length > 0 ? lines[lines.length - 1] : null;
   },
+  stageHistoryFromEvent: (event: {
+    stage?: string | null;
+    timestamp: number;
+    stageHistory?: Array<{ stage: string; startedAt: number; endedAt?: number }>;
+  }) =>
+    event.stageHistory ?? (event.stage ? [{ stage: event.stage, startedAt: event.timestamp }] : []),
 }));
 
 import JobNoticeCard from './JobNoticeCard';
@@ -58,6 +81,13 @@ const detail: BotJobDetail = {
   outputTail: null,
   spilled: false,
   triggerMsg: null,
+  title: 'deploy the shop',
+  rootJobId: 'job_root',
+  round: 2,
+  stageHistory: [
+    { stage: 'thinking', startedAt: 1_700_000_000_000, endedAt: 1_700_000_010_000 },
+    { stage: 'tool:bash', startedAt: 1_700_000_010_000, endedAt: 1_700_000_050_000 },
+  ],
 };
 
 describe('JobNoticeCard', () => {
@@ -71,8 +101,9 @@ describe('JobNoticeCard', () => {
   it('stays a one-line note until opened', () => {
     render(<JobNoticeCard jobId="job_1" elapsedMs={89_000} />);
 
-    expect(screen.getByText('job_1')).toBeInTheDocument();
-    expect(screen.getByText('· 1m 29s')).toBeInTheDocument();
+    // The title falls back to the id, and the id chip repeats it in the meta row.
+    expect(screen.getAllByText('job_1').length).toBeGreaterThan(0);
+    expect(screen.getByText('1m 29s')).toBeInTheDocument();
     // Opening is the only thing that costs a request.
     expect(fetchBotJob).not.toHaveBeenCalled();
   });
@@ -82,7 +113,7 @@ describe('JobNoticeCard', () => {
 
     // A reloaded page has no live event and has not fetched the job: the row's
     // own hint is what keeps the header from losing "Done".
-    expect(screen.getByText('· Done')).toBeInTheDocument();
+    expect(screen.getByText('Done')).toBeInTheDocument();
     expect(fetchBotJob).not.toHaveBeenCalled();
   });
 
@@ -110,7 +141,7 @@ describe('JobNoticeCard', () => {
     // The verdict and the duration already say what happened; the final frame's
     // last line is whatever the log happened to end with.
     expect(screen.queryByText(/typescript/)).toBeNull();
-    expect(screen.getByText('· Done')).toBeInTheDocument();
+    expect(screen.getByText('Done')).toBeInTheDocument();
   });
 
   it('opens into the job row and the first output page', async () => {
@@ -124,16 +155,16 @@ describe('JobNoticeCard', () => {
     });
     render(<JobNoticeCard jobId="job_1" />);
 
-    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    fireEvent.click(screen.getByRole('button', { name: /job_1/ }));
 
-    await waitFor(() => expect(screen.getByText('Done')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText('Done').length).toBeGreaterThan(0));
     expect(fetchBotJob).toHaveBeenCalledWith('job_1');
     expect(fetchBotJobOutput).toHaveBeenCalledWith('job_1', { offset: 0, limit: 4000 });
     expect(screen.getByText('win · exec')).toBeInTheDocument();
     // What the job was actually asked to do, not just its verdict.
     expect(screen.getByText('do the thing')).toBeInTheDocument();
     expect(screen.getByText('powershell -File thing.ps1')).toBeInTheDocument();
-    expect(screen.getByText('E:/Code')).toBeInTheDocument();
+    expect(screen.getAllByText('E:/Code').length).toBeGreaterThan(0);
     expect(screen.getByText(/line one/)).toBeInTheDocument();
   });
 
@@ -157,7 +188,7 @@ describe('JobNoticeCard', () => {
       });
     render(<JobNoticeCard jobId="job_1" />);
 
-    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    fireEvent.click(screen.getByRole('button', { name: /job_1/ }));
     await waitFor(() => expect(screen.getByText(/line one/)).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
 
@@ -172,7 +203,7 @@ describe('JobNoticeCard', () => {
     fetchBotJob.mockRejectedValue(new Error('HTTP 404'));
     render(<JobNoticeCard jobId="job_old" fallbackText="[system] job finished" />);
 
-    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    fireEvent.click(screen.getByRole('button', { name: /job_old/ }));
 
     await waitFor(() =>
       expect(screen.getByText(/This job's details could not be read/)).toBeInTheDocument(),

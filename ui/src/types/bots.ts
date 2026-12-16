@@ -18,6 +18,20 @@ export interface BotJobRejection {
   detail?: Record<string, string | number>;
 }
 
+/**
+ * One stretch of a job spent in one stage, as the server's timeline records it.
+ *
+ * `endedAt` is absent while the stage is still running (the last segment of a
+ * live job), so a renderer must not treat its absence as a zero duration.
+ */
+export interface StageSegment {
+  stage: string;
+  /** Epoch ms. */
+  startedAt: number;
+  /** Epoch ms; absent while this stage is still the current one. */
+  endedAt?: number;
+}
+
 /** One job as the board renders it — never the output, only its last line. */
 export interface BotJobSummary {
   id: string;
@@ -43,6 +57,14 @@ export interface BotJobSummary {
    * downloading the whole log (§16.4).
    */
   outputBytes: number;
+  /** Human title of the task; `null` on a row that never got one. */
+  title: string | null;
+  /** The first job of this task's family: every round shares it. */
+  rootJobId: string | null;
+  /** 1-based round within the family (a first dispatch is round 1). */
+  round: number;
+  /** Stage timeline, oldest first; the last segment may still be running. */
+  stageHistory: StageSegment[];
 }
 
 /** A job plus what only the detail page shows. */
@@ -136,6 +158,11 @@ export interface BotOutputPage {
  *
  * The server formats `text` for whatever channel the job came from; the UI only
  * strips the header line, so it never has to understand the server's locale.
+ *
+ * Everything past `timestamp` is optional on purpose: a tab can outlive the
+ * server that pushed the frame (a reload against an older gateway, a replay of a
+ * stored frame), and an old frame must still parse into this type. Consumers
+ * therefore prefer the structured fields when present and fall back to `text`.
  */
 export interface BotJobEvent {
   jobId: string;
@@ -143,6 +170,25 @@ export interface BotJobEvent {
   text: string;
   /** Epoch ms of the message. */
   timestamp: number;
+  /** Human title of the task. */
+  title?: string;
+  /** The first job of this task's family. */
+  rootJobId?: string;
+  /** 1-based round within the family. */
+  round?: number;
+  /** Machine status at the time of the frame (a `BotJobStatus` the server may extend). */
+  status?: string;
+  /** Wall clock of the job when the frame was sent. */
+  elapsedMs?: number;
+  /** Current stage, e.g. `tool:bash`; `null` between stages. */
+  stage?: string | null;
+  /** Stage timeline, oldest first. */
+  stageHistory?: StageSegment[];
+  /** Time since the last output; the card's "quiet for a while" hint. */
+  silenceMs?: number;
+  /** Characters of output so far (never the output itself). */
+  outputChars?: number;
+  exitCode?: number | null;
 }
 
 /** `GET /api/bots` — the overview grid, and the layer's on/off answer (§17.1). */

@@ -4,6 +4,8 @@ import {
   getBotJobEvent,
   progressLineFromEvent,
   recordBotJobEvent,
+  stageHistoryFromEvent,
+  stageLineFromEvent,
   subscribeBotJobEvents,
 } from './bot-progress';
 
@@ -80,5 +82,58 @@ describe('progressLineFromEvent', () => {
     const line = progressLineFromEvent(`header\n${long}`);
     expect(line?.length).toBe(301);
     expect(line?.endsWith('…')).toBe(true);
+  });
+});
+
+describe('structured stage', () => {
+  it('prefers the stage the frame carries over parsing its text', () => {
+    expect(
+      stageLineFromEvent({
+        jobId: 'job_1',
+        phase: 'progress',
+        text: 'header\ntool: bash · npm test',
+        timestamp: 1,
+        stage: 'tool:bash',
+      }),
+    ).toBe('tool:bash');
+  });
+
+  it('falls back to the legacy text when the frame has no stage', () => {
+    // An older server sends no stage field at all; the header-dropping rule is
+    // the only thing left that can turn its text into a line.
+    expect(
+      stageLineFromEvent({
+        jobId: 'job_1',
+        phase: 'progress',
+        text: 'job_1 · 12m\n正在跑测试 (4/7)',
+        timestamp: 1,
+      }),
+    ).toBe('正在跑测试 (4/7)');
+  });
+
+  it('builds a timeline from stageHistory, or from the current stage alone', () => {
+    const history = [
+      { stage: 'thinking', startedAt: 10, endedAt: 20 },
+      { stage: 'tool:bash', startedAt: 20 },
+    ];
+    expect(
+      stageHistoryFromEvent({
+        jobId: 'job_1',
+        phase: 'progress',
+        text: '',
+        timestamp: 1,
+        stageHistory: history,
+      }),
+    ).toEqual(history);
+    expect(
+      stageHistoryFromEvent({
+        jobId: 'job_1',
+        phase: 'progress',
+        text: '',
+        timestamp: 42,
+        stage: 'tool:bash',
+      }),
+    ).toEqual([{ stage: 'tool:bash', startedAt: 42 }]);
+    expect(stageHistoryFromEvent(undefined)).toEqual([]);
   });
 });

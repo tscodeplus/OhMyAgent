@@ -9,14 +9,24 @@
  * and the gateway already serves the job's row and its paged output; the live
  * line is the same `bots.job.updated` event the bot board listens to. So the card
  * is a view over data that exists, not another copy of it in the message.
+ *
+ * The chrome is `TaskCard`'s: the header stays a summary (title, status,
+ * elapsed, live stage) and only expanding fetches the row and the first output
+ * page.
  */
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, Info, Loader2 } from 'lucide-react';
+import { Loader2 } from 'lucide-react';
 import { fetchBotJob, fetchBotJobOutput } from '../../utils/api';
-import { progressLineFromEvent, useBotJobEvent } from '../../state/bot-progress';
+import {
+  stageHistoryFromEvent,
+  stageLineFromEvent,
+  useBotJobEvent,
+} from '../../state/bot-progress';
 import { formatGuardDuration } from '../../utils/format-duration';
+import { asJobStatus } from '../bots/botsModel';
+import TaskCard from '../bots/TaskCard';
 import type { BotJobDetail, BotOutputPage } from '../../types/bots';
 
 /** Bytes per output page: a screenful, and the same order the pane asks for. */
@@ -95,122 +105,115 @@ export default function JobNoticeCard({
   // Only while it is running: a `final` frame's last line is the tail of the
   // log (`-- typescript@5.9.2`, a PowerShell error fragment), which says nothing
   // the verdict and the duration do not already say.
-  const liveLine = live?.phase === 'progress' ? progressLineFromEvent(live.text) : null;
+  const liveLine = live?.phase === 'progress' ? stageLineFromEvent(live) : null;
   const duration =
     typeof elapsedMs === 'number'
-      ? formatGuardDuration(elapsedMs)
+      ? elapsedMs
       : detail && detail.endedAt
-        ? formatGuardDuration(detail.endedAt - detail.startedAt)
-        : undefined;
-  const status = detail
-    ? t(`bots.jobStatus.${detail.status}`, { defaultValue: detail.status })
-    : live?.phase === 'progress'
-      ? t('bots.jobStatus.running')
-      : statusHint
-        ? t(`bots.jobStatus.${statusHint}`, { defaultValue: statusHint })
-        : undefined;
+        ? detail.endedAt - detail.startedAt
+        : live?.elapsedMs;
+  const status =
+    detail?.status ??
+    asJobStatus(live?.status) ??
+    asJobStatus(statusHint) ??
+    (live?.phase === 'progress' ? 'running' : undefined);
+  const stageHistory =
+    live?.phase === 'progress' && (live.stageHistory?.length ?? 0) > 0
+      ? stageHistoryFromEvent(live)
+      : (detail?.stageHistory ?? []);
+  const stage = liveLine ?? stageHistory.at(-1)?.stage ?? null;
 
   return (
-    <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-xs text-neutral-600 sm:py-1 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-1.5 text-left leading-4 sm:py-0.5"
-      >
-        <Info size={13} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate">
-          <span className="font-mono">{jobId}</span>
-          {status ? <span className="opacity-80"> · {status}</span> : null}
-          {duration ? <span className="opacity-80"> · {duration}</span> : null}
-          {!open && liveLine ? <span className="opacity-70"> · {liveLine}</span> : null}
-        </span>
-        {open ? (
-          <ChevronDown size={13} className="shrink-0" />
-        ) : (
-          <ChevronRight size={13} className="shrink-0" />
-        )}
-      </button>
+    <TaskCard
+      title={detail?.title ?? live?.title}
+      jobId={jobId}
+      status={status ?? null}
+      harness={detail?.harness}
+      workerId={detail?.workerId}
+      cwd={detail?.cwd}
+      elapsedMs={duration}
+      stage={stage}
+      stageHistory={stageHistory}
+      silenceMs={live?.silenceMs}
+      round={detail?.round ?? live?.round}
+      outputChars={live?.outputChars}
+      exitCode={detail?.exitCode ?? live?.exitCode}
+      onToggle={() => setOpen((value) => !value)}
+      expanded={open}
+    >
+      {loading ? (
+        <div className="flex items-center gap-2 text-xs opacity-70">
+          <Loader2 size={12} className="animate-spin" />
+          {t('jobNotice.loading')}
+        </div>
+      ) : null}
 
-      {open ? (
-        <div className="mt-2 space-y-2 border-t border-neutral-200 pt-2 dark:border-neutral-700">
-          {loading ? (
-            <div className="flex items-center gap-2 opacity-70">
-              <Loader2 size={12} className="animate-spin" />
-              {t('jobNotice.loading')}
-            </div>
-          ) : null}
-
-          {error ? (
-            <div>
-              <div>{t('jobNotice.unavailable')}</div>
-              <div className="mt-1 font-mono text-[11px] opacity-70">{error}</div>
-              {fallbackText ? (
-                <div className="mt-1 whitespace-pre-wrap text-[11px] opacity-70">
-                  {fallbackText}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {detail ? (
-            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-              <dt className="opacity-60">{t('jobNotice.status')}</dt>
-              <dd>{t(`bots.jobStatus.${detail.status}`, { defaultValue: detail.status })}</dd>
-              <dt className="opacity-60">{t('jobNotice.exitCode')}</dt>
-              <dd>{detail.exitCode ?? '—'}</dd>
-              <dt className="opacity-60">{t('jobNotice.worker')}</dt>
-              <dd className="font-mono">
-                {detail.workerId} · {detail.harness}
-              </dd>
-              <dt className="opacity-60">{t('jobNotice.cwd')}</dt>
-              <dd className="break-all font-mono">{detail.cwd}</dd>
-              <dt className="opacity-60">{t('jobNotice.started')}</dt>
-              <dd>{new Date(detail.startedAt).toLocaleString()}</dd>
-              <dt className="opacity-60">{t('jobNotice.ended')}</dt>
-              <dd>{detail.endedAt ? new Date(detail.endedAt).toLocaleString() : '—'}</dd>
-              {detail.prompt ? (
-                <>
-                  <dt className="opacity-60">{t('jobNotice.task')}</dt>
-                  <dd className="max-h-32 overflow-auto whitespace-pre-wrap break-words">
-                    {detail.prompt}
-                  </dd>
-                </>
-              ) : null}
-              {detail.command ? (
-                <>
-                  <dt className="opacity-60">{t('jobNotice.command')}</dt>
-                  <dd className="max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px]">
-                    {detail.command}
-                  </dd>
-                </>
-              ) : null}
-            </dl>
-          ) : null}
-
-          {output ? (
-            <div>
-              <div className="mb-1 flex items-center justify-between opacity-60">
-                <span>{t('jobNotice.output')}</span>
-                <span>{t('jobNotice.bytes', { n: output.totalBytes })}</span>
-              </div>
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-white p-2 font-mono text-[11px] text-neutral-700 dark:bg-neutral-900 dark:text-neutral-300">
-                {output.text || t('bots.job.noOutput')}
-              </pre>
-              {!output.eof ? (
-                <button
-                  type="button"
-                  onClick={() => void loadMore()}
-                  disabled={loadingMore}
-                  className="mt-1 text-[11px] underline disabled:opacity-50"
-                >
-                  {loadingMore ? t('jobNotice.loading') : t('jobNotice.loadMore')}
-                </button>
-              ) : null}
-            </div>
+      {error ? (
+        <div className="text-xs">
+          <div>{t('jobNotice.unavailable')}</div>
+          <div className="mt-1 font-mono text-[11px] opacity-70">{error}</div>
+          {fallbackText ? (
+            <div className="mt-1 whitespace-pre-wrap text-[11px] opacity-70">{fallbackText}</div>
           ) : null}
         </div>
       ) : null}
-    </div>
+
+      {detail ? (
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+          <dt className="opacity-60">{t('jobNotice.status')}</dt>
+          <dd>{t(`bots.jobStatus.${detail.status}`, { defaultValue: detail.status })}</dd>
+          <dt className="opacity-60">{t('jobNotice.exitCode')}</dt>
+          <dd>{detail.exitCode ?? '—'}</dd>
+          <dt className="opacity-60">{t('jobNotice.worker')}</dt>
+          <dd className="font-mono">
+            {detail.workerId} · {detail.harness}
+          </dd>
+          <dt className="opacity-60">{t('jobNotice.cwd')}</dt>
+          <dd className="break-all font-mono">{detail.cwd}</dd>
+          <dt className="opacity-60">{t('jobNotice.started')}</dt>
+          <dd>{new Date(detail.startedAt).toLocaleString()}</dd>
+          <dt className="opacity-60">{t('jobNotice.ended')}</dt>
+          <dd>{detail.endedAt ? new Date(detail.endedAt).toLocaleString() : '—'}</dd>
+          {detail.prompt ? (
+            <>
+              <dt className="opacity-60">{t('jobNotice.task')}</dt>
+              <dd className="max-h-32 overflow-auto whitespace-pre-wrap break-words">
+                {detail.prompt}
+              </dd>
+            </>
+          ) : null}
+          {detail.command ? (
+            <>
+              <dt className="opacity-60">{t('jobNotice.command')}</dt>
+              <dd className="max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px]">
+                {detail.command}
+              </dd>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
+
+      {output ? (
+        <div>
+          <div className="mb-1 flex items-center justify-between text-xs opacity-60">
+            <span>{t('jobNotice.output')}</span>
+            <span>{t('jobNotice.bytes', { n: output.totalBytes })}</span>
+          </div>
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-white p-2 font-mono text-[11px] text-neutral-700 dark:bg-neutral-900 dark:text-neutral-300">
+            {output.text || t('bots.job.noOutput')}
+          </pre>
+          {!output.eof ? (
+            <button
+              type="button"
+              onClick={() => void loadMore()}
+              disabled={loadingMore}
+              className="mt-1 text-[11px] underline disabled:opacity-50"
+            >
+              {loadingMore ? t('jobNotice.loading') : t('jobNotice.loadMore')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </TaskCard>
   );
 }
