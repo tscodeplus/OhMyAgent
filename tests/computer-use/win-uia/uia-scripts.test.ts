@@ -346,6 +346,8 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('RestoreFg ([IntPtr][int64]$req.restoreTo) $hwnd');
     // Coordinate routes activate first (guarded) and skip PostClick's restore.
     expect(script).toContain('function Activate($hwnd,$th)');
+    // Foreground lock: an ALT tap unlocks the next SetForegroundWindow.
+    expect(script).toContain('keybd_event(0x12,0,0');
     expect(script).toContain("'USER_ACTIVE' 'User is actively using the computer; retry later'");
     expect(script).toContain("'FOCUS_BLOCKED' 'Could not foreground target window'");
     expect(script).toContain('PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0)');

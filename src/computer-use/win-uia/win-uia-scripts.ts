@@ -560,6 +560,7 @@ public class CuaNative {
 [DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
 [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,[MarshalAs(UnmanagedType.LPWStr)]string l);
 [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")]public static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
 [DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
 [DllImport("kernel32.dll")]public static extern uint GetCurrentThreadId();
 [DllImport("user32.dll")]public static extern bool AttachThreadInput(uint a,uint b,bool f);
@@ -683,6 +684,13 @@ function Activate($hwnd,$th) {
   if ($fg -ne $hwnd) {
     $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
     if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+  }
+  if ($N::GetForegroundWindow() -ne $hwnd) {
+    # Foreground lock: a synthetic ALT tap makes the system treat this process
+    # as the last input source, which allows the next SetForegroundWindow.
+    $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
+    Start-Sleep -m 50
+    $N::SetForegroundWindow($hwnd) > $null
   }
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
@@ -1627,6 +1635,7 @@ public class CuaNative {
 [DllImport("user32.dll")]public static extern bool EnumWindows(EnumWindowsProc cb,IntPtr l);
 [DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
 [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")]public static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
 [DllImport("kernel32.dll")]public static extern uint GetCurrentThreadId();
 [DllImport("user32.dll")]public static extern bool AttachThreadInput(uint a,uint b,bool f);
 [DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr h);
@@ -1742,6 +1751,13 @@ function Activate($hwnd,$th) {
   if ($fg -ne $hwnd) {
     $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCurrentThreadId()
     if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
+  }
+  if ($N::GetForegroundWindow() -ne $hwnd) {
+    # Foreground lock: a synthetic ALT tap makes the system treat this process
+    # as the last input source, which allows the next SetForegroundWindow.
+    $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
+    Start-Sleep -m 50
+    $N::SetForegroundWindow($hwnd) > $null
   }
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
