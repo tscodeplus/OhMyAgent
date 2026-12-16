@@ -32,7 +32,7 @@ import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, Clock, ListTodo, Loader2 } from 'lucide-react';
 import ActivityTrace from './ActivityTrace';
 import type { ChatActivity } from '../../state/chat-stream-store';
-import { isRunningJobEvent, useBotJobEvents } from '../../state/bot-progress';
+import { useRunningTasks } from '../../state/bot-progress';
 import { asJobStatus, jobStatusBadgeClass, jobStatusKey } from '../bots/botsModel';
 import { formatToolDuration } from '../../utils/toolLabel';
 import { cn } from '../../lib/utils';
@@ -150,15 +150,7 @@ export default function ActivityDock({
   defaultExpanded?: boolean;
 }) {
   const { t } = useTranslation('common');
-  const events = useBotJobEvents();
-  const running = events.filter(
-    (event) =>
-      isRunningJobEvent(event) &&
-      // A job from another conversation, project or channel must not appear in
-      // this composer. A frame from an older gateway has no chatId: show it
-      // rather than hide a live task we cannot attribute.
-      (!chatId || !event.chatId || event.chatId === chatId),
-  );
+  const running = useRunningTasks(chatId);
   const [tasksOpen, setTasksOpen] = useState(true);
   const [now, setNow] = useState(() => Date.now());
 

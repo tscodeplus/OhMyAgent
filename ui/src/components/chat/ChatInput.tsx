@@ -21,6 +21,7 @@ import { useMediaQuery } from '../../utils/useMediaQuery';
 import { chatStreamStore } from '../../state/chat-stream-store';
 import type { ChatActivity } from '../../state/chat-stream-store';
 import { useChatSending } from '../../state/useChatStream';
+import { useRunningTasks } from '../../state/bot-progress';
 import ActivityDock from './ActivityDock';
 import {
   clearComposer,
@@ -180,7 +181,11 @@ export default function ChatInput({
    * they can never disagree; a centred composer (brand-new conversation) shows
    * neither.
    */
-  const dockVisible = !centered && !!(activity || isThinking);
+  // A background task is activity too: the strip must stay mounted while a job
+  // runs even if this conversation has no turn of its own (a rerun from a card
+  // button, a job dispatched in an earlier turn).
+  const runningTasks = useRunningTasks(projectId ? `webui:${projectId}` : undefined);
+  const dockVisible = !centered && (!!(activity || isThinking) || runningTasks.length > 0);
   const [isDragOver, setIsDragOver] = useState(false);
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);

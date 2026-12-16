@@ -4,6 +4,7 @@ import {
   getBotJobEvent,
   progressLineFromEvent,
   recordBotJobEvent,
+  runningJobEvents,
   stageHistoryFromEvent,
   stageLineFromEvent,
   subscribeBotJobEvents,
@@ -11,6 +12,29 @@ import {
 
 afterEach(() => {
   clearBotJobEvents();
+});
+
+describe('runningJobEvents', () => {
+  it('keeps live frames of this conversation only', () => {
+    const events = [
+      { jobId: 'job_here', phase: 'progress' as const, text: '', timestamp: 1, chatId: 'webui:p1' },
+      {
+        jobId: 'job_there',
+        phase: 'progress' as const,
+        text: '',
+        timestamp: 2,
+        chatId: 'webui:p2',
+      },
+      { jobId: 'job_done', phase: 'final' as const, text: '', timestamp: 3, chatId: 'webui:p1' },
+      // An older gateway sends no chat id: keep it rather than hide a live task.
+      { jobId: 'job_legacy', phase: 'progress' as const, text: '', timestamp: 4 },
+    ];
+
+    expect(runningJobEvents(events, 'webui:p1').map((event) => event.jobId)).toEqual([
+      'job_here',
+      'job_legacy',
+    ]);
+  });
 });
 
 describe('bot job progress store', () => {

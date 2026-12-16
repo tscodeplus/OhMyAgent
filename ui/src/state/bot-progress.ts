@@ -103,6 +103,19 @@ export function isRunningJobEvent(event: BotJobEvent): boolean {
   return !SETTLED_JOB_STATUSES.has(event.status ?? 'running');
 }
 
+/**
+ * The running events of one conversation, newest activity first.
+ *
+ * A job's frame carries the chat that dispatched it; a composer only shows its
+ * own. A frame from an older gateway has no chat id and is kept (hiding a live
+ * task we cannot attribute is worse than showing it).
+ */
+export function runningJobEvents(events: BotJobEvent[], chatId?: string): BotJobEvent[] {
+  return events.filter(
+    (event) => isRunningJobEvent(event) && (!chatId || !event.chatId || event.chatId === chatId),
+  );
+}
+
 /** Subscribe to any event (pages use it to schedule a debounced refetch). */
 export function subscribeBotJobEvents(listener: () => void): () => void {
   listeners.add(listener);
@@ -181,4 +194,9 @@ export function useBotJobEvent(jobId: string | undefined): BotJobEvent | undefin
 /** Every remembered event as a React value, most recently active first. */
 export function useBotJobEvents(): BotJobEvent[] {
   return useSyncExternalStore(subscribeBotJobEvents, listBotJobEvents, () => EMPTY_EVENTS);
+}
+
+/** This conversation's running tasks - what the activity dock and the composer show. */
+export function useRunningTasks(chatId?: string): BotJobEvent[] {
+  return runningJobEvents(useBotJobEvents(), chatId);
 }
