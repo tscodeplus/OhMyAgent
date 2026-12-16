@@ -268,6 +268,7 @@ function formatActionOutcome(base: string, result: ActionResult): string {
       );
     }
   } else {
+    if (result.retryAfterMs !== undefined) lines.push(`Retry after ${result.retryAfterMs} ms`);
     if (result.suggestion) lines.push(`Suggestion: ${result.suggestion}`);
     if (result.retryable === true) {
       lines.push('This may succeed after a snapshot refresh or a short wait.');
@@ -406,6 +407,12 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
             'click_point/double_click/press_key: keep the target window in front for the next actions of the chain (e.g. click an address bar, type, then Enter). The foreground is handed back on stop/release or when the next action runs without keep_foreground.',
         }),
       ),
+      force: Type.Optional(
+        Type.Boolean({
+          description:
+            'click_point/double_click/press_key: override the user-activity guard (proceed even while the user is typing/moving the mouse). Requires approval: the action still declares focus_steal, still restores the foreground, and the result still reports focusStolen/foregroundRestored honestly.',
+        }),
+      ),
       x: Type.Optional(Type.Number({ description: 'X coordinate for click_point' })),
       y: Type.Optional(Type.Number({ description: 'Y coordinate for click_point' })),
       text: Type.Optional(Type.String({ description: 'Text for type_text' })),
@@ -443,6 +450,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         cursor?: string;
         allow_offscreen?: boolean;
         keep_foreground?: boolean;
+        force?: boolean;
         x?: number;
         y?: number;
         text?: string;
@@ -902,6 +910,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               ...(params.keep_foreground !== undefined
                 ? { keepForeground: params.keep_foreground }
                 : {}),
+              ...(params.force === true ? { force: true } : {}),
             });
             if (ptResult.ok) {
               return {
@@ -953,6 +962,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                     ...(params.keep_foreground !== undefined
                       ? { keepForeground: params.keep_foreground }
                       : {}),
+                    ...(params.force === true ? { force: true } : {}),
                   }
                 : {
                     type: 'double_click',
@@ -961,6 +971,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                     ...(params.keep_foreground !== undefined
                       ? { keepForeground: params.keep_foreground }
                       : {}),
+                    ...(params.force === true ? { force: true } : {}),
                   },
             );
             if (dblResult.ok) {
@@ -1042,6 +1053,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
               ...(params.keep_foreground !== undefined
                 ? { keepForeground: params.keep_foreground }
                 : {}),
+              ...(params.force === true ? { force: true } : {}),
             });
             if (result.ok) {
               return {

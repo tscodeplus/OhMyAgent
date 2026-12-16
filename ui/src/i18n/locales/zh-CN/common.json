@@ -804,6 +804,8 @@
       "defaultMaxElementsHint": "view_screen 未传 max_elements 时的分页大小；大窗口可用结果里的 cursor 翻页。",
       "refTtlSeconds": "元素 ref 有效期（秒）",
       "refTtlSecondsHint": "保留型 ref（@<snapshot>:eN）可解析的时长；过期后会返回刷新提示。",
+      "userActiveWaitMs": "等待用户空闲上限（毫秒）",
+      "userActiveWaitMsHint": "前台输入前等待用户停止输入/移动鼠标的上限；0 = 只检查一次，用户仍在操作时立即拒绝。",
       "deviceRestartHint": "设备、协议和连接参数在网关启动时加载；保存后需要重启生效。",
       "deviceTokenHint": "可直接填写 Token，或用 ${ENV_VAR} 引用 .env 中的值。",
       "localProviderHint": "local 表示运行网关的这台机器本身。",

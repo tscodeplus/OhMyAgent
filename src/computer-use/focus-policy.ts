@@ -13,6 +13,22 @@ export const FOCUS_FALLBACK_APPROVAL_REASON =
 
 const FOCUS_FALLBACK_ACTIONS = new Set(['click_point', 'press_key', 'drag']);
 
+export const FORCE_OVERRIDE_APPROVAL_REASON =
+  'force=true overrides the user-activity guard for this foreground/physical action. It never bypasses the declared focus_steal requirement or the foreground hand-back, and it needs explicit approval regardless of focus_fallback_policy.';
+
+/**
+ * True when the tool args ask to override the user-activity guard. `force`
+ * is the tool parameter; `forceForeground`/`force_foreground` are accepted
+ * aliases so a caller spelling the intent out still gets the approval gate.
+ */
+export function isComputerUseForceOverride(args: unknown): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const record = args as Record<string, unknown>;
+  return (
+    record.force === true || record.forceForeground === true || record.force_foreground === true
+  );
+}
+
 /** Tool action names mapped onto the provider action vocabulary. */
 const TOOL_ACTION_TYPES: Record<string, ActionType> = {
   click: 'click_element',

@@ -523,6 +523,43 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(defaulted).not.toContain('userActiveMs=');
   });
 
+  it('forwards force and userActiveWaitMs on foreground-capable actions', async () => {
+    const { pool, execMock } = createMockSSHPool({
+      'Invoke-Expression': okRun,
+    });
+
+    const result = await performWin32Action(
+      pool,
+      { type: 'press_key', key: 'Enter', force: true },
+      '0x10f4',
+      { userActiveWaitMs: 500 },
+    );
+
+    expect(result.ok).toBe(true);
+    const written = sentScripts(execMock.mock.calls);
+    expect(written).toContain('force=$true');
+    expect(written).toContain('userActiveWaitMs=500');
+    // Absent options keep the payload unchanged.
+    expect(written).not.toContain('force=$false');
+  });
+
+  it('maps USER_ACTIVE retryAfterMs from the one-shot error payload', async () => {
+    const { pool } = createMockSSHPool({
+      'Invoke-Expression': {
+        stdout:
+          '{"ok":false,"error":{"code":"USER_ACTIVE","message":"User is actively using the computer","retryAfterMs":1500}}',
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performWin32Action(pool, { type: 'press_key', key: 'Enter' }, '0x10f4');
+
+    expect(result.ok).toBe(false);
+    expect(result.retryAfterMs).toBe(1500);
+    expect(result.retryable).toBe(true);
+  });
+
   it('press_key rejects invalid keys', async () => {
     const { pool } = createMockSSHPool({});
     const result = await performWin32Action(pool, { type: 'press_key', key: 'Shift+X' });

@@ -41,6 +41,8 @@ export interface LocalWindowsProviderOptions {
   uiaConnectTimeoutMs?: number;
   /** IUIAutomation2.TransactionTimeout forwarded to the resident helper (B1). */
   uiaTransactionTimeoutMs?: number;
+  /** Bounded wait (ms) for the user to go idle before a foreground input. */
+  userActiveWaitMs?: number;
 }
 
 /**
@@ -100,6 +102,7 @@ interface UiaActionMeta {
   observedChanges?: Record<string, unknown>;
   retryable?: boolean;
   suggestion?: string;
+  retryAfterMs?: number;
 }
 
 /** Structured recovery hints for known helper error codes. */
@@ -163,6 +166,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   private readonly _providedClient?: UiaRequester;
   private readonly _uiaConnectTimeoutMs?: number;
   private readonly _uiaTransactionTimeoutMs?: number;
+  private readonly _userActiveWaitMs?: number;
   private _client?: UiaRequester;
   /** B4: one cached tree per lease; TTL- and size-bounded, dropped after writes. */
   private readonly _stateCache = new Map<
@@ -181,6 +185,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     this._providedClient = options?.client;
     this._uiaConnectTimeoutMs = options?.uiaConnectTimeoutMs;
     this._uiaTransactionTimeoutMs = options?.uiaTransactionTimeoutMs;
+    this._userActiveWaitMs = options?.userActiveWaitMs;
     this.providerId = options?.providerId ?? 'windows:local';
     this.capabilities =
       options?.capabilities ??
@@ -630,10 +635,20 @@ export class LocalWindowsProvider implements ComputerUseProvider {
   private _foregroundPayload(
     action: Action,
     state?: { foregroundToRestore?: number },
-  ): { keepForeground?: boolean; restoreTo?: number } {
-    if (action.keepForeground === true) return { keepForeground: true };
+  ): {
+    keepForeground?: boolean;
+    restoreTo?: number;
+    userActiveWaitMs?: number;
+    force?: boolean;
+  } {
+    const guard =
+      this._userActiveWaitMs !== undefined ? { userActiveWaitMs: this._userActiveWaitMs } : {};
+    const force = action.force === true ? { force: true } : {};
+    if (action.keepForeground === true) return { keepForeground: true, ...guard, ...force };
     const pending = state?.foregroundToRestore;
-    return typeof pending === 'number' && pending !== 0 ? { restoreTo: pending } : {};
+    return typeof pending === 'number' && pending !== 0
+      ? { restoreTo: pending, ...guard, ...force }
+      : { ...guard, ...force };
   }
 
   /**
@@ -676,6 +691,9 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         ...(typeof res.error?.foregroundRestored === 'boolean'
           ? { foregroundRestored: res.error.foregroundRestored }
           : {}),
+        ...(typeof res.error?.retryAfterMs === 'number'
+          ? { retryAfterMs: res.error.retryAfterMs }
+          : {}),
         ...errorRecovery(res.error?.code),
       };
     }
@@ -699,6 +717,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         : {}),
       ...(typeof r.retryable === 'boolean' ? { retryable: r.retryable } : {}),
       ...(typeof r.suggestion === 'string' && r.suggestion ? { suggestion: r.suggestion } : {}),
+      ...(typeof r.retryAfterMs === 'number' ? { retryAfterMs: r.retryAfterMs } : {}),
     };
   }
 }

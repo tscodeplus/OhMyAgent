@@ -271,7 +271,7 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain("New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8");
     expect(script).toContain('function WaitUserIdle($maxWaitMs)');
     expect(script).toContain('(InputEventsIn 1000) -le 2');
-    expect(script).toContain('-not (WaitUserIdle 2000)');
+    expect(script).toContain('-not (WaitUserIdle $waitMs)');
     expect(script).toContain('function RestoreFg($prev,$tgt)');
     expect(script).toContain('$N::GetForegroundWindow() -ne $tgt');
     // PostClick reuses the helper for its own foreground restore.
@@ -347,12 +347,12 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('$req.restoreTo');
     expect(script).toContain('RestoreFg ([IntPtr][int64]$req.restoreTo) $hwnd');
     // Coordinate routes activate first (guarded) and skip PostClick's restore.
-    expect(script).toContain('function Activate($hwnd,$th)');
+    expect(script).toContain('function Activate($hwnd,$th,$force,$waitMs)');
     // Foreground lock: an ALT tap unlocks the next SetForegroundWindow.
     expect(script).toContain('keybd_event(0x12,0,0');
     // Transient user activity is waited out (bounded) before refusing.
     expect(script).toContain('function WaitUserIdle($maxWaitMs)');
-    expect(script).toContain('-not (WaitUserIdle 2000)');
+    expect(script).toContain('-not (WaitUserIdle $waitMs)');
     expect(script).toContain("'USER_ACTIVE' 'User is actively using the computer; retry later'");
     expect(script).toContain("'FOCUS_BLOCKED' 'Could not foreground target window'");
     expect(script).toContain('PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0)');
@@ -488,6 +488,91 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('_walker=uia.get_RawViewWalker()');
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');
+  });
+});
+
+describe('Computer Use hardening (user-active wait, force, semantic keys, retryAfterMs)', () => {
+  const script = buildWinUiaServerScript();
+  const once = buildWinUiaOnceScript('press-key', { hwnd: 4340, key: 'Enter' });
+
+  it('ITEM 1: uses the configured user-active wait with a 2000ms default', () => {
+    expect(script).toContain(
+      '$waitMs=$req.userActiveWaitMs; if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }',
+    );
+    expect(once).toContain(
+      '$waitMs=$R.userActiveWaitMs; if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }',
+    );
+    for (const s of [script, once]) {
+      expect(s).toContain('WaitUserIdle $waitMs');
+      // Bounded: the wait is a 200ms-step loop capped by the caller value.
+      expect(s).toContain('while ($waited -lt $maxWaitMs)');
+      expect(s).toContain('Start-Sleep -m 200; $waited+=200');
+    }
+    // 0 waits for nothing: the first activity check decides before the loop.
+    const wait = script.slice(
+      script.indexOf('function WaitUserIdle($maxWaitMs)'),
+      script.indexOf('# Return the foreground'),
+    );
+    expect(wait.indexOf('(InputEventsIn 1000) -le 2')).toBeLessThan(wait.indexOf('while ('));
+    // The payload field is emitted only when explicitly provided.
+    const withWait = buildWinUiaOnceScript('press-key', {
+      hwnd: 4340,
+      key: 'Enter',
+      userActiveWaitMs: 500,
+    });
+    expect(withWait).toContain('userActiveWaitMs=500');
+    expect(once).not.toContain('userActiveWaitMs=');
+  });
+
+  it('ITEM 2: Enter/Space try the semantic default action before physical keys', () => {
+    // Raw COM patterns only: Invoke/InvokePattern and LegacyIAccessible.
+    expect(script).toContain('public static string KeyDefaultAction(object el, string key)');
+    expect(script).toContain('if (key=="Enter") { if (Invoke(el)) return "uia:InvokePattern"; }');
+    expect(script).toContain(
+      'else if (key=="Space") { if (LegacyDefault(el)) return "uia:LegacyDefaultAction"; }',
+    );
+    expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
+    // Both templates call it right before the foreground/SendKeys fallback and
+    // report the mechanism without claiming focus or a witness.
+    for (const s of [script, once]) {
+      expect(s).toContain('[CuaUia]::KeyDefaultAction(');
+      expect(s).toContain('mechanism=$semMech;focusStolen=$false}');
+    }
+    expect(script).toContain('[CuaUia]::KeyDefaultAction($fe,$req.key)');
+    expect(once).toContain('[CuaUia]::KeyDefaultAction($fe,$R.key)');
+    // No fake witness: the semantic OK line has no verified/observedChanges.
+    const semantic = script.slice(
+      script.indexOf('[CuaUia]::KeyDefaultAction($fe,$req.key)'),
+      script.indexOf('$sk=SK $req.key'),
+    );
+    expect(semantic).not.toContain('verified=');
+    expect(semantic).not.toContain('observedChanges=');
+  });
+
+  it('ITEM 3: force skips the user-activity refusal but keeps focus/restore logic', () => {
+    expect(script).toContain('$req.force -ne $true');
+    expect(once).toContain('$R.force -ne $true');
+    // focus_steal declaration and foreground hand-back are not bypassed.
+    expect(script).toContain('if ($req.focusSteal -ne $true)');
+    expect(script).toContain('RestoreFg $prevFg $hwnd');
+    // Coordinate activation receives force and the wait.
+    expect(script).toContain('Activate $hwnd $th $req.force $req.userActiveWaitMs');
+    expect(buildWinUiaOnceScript('click-point', { x: 10, y: 20 })).toContain(
+      'Activate $hwnd $th $R.force $R.userActiveWaitMs',
+    );
+    const forced = buildWinUiaOnceScript('press-key', { hwnd: 4340, key: 'Enter', force: true });
+    expect(forced).toContain('force=$true');
+    expect(once).not.toContain('force=');
+  });
+
+  it('ITEM 4: USER_ACTIVE errors carry retryAfterMs metadata', () => {
+    expect(script).toContain(
+      "'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}",
+    );
+    expect(script.match(/retryAfterMs=1000/g)?.length).toBeGreaterThanOrEqual(4);
+    expect(once).toContain(
+      "'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}",
+    );
   });
 });
 

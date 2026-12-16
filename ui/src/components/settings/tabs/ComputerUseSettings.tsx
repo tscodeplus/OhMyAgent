@@ -348,6 +348,9 @@ export default function ComputerUseSettings({
   const refTtlSeconds = String(
     getField('computerUse.refTtlSeconds', asString(cu.refTtlSeconds) || '900'),
   );
+  const userActiveWaitMs = String(
+    getField('computerUse.userActiveWaitMs', asString(cu.userActiveWaitMs) || '2000'),
+  );
 
   const rules: RequiredFieldRule[] = [];
   if (enabled) {
@@ -441,6 +444,20 @@ export default function ComputerUseSettings({
               />
               <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                 {t('settings.computer.refTtlSecondsHint')}
+              </p>
+            </div>
+            <div>
+              <Input
+                label={t('settings.computer.userActiveWaitMs')}
+                type="number"
+                min={0}
+                value={userActiveWaitMs}
+                onChange={(e) =>
+                  setField('computerUse.userActiveWaitMs', Number(e.target.value) || 0)
+                }
+              />
+              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                {t('settings.computer.userActiveWaitMsHint')}
               </p>
             </div>
           </div>

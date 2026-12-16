@@ -70,6 +70,7 @@ export async function createComputerUseServices(
       logger,
       uiaConnectTimeoutMs: cuaSettings.uiaConnectTimeoutMs,
       uiaTransactionTimeoutMs: cuaSettings.uiaTransactionTimeoutMs,
+      userActiveWaitMs: cuaSettings.userActiveWaitMs,
     });
     localPlatform = 'windows';
   } else if (process.platform === 'darwin' && !isTermux) {
@@ -109,7 +110,7 @@ export async function createComputerUseServices(
         continue;
       }
 
-      const provider = createDeviceProvider(device, logger);
+      const provider = createDeviceProvider(device, logger, cuaSettings);
       if (!provider) continue;
       devices.register({
         deviceId: device.deviceId,
@@ -169,6 +170,7 @@ export async function createComputerUseServices(
 function createDeviceProvider(
   device: ComputerUseDeviceSettings,
   logger: Logger,
+  cuaSettings: ReturnType<typeof normalizeComputerUseSettings>,
 ): ComputerUseProvider | undefined {
   switch (device.provider) {
     case 'windows-helper':
@@ -214,7 +216,12 @@ function createDeviceProvider(
         hostKeyChecking: ssh.hostKeyChecking,
         knownHostsPath: ssh.knownHostsPath || undefined,
       });
-      return new SSHComputerUseProvider({ sshPool, ssh, logger });
+      return new SSHComputerUseProvider({
+        sshPool,
+        ssh,
+        logger,
+        userActiveWaitMs: cuaSettings.userActiveWaitMs,
+      });
     }
 
     default:

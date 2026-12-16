@@ -701,6 +701,9 @@ export interface ComputerUseConfig {
   uiaConnectTimeoutMs?: number;
   /** UIA transaction timeout (ms) for the Windows helper. */
   uiaTransactionTimeoutMs?: number;
+  /** Bounded wait (ms) for the user to go idle before a foreground input
+   *  (0 = check once and refuse when active). Default 2000. */
+  userActiveWaitMs?: number;
   /** Named machines; protocol is a per-device implementation detail. */
   devices?: Record<string, ComputerUseDeviceConfig>;
   /** Device used when a tool call does not name one. */

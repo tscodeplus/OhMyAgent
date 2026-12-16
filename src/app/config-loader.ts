@@ -1589,6 +1589,12 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
               : cuCfg.uiaTransactionTimeoutMs !== undefined
                 ? num(cuCfg.uiaTransactionTimeoutMs, 5000, 'cuCfg.uiaTransactionTimeoutMs')
                 : undefined,
+          userActiveWaitMs:
+            cuCfg.user_active_wait_ms !== undefined
+              ? num(cuCfg.user_active_wait_ms, 2000, 'cuCfg.user_active_wait_ms')
+              : cuCfg.userActiveWaitMs !== undefined
+                ? num(cuCfg.userActiveWaitMs, 2000, 'cuCfg.userActiveWaitMs')
+                : undefined,
           devices: cuDevices ? mapComputerUseDevices(cuDevices) : undefined,
           defaultDevice: cuCfg.default_device
             ? str(cuCfg.default_device, '', 'cuCfg.default_device')
@@ -2247,6 +2253,9 @@ export function jsConfigToYaml(
         }
         if (cu.uiaTransactionTimeoutMs !== undefined) {
           c.uia_transaction_timeout_ms = cu.uiaTransactionTimeoutMs;
+        }
+        if (cu.userActiveWaitMs !== undefined) {
+          c.user_active_wait_ms = cu.userActiveWaitMs;
         }
         if (cu.devices !== undefined) {
           const devices = toYamlComputerUseDevices(cu.devices);

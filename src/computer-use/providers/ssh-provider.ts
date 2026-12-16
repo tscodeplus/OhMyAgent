@@ -85,6 +85,8 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   private readonly sshPool: SSHPool;
   private readonly ssh: ComputerUseSSHSettings;
   private readonly logger?: Logger;
+  /** Bounded wait (ms) for the user to go idle before a Windows foreground input. */
+  private readonly _userActiveWaitMs?: number;
 
   /** Cache for remote OS detection (null = not yet detected). */
   private _remotePlatform: string | null = null;
@@ -97,10 +99,16 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   /** Timestamp of the cached Linux probe, invalidated on the OS TTL. */
   private _linuxSessionDetectedAt = 0;
 
-  constructor(options: { sshPool: SSHPool; ssh: ComputerUseSSHSettings; logger?: Logger }) {
+  constructor(options: {
+    sshPool: SSHPool;
+    ssh: ComputerUseSSHSettings;
+    logger?: Logger;
+    userActiveWaitMs?: number;
+  }) {
     this.sshPool = options.sshPool;
     this.ssh = options.ssh;
     this.logger = options.logger;
+    this._userActiveWaitMs = options.userActiveWaitMs;
   }
 
   // -----------------------------------------------------------------------
@@ -456,6 +464,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         counted.runner,
         action,
         providerState?.windowId || lease.windowId,
+        { userActiveWaitMs: this._userActiveWaitMs },
       );
       return result.platformCalls !== undefined
         ? result

@@ -42,6 +42,19 @@ describe('normalizeComputerUseSettings — devices', () => {
     ).toThrow(/focus_fallback_policy/);
   });
 
+  it('normalizes the user-active wait with a 2000ms default and allows 0', () => {
+    expect(normalizeComputerUseSettings(base()).userActiveWaitMs).toBe(2000);
+    expect(normalizeComputerUseSettings(base({ userActiveWaitMs: 750 })).userActiveWaitMs).toBe(
+      750,
+    );
+    // 0 is meaningful: check activity once and refuse immediately.
+    expect(normalizeComputerUseSettings(base({ userActiveWaitMs: 0 })).userActiveWaitMs).toBe(0);
+    expect(normalizeComputerUseSettings({ ...base(), enabled: false }).userActiveWaitMs).toBe(2000);
+    expect(() => normalizeComputerUseSettings(base({ userActiveWaitMs: -1 }))).toThrow(
+      /non-negative/,
+    );
+  });
+
   it('parses explicit devices with flat connection fields', () => {
     const settings = normalizeComputerUseSettings(
       base({

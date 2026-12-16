@@ -20,6 +20,8 @@ export interface WindowsHelperProviderOptions {
   /** Bearer token configured on the helper. */
   token?: string;
   logger?: Logger;
+  /** Bounded wait (ms) for the user to go idle before a foreground input. */
+  userActiveWaitMs?: number;
 }
 
 export class WindowsHelperProvider extends LocalWindowsProvider {
@@ -27,6 +29,7 @@ export class WindowsHelperProvider extends LocalWindowsProvider {
     super({
       logger: options.logger,
       providerId: WINDOWS_HELPER_PROVIDER_ID,
+      userActiveWaitMs: options.userActiveWaitMs,
       client: new RemoteUiaClient({
         baseUrl: options.url,
         token: options.token,

@@ -38,6 +38,7 @@ interface WinUiaError {
   message?: unknown;
   focusStolen?: unknown;
   foregroundRestored?: unknown;
+  retryAfterMs?: unknown;
 }
 
 interface OnceResult {
@@ -138,6 +139,9 @@ function mapWin32ActionResult(
       ? { foregroundRestored: once.error.foregroundRestored }
       : {}),
     ...errorRecoveryForCode(code),
+    ...(typeof once.error?.retryAfterMs === 'number'
+      ? { retryAfterMs: once.error.retryAfterMs }
+      : {}),
   };
 }
 
@@ -178,7 +182,13 @@ async function runWin32Once(
     return {
       ok: false,
       error: isRecord(parsed.error)
-        ? { code: parsed.error.code, message: parsed.error.message }
+        ? {
+            code: parsed.error.code,
+            message: parsed.error.message,
+            ...(typeof parsed.error.retryAfterMs === 'number'
+              ? { retryAfterMs: parsed.error.retryAfterMs }
+              : {}),
+          }
         : { code: 'SERVER_ERROR', message: 'UIA script failed' },
     };
   } catch (err) {
@@ -313,11 +323,14 @@ async function runWin32ClickPoint(
   x: number,
   y: number,
   keepForeground = false,
+  options: Win32ActionOptions = {},
+  force = false,
 ): Promise<ActionResult> {
   const once = await runWin32Once(runner, 'click-point', {
     x,
     y,
     ...(keepForeground ? { keepForeground: true } : {}),
+    ...guardPayload(options, force),
   });
   return mapWin32ActionResult(actionType, once, 'UIA click failed', keepForeground);
 }
@@ -329,11 +342,14 @@ async function runWin32DoubleClick(
   x: number,
   y: number,
   keepForeground = false,
+  options: Win32ActionOptions = {},
+  force = false,
 ): Promise<ActionResult> {
   const once = await runWin32Once(runner, 'double-click', {
     x,
     y,
     ...(keepForeground ? { keepForeground: true } : {}),
+    ...guardPayload(options, force),
   });
   return mapWin32ActionResult(actionType, once, 'UIA double-click failed', keepForeground);
 }
@@ -347,10 +363,29 @@ async function runWin32DoubleClick(
  *   scroll-without-element targeting); unknown windows fall back to the
  *   foreground window inside the script.
  */
+export interface Win32ActionOptions {
+  /** Bounded wait (ms) for the user to go idle before a foreground input. */
+  userActiveWaitMs?: number;
+}
+
+/** Guard fields shared by every foreground-capable one-shot payload. */
+function guardPayload(
+  options: Win32ActionOptions,
+  force: boolean,
+): { userActiveWaitMs?: number; force?: boolean } {
+  return {
+    ...(options.userActiveWaitMs !== undefined
+      ? { userActiveWaitMs: options.userActiveWaitMs }
+      : {}),
+    ...(force ? { force: true } : {}),
+  };
+}
+
 export async function performWin32Action(
   runner: ExecRunner,
   action: Action,
   windowId?: string,
+  options: Win32ActionOptions = {},
 ): Promise<ActionResult> {
   const hwnd = parseWin32WindowId(windowId);
 
@@ -372,6 +407,9 @@ export async function performWin32Action(
           action.type,
           Math.round(b.x + b.width / 2),
           Math.round(b.y + b.height / 2),
+          false,
+          options,
+          action.force === true,
         );
       }
       const once = await runWin32Once(runner, 'click-element', {
@@ -388,6 +426,8 @@ export async function performWin32Action(
         action.x ?? 0,
         action.y ?? 0,
         action.keepForeground === true,
+        options,
+        action.force === true,
       );
     }
 
@@ -437,6 +477,7 @@ export async function performWin32Action(
         hwnd,
         focusSteal: action.effects?.includes('focus_steal') === true,
         ...(action.keepForeground === true ? { keepForeground: true } : {}),
+        ...guardPayload(options, action.force === true),
       });
       return mapWin32ActionResult(
         action.type,
@@ -477,6 +518,8 @@ export async function performWin32Action(
           Math.round(b.x + b.width / 2),
           Math.round(b.y + b.height / 2),
           action.keepForeground === true,
+          options,
+          action.force === true,
         );
       }
       return runWin32DoubleClick(
@@ -485,6 +528,8 @@ export async function performWin32Action(
         action.x ?? 0,
         action.y ?? 0,
         action.keepForeground === true,
+        options,
+        action.force === true,
       );
     }
 

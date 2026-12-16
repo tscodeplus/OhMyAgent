@@ -26,6 +26,7 @@ export type ActionResultMeta = Pick<
   | 'observedChanges'
   | 'retryable'
   | 'suggestion'
+  | 'retryAfterMs'
 >;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -56,6 +57,9 @@ export function extractActionMeta(parsed: unknown): ActionResultMeta {
   }
   if (typeof parsed.verified === 'boolean') meta.verified = parsed.verified;
   if (typeof parsed.retryable === 'boolean') meta.retryable = parsed.retryable;
+  if (typeof parsed.retryAfterMs === 'number' && isFinite(parsed.retryAfterMs)) {
+    meta.retryAfterMs = parsed.retryAfterMs;
+  }
   if (isRecord(parsed.observedChanges)) {
     meta.observedChanges = parsed.observedChanges;
   }
@@ -90,6 +94,7 @@ export function errorRecoveryForCode(code: string | undefined): ActionResultMeta
     case 'USER_ACTIVE':
       return {
         retryable: true,
+        retryAfterMs: 1000,
         suggestion: 'The user is actively using the computer; wait for input to settle and retry.',
       };
     case 'FOCUS_BLOCKED':

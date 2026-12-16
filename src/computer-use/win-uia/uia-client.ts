@@ -30,6 +30,8 @@ export interface UiaErrorInfo {
   /** Focus evidence reported by a foreground fallback that failed. */
   focusStolen?: boolean;
   foregroundRestored?: boolean;
+  /** Suggested delay before retrying (e.g. the user was active), in ms. */
+  retryAfterMs?: number;
 }
 
 export type UiaResult = { ok: true; result: unknown } | { ok: false; error: UiaErrorInfo };

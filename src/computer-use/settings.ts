@@ -82,6 +82,9 @@ export interface ComputerUseSettings {
   uiaConnectTimeoutMs: number;
   /** UIA transaction timeout in ms, forwarded to the Windows helper. */
   uiaTransactionTimeoutMs: number;
+  /** Bounded wait (ms) for the user to go idle before a foreground input;
+   *  0 = check once and refuse when active. */
+  userActiveWaitMs: number;
   /** Devices are the only way to configure Computer Use; there is no global
    *  provider anymore. */
   devices: ComputerUseDeviceSettings[];
@@ -125,6 +128,7 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
       defaultMaxElements: DEFAULT_MAX_ELEMENTS,
       uiaConnectTimeoutMs: DEFAULT_UIA_CONNECT_TIMEOUT_MS,
       uiaTransactionTimeoutMs: DEFAULT_UIA_TRANSACTION_TIMEOUT_MS,
+      userActiveWaitMs: DEFAULT_USER_ACTIVE_WAIT_MS,
       devices: [],
       defaultDevice: undefined,
     };
@@ -147,6 +151,7 @@ export function normalizeComputerUseSettings(cfg?: ComputerUseConfig): ComputerU
       cfg.uiaTransactionTimeoutMs,
       DEFAULT_UIA_TRANSACTION_TIMEOUT_MS,
     ),
+    userActiveWaitMs: normalizeNonNegativeInt(cfg.userActiveWaitMs, DEFAULT_USER_ACTIVE_WAIT_MS),
     devices: normalizeDevices(cfg),
     defaultDevice: cfg.defaultDevice?.trim() || undefined,
   };
@@ -157,12 +162,22 @@ export const DEFAULT_REF_TTL_MS = DEFAULT_REF_TTL_SECONDS * 1000;
 export const DEFAULT_MAX_ELEMENTS = 100;
 export const DEFAULT_UIA_CONNECT_TIMEOUT_MS = 2_000;
 export const DEFAULT_UIA_TRANSACTION_TIMEOUT_MS = 5_000;
+export const DEFAULT_USER_ACTIVE_WAIT_MS = 2_000;
 
 function normalizePositiveInt(value: unknown, fallback: number): number {
   if (value === undefined || value === null || value === '') return fallback;
   const parsed = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     throw new Error(`computer_use: expected a positive number, got "${String(value)}"`);
+  }
+  return Math.floor(parsed);
+}
+
+function normalizeNonNegativeInt(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`computer_use: expected a non-negative number, got "${String(value)}"`);
   }
   return Math.floor(parsed);
 }

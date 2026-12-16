@@ -394,6 +394,13 @@ public static class CuaUia {
   try { return p.get_CurrentValue(); } catch { return double.NaN; }
  }
  public static bool LegacyDefault(object el) { var p=AsPattern<IUiaLegacyPattern>(el, LegacyId); if (p==null) return false; try { p.DoDefaultAction(); return true; } catch { return false; } }
+ // Enter/Space semantic default action (Invoke / Legacy DoDefaultAction); empty when unavailable.
+ public static string KeyDefaultAction(object el, string key) {
+  if (el==null) return "";
+  if (key=="Enter") { if (Invoke(el)) return "uia:InvokePattern"; }
+  else if (key=="Space") { if (LegacyDefault(el)) return "uia:LegacyDefaultAction"; }
+  return "";
+ }
  public static bool SetValue(object el, string text) {
   if (el==null) return false; text=text ?? "";
   var v=AsPattern<IUiaValuePattern>(el, ValueId);
@@ -688,9 +695,10 @@ function RestoreFg($prev,$tgt) {
 # Foreground a target for an explicit keep-foreground chain: the same guarded
 # SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
-function Activate($hwnd,$th) {
+function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
-  if ($th -gt 0 -and -not (WaitUserIdle 2000)) { return 'USER_ACTIVE' }
+  if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+  if ($th -gt 0 -and $force -ne $true -and -not (WaitUserIdle $waitMs)) { return 'USER_ACTIVE' }
   $N::SetForegroundWindow($hwnd) > $null
   $fg=$N::GetForegroundWindow()
   if ($fg -ne $hwnd) {
@@ -1018,6 +1026,8 @@ else {
 # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
 #    keys without text semantics: foreground the target and inject a
 #    real key (same trade-off as Linux xdotool).
+$semMech=[CuaUia]::KeyDefaultAction($fe,$req.key)
+if ($semMech) { OK $id @{key=$req.key;mechanism=$semMech;focusStolen=$false}; break }
 $sk=SK $req.key
 if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
@@ -1029,7 +1039,8 @@ if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key rout
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+$waitMs=$req.userActiveWaitMs; if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+if ($th -gt 0 -and $req.force -ne $true -and -not (WaitUserIdle $waitMs)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 }
 $N::SetForegroundWindow($hwnd) > $null
 $fg=$N::GetForegroundWindow()
@@ -1082,6 +1093,8 @@ else {
 # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
 #    keys without text semantics: foreground the target and inject a
 #    real key (same trade-off as Linux xdotool).
+$semMech=[CuaUia]::KeyDefaultAction($fe,$req.key)
+if ($semMech) { OK $id @{key=$req.key;mechanism=$semMech;focusStolen=$false}; break }
 $sk=SK $req.key
 if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
@@ -1093,7 +1106,8 @@ if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key rout
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+$waitMs=$req.userActiveWaitMs; if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+if ($th -gt 0 -and $req.force -ne $true -and -not (WaitUserIdle $waitMs)) { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 }
 $N::SetForegroundWindow($hwnd) > $null
 $fg=$N::GetForegroundWindow()
@@ -1309,8 +1323,8 @@ $keepFg=($req.keepForeground -eq $true)
 $restoreTo=[int64]$req.restoreTo
 if ($keepFg) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-$act=Activate $hwnd $th
-if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+$act=Activate $hwnd $th $req.force $req.userActiveWaitMs
+if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
 PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0) > $null
@@ -1339,8 +1353,8 @@ $keepFg=($req.keepForeground -eq $true)
 $restoreTo=[int64]$req.restoreTo
 if ($keepFg) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-$act=Activate $hwnd $th
-if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+$act=Activate $hwnd $th $req.force $req.userActiveWaitMs
+if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
 PostClick $hwnd $req.x $req.y 2 ($keepFg -or $restoreTo -ne 0) > $null
@@ -1457,6 +1471,12 @@ export interface WinUiaOncePayload {
    *  input events over a 1s window and rejects at >2/s - a human at the keys,
    *  not a wireless idle poke). */
   userActiveMs?: number;
+  /** Bounded wait (ms) for the user to go idle before a foreground input;
+   *  0 = check once and refuse when active. Default 2000. */
+  userActiveWaitMs?: number;
+  /** Approval-gated override: skip the user-activity refusal (never the
+   *  focus_steal declaration or the foreground restore). */
+  force?: boolean;
   /** Foreground fallback is policy-approved (declared focus_steal effect). */
   focusSteal?: boolean;
   /** Keep the target in front for the next action instead of handing it back. */
@@ -1605,6 +1625,9 @@ function buildOnceRequestLiteral(cmd: WinUiaOnceCommand, payload: WinUiaOncePayl
   // Only emitted when explicitly provided - num() would force `=0` on
   // undefined and silently disable the user-activity guard.
   if (payload.userActiveMs !== undefined) parts.push(num('userActiveMs', payload.userActiveMs));
+  if (payload.userActiveWaitMs !== undefined)
+    parts.push(num('userActiveWaitMs', payload.userActiveWaitMs));
+  if (payload.force !== undefined) parts.push(`force=${payload.force ? '$true' : '$false'}`);
   if (payload.focusSteal !== undefined)
     parts.push(`focusSteal=${payload.focusSteal ? '$true' : '$false'}`);
   if (payload.keepForeground !== undefined)
@@ -1767,9 +1790,10 @@ function RestoreFg($prev,$tgt) {
 # Foreground a target for an explicit keep-foreground chain: the same guarded
 # SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
-function Activate($hwnd,$th) {
+function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
-  if ($th -gt 0 -and -not (WaitUserIdle 2000)) { return 'USER_ACTIVE' }
+  if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+  if ($th -gt 0 -and $force -ne $true -and -not (WaitUserIdle $waitMs)) { return 'USER_ACTIVE' }
   $N::SetForegroundWindow($hwnd) > $null
   $fg=$N::GetForegroundWindow()
   if ($fg -ne $hwnd) {
@@ -2096,6 +2120,8 @@ Walk (FH $HWND) 0 ([ref]0) @()
     # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
     #    keys without text semantics: foreground the target and inject a
     #    real key (same trade-off as Linux xdotool).
+    $semMech=[CuaUia]::KeyDefaultAction($fe,$R.key)
+    if ($semMech) { OK @{key=$R.key;mechanism=$semMech;focusStolen=$false}; break }
     $sk=SK $R.key
     if (-not $sk) { OE 'SERVER_ERROR' ("Unsupported key: " + $R.key); break }
     else {
@@ -2108,7 +2134,8 @@ Walk (FH $HWND) 0 ([ref]0) @()
       $prevFg=$N::GetForegroundWindow()
       if ($prevFg -ne $hwnd) {
         $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-        if ($th -gt 0 -and -not (WaitUserIdle 2000)) { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+        $waitMs=$R.userActiveWaitMs; if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+        if ($th -gt 0 -and $R.force -ne $true -and -not (WaitUserIdle $waitMs)) { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
       }
       $N::SetForegroundWindow($hwnd) > $null
       $fg=$N::GetForegroundWindow()
@@ -2169,8 +2196,8 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $restoreTo=[int64]$R.restoreTo
   if ($keepFg) {
     $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-    $act=Activate $hwnd $th
-    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+    $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
+    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
     if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
   }
   PostClick $hwnd $R.x $R.y 1 ($keepFg -or $restoreTo -ne 0) > $null
@@ -2190,8 +2217,8 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $restoreTo=[int64]$R.restoreTo
   if ($keepFg) {
     $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
-    $act=Activate $hwnd $th
-    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later'; break }
+    $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
+    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
     if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
   }
   PostClick $hwnd $R.x $R.y 2 ($keepFg -or $restoreTo -ne 0) > $null

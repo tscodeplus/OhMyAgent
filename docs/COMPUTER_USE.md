@@ -27,6 +27,7 @@ computer_use:
   default_max_elements: 100 # view_screen page size
   uia_connect_timeout_ms: 2000 # Windows UIA helper
   uia_transaction_timeout_ms: 5000
+  user_active_wait_ms: 2000 # wait for the user to go idle before foreground input
 
   devices:
     phone:
@@ -119,6 +120,30 @@ Examples:
 { "action": "view_screen",     "platform": "android" }
 { "action": "list_devices" }
 ```
+
+## User-activity guard, `force` and `retryAfterMs`
+
+A foreground/physical input route (press-key SendKeys fallback, coordinate
+activation) first checks whether the user is actively typing or moving the
+mouse. Instead of failing immediately it waits, bounded by
+`computer_use.user_active_wait_ms` (default 2000 ms, 0 = check once and refuse
+when active), and only then returns `USER_ACTIVE`. The legacy `userActiveMs`
+switch still disables the guard entirely.
+
+`press_key`, `click_point` and `double_click` accept `force: true` to override
+that guard for one action. `force` needs explicit approval from PolicyCenter
+even when `focus_fallback_policy: allow`; it never bypasses the declared
+`focus_steal` requirement, the foreground hand-back, or the honest
+`focusStolen` / `foregroundRestored` result fields.
+
+A `USER_ACTIVE` failure carries `retryAfterMs` (the helper suggests 1000 ms), and
+the tool prints `Retry after <n> ms` so the agent can back off instead of
+hammering the desktop.
+
+On Windows, Enter and Space first try the focused element's semantic default
+action (InvokePattern / LegacyIAccessible DoDefaultAction) and report
+`uia:InvokePattern` / `uia:LegacyDefaultAction` with `focusStolen: false`
+before any physical key injection.
 
 ## Element refs, preflight and witness
 

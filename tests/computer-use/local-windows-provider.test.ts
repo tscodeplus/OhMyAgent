@@ -23,6 +23,7 @@ const { requests, MOCK_RESPONSES } = vi.hoisted(() => {
         message: string;
         focusStolen?: boolean;
         foregroundRestored?: boolean;
+        retryAfterMs?: number;
       };
     }
   > = {};
@@ -245,6 +246,41 @@ describe('LocalWindowsProvider', () => {
     expect(result.ok).toBe(true);
     expect(requests[0].cmd).toBe('double-click');
     expect(requests[0].payload).toEqual({ x: 100, y: 200, hwnd: 524318 });
+  });
+
+  it('forwards userActiveWaitMs and force into the helper payload', async () => {
+    MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'Enter' } };
+    const provider = new LocalWindowsProvider({ userActiveWaitMs: 500 });
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+      force: true,
+    });
+
+    expect(requests[0].cmd).toBe('press-key');
+    expect(requests[0].payload).toMatchObject({ userActiveWaitMs: 500, force: true });
+  });
+
+  it('maps a helper retryAfterMs onto the failed action result', async () => {
+    MOCK_RESPONSES['press-key'] = {
+      ok: false,
+      error: {
+        code: 'USER_ACTIVE',
+        message: 'User is actively using the computer; retry later',
+        retryAfterMs: 1000,
+      },
+    };
+    const provider = new LocalWindowsProvider();
+
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.retryAfterMs).toBe(1000);
+    expect(result.retryable).toBe(true);
   });
 
   it('press_key targets the lease window hwnd', async () => {

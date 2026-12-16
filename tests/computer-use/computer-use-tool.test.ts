@@ -268,6 +268,54 @@ describe('createComputerUseTool', () => {
     expect(extractText(result)).toContain('Pressed key "Return"');
   });
 
+  it('exposes force and carries it into foreground actions', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+    const properties = (tool.parameters as any).properties;
+    expect(properties.force).toBeDefined();
+
+    await tool.execute('call-1', { action: 'press_key', key: 'Enter', force: true });
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'press_key',
+      key: 'Enter',
+      force: true,
+    });
+
+    await tool.execute('call-2', { action: 'click_point', x: 1, y: 2, force: true });
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'click_point',
+      x: 1,
+      y: 2,
+      force: true,
+    });
+
+    // Absent force keeps the existing action shape unchanged.
+    await tool.execute('call-3', { action: 'press_key', key: 'Tab' });
+    expect(host.performAction).toHaveBeenLastCalledWith(expect.anything(), null, {
+      type: 'press_key',
+      key: 'Tab',
+    });
+  });
+
+  it('renders retryAfterMs on a failed action', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: false,
+      action: 'press_key',
+      error: 'USER_ACTIVE',
+      retryable: true,
+      retryAfterMs: 1000,
+      suggestion: 'The user is actively using the computer; wait for input to settle.',
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'press_key', key: 'Enter' });
+    const text = extractText(result);
+
+    expect(text).toContain('Retry after 1000 ms');
+    expect(text).toContain('Suggestion:');
+  });
+
   it('exposes keep_foreground and carries it into the action', async () => {
     const host = createMockHost();
     const tool = createTool(host);

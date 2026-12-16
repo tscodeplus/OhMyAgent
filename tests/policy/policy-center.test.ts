@@ -235,6 +235,89 @@ describe('PolicyCenterImpl path argument extraction', () => {
   });
 });
 
+describe('PolicyCenterImpl computer_use force override', () => {
+  const computerUseCapability: ToolCapabilityDescriptor = {
+    category: 'computer_use',
+    readOnly: false,
+    writesFiles: false,
+    readsFiles: false,
+    usesShell: false,
+    usesNetwork: false,
+    usesComputerUse: true,
+    pathAccess: 'none',
+    approvalDefault: 'high_risk',
+  };
+
+  function evaluateForce(
+    center: PolicyCenterImpl,
+    args: Record<string, unknown>,
+    policyScope = scope({ computerUseEnabled: true, computerUseFocusFallbackPolicy: 'allow' }),
+  ) {
+    return center.evaluateToolCall({
+      toolName: 'computer_use',
+      capability: computerUseCapability,
+      args,
+      sessionId: 'session-1',
+      agentId: 'agent-1',
+      policyScope,
+    });
+  }
+
+  it('requires approval for force=true even when focus_fallback_policy=allow', async () => {
+    const center = makePolicyCenter(
+      vi.fn(() => ({ allowed: true })),
+      undefined,
+      'permissive',
+    );
+
+    const decision = await evaluateForce(center, {
+      action: 'press_key',
+      key: 'Enter',
+      force: true,
+    });
+
+    expect(decision.allowed).toBe(false);
+    expect(decision.requiresApproval).toBe(true);
+    expect(decision.approvalKind).toBe('computer_use_action');
+    expect(decision.reason).toContain('overrides the user-activity guard');
+  });
+
+  it('accepts the forceForeground alias and ignores force=false', async () => {
+    const center = makePolicyCenter(
+      vi.fn(() => ({ allowed: true })),
+      undefined,
+      'permissive',
+    );
+
+    expect(
+      (await evaluateForce(center, { action: 'click_point', x: 1, y: 2, forceForeground: true }))
+        .requiresApproval,
+    ).toBe(true);
+    expect(
+      (await evaluateForce(center, { action: 'press_key', key: 'Enter', force: false }))
+        .requiresApproval,
+    ).toBe(false);
+  });
+
+  it('still honors an existing approval before the force gate', async () => {
+    const checkReuse = vi.fn(async () => ({ canReuse: true, decision: 'approve_once' }));
+    const center = makePolicyCenter(
+      vi.fn(() => ({ allowed: true })),
+      checkReuse,
+      'permissive',
+    );
+
+    const decision = await evaluateForce(center, {
+      action: 'press_key',
+      key: 'Enter',
+      force: true,
+    });
+
+    expect(checkReuse).toHaveBeenCalled();
+    expect(decision.allowed).toBe(true);
+  });
+});
+
 describe('PolicyCenterImpl policy mode handling', () => {
   function mutatingCapability(): ToolCapabilityDescriptor {
     return {

@@ -1022,6 +1022,8 @@ export const configSchema = z.object({
       /** UIA connection/transaction timeouts (ms) for the Windows helper. */
       uiaConnectTimeoutMs: z.coerce.number().int().positive().default(2000),
       uiaTransactionTimeoutMs: z.coerce.number().int().positive().default(5000),
+      /** Bounded wait (ms) for the user to go idle before a foreground input. */
+      userActiveWaitMs: z.coerce.number().int().min(0).default(2000),
       /** Named machines; values are normalized by the loader. */
       devices: z.record(z.any()).optional(),
       defaultDevice: z.string().optional(),

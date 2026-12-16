@@ -221,6 +221,41 @@ computer_use:
     expect(phone.node.adb?.manageScreen).toBe(true);
   });
 
+  it('yaml → computer_use.user_active_wait_ms (default 2000)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oma-cu-wait-'));
+    const yamlPath = join(dir, 'config.yaml');
+    writeFileSync(
+      yamlPath,
+      `provider:
+  primary: openai/gpt-4o
+  api_key: sk-test
+computer_use:
+  enabled: true
+  user_active_wait_ms: 500
+`,
+      'utf-8',
+    );
+    resetConfig();
+
+    const config = loadConfig({ CONFIG_FILE: yamlPath });
+    expect(config.computerUse?.userActiveWaitMs).toBe(500);
+    expect(normalizeComputerUseSettings(config.computerUse).userActiveWaitMs).toBe(500);
+
+    // Absent key keeps the 2000ms default; 0 is accepted (refuse immediately).
+    writeFileSync(
+      yamlPath,
+      `provider:
+  primary: openai/gpt-4o
+  api_key: sk-test
+computer_use:
+  enabled: true
+`,
+      'utf-8',
+    );
+    resetConfig();
+    expect(loadConfig({ CONFIG_FILE: yamlPath }).computerUse?.userActiveWaitMs).toBe(2000);
+  });
+
   it('yaml → computer_use.devices + default_device', () => {
     const dir = mkdtempSync(join(tmpdir(), 'oma-cu-devices-'));
     const yamlPath = join(dir, 'config.yaml');

@@ -188,6 +188,14 @@ export interface Action {
    * stop/release.
    */
   keepForeground?: boolean;
+  /**
+   * Approval-gated override of the user-activity guard: when true, a
+   * foreground/physical route does not refuse while the user is active. It
+   * never bypasses the declared focus_steal requirement or the foreground
+   * hand-back, and the result still reports focusStolen/foregroundRestored.
+   * Requires approval (PolicyCenter).
+   */
+  force?: boolean;
 }
 
 export interface ActionResult {
@@ -231,6 +239,8 @@ export interface ActionResult {
   platformCalls?: number;
   /** Why `verified` is false when the witness could not prove the change. */
   verificationReason?: string;
+  /** Suggested delay before retrying (e.g. after USER_ACTIVE), in ms. */
+  retryAfterMs?: number;
 }
 
 /** Pagination state for the element list returned by a screen read (A6). */

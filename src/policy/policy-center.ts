@@ -27,8 +27,10 @@ import {
   computerUseApprovalSubjectCandidates,
 } from '../computer-use/app-approval-subject.js';
 import {
+  FORCE_OVERRIDE_APPROVAL_REASON,
   focusFallbackApprovalReason,
   isComputerUseFocusFallbackAction,
+  isComputerUseForceOverride,
   resolveComputerUseActionEffects,
 } from '../computer-use/focus-policy.js';
 
@@ -223,6 +225,20 @@ export class PolicyCenterImpl implements PolicyCenter {
         requiresApproval: true,
         approvalKind: 'computer_use_action',
         reason: focusFallbackApprovalReason(resolveComputerUseActionEffects(input.args).effects),
+        resolvedPath,
+      };
+    }
+
+    // 5.6 Approval-gated `force` override: it deliberately skips the
+    // user-activity guard, so it is approved explicitly even when
+    // focus_fallback_policy=allow. Explicit denies, tool visibility and
+    // approval reuse already returned above.
+    if (input.toolName === 'computer_use' && isComputerUseForceOverride(input.args)) {
+      return {
+        allowed: false,
+        requiresApproval: true,
+        approvalKind: 'computer_use_action',
+        reason: FORCE_OVERRIDE_APPROVAL_REASON,
         resolvedPath,
       };
     }
