@@ -70,14 +70,12 @@ export default function JobNoticeCard({
   // makes the header live while the job runs, with no extra request.
   const live = useBotJobEvent(jobId);
 
-  const load = useCallback(async () => {
+  const loadJob = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const job = await fetchBotJob(jobId);
       setDetail(job.job);
-      const page = await fetchBotJobOutput(jobId, { offset: 0, limit: OUTPUT_PAGE_BYTES });
-      setOutput(page);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -85,12 +83,29 @@ export default function JobNoticeCard({
     }
   }, [jobId]);
 
-  // Fetch on first open only: a collapsed card costs nothing, and re-opening a
-  // loaded one must not hit the gateway again.
+  const loadOutput = useCallback(async () => {
+    try {
+      const page = await fetchBotJobOutput(jobId, { offset: 0, limit: OUTPUT_PAGE_BYTES });
+      setOutput(page);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [jobId]);
+
+  // The row, once on mount: after a reload it is the only source of the verdict
+  // and the wall clock, and a collapsed card that says nothing but its title is
+  // not a summary. One small request per anchored task, not per update.
   useEffect(() => {
-    if (!open || detail || loading || error) return;
-    void load();
-  }, [open, detail, loading, error, load]);
+    if (detail || loading || error) return;
+    void loadJob();
+  }, [detail, loading, error, loadJob]);
+
+  // The output page is the heavy half: only when the card is opened, and never
+  // twice for the same card.
+  useEffect(() => {
+    if (!open || output || !detail) return;
+    void loadOutput();
+  }, [open, output, detail, loadOutput]);
 
   const loadMore = async (): Promise<void> => {
     if (!output || output.eof || loadingMore) return;

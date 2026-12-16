@@ -187,14 +187,17 @@ export default function TaskCard({
         </span>
       ) : null}
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-sm font-medium text-neutral-800 dark:text-neutral-100">
+        <div className="flex min-w-0 items-start gap-2">
+          {/* No `truncate`: the title is the card's subject, and on a phone the
+              ellipsis was eating most of it. It wraps instead (the server caps
+              it at 60 chars, so this cannot grow without bound). */}
+          <span className="min-w-0 break-words text-sm font-medium text-neutral-800 dark:text-neutral-100">
             {titleText}
           </span>
           {statusWord ? (
             <span
               className={cn(
-                'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                'mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
                 status ? jobStatusBadgeClass(status) : '',
               )}
             >

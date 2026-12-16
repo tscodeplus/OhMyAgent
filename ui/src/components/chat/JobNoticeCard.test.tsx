@@ -99,23 +99,36 @@ describe('JobNoticeCard', () => {
     fetchBotJob.mockResolvedValue({ enabled: true, job: detail, botId: 'dev' });
   });
 
-  it('stays a one-line note until opened', () => {
+  it('fetches the row once but the output only when opened', async () => {
     render(<JobNoticeCard jobId="job_1" elapsedMs={89_000} />);
 
     // The title falls back to the id, and the id chip repeats it in the meta row.
     expect(screen.getAllByText('job_1').length).toBeGreaterThan(0);
     expect(screen.getByText('1m 29s')).toBeInTheDocument();
-    // Opening is the only thing that costs a request.
-    expect(fetchBotJob).not.toHaveBeenCalled();
+    // The row is the summary's source after a reload: one small request on mount.
+    await waitFor(() => expect(fetchBotJob).toHaveBeenCalledWith('job_1'));
+    expect(fetchBotJob).toHaveBeenCalledTimes(1);
+    // The output page is the heavy half and stays behind the click.
+    expect(fetchBotJobOutput).not.toHaveBeenCalled();
   });
 
-  it('shows the verdict the row carried, before anything is opened', () => {
+  it('fills the collapsed header from the fetched row', async () => {
+    render(<JobNoticeCard jobId="job_1" />);
+
+    // No live event and no hint on this render: title, verdict and wall clock
+    // can only come from the row, and they show without opening the card.
+    await waitFor(() => expect(screen.getByText('Done')).toBeInTheDocument());
+    expect(screen.getByText('deploy the shop')).toBeInTheDocument();
+    expect(screen.getByText('50s')).toBeInTheDocument();
+  });
+
+  it('shows the verdict the row carried before the fetch resolves', () => {
+    fetchBotJob.mockReturnValue(new Promise(() => {}));
     render(<JobNoticeCard jobId="job_1" elapsedMs={49_000} status="success" />);
 
-    // A reloaded page has no live event and has not fetched the job: the row's
-    // own hint is what keeps the header from losing "Done".
+    // A reloaded page has no live event: the row's own hint keeps the header
+    // from losing "Done" while the detail is still in flight.
     expect(screen.getByText('Done')).toBeInTheDocument();
-    expect(fetchBotJob).not.toHaveBeenCalled();
   });
 
   it('shows the pushed progress line while the job runs', () => {
@@ -166,7 +179,8 @@ describe('JobNoticeCard', () => {
     expect(screen.getByText('do the thing')).toBeInTheDocument();
     expect(screen.getByText('powershell -File thing.ps1')).toBeInTheDocument();
     expect(screen.getAllByText('E:/Code').length).toBeGreaterThan(0);
-    expect(screen.getByText(/line one/)).toBeInTheDocument();
+    // The output page is a second request, so it can land after the row.
+    await waitFor(() => expect(screen.getByText(/line one/)).toBeInTheDocument());
   });
 
   it('appends the next page instead of replacing what is shown', async () => {
