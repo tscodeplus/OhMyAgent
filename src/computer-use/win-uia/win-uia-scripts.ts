@@ -967,7 +967,7 @@ switch ($req.key) {
 'Tab' { $nextVal=$cur2 + [char]9 }
 'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
 }
-if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; $r=$true }
+if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; try { $rb=[string][CuaUia]::Value($doc); $r=($rb -eq $nextVal) } catch { $r=$false } }
 }
 } catch {}
 $r
@@ -1944,7 +1944,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
           'Tab' { $nextVal=$cur2 + [char]9 }
           'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
         }
-        if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; $r=$true }
+        if ($null -ne $nextVal) { [CuaUia]::SetValue($doc,$nextVal) | Out-Null; try { $rb=[string][CuaUia]::Value($doc); $r=($rb -eq $nextVal) } catch { $r=$false } }
       }
     } catch {}
     $r

@@ -400,6 +400,10 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain("if ($script:messageFallback) { $mech='sendmessage:settext' }");
     expect(script).toContain('ScintillaSetText');
     expect(script).toContain('VirtualAllocEx');
+    // A document ValuePattern append is only verified when the readback equals
+    // the intended value: SetValue returning silently must not be reported as a
+    // successful key press (it used to emit "length=0" as a change).
+    expect(script).toMatch(/\$rb=\[string\]\[CuaUia\]::Value\(\$doc\); \$r=\(\$rb -eq \$nextVal\)/);
     expect(script).toContain('WriteProcessMemory');
     expect(script).toContain('SendMessagePtr');
     expect(script).toContain('2181');

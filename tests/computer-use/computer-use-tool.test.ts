@@ -498,6 +498,26 @@ describe('createComputerUseTool — Phase C result guidance', () => {
     expect(text).toContain('foreground window was restored');
   });
 
+  it('reports the delivery route, focus effects and the foreground hand-back caveat', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({
+      ok: true,
+      action: 'press_key',
+      mechanism: 'physical:keyboard',
+      focusStolen: true,
+      foregroundRestored: true,
+    });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'press_key', key: 'Enter' });
+    const text = extractText(result);
+
+    expect(text).toContain(
+      'Route: mechanism=physical:keyboard · focusStolen=true · foregroundRestored=true',
+    );
+    expect(text).toContain('will not reach the target unless it is focused again');
+  });
+
   it('failed result surfaces the structured suggestion and retryability', async () => {
     const host = createMockHost();
     host.performAction = vi.fn().mockResolvedValue({

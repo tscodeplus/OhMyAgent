@@ -290,7 +290,7 @@ describe('LocalWindowsProvider', () => {
     expect(lease.providerState).toMatchObject({ hwnd: 524318, targetApp: 'notepad' });
   });
 
-  it('createLease falls back to the foreground window when launch yields none', async () => {
+  it('createLease fails instead of leasing the foreground when launch yields no window', async () => {
     MOCK_RESPONSES['launch-app'] = { ok: true, result: { pid: 4242, hwnd: 0 } };
     MOCK_RESPONSES['get-foreground'] = {
       ok: true,
@@ -302,10 +302,11 @@ describe('LocalWindowsProvider', () => {
     };
     const provider = new LocalWindowsProvider();
 
-    const lease = await provider.createLease(DEFAULT_CTX, { appName: 'notepad' });
-
-    expect(requests.map((r) => r.cmd)).toEqual(['launch-app', 'get-foreground']);
-    expect(lease.providerState).toMatchObject({ hwnd: 524318, windowTitle: 'Notepad' });
+    await expect(provider.createLease(DEFAULT_CTX, { appName: 'notepad' })).rejects.toThrow(
+      /no window appeared/,
+    );
+    // Never bind the lease to whatever happens to be in front.
+    expect(requests.map((r) => r.cmd)).toEqual(['launch-app']);
   });
 
   it('activateOnly uses focus-app and its returned window title', async () => {

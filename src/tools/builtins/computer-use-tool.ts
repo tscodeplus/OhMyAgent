@@ -222,6 +222,13 @@ function formatObservedChanges(changes: Record<string, unknown> | undefined): st
 function formatActionOutcome(base: string, result: ActionResult): string {
   const lines = [base];
   const changes = formatObservedChanges(result.observedChanges);
+  const route: string[] = [];
+  if (result.mechanism) route.push(`mechanism=${result.mechanism}`);
+  if (result.focusStolen !== undefined) route.push(`focusStolen=${result.focusStolen}`);
+  if (result.foregroundRestored !== undefined) {
+    route.push(`foregroundRestored=${result.foregroundRestored}`);
+  }
+  if (route.length > 0) lines.push(`Route: ${route.join(' · ')}`);
   if (result.ok) {
     if (result.verified === true) {
       lines.push(
@@ -248,7 +255,9 @@ function formatActionOutcome(base: string, result: ActionResult): string {
       lines.push(`Observed changes: ${changes}`);
     }
     if (result.foregroundRestored === true) {
-      lines.push('The previous foreground window was restored after the fallback input.');
+      lines.push(
+        'The previous foreground window was restored after the fallback input; a following key action will not reach the target unless it is focused again.',
+      );
     }
   } else {
     if (result.suggestion) lines.push(`Suggestion: ${result.suggestion}`);

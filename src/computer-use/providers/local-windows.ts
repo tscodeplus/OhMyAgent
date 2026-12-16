@@ -292,11 +292,17 @@ export class LocalWindowsProvider implements ComputerUseProvider {
 
     // Get window info for the lease. With focus-free launch the foreground
     // after launch is the caller's own window - reading it would store the
-    // wrong title/rect. Only fall back to the foreground when launch yielded
-    // no window at all; otherwise use the launched window's title (focus-app
-    // returns it; launch-app's title is filled lazily via get-app-state).
+    // wrong title/rect. A launch that yields no window must not silently bind
+    // the lease to whatever happens to be in front (Win11 Notepad's preloaded
+    // windowless processes used to do exactly that); only explicit focus
+    // requests and window-id targets may fall back to the foreground.
     let windowTitle = '';
     let windowRect = { x: 0, y: 0, width: 0, height: 0 };
+    if ((hwnd === undefined || hwnd === 0) && target.appName && !target.activateOnly) {
+      throw new Error(
+        `Launched Windows app "${target.appName}" but no window appeared; retry with the executable name (e.g. notepad.exe) or check that the app opened`,
+      );
+    }
     if (hwnd === undefined || hwnd === 0) {
       const fg = await this.client().request('get-foreground');
       if (fg.ok) {
