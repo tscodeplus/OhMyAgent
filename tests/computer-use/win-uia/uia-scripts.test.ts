@@ -313,6 +313,11 @@ describe('win-uia server script (PowerShell template)', () => {
     // cbSize is fixed at 8 (two uint). The old top-level reference threw
     // "找不到类型 [LASTINPUTINFO]" at runtime and the guard never worked.
     expect(script).toContain("New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8");
+
+    // Never name a helper after a built-in alias (LP -> Out-Printer wins
+    // over a function of the same name and breaks every lParam construction).
+    expect(script).toContain('function MakeLParam(');
+    expect(script).not.toMatch(/function LP\(/);
     expect(script).toContain('function WaitUserIdle($maxWaitMs)');
     expect(script).toContain('(InputEventsIn 1000) -le 2');
     expect(script).toContain('-not (WaitUserIdle $waitMs)');

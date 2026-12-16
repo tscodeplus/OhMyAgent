@@ -716,7 +716,7 @@ function Activate($hwnd,$th,$force,$waitMs) {
   return 'OK'
 }
 # Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
-function LP($h,$x,$y) {
+function MakeLParam($h,$x,$y) {
   $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
   $N::ScreenToClient($h,[ref]$p) > $null
   return [IntPtr][int64](((($p.Y -band 0xffff) -shl 16) -bor ($p.X -band 0xffff)))
@@ -747,7 +747,7 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $lparam=LP $cur $x $y
+  $lparam=MakeLParam $cur $x $y
   $dbl=((($N::GetClassLongPtr($cur,-26) -band 0x8) -ne 0))
   for ($i=0; $i -lt $count; $i++) {
     $down=0x0201; $up=0x0202
@@ -774,15 +774,15 @@ function PostDrag($hwnd,$fx,$fy,$tx,$ty,$noRestore) {
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $N::PostMessage($cur,0x0201,[IntPtr]1,(LP $cur $fx $fy)) > $null
+  $N::PostMessage($cur,0x0201,[IntPtr]1,(MakeLParam $cur $fx $fy)) > $null
   $steps=12
   for ($i=1; $i -le $steps; $i++) {
     $mx=[int]($fx + ($tx-$fx)*$i/$steps); $my=[int]($fy + ($ty-$fy)*$i/$steps)
     Start-Sleep -m 15
-    $N::PostMessage($cur,0x0200,[IntPtr]1,(LP $cur $mx $my)) > $null
+    $N::PostMessage($cur,0x0200,[IntPtr]1,(MakeLParam $cur $mx $my)) > $null
   }
   Start-Sleep -m 30
-  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(LP $cur $tx $ty)) > $null
+  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(MakeLParam $cur $tx $ty)) > $null
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
   if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
@@ -1888,7 +1888,7 @@ function Activate($hwnd,$th,$force,$waitMs) {
   return 'OK'
 }
 # Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
-function LP($h,$x,$y) {
+function MakeLParam($h,$x,$y) {
   $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
   $N::ScreenToClient($h,[ref]$p) > $null
   return [IntPtr][int64](((($p.Y -band 0xffff) -shl 16) -bor ($p.X -band 0xffff)))
@@ -1919,7 +1919,7 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $lparam=LP $cur $x $y
+  $lparam=MakeLParam $cur $x $y
   $dbl=((($N::GetClassLongPtr($cur,-26) -band 0x8) -ne 0))
   for ($i=0; $i -lt $count; $i++) {
     $down=0x0201; $up=0x0202
@@ -1946,15 +1946,15 @@ function PostDrag($hwnd,$fx,$fy,$tx,$ty,$noRestore) {
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $N::PostMessage($cur,0x0201,[IntPtr]1,(LP $cur $fx $fy)) > $null
+  $N::PostMessage($cur,0x0201,[IntPtr]1,(MakeLParam $cur $fx $fy)) > $null
   $steps=12
   for ($i=1; $i -le $steps; $i++) {
     $mx=[int]($fx + ($tx-$fx)*$i/$steps); $my=[int]($fy + ($ty-$fy)*$i/$steps)
     Start-Sleep -m 15
-    $N::PostMessage($cur,0x0200,[IntPtr]1,(LP $cur $mx $my)) > $null
+    $N::PostMessage($cur,0x0200,[IntPtr]1,(MakeLParam $cur $mx $my)) > $null
   }
   Start-Sleep -m 30
-  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(LP $cur $tx $ty)) > $null
+  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(MakeLParam $cur $tx $ty)) > $null
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
   if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
