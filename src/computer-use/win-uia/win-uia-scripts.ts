@@ -670,11 +670,11 @@ function UipiBlocked($h) {
 function InputEventsIn($ms) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
-  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $inputCount=0
+  $N::GetLastInputInfo([ref]$li) > $null; $last=$li.dwTime; $inputCount=0
   $sw=[Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
-    $N::GetLastInputInfo([ref]$li)
+    $N::GetLastInputInfo([ref]$li) > $null
     if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
   }
   return $inputCount
@@ -1908,11 +1908,11 @@ function UipiBlocked($h) {
 function InputEventsIn($ms) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
-  $N::GetLastInputInfo([ref]$li); $last=$li.dwTime; $inputCount=0
+  $N::GetLastInputInfo([ref]$li) > $null; $last=$li.dwTime; $inputCount=0
   $sw=[Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
-    $N::GetLastInputInfo([ref]$li)
+    $N::GetLastInputInfo([ref]$li) > $null
     if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
   }
   return $inputCount

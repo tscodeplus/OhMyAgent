@@ -325,6 +325,9 @@ describe('win-uia server script (PowerShell template)', () => {
     // offset 0 (a wrong offset silently disables the whole UIPI guard).
     expect(script).toContain('int sidOff=(IntPtr.Size==8)?16:8;');
     // Locked session: a notice on the state and a refusal for foreground keys.
+    // GetLastInputInfo returns bool: its uncaptured return value would leak into
+    // InputEventsIn's output and make the user-active guard always report idle.
+    expect(script).toContain('$N::GetLastInputInfo([ref]$li) > $null');
     expect(script).toContain('public static bool SessionLocked()');
     expect(script).toContain("$gs.notice='screen locked'");
     expect(script).toContain("'Screen is locked; foreground input is not possible'");
