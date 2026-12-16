@@ -174,6 +174,23 @@ describe('UiaClient', () => {
     expect(spawned).toHaveBeenCalledTimes(2);
   });
 
+  it('retries once when the server exits before the handshake', async () => {
+    const client = new UiaClient();
+    const p = client.request('ping');
+    await tick();
+    // First PowerShell process dies before CUAREADY (cold-start race).
+    fake.emitExit(1);
+    await wait(150);
+    // The bounded retry spawned a second server instead of failing the call.
+    expect(spawned).toHaveBeenCalledTimes(2);
+    fake.emitStdout('CUAREADY 1');
+    await wait(20);
+    const msg = JSON.parse(fake.sentLines[0]);
+    fake.emitStdout(JSON.stringify({ id: msg.id, ok: true, result: { pong: true } }));
+    const res = await p;
+    expect(res).toEqual({ ok: true, result: { pong: true } });
+  });
+
   it('does not auto-restart after an idle EXIT; respawns lazily on next request', async () => {
     const client = new UiaClient();
     await warmUp(client);

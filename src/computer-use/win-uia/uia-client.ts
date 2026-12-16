@@ -114,6 +114,10 @@ export class UiaClient implements UiaRequester {
   private restartTimer: NodeJS.Timeout | null = null;
   private pending: PendingRequest[] = [];
   private stdoutBuffer = '';
+  /** Last observed child exit, for the failure message of a request. */
+  private lastExit: { code: number | null; signal: string | null } | null = null;
+  /** Last stderr chunk of the child, truncated, for diagnosis. */
+  private lastStderr = '';
   /** FIFO chain — each request is queued after the previous one resolves. */
   private chain: Promise<void> = Promise.resolve();
 
@@ -156,10 +160,15 @@ export class UiaClient implements UiaRequester {
         return { ok: false, error: { code: 'SERVER_STOPPED', message: 'UIA server is stopped' } };
       }
       if (!this.child) {
-        // Server died while we waited for the handshake.
+        // Server died while we waited for the handshake (a bounded retry in
+        // _ensureReady already ran).
+        const exit = this.lastExit;
+        const detail = exit
+          ? ` (exit code=${exit.code ?? 'unknown'}${exit.signal ? `, signal=${exit.signal}` : ''}${this.lastStderr ? `: ${this.lastStderr}` : ''})`
+          : '';
         return {
           ok: false,
-          error: { code: 'SERVER_CRASHED', message: 'UIA server is not running' },
+          error: { code: 'SERVER_CRASHED', message: `UIA server is not running${detail}` },
         };
       }
       return new Promise<UiaResult>((resolve) => {
@@ -249,23 +258,44 @@ export class UiaClient implements UiaRequester {
 
   private async _ensureReady(): Promise<void> {
     if (this.stopped) return;
-    if (this.ready && this.child) return;
-    if (!this.child) await this._spawn();
-    // Wait for the CUAREADY handshake before sending any command. A process
-    // that stays alive without handshaking (e.g. a hung PS parse) would
-    // otherwise hang every request forever — bound the wait and restart.
-    const deadline = Date.now() + this.handshakeTimeoutMs;
-    await new Promise<void>((resolve) => {
-      const check = (): void => {
-        if (this.ready || this.stopped || !this.child) resolve();
-        else if (Date.now() > deadline) {
-          this.logger?.warn('UIA server handshake timed out; restarting');
-          this._restart();
-          resolve();
-        } else setTimeout(check, 5);
-      };
-      check();
-    });
+    // Bounded retry: the first spawn after a restart (or the first spawn after
+    // a crash) can lose the PowerShell process before it handshakes. Retrying
+    // once turns that transient cold-start failure into a success instead of
+    // surfacing SERVER_CRASHED to the tool call.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.ready && this.child) return;
+      if (!this.child) await this._spawn();
+      // Wait for the CUAREADY handshake before sending any command. A process
+      // that stays alive without handshaking (e.g. a hung PS parse) would
+      // otherwise hang every request forever — bound the wait and restart.
+      const deadline = Date.now() + this.handshakeTimeoutMs;
+      await new Promise<void>((resolve) => {
+        const check = (): void => {
+          if (this.ready || this.stopped || !this.child) resolve();
+          else if (Date.now() > deadline) {
+            this.logger?.warn('UIA server handshake timed out; restarting');
+            this._restart();
+            resolve();
+          } else setTimeout(check, 5);
+        };
+        check();
+      });
+      if (this.ready || this.stopped) return;
+      this.logger?.warn(
+        {
+          attempt,
+          exit: this.lastExit ?? undefined,
+          stderr: this.lastStderr || undefined,
+        },
+        'UIA server failed before the handshake; retrying',
+      );
+      // The failed wait may have scheduled a restart; retry now instead.
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
+      await new Promise<void>((r) => setTimeout(r, 100));
+    }
   }
 
   private async _spawn(): Promise<void> {
@@ -317,10 +347,14 @@ export class UiaClient implements UiaRequester {
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8').trim();
-      if (text) this.logger?.debug({ stderr: text.slice(0, 500) }, 'UIA server stderr');
+      if (text) {
+        this.lastStderr = text.slice(0, 500);
+        this.logger?.debug({ stderr: text.slice(0, 500) }, 'UIA server stderr');
+      }
     });
     child.on('exit', (code, signal) => {
       this.logger?.debug({ code, signal }, 'UIA server exited');
+      this.lastExit = { code, signal };
       const wasReady = this.ready;
       const idleExit = this.idleExited;
       this.idleExited = false;
@@ -352,6 +386,8 @@ export class UiaClient implements UiaRequester {
     if (!this.ready && line.startsWith(UIA_HANDSHAKE_MARKER)) {
       this.ready = true;
       this.restartDelay = INITIAL_RESTART_DELAY_MS;
+      this.lastExit = null;
+      this.lastStderr = '';
       this.logger?.debug('UIA server ready');
       return;
     }
