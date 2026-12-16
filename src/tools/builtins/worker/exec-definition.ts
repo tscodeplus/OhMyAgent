@@ -41,6 +41,12 @@ const WorkerExecParams = Type.Object({
       'Script to run on the worker: PowerShell by default, bash when that worker is configured ' +
       'with exec_shell: bash. Sent on stdin — never interpolated into a command line.',
   }),
+  title: Type.Optional(
+    Type.String({
+      description:
+        'One-line human title for the chat card: what this command does. <= 60 chars, no markdown.',
+    }),
+  ),
   cwd: Type.Optional(
     Type.String({
       description:
@@ -68,6 +74,7 @@ const WorkerExecParams = Type.Object({
 interface WorkerExecArgs {
   worker?: string;
   script: string;
+  title?: string;
   cwd?: string;
   elevated?: boolean;
   timeout_ms?: number;
@@ -102,6 +109,7 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
         // The script travels in the prompt slot because that slot is the one
         // that reaches the runner on stdin — the same guarantee a prompt has.
         prompt: args.script,
+        ...(args.title ? { title: args.title } : {}),
         cwd,
         channel: ctx.channel ?? 'unknown',
         chatId: ctx.chatId ?? 'unknown',

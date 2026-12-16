@@ -36,9 +36,10 @@ import type {
   WorkerJobRow,
   WorkerJobStatus,
 } from '../../memory/repositories/worker-job-repository.js';
-import { parseRejectionHead, type WorkerRejection } from '../../bots/types.js';
+import { parseRejectionHead, type StageSegment, type WorkerRejection } from '../../bots/types.js';
 import { buildRemoteCommand } from '../../bots/ssh-transport.js';
 import { parseEpochMs } from '../../shared/timestamp.js';
+import { i18n } from '../../i18n/index.js';
 
 /** Rows per job list. The board shows a page, the detail page shows one job. */
 const DEFAULT_JOB_LIMIT = 20;
@@ -80,6 +81,14 @@ export interface BotJobSummary {
    * requests `offset = max(0, outputBytes - 4096)` from the paging endpoint instead.
    */
   outputBytes: number;
+  /** Human title of the task (v45); `null` on rows from before the column existed. */
+  title: string | null;
+  /** Head of this job's chain (v45): itself for a fresh dispatch. */
+  rootJobId: string | null;
+  /** 1 for a fresh dispatch, the parent's round + 1 for a rerun/continue. */
+  round: number;
+  /** The stage timeline the plane recorded (v45), oldest first. */
+  stageHistory: StageSegment[];
 }
 
 /** A job plus the fields only the detail page shows. */
@@ -203,6 +212,33 @@ function outputByteLength(row: WorkerJobRow): number {
   return Buffer.byteLength([row.output_head ?? '', row.output_tail ?? ''].join('\n\n'), 'utf8');
 }
 
+/**
+ * `worker_jobs.stage_log` is JSON written by the plane; a malformed value (an
+ * older/newer process, a truncated write) must degrade to an empty timeline, not
+ * break the whole board.
+ */
+function parseStageHistory(raw: string | null): StageSegment[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item): StageSegment[] => {
+      if (typeof item !== 'object' || item === null) return [];
+      const record = item as Record<string, unknown>;
+      if (typeof record.stage !== 'string' || typeof record.startedAt !== 'number') return [];
+      return [
+        {
+          stage: record.stage,
+          startedAt: record.startedAt,
+          ...(typeof record.endedAt === 'number' ? { endedAt: record.endedAt } : {}),
+        },
+      ];
+    });
+  } catch {
+    return [];
+  }
+}
+
 function toJobSummary(row: WorkerJobRow): BotJobSummary {
   return {
     id: row.id,
@@ -222,6 +258,10 @@ function toJobSummary(row: WorkerJobRow): BotJobSummary {
     progressLine: lastOutputLine(row.output_tail ?? row.output_head),
     rejection: parseRejectionHead(row.output_head) ?? null,
     outputBytes: outputByteLength(row),
+    title: row.title,
+    rootJobId: row.root_job_id,
+    round: row.round_no,
+    stageHistory: parseStageHistory(row.stage_log),
   };
 }
 
@@ -568,6 +608,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       chatId: row.chat_id,
       requestedBy: row.requested_by,
       triggerMsg: null,
+      // A rerun is the next round of the same task: same root, round + 1.
+      parentJobId: row.id,
+      title: i18n.t('bots:title.rerun', {
+        title: row.title ?? row.id,
+        round: row.round_no + 1,
+      }),
     });
     return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
   });
@@ -603,6 +649,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       requestedBy: row.requested_by,
       sessionRef: row.session_ref,
       triggerMsg: null,
+      // A continue is one more round of the same task: same root, round + 1.
+      parentJobId: row.id,
+      title: i18n.t('bots:title.continue', {
+        title: row.title ?? row.id,
+        round: row.round_no + 1,
+      }),
     });
     return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
   });

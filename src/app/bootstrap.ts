@@ -922,7 +922,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     // Bot job updates are a structured event, not a chat line: the WebUI's job
     // panel (§16.4) keys on `jobId` and never renders these as messages in the
     // transcript. The browser pushes for progress and completion both.
-    async deliverJobUpdate({ chatId, jobId, text, phase }) {
+    async deliverJobUpdate({ chatId, jobId, text, phase, task }) {
       wsManager.broadcast({
         type: 'bots.job.updated',
         chatId,
@@ -930,6 +930,11 @@ async function runBootstrap(): Promise<BootstrapResult> {
         phase,
         text,
         timestamp: Date.now(),
+        // The task view is flat on the frame (title/rootJobId/round/status/
+        // elapsedMs/stage/stageHistory/silenceMs/outputChars/exitCode): the UI
+        // lane reads exactly those names. `text` stays byte-identical above so
+        // the channels that only consume it are unaffected.
+        ...(task ?? {}),
       });
     },
   });

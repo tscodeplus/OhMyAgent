@@ -6,6 +6,7 @@
  */
 
 import type { FooterConfig } from '../app/types.js';
+import type { JobUpdateTaskView } from '../channel/bot-delivery.js';
 
 /**
  * One bot job update pushed to the chat that dispatched the job
@@ -28,6 +29,8 @@ export interface JobUpdateDeliveryParams {
   mode: 'passive' | 'active';
   /** The passive reply id (`worker_jobs.trigger_msg`); absent on an active send. */
   triggerMsgId?: string;
+  /** Structured task view; a channel that only pushes text ignores it. */
+  task?: JobUpdateTaskView;
 }
 
 export interface CronDeliveryClient {

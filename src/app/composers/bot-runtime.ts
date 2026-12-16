@@ -46,6 +46,7 @@ import {
   formatJobUpdateText,
   PASSIVE_PROGRESS_MAX_MESSAGES,
   type JobUpdateSender,
+  type JobUpdateTaskView,
 } from '../../channel/bot-delivery.js';
 import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
 import { createJobWaker, type JobWakeRequest } from '../../bots/job-wake.js';
@@ -710,6 +711,7 @@ export function createJobUpdates(
         phase: target.phase,
         mode: target.mode,
         ...(target.triggerMsgId ? { triggerMsgId: target.triggerMsgId } : {}),
+        ...(target.task ? { task: target.task } : {}),
       });
       return;
     }
@@ -756,6 +758,21 @@ export function createJobUpdates(
         ...(update.status ? { status: update.status } : {}),
         ...(update.exitCode !== undefined ? { exitCode: update.exitCode } : {}),
       });
+      // The structured half: the task's identity from the dispatch context, the
+      // live numbers from this update. Optional fields stay absent rather than
+      // `undefined`, so the WS frame is exactly the contract.
+      const task: JobUpdateTaskView = {
+        title: job.title,
+        rootJobId: job.rootJobId,
+        round: job.round,
+        elapsedMs: update.elapsedMs,
+        stage: update.stage ?? null,
+        stageHistory: update.stageHistory ?? [],
+        ...(update.status ? { status: update.status } : {}),
+        ...(update.silenceMs !== undefined ? { silenceMs: update.silenceMs } : {}),
+        ...(update.outputChars !== undefined ? { outputChars: update.outputChars } : {}),
+        ...(update.exitCode !== undefined ? { exitCode: update.exitCode } : {}),
+      };
       pending = pending
         .then(async () => {
           const mode = decideJobUpdateMode({
@@ -789,6 +806,7 @@ export function createJobUpdates(
               text,
               triggerMsgId: job.triggerMsg,
               startedAt: job.startedAt,
+              task,
             },
           );
           if (delivered && mode === 'passive') passiveSent += 1;

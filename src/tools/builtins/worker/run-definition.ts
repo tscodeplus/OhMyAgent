@@ -44,6 +44,10 @@ const WorkerRunParams = Type.Object({
     [Type.Literal('codex'), Type.Literal('claude'), Type.Literal('pi'), Type.Literal('dsh')],
     { description: 'Which external agent CLI to run on the worker.' },
   ),
+  title: Type.String({
+    description:
+      'One-line human title for the chat card: what this job does. <= 60 chars, no markdown.',
+  }),
   prompt: Type.String({
     description:
       'Instruction for the remote agent. Sent on stdin, never interpolated into a command line.',
@@ -68,6 +72,7 @@ const WorkerRunParams = Type.Object({
 interface WorkerRunArgs {
   worker?: string;
   harness: 'codex' | 'claude' | 'pi' | 'dsh';
+  title: string;
   prompt: string;
   cwd: string;
   session_ref?: string;
@@ -107,6 +112,7 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
         // is unknown can only be announced, never answered.
         sessionId: ctx.sessionId ?? null,
         harness: args.harness,
+        title: args.title,
         prompt: args.prompt,
         cwd: args.cwd,
         channel: ctx.channel ?? 'unknown',

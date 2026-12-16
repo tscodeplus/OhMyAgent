@@ -17,6 +17,24 @@
 import type { WorkerHarnessId } from '../app/types.js';
 
 // ---------------------------------------------------------------------------
+// Task timeline
+// ---------------------------------------------------------------------------
+
+/**
+ * One stage a job went through, as the harness reported it (`stage_log` JSON,
+ * `bots.job.updated.stageHistory`).
+ *
+ * `startedAt`/`endedAt` are epoch ms; `endedAt` is absent while the stage is the
+ * current one. A stage is a *changed* progress line, not every line: the plane
+ * closes one segment and opens the next only when the text differs.
+ */
+export interface StageSegment {
+  stage: string;
+  startedAt: number;
+  endedAt?: number;
+}
+
+// ---------------------------------------------------------------------------
 // Harness events
 // ---------------------------------------------------------------------------
 

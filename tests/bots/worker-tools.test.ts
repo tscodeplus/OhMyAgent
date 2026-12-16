@@ -194,6 +194,7 @@ function ctx(): ReturnType<typeof createToolContext> {
 
 type RunArgs = {
   harness: 'codex' | 'claude' | 'pi' | 'dsh';
+  title: string;
   prompt: string;
   cwd: string;
   worker?: string;
@@ -203,7 +204,13 @@ type RunArgs = {
 };
 
 function runArgs(overrides: Partial<RunArgs> = {}): RunArgs {
-  return { harness: 'codex', prompt: 'run the tests', cwd: 'E:/Code/shop', ...overrides };
+  return {
+    harness: 'codex',
+    title: 'Run the tests',
+    prompt: 'run the tests',
+    cwd: 'E:/Code/shop',
+    ...overrides,
+  };
 }
 
 describe('worker tool surface', () => {

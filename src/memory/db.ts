@@ -29,6 +29,7 @@ import { migrateV41 } from './migration-v41.js';
 import { migrateV42 } from './migration-v42.js';
 import { migrateV43 } from './migration-v43.js';
 import { migrateV44 } from './migration-v44.js';
+import { migrateV45 } from './migration-v45.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -408,6 +409,21 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V44] worker_jobs.wake_state migration failed — continuing');
+  }
+
+  // v45: `worker_jobs.title` / `root_job_id` / `round_no` / `stage_log` — a job
+  // becomes a task the WebUI can title, group by lineage and draw a stage
+  // timeline for. Existing rows become their own root (round 1).
+  try {
+    const v45Result = migrateV45(db);
+    if (v45Result.added.length > 0) {
+      logger.info(
+        `[V45] Worker job task fields: added columns: ${v45Result.added.join(', ')}` +
+          (v45Result.backfilled > 0 ? `, ${v45Result.backfilled} row(s) rooted at themselves` : ''),
+      );
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V45] worker_jobs task fields migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time
