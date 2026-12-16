@@ -388,6 +388,7 @@ public static class CuaUia {
  public static bool Select(object el) { var p=AsPattern<IUiaSelectionItemPattern>(el, SelectionId); if (p==null) return false; try { p.Select(); return true; } catch { return false; } }
  public static bool Toggle(object el) { var p=AsPattern<IUiaTogglePattern>(el, ToggleId); if (p==null) return false; try { p.Toggle(); return true; } catch { return false; } }
  public static bool Expand(object el) { var p=AsPattern<IUiaExpandCollapsePattern>(el, ExpandId); if (p==null) return false; try { p.Expand(); return true; } catch { return false; } }
+ public static bool Collapse(object el) { var p=AsPattern<IUiaExpandCollapsePattern>(el, ExpandId); if (p==null) return false; try { p.Collapse(); return true; } catch { return false; } }
  public static bool RangeIncrement(object el) {
   var p=AsPattern<IUiaRangeValuePattern>(el, RangeId); if (p==null) return false;
   try { double cur=p.get_CurrentValue(); double step=p.get_CurrentSmallChange(); if (step <= 0 || double.IsNaN(step)) step=1; p.SetValue(cur+step); return true; } catch { return false; }
@@ -993,7 +994,7 @@ switch ($cm[(Role $el)]) {
 'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
 'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
 'TOG' { $r=[CuaUia]::Toggle($el) }
-'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+'EXP' { $es=[CuaUia]::ExpandState($el); if ($es -eq 1) { $r=[CuaUia]::Collapse($el) } else { $r=[CuaUia]::Expand($el) }; if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
 'RNG' { $r=[CuaUia]::RangeIncrement($el) }
 'DD' { $r=[CuaUia]::LegacyDefault($el) }
 }
@@ -2212,7 +2213,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
   'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
   'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
   'TOG' { $r=[CuaUia]::Toggle($el) }
-  'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+  'EXP' { $es=[CuaUia]::ExpandState($el); if ($es -eq 1) { $r=[CuaUia]::Collapse($el) } else { $r=[CuaUia]::Expand($el) }; if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
   'RNG' { $r=[CuaUia]::RangeIncrement($el) }
   'DD' { $r=[CuaUia]::LegacyDefault($el) }
   }

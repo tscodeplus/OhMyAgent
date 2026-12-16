@@ -321,6 +321,8 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('Alt=0x12;Shift=0x10;Ctrl=0x11');
     expect(script).toContain('0x0104');
     expect(script).toContain("menuitem='EXP';menubar='EXP'");
+    expect(script).toContain('public static bool Collapse(object el)');
+    expect(script).toContain('if ($es -eq 1) { $r=[CuaUia]::Collapse($el) }');
     expect(script).toContain('clickCount');
     expect(script).toContain('postmessage:double-click');
     expect(script).toContain('function MakeLParam(');
