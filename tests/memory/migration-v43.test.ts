@@ -12,6 +12,8 @@ import { describe, it, expect, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { migrateV41 } from '../../src/memory/migration-v41';
 import { migrateV43 } from '../../src/memory/migration-v43';
+import { migrateV44 } from '../../src/memory/migration-v44';
+import { migrateV45 } from '../../src/memory/migration-v45';
 import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-repository';
 
 const closers: Array<() => void> = [];
@@ -58,6 +60,10 @@ describe('migration v43', () => {
   it('round-trips the session a new dispatch carries', () => {
     const db = preV43Db();
     migrateV43(db);
+    // The repository writes the current schema (production always opens a
+    // fully migrated database), so this test has to be at head before using it.
+    migrateV44(db);
+    migrateV45(db);
     const repo = new WorkerJobRepository(db);
 
     repo.insert({
