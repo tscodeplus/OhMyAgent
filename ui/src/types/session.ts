@@ -61,7 +61,8 @@ export interface Message {
   id: string;
   session_id: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string; /** Collapsed summary of the work that produced this reply (durations and
+  content: string;
+  /** Collapsed summary of the work that produced this reply (durations and
    *  counts only). Written by the server when the turn settles and rendered as
    *  a one-line row above the bubble, replacing the live activity strip. The
    *  reasoning text itself is never persisted. */
