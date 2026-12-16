@@ -36,6 +36,7 @@ function job(overrides: Partial<BotJobSummary> = {}): BotJobSummary {
     rootJobId: null,
     round: 1,
     stageHistory: [],
+    timeoutMs: null,
     ...overrides,
   };
 }

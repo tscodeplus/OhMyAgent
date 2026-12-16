@@ -2160,7 +2160,10 @@
       "stageHistory": "Stages",
       "stageRunning": "running",
       "silence": "No output for {{duration}}",
-      "outputChars": "{{n}} chars of output"
+      "outputChars": "{{n}} chars of output",
+      "budget": "{{used}} / limit {{budget}}",
+      "remaining": "{{duration}} left",
+      "overBudget": "{{duration}} over"
     },
     "job": {
       "stop": "Stop",
@@ -2232,6 +2235,10 @@
       "unknown": "not probed",
       "lastSeen": "last reached {{ago}}",
       "neverSeen": "never reached"
+    },
+    "activity": {
+      "runningTasks": "Running tasks",
+      "moreTasks": "+{{n}} more"
     }
   }
 }

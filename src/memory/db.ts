@@ -30,6 +30,7 @@ import { migrateV42 } from './migration-v42.js';
 import { migrateV43 } from './migration-v43.js';
 import { migrateV44 } from './migration-v44.js';
 import { migrateV45 } from './migration-v45.js';
+import { migrateV46 } from './migration-v46.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -424,6 +425,18 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V45] worker_jobs task fields migration failed — continuing');
+  }
+
+  // v46: `worker_jobs.timeout_ms` — the wall-clock budget resolved at dispatch,
+  // so the progress frame can carry it and a reloaded card can still draw the
+  // honest elapsed/budget bar instead of guessing one from today's policy.
+  try {
+    const v46Result = migrateV46(db);
+    if (v46Result.added.length > 0) {
+      logger.info(`[V46] Worker job timeout budget: added columns: ${v46Result.added.join(', ')}`);
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V46] worker_jobs.timeout_ms migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

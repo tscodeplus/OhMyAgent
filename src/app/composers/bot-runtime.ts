@@ -766,6 +766,7 @@ export function createJobUpdates(
         rootJobId: job.rootJobId,
         round: job.round,
         elapsedMs: update.elapsedMs,
+        ...(update.budgetMs !== undefined ? { budgetMs: update.budgetMs } : {}),
         stage: update.stage ?? null,
         stageHistory: update.stageHistory ?? [],
         ...(update.status ? { status: update.status } : {}),

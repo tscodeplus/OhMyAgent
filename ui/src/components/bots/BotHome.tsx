@@ -41,11 +41,13 @@ function JobFamilyList({
   jobs,
   now,
   onStop,
+  onRefresh,
   compact = false,
 }: {
   jobs: BotJobSummary[];
   now: number;
   onStop?: (job: BotJobSummary) => void;
+  onRefresh?: () => void;
   compact?: boolean;
 }) {
   const { t } = useTranslation('common');
@@ -62,7 +64,14 @@ function JobFamilyList({
             </div>
           ) : null}
           {family.jobs.map((job) => (
-            <JobCard key={job.id} job={job} now={now} onStop={onStop} compact={compact} />
+            <JobCard
+              key={job.id}
+              job={job}
+              now={now}
+              onStop={onStop}
+              onRefresh={onRefresh}
+              compact={compact}
+            />
           ))}
         </div>
       ))}
@@ -249,7 +258,12 @@ export default function BotHome() {
                 </span>
               </h2>
               <div className="space-y-2">
-                <JobFamilyList jobs={board.needsApproval} now={now} onStop={onStop} />
+                <JobFamilyList
+                  jobs={board.needsApproval}
+                  now={now}
+                  onStop={onStop}
+                  onRefresh={load}
+                />
               </div>
             </section>
           )}
@@ -269,7 +283,7 @@ export default function BotHome() {
               </p>
             ) : (
               <div className="space-y-2">
-                <JobFamilyList jobs={board.running} now={now} onStop={onStop} />
+                <JobFamilyList jobs={board.running} now={now} onStop={onStop} onRefresh={load} />
               </div>
             )}
           </section>
@@ -293,7 +307,7 @@ export default function BotHome() {
                   </p>
                 ) : (
                   <>
-                    <JobFamilyList jobs={recentAll} now={now} compact />
+                    <JobFamilyList jobs={recentAll} now={now} compact onRefresh={load} />
                     {hasOlderRecent && (
                       <button
                         type="button"

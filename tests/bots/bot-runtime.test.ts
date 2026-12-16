@@ -871,6 +871,19 @@ describe('the per-job chat sink', () => {
 
     expect(updates).toEqual(['progress', 'final']);
   });
+
+  it('carries the wall-clock budget into the structured task view', async () => {
+    const { sink, updates } = qqSink();
+    await sink({
+      jobId: 'job_7f3a',
+      phase: 'running',
+      line: 'one',
+      elapsedMs: 1_000,
+      budgetMs: 60_000,
+    });
+
+    expect((updates[0].task as { budgetMs?: number }).budgetMs).toBe(60_000);
+  });
 });
 
 describe('createBotRuntime hot reload', () => {

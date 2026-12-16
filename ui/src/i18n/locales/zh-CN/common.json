@@ -2160,7 +2160,10 @@
       "stageHistory": "阶段",
       "stageRunning": "进行中",
       "silence": "{{duration}} 没有新输出",
-      "outputChars": "{{n}} 字符输出"
+      "outputChars": "{{n}} 字符输出",
+      "budget": "{{used}} / 上限 {{budget}}",
+      "remaining": "剩余 {{duration}}",
+      "overBudget": "超出 {{duration}}"
     },
     "job": {
       "stop": "停止",
@@ -2232,6 +2235,10 @@
       "unknown": "未探测",
       "lastSeen": "最后可达 {{ago}}",
       "neverSeen": "从未探测成功"
+    },
+    "activity": {
+      "runningTasks": "运行中的任务",
+      "moreTasks": "+{{n}} 个"
     }
   }
 }

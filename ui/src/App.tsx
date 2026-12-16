@@ -183,6 +183,9 @@ export default function App() {
             promises a board that cannot exist; the sidebar entry is what gates
             discovery. */}
         <Route path="/bots" element={<BotsOverview />} />
+        {/* The activity dock's L0 rows know a job id but not its bot: this alias
+            opens the same detail page, whose back link falls back to /bots. */}
+        <Route path="/bots/jobs/:jobId" element={<JobDetail />} />
         <Route path="/bots/:botId" element={<BotHome />} />
         <Route path="/bots/:botId/jobs/:jobId" element={<JobDetail />} />
       </Route>

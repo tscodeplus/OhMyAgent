@@ -26,6 +26,9 @@ import { formatGuardDuration } from '../../utils/format-duration';
 import { jobStatusBadgeClass, jobStatusKey, shortenCwd } from './botsModel';
 import type { BotJobStatus, StageSegment } from '../../types/bots';
 
+/** Fraction of the budget after which the bar switches to a warning tone. */
+const BUDGET_WARNING_RATIO = 0.8;
+
 export interface TaskCardProps {
   /** The task's title; the job id is the fallback. */
   title?: string | null;
@@ -37,6 +40,12 @@ export interface TaskCardProps {
   cwd?: string | null;
   /** Elapsed wall clock, already computed by the caller. */
   elapsedMs?: number | null;
+  /**
+   * Wall-clock budget the job runs under (`timeout_ms`, resolved at dispatch).
+   * With it the card draws an honest elapsed/budget bar; without it it shows
+   * elapsed time only and never guesses a percentage.
+   */
+  budgetMs?: number | null;
   /** The stage the job is in right now. */
   stage?: string | null;
   /** Stage timeline, oldest first. */
@@ -112,6 +121,7 @@ export default function TaskCard({
   workerId,
   cwd,
   elapsedMs,
+  budgetMs,
   stage,
   stageHistory = [],
   silenceMs,
@@ -130,7 +140,15 @@ export default function TaskCard({
 
   const titleText = title?.trim() || jobId;
   const statusWord = status ? t(jobStatusKey(status)) : null;
-  const elapsedText = typeof elapsedMs === 'number' ? formatGuardDuration(elapsedMs) : null;
+  const elapsedValue = typeof elapsedMs === 'number' && elapsedMs >= 0 ? elapsedMs : null;
+  const budgetValue = typeof budgetMs === 'number' && budgetMs > 0 ? budgetMs : null;
+  const elapsedText = elapsedValue !== null ? formatGuardDuration(elapsedValue) : null;
+  // The bar is time against time, never a percentage parsed out of the log.
+  const budgetRatio =
+    elapsedValue !== null && budgetValue !== null ? Math.min(1, elapsedValue / budgetValue) : null;
+  const overBudgetMs =
+    elapsedValue !== null && budgetValue !== null ? Math.max(0, elapsedValue - budgetValue) : 0;
+  const nearBudget = budgetRatio !== null && budgetRatio >= BUDGET_WARNING_RATIO;
   const roundLabel =
     typeof round === 'number' && round > 0 ? t('bots.task.round', { round }) : null;
   const silenceLabel =
@@ -192,7 +210,11 @@ export default function TaskCard({
   );
 
   const hasBody =
-    Boolean(stage) || Boolean(roundLabel) || Boolean(silenceLabel) || stageHistory.length > 0;
+    Boolean(stage) ||
+    Boolean(roundLabel) ||
+    Boolean(silenceLabel) ||
+    stageHistory.length > 0 ||
+    (budgetRatio !== null && elapsedValue !== null && budgetValue !== null);
 
   return (
     <div
@@ -216,6 +238,47 @@ export default function TaskCard({
 
       {hasBody ? (
         <div className="space-y-1 px-3 pb-2">
+          {budgetRatio !== null && elapsedValue !== null && budgetValue !== null ? (
+            <div className="space-y-0.5">
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={budgetValue}
+                aria-valuenow={Math.min(elapsedValue, budgetValue)}
+                className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-200 dark:bg-neutral-800"
+              >
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-[width]',
+                    nearBudget ? 'bg-amber-500' : 'bg-blue-500',
+                  )}
+                  style={{ width: `${Math.round(budgetRatio * 100)}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-400 dark:text-neutral-500">
+                <span className="min-w-0 truncate tabular-nums">
+                  {t('bots.task.budget', {
+                    used: formatGuardDuration(elapsedValue),
+                    budget: formatGuardDuration(budgetValue),
+                  })}
+                </span>
+                <span
+                  className={cn(
+                    'shrink-0 tabular-nums',
+                    nearBudget && 'font-medium text-amber-600 dark:text-amber-400',
+                  )}
+                >
+                  {overBudgetMs > 0
+                    ? t('bots.task.overBudget', {
+                        duration: formatGuardDuration(overBudgetMs),
+                      })
+                    : t('bots.task.remaining', {
+                        duration: formatGuardDuration(budgetValue - elapsedValue),
+                      })}
+                </span>
+              </div>
+            </div>
+          ) : null}
           {stage ? (
             <div className="flex min-w-0 items-center gap-1.5 font-mono text-xs text-neutral-500 dark:text-neutral-400">
               <Info size={12} className="shrink-0" />

@@ -30,6 +30,28 @@ describe('TaskCard', () => {
     expect(screen.getByText('1m 29s')).toBeInTheDocument();
   });
 
+  it('draws an elapsed/budget bar only when a budget is known', () => {
+    const { rerender } = render(<TaskCard jobId="job_1" elapsedMs={300_000} budgetMs={600_000} />);
+
+    const bar = screen.getByRole('progressbar');
+    expect(bar).toHaveAttribute('aria-valuenow', '300000');
+    expect(bar).toHaveAttribute('aria-valuemax', '600000');
+    expect(screen.getByText('5m 00s / limit 10m 00s')).toBeInTheDocument();
+    expect(screen.getByText('5m 00s left')).toBeInTheDocument();
+
+    // No budget: elapsed only. A percentage is never recovered from the log.
+    rerender(<TaskCard jobId="job_1" elapsedMs={300_000} />);
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.getByText('5m 00s')).toBeInTheDocument();
+  });
+
+  it('says how far over the budget a job is once it passed it', () => {
+    render(<TaskCard jobId="job_1" elapsedMs={1_010_000} budgetMs={1_000_000} />);
+    expect(screen.getByText('10s over')).toBeInTheDocument();
+    // Clamped, never wider than the track.
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1000000');
+  });
+
   it('keeps the stage timeline collapsed until asked, then lists its segments', () => {
     render(
       <TaskCard

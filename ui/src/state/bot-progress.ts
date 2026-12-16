@@ -29,10 +29,31 @@ import type { BotJobEvent, StageSegment } from '../types/bots';
 /** How many jobs a tab remembers. One board shows tens; this is slack, not a log. */
 const MAX_JOBS = 50;
 
+/** Statuses after which a job is over, even if the frame is still a progress one. */
+const SETTLED_JOB_STATUSES = new Set([
+  'success',
+  'error',
+  'timeout',
+  'cancelled',
+  'orphaned',
+  'rejected',
+]);
+
+const EMPTY_EVENTS: BotJobEvent[] = [];
+
 const events = new Map<string, BotJobEvent>();
 const listeners = new Set<() => void>();
+/**
+ * One immutable snapshot for `useSyncExternalStore`.
+ *
+ * `getSnapshot` must return the same reference until something changes, so the
+ * list is rebuilt on a write rather than on every read (a fresh array per call
+ * would make React re-render forever).
+ */
+let eventList: BotJobEvent[] = [];
 
 function notify(): void {
+  eventList = [...events.values()].reverse();
   for (const listener of [...listeners]) {
     try {
       listener();
@@ -62,6 +83,24 @@ export function recordBotJobEvent(event: BotJobEvent): void {
 /** The last event for one job, or `undefined` if this tab never saw one. */
 export function getBotJobEvent(jobId: string): BotJobEvent | undefined {
   return events.get(jobId);
+}
+
+/** Every remembered event, most recently active first (a stable snapshot). */
+export function listBotJobEvents(): BotJobEvent[] {
+  return eventList;
+}
+
+/**
+ * Is this event still describing a live job?
+ *
+ * A `final` frame is over by definition, and a progress frame whose status is
+ * already one of the settled values is the last tick of a job that just ended
+ * (the completion follows). Anything else — queued, running, no status yet — is
+ * live and belongs in the activity dock.
+ */
+export function isRunningJobEvent(event: BotJobEvent): boolean {
+  if (event.phase === 'final') return false;
+  return !SETTLED_JOB_STATUSES.has(event.status ?? 'running');
 }
 
 /** Subscribe to any event (pages use it to schedule a debounced refetch). */
@@ -137,4 +176,9 @@ export function useBotJobEvent(jobId: string | undefined): BotJobEvent | undefin
     () => (jobId ? getBotJobEvent(jobId) : undefined),
     () => undefined,
   );
+}
+
+/** Every remembered event as a React value, most recently active first. */
+export function useBotJobEvents(): BotJobEvent[] {
+  return useSyncExternalStore(subscribeBotJobEvents, listBotJobEvents, () => EMPTY_EVENTS);
 }
