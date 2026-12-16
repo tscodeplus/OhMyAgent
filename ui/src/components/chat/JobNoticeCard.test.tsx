@@ -5,10 +5,14 @@ import type { BotJobDetail } from '../../types/bots';
 
 const fetchBotJob = vi.fn();
 const fetchBotJobOutput = vi.fn();
+const continueBotJob = vi.fn();
+const rerunBotJob = vi.fn();
 
 vi.mock('../../utils/api', () => ({
   fetchBotJob: (...args: unknown[]) => fetchBotJob(...args),
   fetchBotJobOutput: (...args: unknown[]) => fetchBotJobOutput(...args),
+  continueBotJob: (...args: unknown[]) => continueBotJob(...args),
+  rerunBotJob: (...args: unknown[]) => rerunBotJob(...args),
 }));
 
 const liveState = vi.hoisted(() => ({
@@ -96,6 +100,8 @@ describe('JobNoticeCard', () => {
     liveState.event = undefined;
     fetchBotJob.mockReset();
     fetchBotJobOutput.mockReset();
+    continueBotJob.mockReset();
+    rerunBotJob.mockReset();
     fetchBotJob.mockResolvedValue({ enabled: true, job: detail, botId: 'dev' });
   });
 
@@ -156,6 +162,23 @@ describe('JobNoticeCard', () => {
     // last line is whatever the log happened to end with.
     expect(screen.queryByText(/typescript/)).toBeNull();
     expect(screen.getByText('Done')).toBeInTheDocument();
+  });
+
+  it('offers continue and rerun on a settled job', async () => {
+    fetchBotJob.mockResolvedValue({
+      enabled: true,
+      job: { ...detail, sessionRef: 'sess_1' },
+      botId: 'dev',
+    });
+    continueBotJob.mockResolvedValue({ ok: true, jobId: 'job_2' });
+    render(<JobNoticeCard jobId="job_1" />);
+
+    await waitFor(() => expect(screen.getByText('Done')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Continue session/ }));
+    await waitFor(() => expect(continueBotJob).toHaveBeenCalledWith('job_1'));
+
+    fireEvent.click(screen.getByRole('button', { name: /Rerun/ }));
+    await waitFor(() => expect(rerunBotJob).toHaveBeenCalledWith('job_1'));
   });
 
   it('opens into the job row and the first output page', async () => {

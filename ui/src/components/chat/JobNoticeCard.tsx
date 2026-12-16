@@ -17,8 +17,8 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2 } from 'lucide-react';
-import { fetchBotJob, fetchBotJobOutput } from '../../utils/api';
+import { Loader2, Play, RotateCw } from 'lucide-react';
+import { continueBotJob, fetchBotJob, fetchBotJobOutput, rerunBotJob } from '../../utils/api';
 import {
   stageHistoryFromEvent,
   stageLineFromEvent,
@@ -26,6 +26,7 @@ import {
 } from '../../state/bot-progress';
 import { formatGuardDuration } from '../../utils/format-duration';
 import { asJobStatus } from '../bots/botsModel';
+import { useToast } from '../ui/Toast';
 import TaskCard from '../bots/TaskCard';
 import type { BotJobDetail, BotOutputPage } from '../../types/bots';
 
@@ -69,6 +70,8 @@ export default function JobNoticeCard({
   // The newest pushed line for this job, if this tab has seen one. It is what
   // makes the header live while the job runs, with no extra request.
   const live = useBotJobEvent(jobId);
+  const { showToast } = useToast();
+  const [busy, setBusy] = useState<'continue' | 'rerun' | null>(null);
 
   const loadJob = useCallback(async () => {
     setLoading(true);
@@ -144,6 +147,43 @@ export default function JobNoticeCard({
       : (detail?.stageHistory ?? []);
   const stage = liveLine ?? stageHistory.at(-1)?.stage ?? null;
 
+  // The actions the row supports: a settled job can be continued (only with a
+  // harness session) or rerun. A live one is left to the board's stop control -
+  // killing from a chat card is one misclick away.
+  const settled = status !== undefined && status !== 'queued' && status !== 'running';
+
+  const onContinue = useCallback(async () => {
+    if (busy) return;
+    setBusy('continue');
+    try {
+      const result = await continueBotJob(jobId);
+      if (result.ok && result.jobId) showToast(t('bots.job.continueStarted'), 'success');
+      else showToast(t('bots.job.continueRefused'), 'error');
+    } catch (err) {
+      const body = (err as { body?: { code?: string } }).body;
+      showToast(
+        body?.code === 'no_session' ? t('bots.job.continueNoSession') : t('bots.job.actionFailed'),
+        'error',
+      );
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, jobId, showToast, t]);
+
+  const onRerun = useCallback(async () => {
+    if (busy) return;
+    setBusy('rerun');
+    try {
+      const result = await rerunBotJob(jobId);
+      if (result.ok && result.jobId) showToast(t('bots.job.rerunStarted'), 'success');
+      else showToast(t('bots.job.rerunRefused'), 'error');
+    } catch {
+      showToast(t('bots.job.actionFailed'), 'error');
+    } finally {
+      setBusy(null);
+    }
+  }, [busy, jobId, showToast, t]);
+
   return (
     <TaskCard
       title={detail?.title ?? live?.title ?? title}
@@ -161,6 +201,32 @@ export default function JobNoticeCard({
       exitCode={detail?.exitCode ?? live?.exitCode}
       onToggle={() => setOpen((value) => !value)}
       expanded={open}
+      actions={
+        settled && detail ? (
+          <>
+            {detail.sessionRef ? (
+              <button
+                type="button"
+                onClick={() => void onContinue()}
+                disabled={busy !== null}
+                className="flex items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-700 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+              >
+                <Play size={12} />
+                {t('bots.job.continue')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void onRerun()}
+              disabled={busy !== null}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-700 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+            >
+              <RotateCw size={12} />
+              {t('bots.job.rerun')}
+            </button>
+          </>
+        ) : undefined
+      }
     >
       {loading ? (
         <div className="flex items-center gap-2 text-xs opacity-70">
