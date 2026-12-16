@@ -57,6 +57,13 @@ export interface CronDeliveryClient {
    */
   deliverJobUpdate?(params: JobUpdateDeliveryParams): Promise<void>;
   /**
+   * Whether this client renders the structured task view rather than only its
+   * text. A text-only channel leaves it out: lifecycle ticks (`kind: state`)
+   * would spend its message budget without showing anything a line of text
+   * does not already say.
+   */
+  taskView?: boolean;
+  /**
    * Optional "the conversation grew an answer, refresh it" hook (§16.3).
    *
    * A completion wake runs a real turn, so its answer is already persisted in the

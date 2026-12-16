@@ -741,6 +741,9 @@ export function createJobUpdates(
     // A card client renders a job update as a card; `deliverNotice` renders it as
     // chat text. Only the card is a status line (§16.4).
     const hasCard = client.deliverJobUpdate !== undefined;
+    // Only a client that renders the task view can use a lifecycle tick: on a
+    // text-only channel it is a message that says nothing new.
+    const hasTaskView = client.taskView === true;
 
     let pending: Promise<void> = Promise.resolve();
     /** Passive sends this job has spent on QQ's five-message window (§8). */
@@ -750,6 +753,9 @@ export function createJobUpdates(
       const phase = update.phase === 'finished' ? 'final' : 'progress';
       // Nothing to say yet on a channel without a card: it hears from the job once.
       if (phase === 'progress' && !hasCard) return;
+      // A state tick (dispatched / queued / started / heartbeat) is for a client
+      // that draws the task; a text channel would spend a message on it.
+      if (phase === 'progress' && update.kind === 'state' && !hasTaskView) return;
       const text = formatJobUpdateText({
         jobId: job.jobId,
         phase,

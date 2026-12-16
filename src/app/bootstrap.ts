@@ -922,6 +922,9 @@ async function runBootstrap(): Promise<BootstrapResult> {
     // Bot job updates are a structured event, not a chat line: the WebUI's job
     // panel (§16.4) keys on `jobId` and never renders these as messages in the
     // transcript. The browser pushes for progress and completion both.
+    // `taskView` marks it as a client that can show lifecycle ticks too, so a
+    // task appears in the dock at dispatch instead of at its first output line.
+    taskView: true,
     async deliverJobUpdate({ chatId, jobId, text, phase, task }) {
       wsManager.broadcast({
         type: 'bots.job.updated',

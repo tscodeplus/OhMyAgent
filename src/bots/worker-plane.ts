@@ -74,6 +74,8 @@ const HOUR_MS = 3_600_000;
 const MAX_STAGE_SEGMENTS = 20;
 /** Longest derived job title, ellipsis included. */
 const MAX_JOB_TITLE_CHARS = 60;
+/** How often a running job repeats its state while the harness is silent. */
+const HEARTBEAT_INTERVAL_MS = 15_000;
 
 /**
  * Output that says the harness cannot authenticate, so the job can never finish.
@@ -188,6 +190,19 @@ export interface WorkerProgress {
    * row predates the column.
    */
   budgetMs?: number;
+  /**
+   * What this update is. `output` (the default) is a harness line; `state` is a
+   * lifecycle tick - dispatched, queued, just started, still alive - that carries
+   * no new output.
+   *
+   * The split exists because a job is invisible between its dispatch and its
+   * first line: a queued job emits nothing at all, so the chat had no card to
+   * show until the harness spoke (or the job ended). A text-only channel skips
+   * `state` updates (they would spend its message budget without saying anything
+   * a line of text does not), while a channel that renders the task view shows
+   * them - which is what makes the task appear at dispatch instead of at the end.
+   */
+  kind?: 'output' | 'state';
 }
 
 /**
@@ -587,6 +602,12 @@ export class WorkerPlane {
       rootJobId: inserted?.root_job_id ?? rootJobId,
       round: inserted?.round_no ?? roundNo,
     });
+
+    // The task exists from here, not from its first output line: a queued job can
+    // wait minutes and a harness can stay silent, and until now nothing reached
+    // the chat in that window. Text-only channels skip this tick; the WebUI shows
+    // it, so the task is on screen from the dispatch.
+    this.publishState(sink, jobId, slot ? 'running' : 'queued', state);
 
     const execution = this.executeJob({
       jobId,
@@ -1090,6 +1111,9 @@ export class WorkerPlane {
 
       this.lockHolders.set(lockKeyFor(plan.workerId, plan.cwd), { jobId, at: this.now() });
       this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
+      // Queued → running is a visible change: the card stops saying 排队中 and
+      // the elapsed starts from the real start, not from the dispatch.
+      this.publishState(sink, jobId, 'running', state);
       await this.runTransport(jobId, plan, input, state, timeoutMs, sink);
     } catch (err) {
       this.logger.error({ err, jobId }, '[bots] worker job failed');
@@ -1138,6 +1162,30 @@ export class WorkerPlane {
     const startedAt = this.now();
     let lastEmitAt = 0;
     let lastLine = '';
+    // A silent harness still owes the chat a sign of life: the elapsed clock
+    // ticks in the browser, but "quiet for 40 s" and "still alive" have to come
+    // from here. Skipped when an output line went out in the last interval.
+    const heartbeat = setInterval(() => {
+      if (this.now() - lastEmitAt < HEARTBEAT_INTERVAL_MS) return;
+      const current = state.stages[state.stages.length - 1];
+      this.publish(sink, {
+        jobId,
+        phase: 'running',
+        kind: 'state',
+        line: lastLine || `${plan.adapter.id}: running`,
+        elapsedMs: Math.max(0, this.now() - startedAt),
+        ...(current
+          ? {
+              stage: current.stage,
+              stageHistory: state.stages.map((segment) => ({ ...segment })),
+            }
+          : {}),
+        silenceMs: Math.max(0, this.now() - (state.lastOutputAt ?? startedAt)),
+        outputChars: spill.chars,
+        budgetMs: timeoutMs,
+      });
+    }, HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref?.();
     // Set once the harness has written anything at all: from then on it is
     // working, and only the wall clock may end it.
     let sawOutput = false;
@@ -1370,6 +1418,7 @@ export class WorkerPlane {
       result = await run.done;
     } finally {
       clearTimeout(timer);
+      clearInterval(heartbeat);
       if (silentTimer) clearTimeout(silentTimer);
       if (finalTimer) clearTimeout(finalTimer);
     }
@@ -1457,6 +1506,36 @@ export class WorkerPlane {
    * backpressure the harness stream, so a returned promise is only given an
    * error handler, not awaited.
    */
+  /**
+   * One lifecycle tick: the job exists and is queued/running, with no harness
+   * line behind it.
+   *
+   * Text-only channels skip it in the delivery layer; a channel that renders
+   * the task view shows it, which is what puts the task on screen at dispatch
+   * and keeps it honest while a harness is silent.
+   */
+  private publishState(
+    sink: WorkerJobUpdateSink | undefined,
+    jobId: string,
+    status: WorkerJobStatus,
+    state: LiveJob,
+  ): void {
+    const row = this.jobs.findById(jobId);
+    const at = this.now();
+    this.publish(sink, {
+      jobId,
+      phase: 'running',
+      kind: 'state',
+      line: row?.title ?? jobId,
+      elapsedMs: Math.max(0, at - (row?.started_at ?? at)),
+      status,
+      stageHistory: state.stages.map((segment) => ({ ...segment })),
+      silenceMs: Math.max(0, at - (state.lastOutputAt ?? at)),
+      outputChars: state.progress?.().chars ?? 0,
+      ...(row?.timeout_ms != null ? { budgetMs: row.timeout_ms } : {}),
+    });
+  }
+
   private publish(
     sink: WorkerJobUpdateSink | ((update: WorkerProgress) => void) | undefined,
     update: WorkerProgress,

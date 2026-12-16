@@ -884,6 +884,59 @@ describe('the per-job chat sink', () => {
 
     expect((updates[0].task as { budgetMs?: number }).budgetMs).toBe(60_000);
   });
+
+  it('drops lifecycle ticks on a text-only client and keeps them for the task view', async () => {
+    const { sink: textSink, updates: textUpdates } = qqSink();
+    await textSink({
+      jobId: 'job_7f3a',
+      phase: 'running',
+      kind: 'state',
+      line: 'Run the tests',
+      elapsedMs: 0,
+      status: 'queued',
+    });
+    // QQ spends a passive message per send: a tick that says nothing new is not
+    // worth one, so a text-only client never sees it.
+    expect(textUpdates).toHaveLength(0);
+
+    const delivered: Array<Record<string, unknown>> = [];
+    const registry = new CronDeliveryRegistry();
+    registry.register('webui', {
+      taskView: true,
+      async deliver() {},
+      async deliverJobUpdate(params) {
+        delivered.push(params as unknown as Record<string, unknown>);
+      },
+    });
+    const viewSink = createJobUpdates(
+      registry,
+      silentLogger,
+    )({
+      jobId: 'job_7f3a',
+      botId: 'dev',
+      sessionId: 'webui:p1',
+      workerId: 'win-main',
+      harness: 'codex',
+      channel: 'webui',
+      chatId: 'webui:p1',
+      triggerMsg: null,
+      startedAt: Date.now(),
+      title: 'Run the tests',
+      rootJobId: 'job_7f3a',
+      round: 1,
+    })!;
+    await viewSink({
+      jobId: 'job_7f3a',
+      phase: 'running',
+      kind: 'state',
+      line: 'Run the tests',
+      elapsedMs: 0,
+      status: 'queued',
+    });
+
+    expect(delivered).toHaveLength(1);
+    expect((delivered[0].task as { status?: string }).status).toBe('queued');
+  });
 });
 
 describe('createBotRuntime hot reload', () => {

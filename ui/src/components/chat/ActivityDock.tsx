@@ -29,7 +29,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ChevronDown, ChevronRight, ListTodo, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, ListTodo, Loader2 } from 'lucide-react';
 import ActivityTrace from './ActivityTrace';
 import type { ChatActivity } from '../../state/chat-stream-store';
 import { isRunningJobEvent, useBotJobEvents } from '../../state/bot-progress';
@@ -55,7 +55,11 @@ function TaskRow({ event, now }: { event: BotJobEvent; now: number }) {
       to={`/bots/jobs/${encodeURIComponent(event.jobId)}`}
       className="no-min-tap flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 text-xs text-neutral-600 transition-colors hover:bg-neutral-100 dark:text-neutral-300 dark:hover:bg-neutral-800/60"
     >
-      <Loader2 size={11} className="shrink-0 animate-spin text-blue-500 dark:text-blue-400" />
+      {status === 'queued' ? (
+        <Clock size={11} className="shrink-0 text-neutral-400 dark:text-neutral-500" />
+      ) : (
+        <Loader2 size={11} className="shrink-0 animate-spin text-blue-500 dark:text-blue-400" />
+      )}
       <span className="min-w-0 truncate font-medium text-neutral-700 dark:text-neutral-200">
         {title}
       </span>

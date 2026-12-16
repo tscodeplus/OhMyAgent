@@ -25,6 +25,7 @@ import { WorkerJobRepository } from '../../src/memory/repositories/worker-job-re
 import {
   WorkerPlane,
   deriveJobTitle,
+  type WorkerJobUpdateSinkFactory,
   type WorkerProgress,
   type WorkerRunInput,
 } from '../../src/bots/worker-plane';
@@ -121,6 +122,7 @@ function setup(
     progressIntervalMs?: number;
     now?: () => number;
     logger?: pino.Logger;
+    jobUpdates?: WorkerJobUpdateSinkFactory;
   } = {},
 ): Harness {
   const db = openDatabase(':memory:');
@@ -137,6 +139,7 @@ function setup(
       ? { progressIntervalMs: options.progressIntervalMs }
       : {}),
     ...(options.now ? { now: options.now } : {}),
+    ...(options.jobUpdates ? { jobUpdates: options.jobUpdates } : {}),
   });
   cleanups.push(async () => {
     await plane.shutdown();
@@ -775,6 +778,29 @@ describe('worker plane task identity (v45)', () => {
       second.jobId,
       first.jobId,
     ]);
+  });
+});
+
+describe('worker plane lifecycle ticks (v45)', () => {
+  it('announces the dispatch before any harness line, with the task identity', async () => {
+    const ticks: WorkerProgress[] = [];
+    const { plane } = setup({
+      progressIntervalMs: 0,
+      script: { lines: CODEX_LINES, exitCode: 0 },
+      jobUpdates: () => (update) => {
+        ticks.push(update as WorkerProgress);
+      },
+    });
+    await plane.run(dispatch({ wait: true }));
+
+    // The first thing the chat hears is not an output line: it is the task
+    // itself, which is what makes a queued or silent job visible at all.
+    const first = ticks[0]!;
+    expect(first.kind).toBe('state');
+    expect(first.status).toBe('running');
+    // The derived title travels with it, so the row is named without a fetch.
+    expect(first.line).toBe('run the tests');
+    expect(first.stageHistory).toEqual([]);
   });
 });
 
