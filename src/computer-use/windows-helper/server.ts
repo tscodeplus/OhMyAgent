@@ -34,6 +34,7 @@ export const WINDOWS_HELPER_COMMANDS = new Set([
   'close-app',
   'click-point',
   'double-click',
+  'drag',
   'restore-foreground',
 ]);
 

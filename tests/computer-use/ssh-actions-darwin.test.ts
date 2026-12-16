@@ -276,6 +276,26 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(base64Call![0]).toContain('base64 -i');
   });
 
+  it('drag on macOS returns a clear unsupported result (AX has no generic drag)', async () => {
+    const { provider } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+      },
+    });
+    const lease = makeLease({ allowedActions: ['drag', 'stop'] });
+    const result = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'drag',
+      fromX: 1,
+      fromY: 2,
+      x: 3,
+      y: 4,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('DRAG_UNSUPPORTED');
+    expect(result.mechanism).toBe('ax:unsupported');
+    expect(result.suggestion).toContain('Windows and Linux');
+  });
+
   it('performAction click_point on macOS generates osascript click at command', async () => {
     const { provider, mockPool } = createProvider({
       responses: {

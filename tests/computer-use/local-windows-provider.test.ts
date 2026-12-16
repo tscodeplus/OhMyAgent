@@ -248,6 +248,48 @@ describe('LocalWindowsProvider', () => {
     expect(requests[0].payload).toEqual({ x: 100, y: 200, hwnd: 524318 });
   });
 
+  it('drag posts the start and end points plus the lease hwnd', async () => {
+    MOCK_RESPONSES['drag'] = {
+      ok: true,
+      result: { dragged: true, mechanism: 'postmessage:drag', focusStolen: false },
+    };
+    const provider = new LocalWindowsProvider();
+
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'drag',
+      fromX: 10,
+      fromY: 20,
+      x: 110,
+      y: 220,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('postmessage:drag');
+    expect(requests[0].cmd).toBe('drag');
+    expect(requests[0].payload).toEqual({
+      fromX: 10,
+      fromY: 20,
+      toX: 110,
+      toY: 220,
+      hwnd: 524318,
+    });
+  });
+
+  it('drag without a start point fails with a structured hint', async () => {
+    const provider = new LocalWindowsProvider();
+
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'drag',
+      x: 110,
+      y: 220,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('from_x/from_y');
+    expect(result.suggestion).toBeTruthy();
+    expect(requests).toHaveLength(0);
+  });
+
   it('forwards userActiveWaitMs and force into the helper payload', async () => {
     MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'Enter' } };
     const provider = new LocalWindowsProvider({ userActiveWaitMs: 500 });

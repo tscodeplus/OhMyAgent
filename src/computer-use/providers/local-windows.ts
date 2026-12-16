@@ -6,8 +6,8 @@
  * All interactions are UIA control-level actions (InvokePattern /
  * ValuePattern / ScrollPattern / PostMessage): no mouse movement, no focus
  * stealing, no clipboard use. The only exceptions are the explicit
- * click_point action and the explicit focus_app (activateOnly) flow, which
- * are user-requested coordinate/foreground operations.
+ * click_point/drag actions and the explicit focus_app (activateOnly) flow,
+ * which are user-requested coordinate/foreground operations.
  */
 
 import type { ComputerUseProvider } from '../provider-contract.js';
@@ -198,7 +198,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         elementDoubleClick: false,
         backgroundControl: 'full',
         pointClick: 'allowed',
-        drag: 'unsupported',
+        drag: 'allowed',
         textInput: 'semantic',
         keyboardInput: 'pidScoped',
         requiresForegroundForInput: false,
@@ -335,6 +335,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         'click_element',
         'click_point',
         'double_click',
+        'drag',
         'type_text',
         'press_key',
         'scroll',
@@ -586,9 +587,36 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         });
         return this._after(lease, action, res, startedAt);
       }
+      case 'drag': {
+        if (
+          action.fromX === undefined ||
+          action.fromY === undefined ||
+          action.x === undefined ||
+          action.y === undefined
+        ) {
+          return {
+            ok: false,
+            action: action.type,
+            error: 'drag requires from_x/from_y (start) and x/y or to_x/to_y (end) coordinates',
+            retryable: false,
+            suggestion:
+              'Pass both the drag start (from_x, from_y) and end (to_x, to_y or x, y) points.',
+          };
+        }
+        const providerState = lease.providerState as
+          { hwnd?: number; foregroundToRestore?: number } | undefined;
+        const res = await this.client().request('drag', {
+          fromX: action.fromX,
+          fromY: action.fromY,
+          toX: action.x,
+          toY: action.y,
+          ...(providerState?.hwnd ? { hwnd: providerState.hwnd } : {}),
+          ...this._foregroundPayload(action, providerState),
+        });
+        return this._after(lease, action, res, startedAt);
+      }
       case 'stop':
         return { ok: true, action: 'stop' };
-      case 'drag':
       case 'perform_secondary_action':
         return {
           ok: false,

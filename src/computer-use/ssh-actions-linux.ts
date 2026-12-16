@@ -209,7 +209,7 @@ export function linuxProviderCapabilities(
     elementDoubleClick: true,
     backgroundControl: 'partial',
     pointClick: 'allowed',
-    drag: 'unsupported',
+    drag: 'allowed',
     textInput: 'semantic',
     keyboardInput: 'pidScoped',
     requiresForegroundForInput: false,
@@ -225,6 +225,12 @@ export function linuxProviderCapabilities(
     accessibilityTree: session.tools.python3,
     elementActions: session.tools.python3 ? 'semantic' : false,
     pointClick:
+      input === 'full'
+        ? 'allowed'
+        : input === 'xwayland-only'
+          ? 'requiresForeground'
+          : 'unsupported',
+    drag:
       input === 'full'
         ? 'allowed'
         : input === 'xwayland-only'
@@ -1409,6 +1415,63 @@ async function performDoubleClick(
 }
 
 /**
+ * Drag with xdotool: press the button at the start point, step the pointer
+ * toward the end point and release. One xdotool invocation runs the whole
+ * chain, so the button stays held between steps.
+ */
+async function performDrag(
+  runner: ExecRunner,
+  action: Action,
+  context: LinuxActionContext,
+): Promise<ActionResult> {
+  if (action.fromX === undefined || action.fromY === undefined) {
+    return {
+      ok: false,
+      action: action.type,
+      error: 'drag requires from_x/from_y (start) coordinates on Linux',
+      retryable: false,
+      suggestion: 'Pass both the drag start (from_x, from_y) and end (to_x, to_y or x, y) points.',
+    };
+  }
+  if (action.x === undefined || action.y === undefined) {
+    return { ok: false, action: action.type, error: 'No end coordinates provided for drag' };
+  }
+  const blocked = inputBlockedReason(context.session);
+  if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  const fx = Math.round(Number(action.fromX) || 0);
+  const fy = Math.round(Number(action.fromY) || 0);
+  const tx = Math.round(Number(action.x) || 0);
+  const ty = Math.round(Number(action.y) || 0);
+  const steps = 8;
+  const parts = [`xdotool mousemove ${fx} ${fy} mousedown 1`];
+  for (let i = 1; i <= steps; i++) {
+    const mx = Math.round(fx + ((tx - fx) * i) / steps);
+    const my = Math.round(fy + ((ty - fy) * i) / steps);
+    parts.push(`sleep 0.01 mousemove ${mx} ${my}`);
+  }
+  parts.push('mouseup 1');
+  const outcome = await runCommand(runner, parts.join(' '));
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      action: action.type,
+      error: outcome.error ?? 'xdotool drag failed',
+      mechanism: 'xdotool:drag',
+      retryable: true,
+    };
+  }
+  return {
+    ok: true,
+    action: action.type,
+    mechanism: 'xdotool:drag',
+    // The drag moves the real pointer and injects button events, but it never
+    // raises or focuses a window (no windowactivate in the command).
+    focusStolen: false,
+    effects: ['cursor_move', 'physical_input'],
+  };
+}
+
+/**
  * Execute a computer-use action on the Linux desktop.
  *
  * Accessibility-tree actions (element path based, no mouse movement) are the
@@ -1464,6 +1527,9 @@ export async function performLinuxAction(
 
     case 'double_click':
       return performDoubleClick(runner, action, context);
+
+    case 'drag':
+      return performDrag(runner, action, context);
 
     case 'stop':
       return { ok: true, action: 'stop' };

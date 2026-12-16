@@ -666,6 +666,73 @@ describe('performLinuxAction', () => {
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 50 60 click 1');
   });
 
+  it('drag runs one xdotool chain: move to start, press, steps, release', async () => {
+    const { runner, execMock } = createMockRunner();
+
+    const result = await performLinuxAction(runner, {
+      type: 'drag',
+      fromX: 10,
+      fromY: 20,
+      x: 30,
+      y: 40,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      action: 'drag',
+      mechanism: 'xdotool:drag',
+      focusStolen: false,
+      effects: ['cursor_move', 'physical_input'],
+    });
+    const cmd = execMock.mock.lastCall?.[0] as string;
+    expect(cmd.startsWith('xdotool mousemove 10 20 mousedown 1')).toBe(true);
+    expect(cmd).toContain('mousemove 30 40');
+    expect(cmd.trimEnd().endsWith('mouseup 1')).toBe(true);
+    // Pointer-only: no window activation / focus command.
+    expect(cmd).not.toContain('windowactivate');
+    expect(cmd).not.toContain('windowfocus');
+  });
+
+  it('drag without a start point is rejected (no pointer jump)', async () => {
+    const { runner, execMock } = createMockRunner();
+
+    const result = await performLinuxAction(runner, { type: 'drag', x: 30, y: 40 });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('from_x/from_y');
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  it('drag on Wayland without XWayland is declared unavailable', async () => {
+    const { runner, execMock } = createMockRunner();
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'drag', fromX: 1, fromY: 2, x: 3, y: 4 },
+      {
+        session: {
+          sessionType: 'wayland',
+          xwayland: false,
+          tools: {
+            xdotool: true,
+            wmctrl: true,
+            scrot: true,
+            importTool: true,
+            python3: true,
+            xprintidle: true,
+          },
+          physicalInput: 'unavailable',
+          atspi: 'expected',
+          notes: [],
+        },
+      },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('INPUT_UNAVAILABLE');
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
   it('type_text with textbox element uses AT-SPI set_text_contents', async () => {
     const { runner, execMock } = createMockRunner({
       python3: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },

@@ -662,6 +662,40 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(written).toContain('PostClick $hwnd $R.x $R.y 2');
   });
 
+  it('drag maps to the one-shot drag command with start and end points', async () => {
+    const { pool, execMock } = createMockSSHPool({
+      AppendAllText: { stdout: '', stderr: '', exitCode: 0 },
+      WriteAllText: { stdout: '', stderr: '', exitCode: 0 },
+      'Invoke-Expression': okRun,
+    });
+
+    const result = await performWin32Action(
+      pool,
+      { type: 'drag', fromX: 10, fromY: 20, x: 30, y: 40 },
+      '12345',
+    );
+
+    expect(result.ok).toBe(true);
+    const written = sentScripts(execMock.mock.calls);
+    expect(written).toContain("cmd='drag'");
+    expect(written).toContain('hwnd=12345');
+    expect(written).toContain('fromX=10');
+    expect(written).toContain('fromY=20');
+    expect(written).toContain('toX=30');
+    expect(written).toContain('toY=40');
+    expect(written).toContain('PostDrag $hwnd $R.fromX $R.fromY $R.toX $R.toY');
+  });
+
+  it('drag without a start point fails without running a script', async () => {
+    const { pool, execMock } = createMockSSHPool({});
+
+    const result = await performWin32Action(pool, { type: 'drag', x: 30, y: 40 });
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('from_x/from_y');
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
   it('returns an error for click_element without a snapshotElement', async () => {
     const { pool } = createMockSSHPool({});
     const result = await performWin32Action(pool, { type: 'click_element' });

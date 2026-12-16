@@ -77,7 +77,10 @@ export function resolveComputerUseActionEffects(args: unknown): ResolvedActionEf
       typeof record.element_id === 'string' ||
       typeof record.elementId === 'string' ||
       typeof record.ref === 'string';
-    const hasCoordinates = typeof record.x === 'number' && typeof record.y === 'number';
+    const hasCoordinates =
+      (typeof record.x === 'number' && typeof record.y === 'number') ||
+      (typeof record.to_x === 'number' && typeof record.to_y === 'number') ||
+      (typeof record.from_x === 'number' && typeof record.from_y === 'number');
     return {
       effects: declareActionEffects({
         platform: normalizeEffectPlatform(

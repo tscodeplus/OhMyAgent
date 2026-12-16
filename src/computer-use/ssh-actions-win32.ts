@@ -9,8 +9,8 @@
 // already removes the per-action file-materialization round trips that were
 // the dominant cost. All interaction is control-level (InvokePattern /
 // ValuePattern / ScrollPattern / PostMessage) — the user's mouse, keyboard,
-// focus and clipboard are never touched. Coordinate actions (click_point and
-// double_click without an element) use the PostMessage click chain (deepest
+// focus and clipboard are never touched. Coordinate actions (click_point,
+// double_click and drag without an element) use the PostMessage chain (deepest
 // child + WS_EX_NOACTIVATE guard), so they never move the real cursor or
 // steal the foreground either.
 
@@ -354,6 +354,41 @@ async function runWin32DoubleClick(
   return mapWin32ActionResult(actionType, once, 'UIA double-click failed', keepForeground);
 }
 
+/** Drag via the PostMessage chain (WM_LBUTTONDOWN -> moves -> WM_LBUTTONUP). */
+async function runWin32Drag(
+  runner: ExecRunner,
+  actionType: Action['type'],
+  action: Action,
+  hwnd: number,
+  options: Win32ActionOptions = {},
+): Promise<ActionResult> {
+  if (
+    action.fromX === undefined ||
+    action.fromY === undefined ||
+    action.x === undefined ||
+    action.y === undefined
+  ) {
+    return {
+      ok: false,
+      action: actionType,
+      error: 'drag requires from_x/from_y (start) and x/y or to_x/to_y (end) coordinates',
+      retryable: false,
+      suggestion: 'Pass both the drag start (from_x, from_y) and end (to_x, to_y or x, y) points.',
+    };
+  }
+  const keepForeground = action.keepForeground === true;
+  const once = await runWin32Once(runner, 'drag', {
+    fromX: action.fromX,
+    fromY: action.fromY,
+    toX: action.x,
+    toY: action.y,
+    hwnd,
+    ...(keepForeground ? { keepForeground: true } : {}),
+    ...guardPayload(options, action.force === true),
+  });
+  return mapWin32ActionResult(actionType, once, 'UIA drag failed', keepForeground);
+}
+
 /**
  * Execute a computer-use action on the remote Windows desktop via a
  * stateless UIA one-shot script (control-level pattern actions — no mouse
@@ -535,6 +570,10 @@ export async function performWin32Action(
         options,
         action.force === true,
       );
+    }
+
+    case 'drag': {
+      return runWin32Drag(runner, action.type, action, hwnd, options);
     }
 
     case 'stop':

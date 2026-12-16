@@ -210,6 +210,50 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('0x0203'); // WM_LBUTTONDBLCLK
   });
 
+  it('drag posts WM_LBUTTONDOWN, interpolated WM_MOUSEMOVE and WM_LBUTTONUP', () => {
+    const start = script.indexOf("'drag'");
+    const end = script.indexOf("'restore-foreground'", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const drag = script.slice(start, end);
+    expect(drag).not.toContain('SetCursorPos');
+    expect(drag).not.toContain('mouse_event');
+    expect(drag).toContain('UipiBlocked');
+    expect(drag).toContain('PostDrag $hwnd $req.fromX $req.fromY $req.toX $req.toY');
+    expect(drag).toContain("mechanism='postmessage:drag'");
+    expect(drag).toContain('focusStolen=$false');
+    // Burst helper: button down at the start, MK_LBUTTON moves, button up at
+    // the end. Deepest-child targeting is shared with PostClick.
+    expect(script).toContain('function PostDrag($hwnd,$fx,$fy,$tx,$ty,$noRestore)');
+    expect(script).toContain('PostMessage($cur,0x0201,[IntPtr]1');
+    expect(script).toContain('PostMessage($cur,0x0200,[IntPtr]1');
+    expect(script).toContain('PostMessage($cur,0x0202,[IntPtr]::Zero');
+    expect(script).toContain('$steps=12');
+    expect(script).toContain('function DeepChild($hwnd,$x,$y)');
+    expect(script).toContain('$cur=DeepChild $hwnd $x $y');
+  });
+
+  it('one-shot drag emits the down/move/up burst for the requested points', () => {
+    const drag = buildWinUiaOnceScript('drag', {
+      hwnd: 4340,
+      fromX: 10,
+      fromY: 20,
+      toX: 110,
+      toY: 220,
+    });
+    expect(drag).toContain("cmd='drag'");
+    expect(drag).toContain('fromX=10');
+    expect(drag).toContain('fromY=20');
+    expect(drag).toContain('toX=110');
+    expect(drag).toContain('toY=220');
+    expect(drag).toContain('PostDrag $hwnd $R.fromX $R.fromY $R.toX $R.toY');
+    expect(drag).toContain('PostMessage($cur,0x0201,[IntPtr]1');
+    expect(drag).toContain('PostMessage($cur,0x0202,[IntPtr]::Zero');
+    // The drag branch is only emitted for the requested command.
+    expect(buildWinUiaOnceScript('click-point', { x: 1, y: 2 })).not.toContain('PostDrag $hwnd $R');
+    expect(() => buildWinUiaOnceScript('drag', { fromX: 'NaN' } as never)).toThrow();
+  });
+
   it('UIA pattern calls are shielded from foreground-stealing hosts (EnableWindow bypass)', () => {
     expect(script).toContain('function Shield($h,$body)');
     expect(script).toContain('Chrome_WidgetWin_');
@@ -391,11 +435,11 @@ describe('win-uia server script (PowerShell template)', () => {
   // The script runs via `powershell.exe -File`, so there is no 32KB cmdline
   // limit on its content; the cap is a safety margin for PS parsing speed.
   // The raw IUIAutomation2 COM interface/facade block is larger than the old
-  // managed pattern variables; locator rebinding, raw timeout slots and the
-  // keep_foreground activation/restore branches grew it further, so the budget
-  // was raised from 64KB to 68KB.
-  it('stays under the 68KB length budget', () => {
-    expect(script.length).toBeLessThan(68_000);
+  // managed pattern variables; locator rebinding, raw timeout slots, the
+  // keep_foreground activation/restore branches and the drag burst grew it
+  // further, so the budget was raised from 68KB to 72KB.
+  it('stays under the 72KB length budget', () => {
+    expect(script.length).toBeLessThan(72_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {

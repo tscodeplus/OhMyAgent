@@ -1092,6 +1092,24 @@ describe('NutJSProvider', () => {
       expect(result.error).toContain('x and y coordinates required');
     });
 
+    it('uses fromX/fromY as the start point when provided', async () => {
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'drag',
+        fromX: 10,
+        fromY: 20,
+        x: 300,
+        y: 400,
+      } as Action);
+
+      expect(result).toEqual({ ok: true, action: 'drag' });
+      expect(mockMouse.setPosition).toHaveBeenCalledWith({ x: 10, y: 20 });
+      expect(mockMouse.drag).toHaveBeenCalledWith([
+        { x: 10, y: 20 },
+        { x: 300, y: 400 },
+      ]);
+      expect(mockMouse.getPosition).not.toHaveBeenCalled();
+    });
+
     it('returns error when drag throws', async () => {
       mockMouse.drag.mockRejectedValue(new Error('drag rejected'));
 

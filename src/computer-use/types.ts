@@ -169,6 +169,9 @@ export interface Action {
   ref?: string;
   x?: number;
   y?: number;
+  /** Drag start point (screen coordinates). Absent = from the pointer position. */
+  fromX?: number;
+  fromY?: number;
   text?: string;
   key?: string;
   direction?: 'up' | 'down' | 'left' | 'right';

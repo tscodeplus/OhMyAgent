@@ -526,8 +526,17 @@ export class NutJSProvider implements ComputerUseProvider {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
         try {
-          const start = await nut.mouse.getPosition();
-          await nut.mouse.drag([start, new Point(Math.round(action.x), Math.round(action.y))]);
+          const end = new Point(Math.round(action.x), Math.round(action.y));
+          if (action.fromX !== undefined && action.fromY !== undefined) {
+            // Explicit start: place the pointer there before pressing.
+            const start = new Point(Math.round(action.fromX), Math.round(action.fromY));
+            await nut.mouse.setPosition(start);
+            await nut.mouse.drag([start, end]);
+          } else {
+            // Legacy semantics: drag from wherever the pointer is now.
+            const start = await nut.mouse.getPosition();
+            await nut.mouse.drag([start, end]);
+          }
           return { ok: true, action: action.type };
         } catch (err: unknown) {
           return {

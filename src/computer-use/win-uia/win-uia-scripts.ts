@@ -715,11 +715,15 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
 }
-# Background coordinate click via PostMessage: walk to the deepest child at
-# the point (so the top-level frame does not activate itself), hold
-# WS_EX_NOACTIVATE on the root for the burst, then restore the previous
-# foreground window if the target stole it anyway.
-function PostClick($hwnd,$x,$y,$count,$noRestore) {
+# Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
+function LP($h,$x,$y) {
+  $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
+  $N::ScreenToClient($h,[ref]$p) > $null
+  return [IntPtr][int64](((($p.Y -band 0xffff) -shl 16) -bor ($p.X -band 0xffff)))
+}
+# Deepest child window under a screen point, so a PostMessage burst targets
+# the control instead of the top-level frame (which would activate itself).
+function DeepChild($hwnd,$x,$y) {
   $cur=$hwnd
   for ($i=0; $i -lt 16; $i++) {
     $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -729,15 +733,21 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
     if (-not $N::IsChild($hwnd,$child)) { break }
     $cur=$child
   }
-  $p2=New-Object CuaPoint; $p2.X=[int]$x; $p2.Y=[int]$y
-  $N::ScreenToClient($cur,[ref]$p2) > $null
+  return $cur
+}
+# Background coordinate click via PostMessage: walk to the deepest child at
+# the point (so the top-level frame does not activate itself), hold
+# WS_EX_NOACTIVATE on the root for the burst, then restore the previous
+# foreground window if the target stole it anyway.
+function PostClick($hwnd,$x,$y,$count,$noRestore) {
+  $cur=DeepChild $hwnd $x $y
   $root=$N::GetAncestor($hwnd,2); if ([int64]$root -eq 0) { $root=$hwnd }
   $exStyle=[int]$N::GetWindowLongPtr($root,-20)
   $noAct=0x08000000
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $lparam=[IntPtr][int64](((($p2.Y -band 0xffff) -shl 16) -bor ($p2.X -band 0xffff)))
+  $lparam=LP $cur $x $y
   $dbl=((($N::GetClassLongPtr($cur,-26) -band 0x8) -ne 0))
   for ($i=0; $i -lt $count; $i++) {
     $down=0x0201; $up=0x0202
@@ -748,6 +758,31 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
     $N::PostMessage($cur,$up,[IntPtr]::Zero,$lparam) > $null
     Start-Sleep -m 30
   }
+  if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
+  if (-not $noRestore) { RestoreFg $prevFg $root }
+  return $true
+}
+# Background drag via PostMessage: same deepest-child targeting and
+# WS_EX_NOACTIVATE hold as PostClick, but the burst is WM_LBUTTONDOWN at the
+# start, interpolated WM_MOUSEMOVE steps (MK_LBUTTON held) and WM_LBUTTONUP at
+# the end. No window is activated; a host that self-activates is handed back.
+function PostDrag($hwnd,$fx,$fy,$tx,$ty,$noRestore) {
+  $cur=DeepChild $hwnd $fx $fy
+  $root=$N::GetAncestor($hwnd,2); if ([int64]$root -eq 0) { $root=$hwnd }
+  $exStyle=[int]$N::GetWindowLongPtr($root,-20)
+  $noAct=0x08000000
+  $armed=(($exStyle -band $noAct) -eq 0)
+  if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
+  $prevFg=$N::GetForegroundWindow()
+  $N::PostMessage($cur,0x0201,[IntPtr]1,(LP $cur $fx $fy)) > $null
+  $steps=12
+  for ($i=1; $i -le $steps; $i++) {
+    $mx=[int]($fx + ($tx-$fx)*$i/$steps); $my=[int]($fy + ($ty-$fy)*$i/$steps)
+    Start-Sleep -m 15
+    $N::PostMessage($cur,0x0200,[IntPtr]1,(LP $cur $mx $my)) > $null
+  }
+  Start-Sleep -m 30
+  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(LP $cur $tx $ty)) > $null
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
   if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
@@ -1369,6 +1404,37 @@ OK $id $pcRes
 }
 }
 }
+'drag' {
+if ($null -eq $req.fromX -or $null -eq $req.fromY -or $null -eq $req.toX -or $null -eq $req.toY) { OE $id 'SERVER_ERROR' 'fromX, fromY, toX and toY required' }
+else {
+$hwnd=HW $req.hwnd
+if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
+if ($hwnd -eq $z) { OE $id 'SERVER_ERROR' 'No target window for drag' }
+elseif (UipiBlocked $hwnd) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
+else {
+# Coordinate input is a declared focus/physical-fallback route, but the
+# PostMessage drag itself never activates the window (WS_EX_NOACTIVATE hold)
+# and hands the foreground back if a host self-activates anyway.
+$pcPrev=$N::GetForegroundWindow()
+$keepFg=($req.keepForeground -eq $true)
+$restoreTo=[int64]$req.restoreTo
+if ($keepFg) {
+$th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+$act=Activate $hwnd $th $req.force $req.userActiveWaitMs
+if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
+if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
+}
+PostDrag $hwnd $req.fromX $req.fromY $req.toX $req.toY ($keepFg -or $restoreTo -ne 0) > $null
+$drRes=@{dragged=$true;mechanism='postmessage:drag';focusStolen=$false}
+if ($keepFg) { $drRes.foregroundRetained=$true; $drRes.foregroundBefore=[int64]$pcPrev }
+else {
+if ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $drRes.foregroundRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+else { $drRes.foregroundRestored=($pcPrev -ne $z -and $pcPrev -ne $hwnd -and $N::GetForegroundWindow() -eq $pcPrev) }
+}
+OK $id $drRes
+}
+}
+}
 'restore-foreground' {
 $hwnd=HW $req.hwnd
 if ($hwnd -eq $z -or $N::GetAncestor($hwnd,2) -eq $z) { OK $id @{restored=$false} }
@@ -1449,6 +1515,7 @@ export const WIN_UIA_ONCE_COMMANDS = [
   'scroll',
   'click-point',
   'double-click',
+  'drag',
   'restore-foreground',
 ] as const;
 export type WinUiaOnceCommand = (typeof WIN_UIA_ONCE_COMMANDS)[number];
@@ -1485,6 +1552,12 @@ export interface WinUiaOncePayload {
   restoreTo?: number;
   x?: number;
   y?: number;
+  /** Drag start point (screen coordinates); required by the drag command. */
+  fromX?: number;
+  fromY?: number;
+  /** Drag end point (screen coordinates); required by the drag command. */
+  toX?: number;
+  toY?: number;
   depth?: number;
   maxElements?: number;
   screenshot?: boolean;
@@ -1635,6 +1708,10 @@ function buildOnceRequestLiteral(cmd: WinUiaOnceCommand, payload: WinUiaOncePayl
   if (payload.restoreTo !== undefined) parts.push(num('restoreTo', payload.restoreTo));
   if (payload.x !== undefined) parts.push(num('x', payload.x));
   if (payload.y !== undefined) parts.push(num('y', payload.y));
+  if (payload.fromX !== undefined) parts.push(num('fromX', payload.fromX));
+  if (payload.fromY !== undefined) parts.push(num('fromY', payload.fromY));
+  if (payload.toX !== undefined) parts.push(num('toX', payload.toX));
+  if (payload.toY !== undefined) parts.push(num('toY', payload.toY));
   if (payload.depth !== undefined) parts.push(num('depth', payload.depth));
   if (payload.maxElements !== undefined) parts.push(num('maxElements', payload.maxElements));
   parts.push(`screenshot=${payload.screenshot ? '$true' : '$false'}`);
@@ -1810,11 +1887,15 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
 }
-# Background coordinate click via PostMessage: walk to the deepest child at
-# the point (so the top-level frame does not activate itself), hold
-# WS_EX_NOACTIVATE on the root for the burst, then restore the previous
-# foreground window if the target stole it anyway.
-function PostClick($hwnd,$x,$y,$count,$noRestore) {
+# Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
+function LP($h,$x,$y) {
+  $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
+  $N::ScreenToClient($h,[ref]$p) > $null
+  return [IntPtr][int64](((($p.Y -band 0xffff) -shl 16) -bor ($p.X -band 0xffff)))
+}
+# Deepest child window under a screen point, so a PostMessage burst targets
+# the control instead of the top-level frame (which would activate itself).
+function DeepChild($hwnd,$x,$y) {
   $cur=$hwnd
   for ($i=0; $i -lt 16; $i++) {
     $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -1824,15 +1905,21 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
     if (-not $N::IsChild($hwnd,$child)) { break }
     $cur=$child
   }
-  $p2=New-Object CuaPoint; $p2.X=[int]$x; $p2.Y=[int]$y
-  $N::ScreenToClient($cur,[ref]$p2) > $null
+  return $cur
+}
+# Background coordinate click via PostMessage: walk to the deepest child at
+# the point (so the top-level frame does not activate itself), hold
+# WS_EX_NOACTIVATE on the root for the burst, then restore the previous
+# foreground window if the target stole it anyway.
+function PostClick($hwnd,$x,$y,$count,$noRestore) {
+  $cur=DeepChild $hwnd $x $y
   $root=$N::GetAncestor($hwnd,2); if ([int64]$root -eq 0) { $root=$hwnd }
   $exStyle=[int]$N::GetWindowLongPtr($root,-20)
   $noAct=0x08000000
   $armed=(($exStyle -band $noAct) -eq 0)
   if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
   $prevFg=$N::GetForegroundWindow()
-  $lparam=[IntPtr][int64](((($p2.Y -band 0xffff) -shl 16) -bor ($p2.X -band 0xffff)))
+  $lparam=LP $cur $x $y
   $dbl=((($N::GetClassLongPtr($cur,-26) -band 0x8) -ne 0))
   for ($i=0; $i -lt $count; $i++) {
     $down=0x0201; $up=0x0202
@@ -1843,6 +1930,31 @@ function PostClick($hwnd,$x,$y,$count,$noRestore) {
     $N::PostMessage($cur,$up,[IntPtr]::Zero,$lparam) > $null
     Start-Sleep -m 30
   }
+  if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
+  if (-not $noRestore) { RestoreFg $prevFg $root }
+  return $true
+}
+# Background drag via PostMessage: same deepest-child targeting and
+# WS_EX_NOACTIVATE hold as PostClick, but the burst is WM_LBUTTONDOWN at the
+# start, interpolated WM_MOUSEMOVE steps (MK_LBUTTON held) and WM_LBUTTONUP at
+# the end. No window is activated; a host that self-activates is handed back.
+function PostDrag($hwnd,$fx,$fy,$tx,$ty,$noRestore) {
+  $cur=DeepChild $hwnd $fx $fy
+  $root=$N::GetAncestor($hwnd,2); if ([int64]$root -eq 0) { $root=$hwnd }
+  $exStyle=[int]$N::GetWindowLongPtr($root,-20)
+  $noAct=0x08000000
+  $armed=(($exStyle -band $noAct) -eq 0)
+  if ($armed) { $N::SetWindowLongPtr($root,-20,($exStyle -bor $noAct)) > $null }
+  $prevFg=$N::GetForegroundWindow()
+  $N::PostMessage($cur,0x0201,[IntPtr]1,(LP $cur $fx $fy)) > $null
+  $steps=12
+  for ($i=1; $i -le $steps; $i++) {
+    $mx=[int]($fx + ($tx-$fx)*$i/$steps); $my=[int]($fy + ($ty-$fy)*$i/$steps)
+    Start-Sleep -m 15
+    $N::PostMessage($cur,0x0200,[IntPtr]1,(LP $cur $mx $my)) > $null
+  }
+  Start-Sleep -m 30
+  $N::PostMessage($cur,0x0202,[IntPtr]::Zero,(LP $cur $tx $ty)) > $null
   if ($armed) { $N::SetWindowLongPtr($root,-20,$exStyle) > $null }
   if (-not $noRestore) { RestoreFg $prevFg $root }
   return $true
@@ -2226,6 +2338,27 @@ Walk (FH $HWND) 0 ([ref]0) @()
   if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
   elseif ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $pcRes.foregroundRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
   OK $pcRes
+}`,
+  drag: `'drag' {
+  if ($null -eq $R.fromX -or $null -eq $R.fromY -or $null -eq $R.toX -or $null -eq $R.toY) { OE 'SERVER_ERROR' 'fromX, fromY, toX and toY required'; break }
+  $hwnd=HW $R.hwnd
+  if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
+  if ($hwnd -eq $z) { OE 'SERVER_ERROR' 'No target window for drag'; break }
+  if (UipiBlocked $hwnd) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
+  $pcPrev=$N::GetForegroundWindow()
+  $keepFg=($R.keepForeground -eq $true)
+  $restoreTo=[int64]$R.restoreTo
+  if ($keepFg) {
+    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+    $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
+    if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
+    if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
+  }
+  PostDrag $hwnd $R.fromX $R.fromY $R.toX $R.toY ($keepFg -or $restoreTo -ne 0) > $null
+  $drRes=@{dragged=$true;mechanism='postmessage:drag';focusStolen=$false}
+  if ($keepFg) { $drRes.foregroundRetained=$true; $drRes.foregroundBefore=[int64]$pcPrev }
+  elseif ($restoreTo -ne 0) { RestoreFg ([IntPtr]$restoreTo) $hwnd; $drRes.foregroundRestored=($N::GetForegroundWindow() -eq [IntPtr]$restoreTo) }
+  OK $drRes
 }`,
   'restore-foreground': `'restore-foreground' {
   $hwnd=HW $R.hwnd

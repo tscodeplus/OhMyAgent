@@ -190,6 +190,7 @@ export class LocalLinuxProvider implements ComputerUseProvider {
         'press_key',
         'scroll',
         'click_point',
+        'drag',
         'stop',
       ],
       providerState: {

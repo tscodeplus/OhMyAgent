@@ -404,6 +404,110 @@ describe('createComputerUseTool', () => {
     expect(extractText(result)).toContain('"x" and "y" coordinates are required');
   });
 
+  it('drag is in the action enum and exposes from/to parameters', () => {
+    const tool = createTool();
+    const properties = (tool.parameters as any).properties;
+
+    expect(JSON.stringify(properties.action)).toContain('"drag"');
+    expect(properties.from_x).toBeDefined();
+    expect(properties.from_y).toBeDefined();
+    expect(properties.to_x).toBeDefined();
+    expect(properties.to_y).toBeDefined();
+  });
+
+  it('drag maps from_x/from_y and to_x/to_y onto the host action', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({ ok: true, action: 'drag' });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', {
+      action: 'drag',
+      from_x: 10,
+      from_y: 20,
+      to_x: 110,
+      to_y: 220,
+    });
+
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'drag',
+      x: 110,
+      y: 220,
+      fromX: 10,
+      fromY: 20,
+    });
+    expect(extractText(result)).toContain('Dragged from (10, 20) to (110, 220)');
+  });
+
+  it('drag accepts x/y as the end point (nut.js-compatible)', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({ ok: true, action: 'drag' });
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', { action: 'drag', x: 300, y: 400 });
+
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'drag',
+      x: 300,
+      y: 400,
+    });
+    expect(extractText(result)).toContain('Dragged to (300, 400)');
+  });
+
+  it('drag requires an end point', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', {
+      action: 'drag',
+      from_x: 10,
+      from_y: 20,
+    } as any);
+
+    expect(extractText(result)).toContain('"to_x"/"to_y" (or "x"/"y") are required');
+    expect(host.performAction).not.toHaveBeenCalled();
+  });
+
+  it('drag rejects a half-specified start point', async () => {
+    const host = createMockHost();
+    const tool = createTool(host);
+
+    const result = await tool.execute('call-1', {
+      action: 'drag',
+      from_x: 10,
+      x: 300,
+      y: 400,
+    } as any);
+
+    expect(extractText(result)).toContain('pass both "from_x" and "from_y"');
+    expect(host.performAction).not.toHaveBeenCalled();
+  });
+
+  it('drag forwards keep_foreground and force like click_point', async () => {
+    const host = createMockHost();
+    host.performAction = vi.fn().mockResolvedValue({ ok: true, action: 'drag' });
+    const tool = createTool(host);
+
+    await tool.execute('call-1', {
+      action: 'drag',
+      from_x: 1,
+      from_y: 2,
+      x: 3,
+      y: 4,
+      keep_foreground: true,
+      force: true,
+    });
+
+    expect(host.performAction).toHaveBeenCalledWith(expect.anything(), null, {
+      type: 'drag',
+      x: 3,
+      y: 4,
+      fromX: 1,
+      fromY: 2,
+      keepForeground: true,
+      force: true,
+    });
+  });
+
   it('error handling: computerUseError returns error text with code', async () => {
     const host = createMockHost();
     host.createLease = vi.fn().mockRejectedValue(

@@ -1755,6 +1755,22 @@ export async function performDarwinAction(
       );
     }
 
+    case 'drag': {
+      // macOS AX has no generic drag action. A synthesized CGEvent drag would
+      // move the real pointer and could drop into whatever app is in front,
+      // so it is not offered as a silent fallback.
+      return {
+        ok: false,
+        action: action.type,
+        error:
+          'DRAG_UNSUPPORTED: macOS accessibility has no generic drag action, and no honest pointer-free drag route exists.',
+        mechanism: 'ax:unsupported',
+        retryable: false,
+        suggestion:
+          'Use click_point to select the item and press_key to move it, or target an app that exposes a drag-like AX action. Drag is supported on Windows and Linux/X11.',
+      };
+    }
+
     case 'stop':
       return { ok: true, action: 'stop' };
 

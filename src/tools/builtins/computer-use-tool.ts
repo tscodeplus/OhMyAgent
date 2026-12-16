@@ -296,6 +296,7 @@ export function createComputerUseTool(
 2. view_screen: read the app window. Returns a numbered element list (each line: #<element_id> [@<snapshot>:eN]: <role> "<label>" at <x,y,w,h>; the element_id is the value after the '#', the bracketed token is a retained ref) plus a screenshot you can analyze. Prefer the ref for follow-up actions: it rebinds through the element locator after a tree refresh. Large windows are paged: pass max_elements, depth, filter (role/name/automationId substring), page or the cursor from the previous result; use the find action to search instead of paging blindly. Call it after open_app. Do NOT automatically call view_screen again after every action: when a semantic action succeeds and returns verified readback with observed changes, continue with the next step without a new screenshot or full element tree. Re-observe with view_screen only when (a) verification failed or the result is uncertain, (b) a new window, menu, popup, or dialog appeared, (c) the action used a coordinate, physical-input, or focus/foreground fallback route (the result reports focusStolen or a mechanism such as xdotool/osascript/physical/postmessage), or (d) the user explicitly asks to see the screen. Pass fullscreen: true to see the whole desktop (all windows + taskbar) instead of the leased window.
 3. Interact using element_ids or refs from the view_screen/find result:
    - click / click_point / double_click: click an element (element_id or ref) or a coordinate (x, y).
+   - drag: press at (from_x, from_y), move through interpolated steps and release at (to_x, to_y); x/y are accepted as the end point when to_x/to_y are absent. This is a coordinate/physical route (real pointer + synthesized mouse input), and the result reports mechanism/focusStolen/foregroundRestored.
    - type_text: type into an input element (pass element_id or ref + text). If you need to type into a text field, first click it, then type_text.
    - find: search the current window by query (name/role/automationId substring) and return matching elements with refs.
    - press_key: send one key, e.g. Enter, Tab, BackSpace, Escape (no element_id needed). While the user is actively typing/moving the mouse, real-key injection may be rejected (USER_ACTIVE) - wait a moment and retry; the foreground is handed back after the key is sent.
@@ -326,6 +327,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
           Type.Literal('click'),
           Type.Literal('click_point'),
           Type.Literal('double_click'),
+          Type.Literal('drag'),
           Type.Literal('type_text'),
           Type.Literal('press_key'),
           Type.Literal('scroll'),
@@ -404,17 +406,36 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
       keep_foreground: Type.Optional(
         Type.Boolean({
           description:
-            'click_point/double_click/press_key: keep the target window in front for the next actions of the chain (e.g. click an address bar, type, then Enter). The foreground is handed back on stop/release or when the next action runs without keep_foreground.',
+            'click_point/double_click/press_key/drag: keep the target window in front for the next actions of the chain (e.g. click an address bar, type, then Enter). The foreground is handed back on stop/release or when the next action runs without keep_foreground.',
         }),
       ),
       force: Type.Optional(
         Type.Boolean({
           description:
-            'click_point/double_click/press_key: override the user-activity guard (proceed even while the user is typing/moving the mouse). Requires approval: the action still declares focus_steal, still restores the foreground, and the result still reports focusStolen/foregroundRestored honestly.',
+            'click_point/double_click/press_key/drag: override the user-activity guard (proceed even while the user is typing/moving the mouse). Requires approval: the action still declares focus_steal, still restores the foreground, and the result still reports focusStolen/foregroundRestored honestly.',
         }),
       ),
-      x: Type.Optional(Type.Number({ description: 'X coordinate for click_point' })),
-      y: Type.Optional(Type.Number({ description: 'Y coordinate for click_point' })),
+      x: Type.Optional(
+        Type.Number({
+          description: 'X coordinate for click_point (drag: end X when to_x is absent)',
+        }),
+      ),
+      y: Type.Optional(
+        Type.Number({
+          description: 'Y coordinate for click_point (drag: end Y when to_y is absent)',
+        }),
+      ),
+      from_x: Type.Optional(
+        Type.Number({
+          description:
+            'drag: start X in screen coordinates. Pass together with from_y; omit only where the provider can drag from the current pointer position (nut.js).',
+        }),
+      ),
+      from_y: Type.Optional(
+        Type.Number({ description: 'drag: start Y in screen coordinates (with from_x).' }),
+      ),
+      to_x: Type.Optional(Type.Number({ description: 'drag: end X; falls back to x.' })),
+      to_y: Type.Optional(Type.Number({ description: 'drag: end Y; falls back to y.' })),
       text: Type.Optional(Type.String({ description: 'Text for type_text' })),
       key: Type.Optional(Type.String({ description: 'Key to press. e.g. Enter, Escape, Tab.' })),
       direction: Type.Optional(
@@ -453,6 +474,10 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
         force?: boolean;
         x?: number;
         y?: number;
+        from_x?: number;
+        from_y?: number;
+        to_x?: number;
+        to_y?: number;
         text?: string;
         key?: string;
         direction?: 'up' | 'down' | 'left' | 'right';
@@ -998,6 +1023,64 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                       ? `Failed to double-click element "${params.element_id}": ${dblResult.error ?? 'unknown error'}`
                       : `Failed to double-click at (${params.x}, ${params.y}): ${dblResult.error ?? 'unknown error'}`,
                     dblResult,
+                  ),
+                },
+              ],
+            };
+          }
+
+          case 'drag': {
+            const hasFromX = params.from_x !== undefined;
+            const hasFromY = params.from_y !== undefined;
+            if (hasFromX !== hasFromY) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Error: pass both "from_x" and "from_y" (or neither) for drag action',
+                  },
+                ],
+              };
+            }
+            // x/y stay the nut.js-era end point; to_x/to_y win when present.
+            const endX = params.to_x ?? params.x;
+            const endY = params.to_y ?? params.y;
+            if (endX === undefined || endY === undefined) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: 'Error: "to_x"/"to_y" (or "x"/"y") are required for drag action',
+                  },
+                ],
+              };
+            }
+            const dragResult = await computerUseHost.performAction(ctx, resolvedLeaseId, {
+              type: 'drag',
+              x: endX,
+              y: endY,
+              ...(hasFromX ? { fromX: params.from_x } : {}),
+              ...(hasFromY ? { fromY: params.from_y } : {}),
+              ...(params.keep_foreground !== undefined
+                ? { keepForeground: params.keep_foreground }
+                : {}),
+              ...(params.force === true ? { force: true } : {}),
+            });
+            const dragLabel = hasFromX
+              ? `Dragged from (${params.from_x}, ${params.from_y}) to (${endX}, ${endY})`
+              : `Dragged to (${endX}, ${endY})`;
+            if (dragResult.ok) {
+              return {
+                content: [{ type: 'text', text: formatActionOutcome(dragLabel, dragResult) }],
+              };
+            }
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: formatActionOutcome(
+                    `Failed to drag: ${dragResult.error ?? 'unknown error'}`,
+                    dragResult,
                   ),
                 },
               ],

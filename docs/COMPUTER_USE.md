@@ -126,6 +126,30 @@ Examples:
 { "action": "list_devices" }
 ```
 
+## Drag
+
+`action: "drag"` presses the primary mouse button at a start point, moves
+through interpolated steps and releases at an end point.
+
+- `from_x` / `from_y` — start point in screen coordinates. Pass both or
+  neither.
+- `to_x` / `to_y` — end point. `x` / `y` are accepted as the end point when
+  `to_x` / `to_y` are absent (the original nut.js drag semantics).
+- `keep_foreground` / `force` behave as for `click_point`.
+
+| Platform                                   | Route                                                                                                                                                                                                                                                             | Focus/pointer effects                                                                                                                             |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Windows (local helper or `windows-helper`) | `postmessage:drag`: `WM_LBUTTONDOWN` at the start, interpolated `WM_MOUSEMOVE` with `MK_LBUTTON`, `WM_LBUTTONUP` at the end, posted to the deepest child under the start point; the root is held `WS_EX_NOACTIVATE` and a host that self-activates is handed back | `focusStolen: false`; no window is activated and the real cursor does not move                                                                    |
+| Windows over SSH                           | same one-shot script (`ssh:win32:oneshot`)                                                                                                                                                                                                                        | same                                                                                                                                              |
+| Linux / X11 (local or SSH)                 | `xdotool:drag` (`mousemove` → `mousedown 1` → steps → `mouseup 1`)                                                                                                                                                                                                | declared `cursor_move` + `physical_input`, `focusStolen: false` (no window is raised); unavailable on Wayland without XWayland or without xdotool |
+| macOS (local or SSH)                       | unsupported                                                                                                                                                                                                                                                       | AX has no generic drag action, so the action returns `DRAG_UNSUPPORTED` instead of synthesizing a pointer drag that could land in the wrong app   |
+| nut.js (any desktop OS)                    | nut.js mouse drag                                                                                                                                                                                                                                                 | real pointer; without `from_x`/`from_y` it starts at the current pointer position                                                                 |
+
+On Windows the action declares `focus_steal`/`cursor_move`/`physical_input`
+before dispatch, so `focus_fallback_policy: require_approval` and `force` apply
+like `click_point`; the observed `postmessage:drag` result reconciles the focus
+declaration back off.
+
 ## User-activity guard, `force` and `retryAfterMs`
 
 A foreground/physical input route (press-key SendKeys fallback, coordinate
