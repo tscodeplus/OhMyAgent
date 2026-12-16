@@ -1,5 +1,6 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   Bot,
@@ -10,8 +11,15 @@ import {
   X,
   Zap,
   CornerUpRight,
+  ChevronRight,
 } from 'lucide-react';
-import type { Message, MessageSegment, ToolCall, ChatProviderError } from '../../types/session';
+import type {
+  Message,
+  MessageSegment,
+  ToolCall,
+  ChatProviderError,
+  TaskAnchor,
+} from '../../types/session';
 import ToolCallCard from './ToolCallCard';
 import ToolCallsGroup from './ToolCallsGroup';
 import ApprovalCard, { type ApprovalDecision } from './ApprovalCard';
@@ -28,6 +36,7 @@ import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
 import { formatGuardDuration } from '../../utils/format-duration';
+import { useBotJobEvent } from '../../state/bot-progress';
 import JobNoticeCard from './JobNoticeCard';
 
 /** Thinking levels the reasoning dictionary has labels for (anything else renders raw). */
@@ -254,6 +263,66 @@ function buildSegmentGroups(segments: MessageSegment[]): SegmentRenderGroup[] {
   return groups;
 }
 
+type RenderNode =
+  | { type: 'toolGroup'; toolCalls: ToolCall[] }
+  | { type: 'item'; seg: MessageSegment; i: number }
+  | { type: 'task'; anchor: TaskAnchor; key: string };
+
+/**
+ * Segment groups with each task anchor placed after the tool call it belongs
+ * to.
+ *
+ * The anchor is the dispatch record, so it sits where the call is rather than
+ * at the end of the bubble: a message that starts two jobs would otherwise show
+ * both cards below both calls. A task whose call is not on this row (a folded
+ * turn hides tool segments, and an old row may lack the call) falls back to the
+ * end, which still keeps the record readable.
+ */
+function buildRenderNodes(
+  segments: MessageSegment[],
+  tasks: TaskAnchor[] | undefined,
+): RenderNode[] {
+  const groups = buildSegmentGroups(segments);
+  const byCall = new Map<string, TaskAnchor[]>();
+  const loose: TaskAnchor[] = [];
+  for (const task of tasks ?? []) {
+    if (!task.toolCallId) {
+      loose.push(task);
+      continue;
+    }
+    const list = byCall.get(task.toolCallId) ?? [];
+    list.push(task);
+    byCall.set(task.toolCallId, list);
+  }
+  const nodes: RenderNode[] = [];
+  const take = (toolCallId: string): void => {
+    for (const anchor of byCall.get(toolCallId) ?? []) {
+      nodes.push({ type: 'task', anchor, key: `task-${toolCallId}-${anchor.jobId}` });
+    }
+    byCall.delete(toolCallId);
+  };
+  for (const group of groups) {
+    if (group.type === 'toolGroup') {
+      nodes.push({ type: 'toolGroup', toolCalls: group.toolCalls });
+      for (const call of group.toolCalls) take(call.id);
+    } else {
+      nodes.push({ type: 'item', seg: group.seg, i: group.i });
+      if (group.seg.type === 'tool_call' && group.seg.toolCall) take(group.seg.toolCall.id);
+    }
+  }
+  // Anchors whose call never rendered: after the last segment, the fallback.
+  let rest = 0;
+  for (const list of byCall.values()) {
+    for (const anchor of list) {
+      nodes.push({ type: 'task', anchor, key: `task-loose-${anchor.jobId}-${rest++}` });
+    }
+  }
+  for (const anchor of loose) {
+    nodes.push({ type: 'task', anchor, key: `task-loose-${anchor.jobId}-${rest++}` });
+  }
+  return nodes;
+}
+
 /**
  * One guard notice in the trace.
  *
@@ -297,6 +366,57 @@ function GuardNote({
   );
 }
 
+/**
+ * One-line reference to a finished job.
+ *
+ * The wake notice used to draw a second full task card, but the card already
+ * lives at the dispatch point (the anchor): this is only the pointer to it. The
+ * title comes from the live frame when this tab saw one, so a running job is
+ * named before any request; the row's persisted status and wall clock fill in
+ * after a reload.
+ */
+function JobTaskRef({
+  jobId,
+  elapsedMs,
+  status,
+  fallbackText,
+}: {
+  jobId: string;
+  elapsedMs?: number;
+  status?: string;
+  fallbackText?: string;
+}) {
+  const { t } = useTranslation('common');
+  const live = useBotJobEvent(jobId);
+  const title = live?.title;
+  const verdict = live?.status ?? status;
+  const duration = typeof live?.elapsedMs === 'number' ? live.elapsedMs : elapsedMs;
+  const statusWord = verdict ? t(`bots.jobStatus.${verdict}`, { defaultValue: verdict }) : null;
+  return (
+    <Link
+      to={`/bots/jobs/${encodeURIComponent(jobId)}`}
+      title={fallbackText}
+      aria-label={`${t('guardKinds.job_resultOpen')}: ${title ?? jobId}`}
+      className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 transition-colors hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300 dark:hover:bg-neutral-800"
+    >
+      <Info size={13} className="shrink-0" />
+      {statusWord ? (
+        <span className="shrink-0 rounded bg-neutral-200 px-1 py-0.5 text-[10px] font-medium dark:bg-neutral-700">
+          {statusWord}
+        </span>
+      ) : null}
+      {typeof duration === 'number' ? (
+        <span className="shrink-0 tabular-nums text-neutral-400 dark:text-neutral-500">
+          {formatGuardDuration(duration)}
+        </span>
+      ) : null}
+      <span className="shrink-0 font-mono">{jobId}</span>
+      {title ? <span className="min-w-0 truncate">{title}</span> : null}
+      <ChevronRight size={12} className="ml-auto shrink-0 opacity-60" />
+    </Link>
+  );
+}
+
 function MessageBubble({ message, readOnly }: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const isAssistant = message.role === 'assistant';
@@ -333,7 +453,8 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
     : message.segments;
   const hasVisibleSegments = !!visibleSegments && visibleSegments.length > 0;
   /** Nothing to put in the bubble itself (a tool-only row, once folded). */
-  const renderBubble = hasVisibleSegments || !!message.content.trim();
+  const renderBubble =
+    hasVisibleSegments || (message.tasks?.length ?? 0) > 0 || !!message.content.trim();
 
   /**
    * Assistant text → markdown source for ReactMarkdown. With a work summary,
@@ -619,17 +740,26 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                 // Render segments in chronological order so tool calls appear
                 // interleaved with text rather than all at the bottom.
                 <div className="space-y-2">
-                  {buildSegmentGroups(visibleSegments ?? []).map((g) => {
-                    if (g.type === 'toolGroup') {
+                  {buildRenderNodes(visibleSegments ?? [], message.tasks).map((node) => {
+                    if (node.type === 'toolGroup') {
                       return (
                         <ToolCallsGroup
-                          key={g.toolCalls[0]?.id ?? 'tool-group'}
-                          toolCalls={g.toolCalls}
+                          key={node.toolCalls[0]?.id ?? 'tool-group'}
+                          toolCalls={node.toolCalls}
                         />
                       );
                     }
-                    const seg = g.seg;
-                    const i = g.i;
+                    if (node.type === 'task') {
+                      return (
+                        <JobNoticeCard
+                          key={node.key}
+                          jobId={node.anchor.jobId}
+                          title={node.anchor.title}
+                        />
+                      );
+                    }
+                    const seg = node.seg;
+                    const i = node.i;
                     return seg.type === 'text' ? (
                       <div key={i} className="markdown-content">
                         <ReactMarkdown
@@ -659,7 +789,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                       // notice knows its job id, so it opens into that job's row
                       // and log instead of being a sentence with a tooltip.
                       seg.kind === 'job_result' && seg.id ? (
-                        <JobNoticeCard
+                        <JobTaskRef
                           key={`guard-${seg.id}`}
                           jobId={seg.id}
                           elapsedMs={seg.elapsedMs}
@@ -743,6 +873,11 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                         )}
                       </div>
                     )}
+                  {(message.tasks ?? []).map((anchor, index) => (
+                    <div key={`task-${anchor.jobId}-${index}`} className="mt-2">
+                      <JobNoticeCard jobId={anchor.jobId} title={anchor.title} />
+                    </div>
+                  ))}
                 </>
               )
             ) : (

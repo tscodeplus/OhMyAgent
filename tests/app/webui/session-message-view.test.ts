@@ -213,3 +213,46 @@ describe('formatMessageRows — steer rows', () => {
     );
   });
 });
+
+describe('formatMessageRows — task anchors', () => {
+  it('projects the persisted task anchors', () => {
+    const [row] = formatMessageRows([
+      assistantRow('派发完成', {
+        tasks: [
+          { jobId: 'j1', title: 'deploy the shop', toolCallId: 'tc1' },
+          { jobId: 'j2', toolCallId: 'tc2' },
+        ],
+      }),
+    ]);
+
+    expect(row.tasks).toEqual([
+      { jobId: 'j1', title: 'deploy the shop', toolCallId: 'tc1' },
+      { jobId: 'j2', toolCallId: 'tc2' },
+    ]);
+  });
+
+  it('drops malformed task entries instead of throwing', () => {
+    // The metadata is JSON from the persister, but a row can be old or edited
+    // by hand: one bad entry must cost that card, not the whole transcript.
+    const [row] = formatMessageRows([
+      assistantRow('x', {
+        tasks: [
+          null,
+          'nope',
+          [],
+          { title: 'no id' },
+          { jobId: 42 },
+          { jobId: '' },
+          { jobId: 'j1', title: 7, toolCallId: '' },
+        ],
+      }),
+    ]);
+
+    expect(row.tasks).toEqual([{ jobId: 'j1' }]);
+  });
+
+  it('omits tasks when the metadata has none', () => {
+    const [row] = formatMessageRows([assistantRow('x', {})]);
+    expect(row.tasks).toBeUndefined();
+  });
+});

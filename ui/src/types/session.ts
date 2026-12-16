@@ -42,12 +42,26 @@ export interface MessageFile {
   size?: number;
 }
 
+/**
+ * A worker dispatch anchored to the message that made the call.
+ *
+ * Written by the server beside the tool call, so the task card is drawn where
+ * the task started (and stays after a reload) instead of only in the later wake
+ * notice.
+ */
+export interface TaskAnchor {
+  jobId: string;
+  /** Human title of the task, when the dispatch had one. */
+  title?: string;
+  /** The tool call this task belongs to, for placing it in the timeline. */
+  toolCallId?: string;
+}
+
 export interface Message {
   id: string;
   session_id: string;
   role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string;
-  /** Collapsed summary of the work that produced this reply (durations and
+  content: string; /** Collapsed summary of the work that produced this reply (durations and
    *  counts only). Written by the server when the turn settles and rendered as
    *  a one-line row above the bubble, replacing the live activity strip. The
    *  reasoning text itself is never persisted. */
@@ -59,6 +73,13 @@ export interface Message {
    *  at the bottom. Set on streaming messages and reconstructed by the API
    *  for persisted history from block-order metadata. */
   segments?: MessageSegment[];
+  /**
+   * Worker dispatches started by this message, anchored to their tool call.
+   *
+   * Persisted beside the call so the task card survives a reload at the point
+   * the task started; the later wake notice only references it.
+   */
+  tasks?: TaskAnchor[];
   footer?: MessageFooter;
   created_at: number | string;
   /** Approval request data (shown as ApprovalCard in the message list). */

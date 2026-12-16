@@ -169,7 +169,12 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
           `and answer then. worker_status("${result.jobId}") only to check it is alive,`,
           `worker_output("${result.jobId}") for more than the tail.`,
         );
-        return textResult(lines.join('\n'), metadata);
+        return textResult(lines.join('\n'), {
+          ...metadata,
+          // Same anchor as worker_run: the card sits at the call, not only in
+          // the wake notice. `details` is not sent to the model.
+          workerTask: { jobId: result.jobId, title: result.title },
+        });
       }
 
       const view = deps.plane.getStatus(deps.botId, result.jobId);
@@ -177,6 +182,7 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
       return textResult(lines.join('\n'), {
         ...metadata,
         ...(view ? { status: view.status, exitCode: view.exitCode } : {}),
+        workerTask: { jobId: result.jobId, title: result.title },
       });
     },
   };
