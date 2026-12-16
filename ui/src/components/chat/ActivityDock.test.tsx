@@ -30,10 +30,10 @@ function event(overrides: Partial<BotJobEvent> & { jobId: string }): BotJobEvent
   };
 }
 
-function renderDock() {
+function renderDock(chatId?: string) {
   return render(
     <MemoryRouter>
-      <ActivityDock />
+      <ActivityDock chatId={chatId} />
     </MemoryRouter>,
   );
 }
@@ -82,5 +82,23 @@ describe('ActivityDock task strip', () => {
 
     expect(screen.queryByText('Running tasks')).toBeNull();
     expect(screen.queryByText('done')).toBeNull();
+  });
+
+  it('shows only the tasks dispatched from this conversation', () => {
+    recordBotJobEvent(event({ jobId: 'job_here', title: 'mine', chatId: 'webui:p1' }));
+    recordBotJobEvent(event({ jobId: 'job_there', title: 'theirs', chatId: 'webui:p2' }));
+
+    renderDock('webui:p1');
+
+    expect(screen.getByText('mine')).toBeInTheDocument();
+    expect(screen.queryByText('theirs')).toBeNull();
+  });
+
+  it('keeps a task whose frame carries no chat id (older gateway)', () => {
+    recordBotJobEvent(event({ jobId: 'job_legacy', title: 'legacy' }));
+
+    renderDock('webui:p1');
+
+    expect(screen.getByText('legacy')).toBeInTheDocument();
   });
 });

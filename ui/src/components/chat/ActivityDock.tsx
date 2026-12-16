@@ -130,18 +130,31 @@ function RunningTasks({
 export default function ActivityDock({
   activity,
   isThinking,
+  chatId,
   defaultExpanded = true,
 }: {
   /** Live activity of the running turn. Null/undefined = nothing running. */
   activity?: ChatActivity | null;
   /** Turn started, no answer token yet, no activity payload (cold start). */
   isThinking?: boolean;
+  /**
+   * The chat this composer belongs to (`webui:<projectId>`), so the task strip
+   * only shows jobs dispatched here. Absent: every running task is shown.
+   */
+  chatId?: string;
   /** Start the strip expanded (`expand_work_trace`); the user can fold it. */
   defaultExpanded?: boolean;
 }) {
   const { t } = useTranslation('common');
   const events = useBotJobEvents();
-  const running = events.filter(isRunningJobEvent);
+  const running = events.filter(
+    (event) =>
+      isRunningJobEvent(event) &&
+      // A job from another conversation, project or channel must not appear in
+      // this composer. A frame from an older gateway has no chatId: show it
+      // rather than hide a live task we cannot attribute.
+      (!chatId || !event.chatId || event.chatId === chatId),
+  );
   const [tasksOpen, setTasksOpen] = useState(true);
   const [now, setNow] = useState(() => Date.now());
 

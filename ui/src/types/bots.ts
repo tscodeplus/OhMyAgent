@@ -172,6 +172,11 @@ export interface BotJobEvent {
   text: string;
   /** Epoch ms of the message. */
   timestamp: number;
+  /**
+   * The chat that dispatched the job (`webui:<projectId>` for this browser).
+   * Present on the frame; absent on a frame from an older gateway.
+   */
+  chatId?: string;
   /** Human title of the task. */
   title?: string;
   /** The first job of this task's family. */

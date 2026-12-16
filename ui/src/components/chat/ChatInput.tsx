@@ -1432,6 +1432,7 @@ export default function ChatInput({
           <ActivityDock
             activity={activity}
             isThinking={isThinking}
+            chatId={projectId ? `webui:${projectId}` : undefined}
             defaultExpanded={expandWorkTrace !== false}
           />
         )}

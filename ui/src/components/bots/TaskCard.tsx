@@ -242,6 +242,10 @@ export default function TaskCard({
             <div className="space-y-0.5">
               <div
                 role="progressbar"
+                aria-label={t('bots.task.budget', {
+                  used: formatGuardDuration(elapsedValue),
+                  budget: formatGuardDuration(budgetValue),
+                })}
                 aria-valuemin={0}
                 aria-valuemax={budgetValue}
                 aria-valuenow={Math.min(elapsedValue, budgetValue)}
