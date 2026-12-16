@@ -4,10 +4,11 @@
  * Layout is two columns on a wide screen (timeline | output) and one on a phone.
  * What is deliberately *not* here:
  *
- *  - **No phase history.** `worker_jobs` stores the start, the end and the tail; the
- *    adapter's `progress` events are pushed to chats and never persisted, so the
- *    timeline can only show what the database and the live socket know — start,
- *    the newest progress line while it runs, and the end. Inventing segment
+ *  - **No invented phase history.** `worker_jobs` stores the start, the end and
+ *    the tail; the adapter's `progress` events are pushed to chats and never
+ *    persisted. The timeline therefore shows only what the database and the live
+ *    socket know: the server's `stageHistory` (when the row has one), start, the
+ *    newest progress line while it runs, and the end. Deriving segment
  *    boundaries from the tail would be a nicer-looking lie.
  *  - **No full output in the DOM.** The pane pages it (see `JobOutputPane`).
  *
@@ -38,6 +39,7 @@ import { formatRelativeTime } from '../../lib/utils';
 import { useToast } from '../ui/Toast';
 import Spinner from '../ui/Spinner';
 import JobOutputPane from './JobOutputPane';
+import { StageTimeline } from './TaskCard';
 import {
   isLiveStatus,
   jobElapsedMs,
@@ -262,14 +264,24 @@ export default function JobDetail() {
           >
             <ArrowLeft size={15} />
           </Link>
-          <h1 className="min-w-0 truncate font-mono text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-            {job.id}
+          <h1 className="min-w-0 truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+            {job.title?.trim() || job.id}
           </h1>
+          {job.title ? (
+            <span className="shrink-0 font-mono text-[11px] text-neutral-400 dark:text-neutral-500">
+              {job.id}
+            </span>
+          ) : null}
           <span
             className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${jobStatusBadgeClass(job.status)}`}
           >
             {t(jobStatusKey(job.status))}
           </span>
+          {job.round > 0 ? (
+            <span className="shrink-0 rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
+              {t('bots.task.round', { round: job.round })}
+            </span>
+          ) : null}
         </div>
 
         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-9 text-xs text-neutral-500 dark:text-neutral-400">
@@ -369,6 +381,14 @@ export default function JobDetail() {
           <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
             {t('bots.job.timeline')}
           </h2>
+          {(job.stageHistory?.length ?? 0) > 0 ? (
+            <div className="mb-3">
+              <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                {t('bots.task.stageHistory')}
+              </p>
+              <StageTimeline segments={job.stageHistory ?? []} />
+            </div>
+          ) : null}
           <ol className="space-y-3">
             <li className="flex items-start gap-2">
               <CheckCircle2

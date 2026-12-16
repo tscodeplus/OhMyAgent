@@ -1,0 +1,66 @@
+/**
+ * `TaskCard`'s shared promises: the title falls back to the job id, the status is
+ * localized rather than echoed, and the stage timeline is behind its own toggle.
+ */
+
+import { beforeAll, describe, expect, it } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import i18n from '../../i18n/config';
+import TaskCard, { StageTimeline } from './TaskCard';
+
+beforeAll(async () => {
+  await i18n.changeLanguage('en');
+});
+
+describe('TaskCard', () => {
+  it('shows the title, and falls back to the job id when a row has none', () => {
+    const { rerender } = render(<TaskCard title="fix the build" jobId="job_1" />);
+    expect(screen.getByText('fix the build')).toBeInTheDocument();
+    // The id stays visible as the chip even when a title exists.
+    expect(screen.getByText('job_1')).toBeInTheDocument();
+
+    rerender(<TaskCard title={null} jobId="job_1" />);
+    // Title line + id chip both read the id now.
+    expect(screen.getAllByText('job_1')).toHaveLength(2);
+  });
+
+  it('localizes the status word and shows the elapsed time', () => {
+    render(<TaskCard jobId="job_1" status="running" elapsedMs={89_000} />);
+    expect(screen.getByText('Running')).toBeInTheDocument();
+    expect(screen.getByText('1m 29s')).toBeInTheDocument();
+  });
+
+  it('keeps the stage timeline collapsed until asked, then lists its segments', () => {
+    render(
+      <TaskCard
+        jobId="job_1"
+        stage="tool:bash"
+        round={2}
+        silenceMs={15_000}
+        stageHistory={[
+          { stage: 'thinking', startedAt: 0, endedAt: 10_000 },
+          { stage: 'tool:bash', startedAt: 10_000 },
+        ]}
+      />,
+    );
+
+    expect(screen.getByText('tool:bash')).toBeInTheDocument();
+    expect(screen.getByText('Round 2')).toBeInTheDocument();
+    expect(screen.getByText('No output for 15s')).toBeInTheDocument();
+    // Only the current stage is visible; the timeline is one click away.
+    expect(screen.queryByText('thinking')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Stages/ }));
+
+    expect(screen.getByText('thinking')).toBeInTheDocument();
+    // A closed segment shows its duration, an open one says it is still running.
+    expect(screen.getByText('10s')).toBeInTheDocument();
+    expect(screen.getByText('running')).toBeInTheDocument();
+  });
+
+  it('exposes the timeline on its own for the detail page', () => {
+    render(<StageTimeline segments={[{ stage: 'review', startedAt: 0, endedAt: 5_000 }]} />);
+    expect(screen.getByText('review')).toBeInTheDocument();
+    expect(screen.getByText('5s')).toBeInTheDocument();
+  });
+});

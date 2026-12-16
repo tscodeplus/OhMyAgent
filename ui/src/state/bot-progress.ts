@@ -15,14 +15,16 @@
  *    status settling — in sync without a second polling scheme while the socket is
  *    healthy. When it is not healthy the pages poll (§16.7's 5 s fallback).
  *
- * The text is never parsed for structure: the header line is dropped and the last
- * remaining line is shown, because that is the progress line for a `progress`
- * frame and the conclusion line for a `final` one — and both survive a server
- * locale the browser does not share.
+ * The text is never parsed for structure when the frame carries structure: a
+ * newer frame has `stage`/`stageHistory`, so the stage line and timeline come
+ * straight from the payload. For a legacy frame (text only) the header line is
+ * dropped and the last remaining line is shown, because that is the progress
+ * line for a `progress` frame and the conclusion line for a `final` one — and
+ * both survive a server locale the browser does not share.
  */
 
 import { useSyncExternalStore } from 'react';
-import type { BotJobEvent } from '../types/bots';
+import type { BotJobEvent, StageSegment } from '../types/bots';
 
 /** How many jobs a tab remembers. One board shows tens; this is slack, not a log. */
 const MAX_JOBS = 50;
@@ -94,6 +96,33 @@ export function progressLineFromEvent(text: string | null | undefined): string |
   const candidate = (lines.length > 1 ? lines[lines.length - 1] : lines[0]) ?? null;
   if (!candidate) return null;
   return candidate.length > 300 ? `${candidate.slice(0, 300)}…` : candidate;
+}
+
+/**
+ * The live line of one event, preferring the structured stage.
+ *
+ * A newer frame says which stage the job is in, so nothing has to be recovered
+ * from the preformatted text. {@link progressLineFromEvent} remains only for a
+ * legacy frame that has no stage field.
+ */
+export function stageLineFromEvent(event: BotJobEvent | null | undefined): string | null {
+  if (!event) return null;
+  if (typeof event.stage === 'string' && event.stage.length > 0) return event.stage;
+  return progressLineFromEvent(event.text);
+}
+
+/**
+ * The stage timeline of one event.
+ *
+ * A server that sends `stageHistory` owns the segmentation (a stage can repeat,
+ * so the boundaries are its knowledge, not the UI's). A frame that only carries
+ * the current stage still gets a one-entry timeline instead of nothing.
+ */
+export function stageHistoryFromEvent(event: BotJobEvent | null | undefined): StageSegment[] {
+  if (!event) return [];
+  if (event.stageHistory && event.stageHistory.length > 0) return event.stageHistory;
+  const stage = typeof event.stage === 'string' && event.stage.length > 0 ? event.stage : null;
+  return stage ? [{ stage, startedAt: event.timestamp }] : [];
 }
 
 /**

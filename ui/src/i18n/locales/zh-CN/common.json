@@ -2155,6 +2155,13 @@
       "orphaned": "失联",
       "rejected": "被拦截"
     },
+    "task": {
+      "round": "第 {{round}} 轮",
+      "stageHistory": "阶段",
+      "stageRunning": "进行中",
+      "silence": "{{duration}} 没有新输出",
+      "outputChars": "{{n}} 字符输出"
+    },
     "job": {
       "stop": "停止",
       "stopHint": "长按停止 · 不会二次确认",
