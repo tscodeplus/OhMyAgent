@@ -239,6 +239,8 @@ export default function ComputerUseSettings({
   onDirtyChange,
 }: ComputerUseSettingsProps) {
   const { t } = useTranslation('common');
+  // The device list is long and rarely edited: collapsed by default.
+  const [devicesOpen, setDevicesOpen] = useState(false);
 
   // Device rules are derived from the draft list, which itself depends on the
   // hook's config. The hook evaluates this ref lazily at validation time.
@@ -446,6 +448,11 @@ export default function ComputerUseSettings({
                 {t('settings.computer.refTtlSecondsHint')}
               </p>
             </div>
+          </div>
+          <div className="space-y-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
+            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+              {t('settings.computer.windowsSection')}
+            </p>
             <div>
               <Input
                 label={t('settings.computer.userActiveWaitMs')}
@@ -461,47 +468,71 @@ export default function ComputerUseSettings({
               </p>
             </div>
           </div>
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            {t('settings.computer.devicesHint')}
-          </p>
         </div>
       </section>
 
       <section>
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-            {t('settings.computer.devices')}
-          </h3>
           <button
             type="button"
-            onClick={addDevice}
+            onClick={() => setDevicesOpen((open) => !open)}
+            aria-expanded={devicesOpen}
+            aria-controls="computer-use-devices"
+            className="flex items-center gap-1.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100"
+          >
+            <span
+              aria-hidden="true"
+              className={`inline-block transition-transform ${devicesOpen ? 'rotate-90' : ''}`}
+            >
+              ▶
+            </span>
+            {t('settings.computer.devices')}
+            {hasDevices && (
+              <span className="text-xs font-normal text-neutral-500 dark:text-neutral-400">
+                ({devices.length})
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDevicesOpen(true);
+              addDevice();
+            }}
             className="px-3 py-1.5 text-xs font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 transition-colors"
           >
             + {t('settings.computer.addDevice')}
           </button>
         </div>
 
-        {!hasDevices ? (
-          <p className="text-sm text-neutral-500 dark:text-neutral-400">
-            {t('settings.computer.noDevices')}
-          </p>
-        ) : (
-          <div className="space-y-4">
-            {devices.map((device) => (
-              <DeviceCard
-                key={device.id}
-                device={device}
-                requiredError={requiredError}
-                onChange={(patch) => patchDevice(device.id, patch)}
-                onRename={(nextId) => renameDevice(device.id, nextId)}
-                onRemove={() => removeDevice(device.id)}
-              />
-            ))}
+        {devicesOpen && (
+          <div id="computer-use-devices">
+            <p className="mb-3 text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.computer.devicesHint')}
+            </p>
+            {!hasDevices ? (
+              <p className="text-sm text-neutral-500 dark:text-neutral-400">
+                {t('settings.computer.noDevices')}
+              </p>
+            ) : (
+              <div className="space-y-4">
+                {devices.map((device) => (
+                  <DeviceCard
+                    key={device.id}
+                    device={device}
+                    requiredError={requiredError}
+                    onChange={(patch) => patchDevice(device.id, patch)}
+                    onRename={(nextId) => renameDevice(device.id, nextId)}
+                    onRemove={() => removeDevice(device.id)}
+                  />
+                ))}
+              </div>
+            )}
+            <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.computer.deviceRestartHint')}
+            </p>
           </div>
         )}
-        <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
-          {t('settings.computer.deviceRestartHint')}
-        </p>
       </section>
     </div>
   );
