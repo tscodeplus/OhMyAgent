@@ -132,6 +132,11 @@ function errorRecovery(code?: string): { retryable?: boolean; suggestion?: strin
         suggestion:
           'The user is actively using the computer; wait for input to settle and retry, or use a background semantic action.',
       };
+    case 'SESSION_LOCKED':
+      return {
+        retryable: true,
+        suggestion: 'The Windows session is locked; unlock the desktop and retry the capture.',
+      };
     case 'UIPI_BLOCKED':
       return {
         retryable: false,

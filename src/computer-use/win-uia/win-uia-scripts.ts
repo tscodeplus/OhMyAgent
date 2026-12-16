@@ -975,10 +975,11 @@ if ([CuaUia]::WindowIsIconic($hwnd)) {
   $restoreInfo.foregroundStolen=($nowFg -eq $hwnd -and $prevFg -ne $hwnd)
 }
 Walk (FH $hwnd) 0 ([ref]0) @()
+$locked=[CuaNative]::SessionLocked()
 $shot=''
-if ($req.screenshot -ne $false) { $shot=Shot $hwnd }
+if ($req.screenshot -ne $false -and -not $locked) { $shot=Shot $hwnd }
 $gs=@{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=$shot;truncated=$S.Trunc;windowRestored=$restoreInfo}
-if ([CuaNative]::SessionLocked()) { $gs.notice='screen locked' }
+if ($locked) { $gs.notice='screen locked' }
 OK $id $gs
 }
 'click-element' {
@@ -1278,7 +1279,8 @@ OK $id @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false;verifie
 }
 }
 'screenshot' {
-if ($req.hwnd -and [int64]$req.hwnd -ne 0) { OK $id @{screenshot=(Shot (HW $req.hwnd))} }
+if ([CuaNative]::SessionLocked()) { OE $id 'SESSION_LOCKED' 'Screen is locked; the secure desktop cannot be captured' }
+elseif ($req.hwnd -and [int64]$req.hwnd -ne 0) { OK $id @{screenshot=(Shot (HW $req.hwnd))} }
 else {
 $b=Scr
 $bmp=[System.Drawing.Bitmap]::new($b.Width,$b.Height); $g=Gr $bmp; $g.CopyFromScreen($b.X,$b.Y,0,0,$b.Size)
@@ -2210,10 +2212,11 @@ if ([CuaUia]::WindowIsIconic($HWND)) {
   $restoreInfo.foregroundStolen=($nowFg -eq $HWND -and $prevFg -ne $HWND)
 }
 Walk (FH $HWND) 0 ([ref]0) @()
+  $locked=[CuaNative]::SessionLocked()
   $shot=''
-  if ($R.screenshot) { $shot=Shot $HWND }
+  if ($R.screenshot -and -not $locked) { $shot=Shot $HWND }
   $gs=@{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc;windowRestored=$restoreInfo}
-  if ([CuaNative]::SessionLocked()) { $gs.notice='screen locked' }
+  if ($locked) { $gs.notice='screen locked' }
   OK $gs
 }`,
   'click-element': `'click-element' {

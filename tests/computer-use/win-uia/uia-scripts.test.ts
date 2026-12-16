@@ -33,6 +33,22 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('$g.CopyFromScreen($b.X,$b.Y,0,0,$b.Size)');
   });
 
+  it('refuses screen capture while the session is locked', () => {
+    for (const s of [script, buildWinUiaOnceScript('get-app-state')]) {
+      expect(s).toContain('$locked=[CuaNative]::SessionLocked()');
+      expect(s).toContain('-and -not $locked) { $shot=Shot');
+    }
+    // Both the window and the full-desktop paths of the screenshot command are
+    // guarded before any capture work.
+    const branch = script.slice(
+      script.indexOf("'screenshot' {"),
+      script.indexOf("'get-foreground' {"),
+    );
+    expect(branch).toContain("OE $id 'SESSION_LOCKED'");
+    expect(branch.indexOf('SessionLocked')).toBeLessThan(branch.indexOf('Shot (HW $req.hwnd)'));
+    expect(branch.indexOf('SessionLocked')).toBeLessThan(branch.indexOf('CopyFromScreen'));
+  });
+
   it('uses raw IUIAutomation2 COM interop and does not load managed UIA assemblies', () => {
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');
@@ -476,9 +492,10 @@ describe('win-uia server script (PowerShell template)', () => {
   // managed pattern variables; locator rebinding, raw timeout slots, the
   // keep_foreground activation/restore branches and the drag burst grew it
   // further, so the budget was raised from 68KB to 72KB, and to 76KB for
-  // modifier keys, menu expansion and element double-click.
-  it('stays under the 76KB length budget', () => {
-    expect(script.length).toBeLessThan(76_000);
+  // modifier keys, menu expansion and element double-click. DPI awareness and
+  // the locked-session capture guards raised it to 78KB.
+  it('stays under the 78KB length budget', () => {
+    expect(script.length).toBeLessThan(78_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {

@@ -822,7 +822,7 @@ Never open screenshot tools (SnippingTool, mspaint, etc.) to capture the screen 
                 content: [
                   {
                     type: 'text',
-                    text: `Screenshot unavailable for ${state.display.width}x${state.display.height} screen`,
+                    text: `Screenshot unavailable for ${state.display.width}x${state.display.height} screen${state.notice ? ` (${state.notice})` : ''}`,
                   },
                 ],
               };
