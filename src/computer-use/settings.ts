@@ -60,6 +60,11 @@ export interface ComputerUseDeviceSettings {
   aliases: string[];
   /** Replaces the global allowed_apps for this device when set. */
   allowedApps?: string[];
+  /** Bounded wait (ms) for the user to go idle before a foreground input;
+   *  undefined falls back to the global `computer_use.user_active_wait_ms`. */
+  userActiveWaitMs?: number;
+  /** User-activity threshold (ms) for this device; 0 disables the guard. */
+  userActiveMs?: number;
   ssh: ComputerUseSSHSettings;
   node: ComputerUseNodeSettings;
   windowsHelper: ComputerUseWindowsHelperSettings;
@@ -182,6 +187,17 @@ function normalizeNonNegativeInt(value: unknown, fallback: number): number {
   return Math.floor(parsed);
 }
 
+/** Like normalizeNonNegativeInt, but an absent value stays undefined so the
+ *  caller can fall back to the global default instead of pinning one here. */
+function normalizeOptionalNonNegativeInt(value: unknown, path: string): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`${path}: expected a non-negative number, got "${String(value)}"`);
+  }
+  return Math.floor(parsed);
+}
+
 function normalizeFocusFallbackPolicy(value: unknown): ComputerUseFocusFallbackPolicy {
   if (value === undefined || value === null || value === '') return 'allow';
   const normalized = String(value).trim().toLowerCase().replace(/-/g, '_');
@@ -212,6 +228,14 @@ function normalizeDevices(cfg: ComputerUseConfig): ComputerUseDeviceSettings[] {
       label: raw.label?.trim() || undefined,
       aliases: normalizeAliases(raw.aliases),
       allowedApps: normalizeAllowedApps(raw),
+      userActiveWaitMs: normalizeOptionalNonNegativeInt(
+        raw.userActiveWaitMs ?? raw.user_active_wait_ms,
+        `computer_use.devices.${deviceId}.user_active_wait_ms`,
+      ),
+      userActiveMs: normalizeOptionalNonNegativeInt(
+        raw.userActiveMs ?? raw.user_active_ms,
+        `computer_use.devices.${deviceId}.user_active_ms`,
+      ),
       ssh: buildDeviceSsh(raw, provider),
       node: buildDeviceNode(raw, provider),
       windowsHelper: buildDeviceHelper(raw, provider),

@@ -101,6 +101,8 @@ export async function createComputerUseServices(
           label: device.label,
           aliases: device.aliases,
           allowedApps: device.allowedApps,
+          userActiveWaitMs: device.userActiveWaitMs,
+          userActiveMs: device.userActiveMs,
           provider: localProvider,
         });
         logger.info(
@@ -119,6 +121,8 @@ export async function createComputerUseServices(
         label: device.label,
         aliases: device.aliases,
         allowedApps: device.allowedApps,
+        userActiveWaitMs: device.userActiveWaitMs,
+        userActiveMs: device.userActiveMs,
         provider,
       });
       logger.info(
@@ -185,6 +189,8 @@ function createDeviceProvider(
         url: device.windowsHelper.url,
         token: device.windowsHelper.token,
         logger,
+        // Global fallback only; the per-device value rides on the Action.
+        userActiveWaitMs: cuaSettings.userActiveWaitMs,
       });
 
     case 'node':

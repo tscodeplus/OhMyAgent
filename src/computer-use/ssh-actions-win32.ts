@@ -366,17 +366,21 @@ async function runWin32DoubleClick(
 export interface Win32ActionOptions {
   /** Bounded wait (ms) for the user to go idle before a foreground input. */
   userActiveWaitMs?: number;
+  /** User-activity threshold (ms); 0 disables the guard. */
+  userActiveMs?: number;
 }
 
 /** Guard fields shared by every foreground-capable one-shot payload. */
 function guardPayload(
   options: Win32ActionOptions,
   force: boolean,
-): { userActiveWaitMs?: number; force?: boolean } {
+): { userActiveWaitMs?: number; userActiveMs?: number; force?: boolean } {
   return {
     ...(options.userActiveWaitMs !== undefined
       ? { userActiveWaitMs: options.userActiveWaitMs }
       : {}),
+    // 0 is meaningful (guard disabled), so only undefined is dropped.
+    ...(options.userActiveMs !== undefined ? { userActiveMs: options.userActiveMs } : {}),
     ...(force ? { force: true } : {}),
   };
 }

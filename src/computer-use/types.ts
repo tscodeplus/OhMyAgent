@@ -196,6 +196,14 @@ export interface Action {
    * Requires approval (PolicyCenter).
    */
   force?: boolean;
+  /**
+   * User-activity guard values resolved by the host from the selected device's
+   * config. Providers prefer them over their constructor defaults, so one
+   * resident helper per transport can serve devices with different settings.
+   * `userActiveMs: 0` disables the guard.
+   */
+  userActiveWaitMs?: number;
+  userActiveMs?: number;
 }
 
 export interface ActionResult {

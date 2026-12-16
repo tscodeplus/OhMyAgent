@@ -27,7 +27,7 @@ computer_use:
   default_max_elements: 100 # view_screen page size
   uia_connect_timeout_ms: 2000 # Windows UIA helper
   uia_transaction_timeout_ms: 5000
-  user_active_wait_ms: 2000 # wait for the user to go idle before foreground input
+  user_active_wait_ms: 2000 # global fallback: wait for the user to go idle before foreground input
 
   devices:
     phone:
@@ -47,6 +47,9 @@ computer_use:
       windows_helper:
         url: http://100.125.47.56:8765
         token: ${CUA_HELPER_TOKEN}
+      # Optional Windows-only overrides (device > global > helper default):
+      user_active_wait_ms: 2000 # wait for the user to go idle before foreground input
+      user_active_ms: 3000 # user-activity threshold; 0 disables the guard
 
     mac-mini:
       platform: darwin
@@ -92,6 +95,8 @@ Device fields:
 | `label`, `aliases`                | Human names the model matches user wording against                                               |
 | `allowed_apps`                    | Per-device app allowlist; when set it **replaces** the global `allowed_apps`                     |
 | `enabled: false`                  | Skips the device without deleting its config                                                     |
+| `user_active_wait_ms`             | Windows only: bounded wait (ms) for the user to go idle before a foreground input                |
+| `user_active_ms`                  | Windows only: user-activity threshold (ms); 0 disables the guard                                 |
 | `ssh` / `node` / `windows_helper` | Provider connection block (or write the same fields flat on the device)                          |
 
 `computer_use.devices` is the only configuration shape. `platform` is required
@@ -126,9 +131,21 @@ Examples:
 A foreground/physical input route (press-key SendKeys fallback, coordinate
 activation) first checks whether the user is actively typing or moving the
 mouse. Instead of failing immediately it waits, bounded by
-`computer_use.user_active_wait_ms` (default 2000 ms, 0 = check once and refuse
-when active), and only then returns `USER_ACTIVE`. The legacy `userActiveMs`
-switch still disables the guard entirely.
+`user_active_wait_ms` (default 2000 ms, 0 = check once and refuse when active),
+and only then returns `USER_ACTIVE`.
+
+The Windows guard is configured per device, because one gateway can drive
+several Windows machines through the same resident helper:
+
+1. `computer_use.devices.<id>.user_active_wait_ms` (device)
+2. `computer_use.user_active_wait_ms` (global fallback)
+3. the helper's own default (2000 ms)
+
+The threshold that decides whether the user counts as active is
+`computer_use.devices.<id>.user_active_ms` (helper default 3000 ms). `0`
+disables the guard entirely; an absent device value keeps the helper default.
+Both values ride on the action, so a single resident UIA server per transport
+serves all devices.
 
 `press_key`, `click_point` and `double_click` accept `force: true` to override
 that guard for one action. `force` needs explicit approval from PolicyCenter

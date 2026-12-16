@@ -733,6 +733,75 @@ describe('yamlToAppConfigRaw', () => {
       known_hosts_path: '/home/me/known_hosts',
     });
   });
+
+  it('round-trips the per-device Windows user-activity overrides', () => {
+    const raw = yamlToAppConfigRaw({
+      ...minimalYaml,
+      computer_use: {
+        enabled: true,
+        devices: {
+          desktop: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            url: 'http://100.64.0.2:8765',
+            user_active_wait_ms: 500,
+            user_active_ms: 0,
+          },
+        },
+      },
+    });
+    // 0 is meaningful for the threshold (guard disabled), so it must survive.
+    expect(raw.computerUse?.devices?.desktop).toMatchObject({
+      userActiveWaitMs: 500,
+      userActiveMs: 0,
+    });
+
+    const camel = yamlToAppConfigRaw({
+      ...minimalYaml,
+      computer_use: {
+        enabled: true,
+        devices: {
+          desktop: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            url: 'http://x',
+            userActiveWaitMs: 750,
+            userActiveMs: 4000,
+          },
+        },
+      },
+    });
+    expect(camel.computerUse?.devices?.desktop).toMatchObject({
+      userActiveWaitMs: 750,
+      userActiveMs: 4000,
+    });
+
+    const yaml = jsConfigToYaml(
+      {
+        computerUse: {
+          devices: {
+            desktop: {
+              platform: 'windows',
+              provider: 'windows-helper',
+              enabled: true,
+              url: 'http://x',
+              userActiveWaitMs: 500,
+              userActiveMs: 0,
+            },
+          },
+        },
+      },
+      {},
+    ) as Record<string, any>;
+    expect(yaml.computer_use.devices.desktop).toEqual({
+      platform: 'windows',
+      provider: 'windows-helper',
+      enabled: true,
+      url: 'http://x',
+      user_active_wait_ms: 500,
+      user_active_ms: 0,
+    });
+  });
 });
 
 describe('loadYamlFile', () => {

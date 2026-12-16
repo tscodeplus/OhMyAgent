@@ -262,6 +262,21 @@ describe('LocalWindowsProvider', () => {
     expect(requests[0].payload).toMatchObject({ userActiveWaitMs: 500, force: true });
   });
 
+  it('prefers the action user-activity values over the constructor option', async () => {
+    MOCK_RESPONSES['press-key'] = { ok: true, result: { key: 'Enter' } };
+    const provider = new LocalWindowsProvider({ userActiveWaitMs: 500 });
+
+    await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'press_key',
+      key: 'Enter',
+      userActiveWaitMs: 750,
+      // 0 disables the guard, so it must not be dropped as falsy.
+      userActiveMs: 0,
+    });
+
+    expect(requests[0].payload).toMatchObject({ userActiveWaitMs: 750, userActiveMs: 0 });
+  });
+
   it('maps a helper retryAfterMs onto the failed action result', async () => {
     MOCK_RESPONSES['press-key'] = {
       ok: false,

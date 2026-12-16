@@ -543,6 +543,18 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(written).not.toContain('force=$false');
   });
 
+  it('forwards userActiveMs, including 0 (guard disabled)', async () => {
+    const { pool, execMock } = createMockSSHPool({
+      'Invoke-Expression': okRun,
+    });
+
+    await performWin32Action(pool, { type: 'press_key', key: 'Enter' }, '0x10f4', {
+      userActiveMs: 0,
+    });
+
+    expect(sentScripts(execMock.mock.calls)).toContain('userActiveMs=0');
+  });
+
   it('maps USER_ACTIVE retryAfterMs from the one-shot error payload', async () => {
     const { pool } = createMockSSHPool({
       'Invoke-Expression': {

@@ -1055,6 +1055,17 @@ export class ComputerUseHost {
       actionForProvider = { ...actionForProvider, snapshotElement: element };
     }
 
+    // Per-device user-activity guard settings ride on the action: one provider
+    // instance is shared by every device on its transport, so the values cannot
+    // live there. Precedence: device > global default (provider option) > script.
+    actionForProvider = {
+      ...actionForProvider,
+      ...(device.userActiveWaitMs !== undefined
+        ? { userActiveWaitMs: device.userActiveWaitMs }
+        : {}),
+      ...(device.userActiveMs !== undefined ? { userActiveMs: device.userActiveMs } : {}),
+    };
+
     // Declared effects (A1/A2): provider first, shared table as fallback.
     const declaredEffects: ActionEffect[] =
       provider.declareEffects?.(actionForProvider) ??

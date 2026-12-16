@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useConfigDirty, type SettingsTabHandle } from '../useConfigDirty';
 import Input from '../../ui/Input';
 import Select from '../../ui/Select';
@@ -38,6 +39,9 @@ interface DeviceDraft {
   display: string;
   hostKeyChecking: 'accept-new' | 'strict';
   knownHostsPath: string;
+  /** Windows user-activity guard overrides (empty = inherit the global value). */
+  userActiveWaitMs: string;
+  userActiveMs: string;
   /** Fields the editor does not model (adb), preserved on save. */
   adb?: unknown;
 }
@@ -167,6 +171,8 @@ function deviceFromConfig(id: string, value: unknown): DeviceDraft {
       ssh.known_hosts_path,
       ssh.knownHostsPath,
     ),
+    userActiveWaitMs: firstString(raw.user_active_wait_ms, raw.userActiveWaitMs),
+    userActiveMs: firstString(raw.user_active_ms, raw.userActiveMs),
     adb: raw.adb ?? node.adb,
   };
 }
@@ -187,6 +193,15 @@ function deviceToConfig(device: DeviceDraft): Record<string, unknown> {
   if (aliases.length > 0) config.aliases = aliases;
   const allowedApps = parseList(device.allowedApps);
   if (allowedApps.length > 0) config.allowedApps = allowedApps;
+  // Empty means "inherit": the key is omitted so the global fallback applies.
+  const userActiveWaitMs = Number(device.userActiveWaitMs);
+  if (device.userActiveWaitMs.trim() !== '' && Number.isFinite(userActiveWaitMs)) {
+    config.userActiveWaitMs = userActiveWaitMs;
+  }
+  const userActiveMs = Number(device.userActiveMs);
+  if (device.userActiveMs.trim() !== '' && Number.isFinite(userActiveMs)) {
+    config.userActiveMs = userActiveMs;
+  }
   if (device.adb !== undefined) config.adb = device.adb;
 
   switch (device.provider) {
@@ -230,6 +245,8 @@ function blankDevice(id: string): DeviceDraft {
     display: ':0',
     hostKeyChecking: 'accept-new',
     knownHostsPath: '',
+    userActiveWaitMs: '',
+    userActiveMs: '',
   };
 }
 
@@ -350,9 +367,6 @@ export default function ComputerUseSettings({
   const refTtlSeconds = String(
     getField('computerUse.refTtlSeconds', asString(cu.refTtlSeconds) || '900'),
   );
-  const userActiveWaitMs = String(
-    getField('computerUse.userActiveWaitMs', asString(cu.userActiveWaitMs) || '2000'),
-  );
 
   const rules: RequiredFieldRule[] = [];
   if (enabled) {
@@ -449,25 +463,6 @@ export default function ComputerUseSettings({
               </p>
             </div>
           </div>
-          <div className="space-y-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-              {t('settings.computer.windowsSection')}
-            </p>
-            <div>
-              <Input
-                label={t('settings.computer.userActiveWaitMs')}
-                type="number"
-                min={0}
-                value={userActiveWaitMs}
-                onChange={(e) =>
-                  setField('computerUse.userActiveWaitMs', Number(e.target.value) || 0)
-                }
-              />
-              <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
-                {t('settings.computer.userActiveWaitMsHint')}
-              </p>
-            </div>
-          </div>
         </div>
       </section>
 
@@ -480,12 +475,7 @@ export default function ComputerUseSettings({
             aria-controls="computer-use-devices"
             className="flex items-center gap-1.5 text-sm font-semibold text-neutral-900 dark:text-neutral-100"
           >
-            <span
-              aria-hidden="true"
-              className={`inline-block transition-transform ${devicesOpen ? 'rotate-90' : ''}`}
-            >
-              ▶
-            </span>
+            <ChevronDownOrRight open={devicesOpen} />
             {t('settings.computer.devices')}
             {hasDevices && (
               <span className="text-xs font-normal text-neutral-500 dark:text-neutral-400">
@@ -546,12 +536,22 @@ interface DeviceCardProps {
   onRemove: () => void;
 }
 
+/** Folded chevron points right, expanded points down (lucide-react, like the
+ *  other settings accordions). */
+function ChevronDownOrRight({ open }: { open: boolean }) {
+  return open ? <ChevronDown size={14} /> : <ChevronRight size={14} />;
+}
+
 function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: DeviceCardProps) {
   const { t } = useTranslation('common');
   // Renaming rebuilds the devices object key, which remounts this card. Keep
   // the id in local state and commit it on blur so typing does not lose focus.
   const [idDraft, setIdDraft] = useState(device.id);
   useEffect(() => setIdDraft(device.id), [device.id]);
+  // A device form is long: the header stays usable while the body is collapsed.
+  const [open, setOpen] = useState(false);
+  const bodyId = `computer-use-device-${device.id}`;
+  const isWindows = device.platform === 'windows';
 
   return (
     <div
@@ -562,12 +562,33 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
       }`}
     >
       <div className="flex flex-wrap items-end gap-3 border-b border-neutral-200 p-4 dark:border-neutral-800">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          aria-controls={bodyId}
+          aria-label={t('settings.computer.toggleDevice')}
+          className="mb-1.5 rounded-md p-1 text-neutral-500 transition-colors hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800"
+        >
+          <ChevronDownOrRight open={open} />
+        </button>
         <div className="min-w-[10rem] flex-1">
           <Input
             label={t('settings.computer.deviceId')}
             value={idDraft}
             onChange={(e) => setIdDraft(e.target.value)}
             onBlur={() => onRename(idDraft)}
+          />
+        </div>
+        <div className="min-w-[9rem]">
+          <Select
+            label={t('settings.computer.platform')}
+            value={device.platform}
+            onChange={(e) => {
+              const platform = e.target.value;
+              onChange({ platform, provider: RECOMMENDED_PROVIDER[platform] ?? device.provider });
+            }}
+            options={PLATFORMS.map((platform) => ({ value: platform, label: platform }))}
           />
         </div>
         <div className="flex items-center gap-2 pb-2.5">
@@ -589,144 +610,166 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
         </button>
       </div>
 
-      <div className="space-y-4 p-4">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Select
-            label={t('settings.computer.platform')}
-            value={device.platform}
-            onChange={(e) => {
-              const platform = e.target.value;
-              onChange({ platform, provider: RECOMMENDED_PROVIDER[platform] ?? device.provider });
-            }}
-            options={PLATFORMS.map((platform) => ({ value: platform, label: platform }))}
-          />
+      {open && (
+        <div id={bodyId} className="space-y-4 p-4">
           <Select
             label={t('settings.computer.protocol')}
             value={device.provider}
             onChange={(e) => onChange({ provider: e.target.value as DeviceProvider })}
             options={PROVIDERS}
           />
-        </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Input
-            label={t('settings.computer.label')}
-            value={device.label}
-            placeholder="主力 Windows 台式机"
-            onChange={(e) => onChange({ label: e.target.value })}
-          />
-          <Input
-            label={t('settings.computer.aliases')}
-            value={device.aliases}
-            placeholder="desktop, 台式机, 电脑"
-            onChange={(e) => onChange({ aliases: e.target.value })}
-          />
-        </div>
-
-        <Input
-          label={t('settings.computer.allowedApps')}
-          value={device.allowedApps}
-          placeholder="*"
-          onChange={(e) => onChange({ allowedApps: e.target.value })}
-        />
-
-        {(device.provider === 'node' || device.provider === 'windows-helper') && (
-          <>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Input
-              label="URL"
-              required
-              error={requiredError(`computerUse.devices.${device.id}.url`)}
-              value={device.url}
-              placeholder="http://192.168.1.203:8765"
-              onChange={(e) => onChange({ url: e.target.value })}
+              label={t('settings.computer.label')}
+              value={device.label}
+              placeholder="主力 Windows 台式机"
+              onChange={(e) => onChange({ label: e.target.value })}
             />
-            <div>
-              <Input
-                label={t('settings.computer.token')}
-                type="password"
-                value={device.token}
-                placeholder="${CUA_HELPER_TOKEN}"
-                onChange={(e) => onChange({ token: e.target.value })}
-              />
-              <p className="mt-1.5 text-xs text-neutral-500 dark:text-neutral-400">
-                {t('settings.computer.deviceTokenHint')}
-              </p>
-            </div>
-          </>
-        )}
+            <Input
+              label={t('settings.computer.aliases')}
+              value={device.aliases}
+              placeholder="desktop, 台式机, 电脑"
+              onChange={(e) => onChange({ aliases: e.target.value })}
+            />
+          </div>
 
-        {device.provider === 'ssh' && (
-          <>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Input
-                label="Host"
-                required
-                error={requiredError(`computerUse.devices.${device.id}.host`)}
-                value={device.host}
-                onChange={(e) => onChange({ host: e.target.value })}
-              />
-              <Input
-                label="User"
-                required
-                error={requiredError(`computerUse.devices.${device.id}.user`)}
-                value={device.user}
-                onChange={(e) => onChange({ user: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Input
-                label="Port"
-                type="number"
-                value={device.port}
-                onChange={(e) => onChange({ port: e.target.value })}
-              />
-              <Input
-                label="Key Path"
-                value={device.keyPath}
-                placeholder="~/.ssh/id_ed25519"
-                onChange={(e) => onChange({ keyPath: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Input
-                label="Jump Host"
-                value={device.jumpHost}
-                onChange={(e) => onChange({ jumpHost: e.target.value })}
-              />
-              <Input
-                label={t('settings.computer.display')}
-                value={device.display}
-                placeholder=":0"
-                onChange={(e) => onChange({ display: e.target.value })}
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Select
-                label={t('settings.computer.hostKeyChecking')}
-                value={device.hostKeyChecking}
-                onChange={(e) =>
-                  onChange({ hostKeyChecking: e.target.value as 'accept-new' | 'strict' })
-                }
-                options={[
-                  { value: 'accept-new', label: 'accept-new' },
-                  { value: 'strict', label: 'strict' },
-                ]}
-              />
-              <Input
-                label={t('settings.computer.knownHostsPath')}
-                value={device.knownHostsPath}
-                onChange={(e) => onChange({ knownHostsPath: e.target.value })}
-              />
-            </div>
-          </>
-        )}
+          <Input
+            label={t('settings.computer.allowedApps')}
+            value={device.allowedApps}
+            placeholder="*"
+            onChange={(e) => onChange({ allowedApps: e.target.value })}
+          />
 
-        {device.provider === 'local' && (
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            {t('settings.computer.localProviderHint')}
-          </p>
-        )}
-      </div>
+          {(device.provider === 'node' || device.provider === 'windows-helper') && (
+            <>
+              <Input
+                label="URL"
+                required
+                error={requiredError(`computerUse.devices.${device.id}.url`)}
+                value={device.url}
+                placeholder="http://192.168.1.203:8765"
+                onChange={(e) => onChange({ url: e.target.value })}
+              />
+              <div>
+                <Input
+                  label={t('settings.computer.token')}
+                  type="password"
+                  value={device.token}
+                  placeholder="${CUA_HELPER_TOKEN}"
+                  onChange={(e) => onChange({ token: e.target.value })}
+                />
+                <p className="mt-1.5 text-xs text-neutral-500 dark:text-neutral-400">
+                  {t('settings.computer.deviceTokenHint')}
+                </p>
+              </div>
+            </>
+          )}
+
+          {device.provider === 'ssh' && (
+            <>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Input
+                  label="Host"
+                  required
+                  error={requiredError(`computerUse.devices.${device.id}.host`)}
+                  value={device.host}
+                  onChange={(e) => onChange({ host: e.target.value })}
+                />
+                <Input
+                  label="User"
+                  required
+                  error={requiredError(`computerUse.devices.${device.id}.user`)}
+                  value={device.user}
+                  onChange={(e) => onChange({ user: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Input
+                  label="Port"
+                  type="number"
+                  value={device.port}
+                  onChange={(e) => onChange({ port: e.target.value })}
+                />
+                <Input
+                  label="Key Path"
+                  value={device.keyPath}
+                  placeholder="~/.ssh/id_ed25519"
+                  onChange={(e) => onChange({ keyPath: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Input
+                  label="Jump Host"
+                  value={device.jumpHost}
+                  onChange={(e) => onChange({ jumpHost: e.target.value })}
+                />
+                <Input
+                  label={t('settings.computer.display')}
+                  value={device.display}
+                  placeholder=":0"
+                  onChange={(e) => onChange({ display: e.target.value })}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Select
+                  label={t('settings.computer.hostKeyChecking')}
+                  value={device.hostKeyChecking}
+                  onChange={(e) =>
+                    onChange({ hostKeyChecking: e.target.value as 'accept-new' | 'strict' })
+                  }
+                  options={[
+                    { value: 'accept-new', label: 'accept-new' },
+                    { value: 'strict', label: 'strict' },
+                  ]}
+                />
+                <Input
+                  label={t('settings.computer.knownHostsPath')}
+                  value={device.knownHostsPath}
+                  onChange={(e) => onChange({ knownHostsPath: e.target.value })}
+                />
+              </div>
+            </>
+          )}
+
+          {device.provider === 'local' && (
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.computer.localProviderHint')}
+            </p>
+          )}
+
+          {isWindows && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <Input
+                  label={t('settings.computer.userActiveWaitMs')}
+                  type="number"
+                  min={0}
+                  placeholder="2000"
+                  value={device.userActiveWaitMs}
+                  onChange={(e) => onChange({ userActiveWaitMs: e.target.value })}
+                />
+                <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                  {t('settings.computer.userActiveWaitMsHint')}
+                </p>
+              </div>
+              <div>
+                <Input
+                  label={t('settings.computer.userActiveMs')}
+                  type="number"
+                  min={0}
+                  placeholder="3000"
+                  value={device.userActiveMs}
+                  onChange={(e) => onChange({ userActiveMs: e.target.value })}
+                />
+                <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                  {t('settings.computer.userActiveMsHint')}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

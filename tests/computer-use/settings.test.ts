@@ -122,4 +122,45 @@ describe('normalizeComputerUseSettings — devices', () => {
       normalizeComputerUseSettings(base({ devices: { broken: { platform: 'linux' } } })),
     ).toThrow(/provider/);
   });
+
+  it('normalizes the per-device Windows user-activity overrides', () => {
+    const settings = normalizeComputerUseSettings(
+      base({
+        devices: {
+          desktop: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            url: 'http://127.0.0.1:8765',
+            user_active_wait_ms: 500,
+            user_active_ms: 0,
+          },
+          snake: {
+            platform: 'windows',
+            provider: 'windows-helper',
+            url: 'http://127.0.0.1:8766',
+            userActiveWaitMs: 750,
+            userActiveMs: 4000,
+          },
+          plain: { platform: 'windows', provider: 'windows-helper', url: 'http://x' },
+        },
+      }),
+    );
+    const byId = new Map(settings.devices.map((d) => [d.deviceId, d]));
+    // 0 is meaningful for the threshold: the guard is disabled.
+    expect(byId.get('desktop')).toMatchObject({ userActiveWaitMs: 500, userActiveMs: 0 });
+    expect(byId.get('snake')).toMatchObject({ userActiveWaitMs: 750, userActiveMs: 4000 });
+    // Absent keys stay undefined so the global fallback still applies.
+    expect(byId.get('plain')?.userActiveWaitMs).toBeUndefined();
+    expect(byId.get('plain')?.userActiveMs).toBeUndefined();
+  });
+
+  it('rejects a negative per-device user-activity value', () => {
+    expect(() =>
+      normalizeComputerUseSettings(
+        base({
+          devices: { desktop: { platform: 'windows', provider: 'local', userActiveMs: -1 } },
+        }),
+      ),
+    ).toThrow(/user_active_ms/);
+  });
 });

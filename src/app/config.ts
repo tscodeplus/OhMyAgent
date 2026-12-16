@@ -1022,10 +1022,21 @@ export const configSchema = z.object({
       /** UIA connection/transaction timeouts (ms) for the Windows helper. */
       uiaConnectTimeoutMs: z.coerce.number().int().positive().default(2000),
       uiaTransactionTimeoutMs: z.coerce.number().int().positive().default(5000),
-      /** Bounded wait (ms) for the user to go idle before a foreground input. */
+      /** Bounded wait (ms) for the user to go idle before a foreground input.
+       *  Global fallback: a device-level value wins over this one. */
       userActiveWaitMs: z.coerce.number().int().min(0).default(2000),
-      /** Named machines; values are normalized by the loader. */
-      devices: z.record(z.any()).optional(),
+      /** Named machines; connection fields are normalized by the loader. */
+      devices: z
+        .record(
+          z
+            .object({
+              // Windows user-activity guard overrides (device > global > script default).
+              userActiveWaitMs: z.number().int().min(0).optional(),
+              userActiveMs: z.number().int().min(0).optional(),
+            })
+            .passthrough(),
+        )
+        .optional(),
       defaultDevice: z.string().optional(),
     })
     .optional(),

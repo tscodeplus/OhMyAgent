@@ -1880,6 +1880,20 @@ function mapComputerUseDevices(
         d.known_hosts_path !== undefined || d.knownHostsPath !== undefined
           ? str(d.known_hosts_path ?? d.knownHostsPath, '', `devices.${deviceId}.known_hosts_path`)
           : undefined,
+      // Windows user-activity guard overrides; the platform-specific section is
+      // flat on the device, so both spellings are accepted like the SSH fields.
+      userActiveWaitMs:
+        d.user_active_wait_ms !== undefined
+          ? num(d.user_active_wait_ms, 2000, `devices.${deviceId}.user_active_wait_ms`)
+          : d.userActiveWaitMs !== undefined
+            ? num(d.userActiveWaitMs, 2000, `devices.${deviceId}.userActiveWaitMs`)
+            : undefined,
+      userActiveMs:
+        d.user_active_ms !== undefined
+          ? num(d.user_active_ms, 3000, `devices.${deviceId}.user_active_ms`)
+          : d.userActiveMs !== undefined
+            ? num(d.userActiveMs, 3000, `devices.${deviceId}.userActiveMs`)
+            : undefined,
       adb:
         d.adb && typeof d.adb === 'object'
           ? (() => {
@@ -2007,6 +2021,8 @@ function toYamlComputerUseDevices(raw: unknown): Record<string, unknown> | undef
     copy('display', 'display');
     copy('hostKeyChecking', 'host_key_checking');
     copy('knownHostsPath', 'known_hosts_path');
+    copy('userActiveWaitMs', 'user_active_wait_ms');
+    copy('userActiveMs', 'user_active_ms');
     copy('adb', 'adb');
     if (d.ssh && typeof d.ssh === 'object') {
       const s = d.ssh as Record<string, unknown>;

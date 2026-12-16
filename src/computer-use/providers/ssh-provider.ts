@@ -464,7 +464,12 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         counted.runner,
         action,
         providerState?.windowId || lease.windowId,
-        { userActiveWaitMs: this._userActiveWaitMs },
+        {
+          // The host resolved the device config onto the action; the
+          // constructor option is the global fallback.
+          userActiveWaitMs: action.userActiveWaitMs ?? this._userActiveWaitMs,
+          userActiveMs: action.userActiveMs,
+        },
       );
       return result.platformCalls !== undefined
         ? result

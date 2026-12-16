@@ -639,10 +639,17 @@ export class LocalWindowsProvider implements ComputerUseProvider {
     keepForeground?: boolean;
     restoreTo?: number;
     userActiveWaitMs?: number;
+    userActiveMs?: number;
     force?: boolean;
   } {
-    const guard =
-      this._userActiveWaitMs !== undefined ? { userActiveWaitMs: this._userActiveWaitMs } : {};
+    // The host resolves the per-device values onto the action; the constructor
+    // option is the global fallback, and the script defaults apply when both
+    // are absent.
+    const waitMs = action.userActiveWaitMs ?? this._userActiveWaitMs;
+    const guard = {
+      ...(waitMs !== undefined ? { userActiveWaitMs: waitMs } : {}),
+      ...(action.userActiveMs !== undefined ? { userActiveMs: action.userActiveMs } : {}),
+    };
     const force = action.force === true ? { force: true } : {};
     if (action.keepForeground === true) return { keepForeground: true, ...guard, ...force };
     const pending = state?.foregroundToRestore;

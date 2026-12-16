@@ -25,6 +25,14 @@ export interface ComputerUseDevice {
    * an entry here replaces the global list (approvals are also device-scoped).
    */
   allowedApps?: string[];
+  /**
+   * Windows user-activity guard overrides for this device. The host copies them
+   * onto every Action so one resident helper per transport can serve devices
+   * with different values; undefined keeps the provider/global default.
+   */
+  userActiveWaitMs?: number;
+  /** User-activity threshold (ms); 0 disables the guard. */
+  userActiveMs?: number;
   provider: ComputerUseProvider;
 }
 

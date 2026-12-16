@@ -25,7 +25,10 @@ interface TestHarness {
   host: ComputerUseHost;
   deviceRegistry: ComputerDeviceRegistry;
   /** Registers a provider as a device keyed by its provider id. */
-  registerProvider: (provider: ComputerUseProvider) => void;
+  registerProvider: (
+    provider: ComputerUseProvider,
+    device?: { userActiveWaitMs?: number; userActiveMs?: number },
+  ) => void;
   leaseRegistry: ComputerLeaseRegistry;
   mockProvider: ReturnType<typeof createMockComputerProvider>;
 }
@@ -36,12 +39,17 @@ function createTestHost(overrides?: {
   allowedAgents?: string[];
 }): TestHarness {
   const deviceRegistry = new ComputerDeviceRegistry();
-  const registerProvider = (provider: ComputerUseProvider): void => {
+  const registerProvider = (
+    provider: ComputerUseProvider,
+    device?: { userActiveWaitMs?: number; userActiveMs?: number },
+  ): void => {
     deviceRegistry.register({
       deviceId: provider.providerId,
       platform: normalizeComputerUsePlatform(provider.capabilities.platform),
       providerId: provider.providerId,
       aliases: [],
+      userActiveWaitMs: device?.userActiveWaitMs,
+      userActiveMs: device?.userActiveMs,
       provider,
     });
   };
@@ -118,6 +126,41 @@ describe('ComputerUseHost', () => {
       // Release lease
       const released = await host.releaseLease(baseCtx, lease.leaseId);
       expect(released).toBe(true);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Per-device user-activity settings
+  // -----------------------------------------------------------------------
+
+  describe('per-device user-activity settings', () => {
+    it('injects the device values into the action handed to the provider', async () => {
+      const { host, registerProvider, mockProvider } = createTestHost();
+      // Overwrite the default registration with per-device overrides.
+      registerProvider(mockProvider as ComputerUseProvider, {
+        userActiveWaitMs: 500,
+        userActiveMs: 0,
+      });
+
+      const lease = await host.createLease(baseCtx, { appName: 'app.notes' });
+      await host.performAction(baseCtx, lease.leaseId, { type: 'type_text', text: 'hi' });
+
+      // 0 must survive: it is what disables the guard.
+      expect(mockProvider.actions.at(-1)?.action).toMatchObject({
+        userActiveWaitMs: 500,
+        userActiveMs: 0,
+      });
+    });
+
+    it('leaves the action fields undefined when the device has no overrides', async () => {
+      const { host, mockProvider } = createTestHost();
+
+      const lease = await host.createLease(baseCtx, { appName: 'app.notes' });
+      await host.performAction(baseCtx, lease.leaseId, { type: 'type_text', text: 'hi' });
+
+      const action = mockProvider.actions.at(-1)?.action;
+      expect(action?.userActiveWaitMs).toBeUndefined();
+      expect(action?.userActiveMs).toBeUndefined();
     });
   });
 

@@ -669,6 +669,13 @@ export interface ComputerUseDeviceConfig {
   display?: string;
   hostKeyChecking?: 'accept-new' | 'strict';
   knownHostsPath?: string;
+  /** Windows user-activity guard overrides for this device; they take
+   *  precedence over `computer_use.user_active_wait_ms` (default 2000). */
+  userActiveWaitMs?: number;
+  user_active_wait_ms?: number;
+  /** User-activity threshold (ms) for this device; 0 disables the guard. */
+  userActiveMs?: number;
+  user_active_ms?: number;
   adb?: { path: string; serial?: string; manageScreen: boolean };
   ssh?: ComputerUseSshConfig;
   node?: ComputerUseNodeConfig;
