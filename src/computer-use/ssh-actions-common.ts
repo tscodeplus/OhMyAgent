@@ -88,6 +88,12 @@ export function errorRecoveryForCode(code: string | undefined): ActionResultMeta
         retryable: true,
         suggestion: 'The user is actively using the computer; wait for input to settle and retry.',
       };
+    case 'FOCUS_BLOCKED':
+      return {
+        retryable: true,
+        suggestion:
+          'Windows refused the foreground activation (foreground lock). Click the target window first, use a coordinate click (physical route), or keep the target window in front and retry.',
+      };
     case 'NO_DBUS':
     case 'PYATSPI_MISSING':
     case 'DBUS_FAIL':

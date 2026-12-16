@@ -1003,7 +1003,7 @@ $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCu
 if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
 }
 $fg=$N::GetForegroundWindow()
-if ($fg -ne $hwnd) { OE $id 'SERVER_ERROR' 'Could not foreground target window' }
+if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window' }
 else {
 $sent=$false
 try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
@@ -1061,7 +1061,7 @@ $fgPid=0; $fgTid=$N::GetWindowThreadProcessId($fg,[ref]$fgPid); $myTid=$N::GetCu
 if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
 }
 $fg=$N::GetForegroundWindow()
-if ($fg -ne $hwnd) { OE $id 'SERVER_ERROR' 'Could not foreground target window' }
+if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window' }
 else {
 $sent=$false
 try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
@@ -1989,7 +1989,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
         if ($fgTid -ne 0) { $N::AttachThreadInput($myTid,$fgTid,$true) > $null; $N::SetForegroundWindow($hwnd) > $null; $N::AttachThreadInput($myTid,$fgTid,$false) > $null }
       }
       $fg=$N::GetForegroundWindow()
-      if ($fg -ne $hwnd) { OE 'SERVER_ERROR' 'Could not foreground target window'; break }
+      if ($fg -ne $hwnd) { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
       $sent=$false
       try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
       finally {

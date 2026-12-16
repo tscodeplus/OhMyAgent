@@ -4,6 +4,7 @@ import {
   parseSectionOutput,
   runSectionedCommand,
   SECTION_MARKERS,
+  errorRecoveryForCode,
 } from '../../src/computer-use/ssh-actions-common.js';
 import type { ExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 
@@ -61,5 +62,18 @@ describe('sectioned remote commands', () => {
     expect(execFn).toHaveBeenCalledTimes(1);
     expect(sections.get('a')?.stdout).toBe('one');
     expect(sections.get('b')?.stdout).toBe('two');
+  });
+});
+
+describe('error recovery hints', () => {
+  it('marks a blocked Windows foreground activation as retryable with an actionable hint', () => {
+    const meta = errorRecoveryForCode('FOCUS_BLOCKED');
+    expect(meta.retryable).toBe(true);
+    expect(meta.suggestion).toContain('foreground lock');
+    expect(meta.suggestion).toContain('coordinate click');
+  });
+
+  it('keeps an unknown code hint-free', () => {
+    expect(errorRecoveryForCode('SOMETHING_ELSE')).toEqual({});
   });
 });
