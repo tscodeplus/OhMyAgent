@@ -504,9 +504,9 @@ describe('performWin32Action (UIA stateless)', () => {
     expect(written).toContain('hwnd=4340');
     expect(written).toContain('PostMessage');
     expect(written).toContain(
-      "$ch=0; if ($R.key -eq 'Space') { $ch=0x20 } elseif ($R.key.Length -eq 1) { $ch=[int][char]$R.key[0] }",
+      "$ch=0; if ($kp.key -eq 'Space') { $ch=0x20 } elseif ($kp.key.Length -eq 1) { $ch=[int][char]$kp.key[0] }",
     );
-    expect(written).toContain('0x0102,[IntPtr]$ch');
+    expect(written).toContain('$chm,[IntPtr]$ch');
     // SendKeys fallback is foreground-guarded so keys never land elsewhere,
     // refuses while the user is active, and restores the foreground after.
     expect(written).toContain('SendKeys');

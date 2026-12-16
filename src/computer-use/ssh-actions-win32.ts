@@ -546,6 +546,7 @@ export async function performWin32Action(
         if (WIN_UIA_ELEMENT_ID_RE.test(elementId)) {
           const once = await runWin32Once(runner, 'click-element', {
             elementId,
+            clickCount: 2,
             ...(action.snapshotElement.locator ? { locator: action.snapshotElement.locator } : {}),
           });
           return mapWin32ActionResult(action.type, once, 'UIA click failed');

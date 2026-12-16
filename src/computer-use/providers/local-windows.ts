@@ -195,7 +195,7 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         screenshot: true,
         accessibilityTree: true,
         elementActions: 'semantic',
-        elementDoubleClick: false,
+        elementDoubleClick: true,
         backgroundControl: 'full',
         pointClick: 'allowed',
         drag: 'allowed',
@@ -533,6 +533,17 @@ export class LocalWindowsProvider implements ComputerUseProvider {
         return this._after(lease, action, res, startedAt);
       }
       case 'double_click': {
+        // Element double-click goes through the helper's PostMessage burst at
+        // the element center; a bare coordinate double-click stays a point
+        // action on the desktop (icons are pixels, not UIA elements).
+        if (elementId) {
+          const res = await this.client().request('click-element', {
+            elementId,
+            clickCount: 2,
+            ...(locator ? { locator } : {}),
+          });
+          return this._after(lease, action, res, startedAt);
+        }
         if (action.x === undefined || action.y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }

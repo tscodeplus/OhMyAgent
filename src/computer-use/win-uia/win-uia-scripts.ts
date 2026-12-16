@@ -337,6 +337,9 @@ public static class CuaUia {
    case 50024: return "treeitem";
    case 50015: return "slider";
    case 50014: return "scrollbar";
+   case 50009: return "menu";
+   case 50010: return "menubar";
+   case 50011: return "menuitem";
    case 50030: return "document";
    case 50032: return "window";
    case 50020: return "text";
@@ -600,7 +603,7 @@ $C=[Console]
 function FH($h) { [CuaUia]::FromHandle($h) }
 $png=[System.Drawing.Imaging.ImageFormat]::Png
 $rx='\.exe$'
-$cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
+$cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC';menuitem='EXP';menubar='EXP'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
 # All active UIA tree, element and pattern operations go through CuaUia's raw
 # IUIAutomation2 instance. Init creates CUIAutomation8, QIs IUIAutomation2, and
@@ -867,8 +870,22 @@ function Shot($h) {
   $b64
 }
 function Role($el) { [CuaUia]::Role($el) }
+function KeyParts($k) {
+  $p=@(([string]$k) -split '\+')
+  $mods=@(); for ($i=0; $i -lt ($p.Count-1); $i++) { $mods += $p[$i] }
+  return @{mods=$mods; key=$p[$p.Count-1]}
+}
+function SendKeySeq($kp) {
+  $seq=''
+  foreach ($m in $kp.mods) {
+    switch ($m) { 'Alt' { $seq+='%' } 'Ctrl' { $seq+='^' } 'Control' { $seq+='^' } 'Shift' { $seq+='+' } default { return $null } }
+  }
+  $sk=SK $kp.key
+  if (-not $sk) { return $null }
+  return $seq + $sk
+}
 function Vk($k) {
-  $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20}
+  $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20;Alt=0x12;Shift=0x10;Ctrl=0x11;Control=0x11;Win=0x5B;Meta=0x5B}
   if ($m.ContainsKey($k)) { return $m[$k] }
   if ($k -match '^F([1-9]|1[0-2])$') { return 0x70+[int]$matches[1]-1 }
   if ($k) { return [int][char][char]::ToUpper($k[0]) }
@@ -951,6 +968,21 @@ if (-not $el) {
   else { OE $id 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }
 }
 else {
+$cc=1; if ($req.clickCount -and [int]$req.clickCount -gt 1) { $cc=[int]$req.clickCount }
+$d=[CuaUia]::Describe($el)
+$hasBox=($null -ne $d -and [int]$d.width -gt 0 -and [int]$d.height -gt 0)
+$cx=0; $cy=0
+if ($hasBox) { $cx=[int]($d.x + [math]::Floor([int]$d.width/2)); $cy=[int]($d.y + [math]::Floor([int]$d.height/2)) }
+if ($cc -ge 2) {
+if (-not $hasBox) { OE $id 'ELEMENT_NO_BOUNDS' 'Element has no clickable bounds; use click with coordinates' }
+else {
+$prevFg=$N::GetForegroundWindow()
+PostClick $S.Hwnd $cx $cy $cc $false > $null
+$nowFg=$N::GetForegroundWindow()
+OK $id @{clicked=$true;mechanism='postmessage:double-click';focusStolen=($nowFg -ne $prevFg);foregroundRestored=($nowFg -eq $prevFg)}
+}
+break
+}
 # AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
 # SetFocus/Legacy Select here: placing caret focus is an explicit physical/
 # foreground fallback, not a no-focus semantic pattern action.
@@ -961,7 +993,7 @@ switch ($cm[(Role $el)]) {
 'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
 'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
 'TOG' { $r=[CuaUia]::Toggle($el) }
-'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
 'RNG' { $r=[CuaUia]::RangeIncrement($el) }
 'DD' { $r=[CuaUia]::LegacyDefault($el) }
 }
@@ -978,6 +1010,13 @@ switch ($cm[(Role $el)]) {
 default { $mech='uia:pattern' }
 }
 OK $id @{clicked=$true;mechanism=$mech;focusStolen=$false;foregroundRestored=$false;verified=$v;observedChanges=$ch}
+} elseif ($hasBox -and (@('menuitem','menubar','menu') -contains (Role $el))) {
+# Pattern action unavailable on a menu: background PostMessage click at the
+# element center (menus often react only to the mouse).
+$prevFg=$N::GetForegroundWindow()
+PostClick $S.Hwnd $cx $cy 1 $false > $null
+$nowFg=$N::GetForegroundWindow()
+OK $id @{clicked=$true;mechanism='postmessage:click';focusStolen=($nowFg -ne $prevFg);foregroundRestored=($nowFg -eq $prevFg)}
 } else { OE $id 'ELEMENT_NO_ACTION' 'No action' }
 }
 }
@@ -1020,8 +1059,13 @@ OK $id @{typed=$true;mechanism=$mech;focusStolen=$fs;verified=$v;observedChanges
 $hwnd=HW $req.hwnd
 if ($hwnd -eq $z) { OE $id 'SERVER_ERROR' 'hwnd required' }
 else {
-$vk=Vk $req.key
-if ($vk -eq 0) { OE $id 'SERVER_ERROR' "Unknown key: $($req.key)" }
+$kp=KeyParts $req.key
+$vk=Vk $kp.key
+$modVks=@(); $modOk=$true
+foreach ($m in $kp.mods) { $mv=Vk $m; if ($mv -eq 0) { $modOk=$false } else { $modVks += $mv } }
+$altHeld=($kp.mods -contains 'Alt')
+if (-not $modOk) { OE $id 'SERVER_ERROR' "Unknown modifier: $($req.key)" }
+elseif ($vk -eq 0) { OE $id 'SERVER_ERROR' "Unknown key: $($req.key)" }
 else {
 # Editable-document detection: Win11 Notepad focuses an inner Pane whose
 # native window is a XAML child (a real handle, but PostMessage to it is
@@ -1033,14 +1077,14 @@ $fe=[CuaUia]::Focused($rootEl)
 $w=$z
 if ($fe) { $w=[CuaUia]::NativeHandle($fe) }
 $doc=[CuaUia]::Document($rootEl)
-if ($null -ne $doc) {
+if ($null -ne $doc -and $kp.mods.Count -eq 0) {
 $vpOk=Shield $hwnd {
 $r=$false
 try {
 $cur2=[CuaUia]::Value($doc)
 if ($null -ne $cur2) {
 $nextVal=$null
-switch ($req.key) {
+switch ($kp.key) {
 'Enter' { $nextVal=$cur2 + [char]10 }
 'Tab' { $nextVal=$cur2 + [char]9 }
 'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
@@ -1061,10 +1105,12 @@ else {
 # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
 #    keys without text semantics: foreground the target and inject a
 #    real key (same trade-off as Linux xdotool).
-$semMech=[CuaUia]::KeyDefaultAction($fe,$req.key)
+$semMech=$null
+if ($kp.mods.Count -eq 0) { $semMech=[CuaUia]::KeyDefaultAction($fe,$req.key) }
 if ($semMech) { OK $id @{key=$req.key;mechanism=$semMech;focusStolen=$false}; break }
-$sk=SK $req.key
-if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
+$sk=SendKeySeq $kp
+$altTap=($kp.key -eq 'Alt' -and $kp.mods.Count -eq 0)
+if (-not $sk -and -not $altTap) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
 # Foreground fallback is explicit: only when the declared effects include
 # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
@@ -1087,7 +1133,10 @@ $fg=$N::GetForegroundWindow()
 if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window' }
 else {
 $sent=$false
-try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+try {
+if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+}
 finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
 # the target before handing the foreground back to the user's window. The
@@ -1118,9 +1167,13 @@ elseif ([int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
 #    window is a no-op there, so fall through to real key injection.
 if (UipiBlocked $w) { OE $id 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process' }
 else {
-$N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
-$ch=0; if ($req.key -eq 'Space') { $ch=0x20 } elseif ($req.key.Length -eq 1) { $ch=[int][char]$req.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,0x0102,[IntPtr]$ch,$z) > $null }
-$N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
+$down=0x0100; $up=0x0101; $chm=0x0102
+if ($altHeld) { $down=0x0104; $up=0x0105; $chm=0x0106 }
+foreach ($mv in $modVks) { $N::PostMessage($w,$down,[IntPtr]$mv,$z) > $null }
+$N::PostMessage($w,$down,[IntPtr]$vk,$z) > $null
+$ch=0; if ($kp.key -eq 'Space') { $ch=0x20 } elseif ($kp.key.Length -eq 1) { $ch=[int][char]$kp.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,$chm,[IntPtr]$ch,$z) > $null }
+$N::PostMessage($w,$up,[IntPtr]$vk,$z) > $null
+for ($mi=$modVks.Count-1; $mi -ge 0; $mi--) { $N::PostMessage($w,$up,[IntPtr]$modVks[$mi],$z) > $null }
 OK $id @{key=$req.key;mechanism='postmessage:keyboard';focusStolen=$false}
 }
 }
@@ -1128,10 +1181,12 @@ else {
 # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
 #    keys without text semantics: foreground the target and inject a
 #    real key (same trade-off as Linux xdotool).
-$semMech=[CuaUia]::KeyDefaultAction($fe,$req.key)
+$semMech=$null
+if ($kp.mods.Count -eq 0) { $semMech=[CuaUia]::KeyDefaultAction($fe,$req.key) }
 if ($semMech) { OK $id @{key=$req.key;mechanism=$semMech;focusStolen=$false}; break }
-$sk=SK $req.key
-if (-not $sk) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
+$sk=SendKeySeq $kp
+$altTap=($kp.key -eq 'Alt' -and $kp.mods.Count -eq 0)
+if (-not $sk -and -not $altTap) { OE $id 'SERVER_ERROR' "Unsupported key: $($req.key)" }
 else {
 # Foreground fallback is explicit: only when the declared effects include
 # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
@@ -1154,7 +1209,10 @@ $fg=$N::GetForegroundWindow()
 if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window' }
 else {
 $sent=$false
-try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+try {
+if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+}
 finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
 # the target before handing the foreground back to the user's window. The
@@ -1526,6 +1584,8 @@ export interface WinUiaOncePayload {
   hwnd?: number | string;
   /** `win-{hwnd}:{gen}:{index}` element id (DFS index into the kept tree). */
   elementId?: string;
+  /** Mouse clicks for click-element (2 = double-click at the element center). */
+  clickCount?: number;
   /** Identity evidence used to rebind a stale element id (B2). */
   locator?: ElementLocator;
   /** Text to set on the target element (type-text). */
@@ -1777,7 +1837,7 @@ $N=[CuaNative]
 $C=[Console]
 function FH($h) { [CuaUia]::FromHandle($h) }
 $png=[System.Drawing.Imaging.ImageFormat]::Png
-$cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC'}
+$cm=@{button='INV';hyperlink='INV';textbox='FOC';listitem='SEL';dataitem='SEL';tabitem='SEL';radiobutton='SEL';checkbox='TOG';combobox='EXP';treeitem='EXP';slider='RNG';scrollbar='RNG';document='FOC';menuitem='EXP';menubar='EXP'}
 function OJ($o) { $C::Out.WriteLine(($o|ConvertTo-Json -Compress -Depth 5)) }
 function OE($code,$msg,$extra) { $e=@{code=$code;message=$msg}; if ($null -ne $extra) { foreach ($k in $extra.Keys) { $e[$k]=$extra[$k] } }; OJ @{ok=$false;error=$e} }
 function OK($r) { OJ @{ok=$true;result=$r} }
@@ -1971,8 +2031,22 @@ function Shot($h) {
   $b64
 }
 function Role($el) { [CuaUia]::Role($el) }
+function KeyParts($k) {
+  $p=@(([string]$k) -split '\+')
+  $mods=@(); for ($i=0; $i -lt ($p.Count-1); $i++) { $mods += $p[$i] }
+  return @{mods=$mods; key=$p[$p.Count-1]}
+}
+function SendKeySeq($kp) {
+  $seq=''
+  foreach ($m in $kp.mods) {
+    switch ($m) { 'Alt' { $seq+='%' } 'Ctrl' { $seq+='^' } 'Control' { $seq+='^' } 'Shift' { $seq+='+' } default { return $null } }
+  }
+  $sk=SK $kp.key
+  if (-not $sk) { return $null }
+  return $seq + $sk
+}
 function Vk($k) {
-  $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20}
+  $m=@{Enter=0x0D;Tab=0x09;Escape=0x1B;BackSpace=0x08;Delete=0x2E;Home=0x24;End=0x23;Page_Up=0x21;Page_Down=0x22;Up=0x26;Down=0x28;Left=0x25;Right=0x27;Space=0x20;Alt=0x12;Shift=0x10;Ctrl=0x11;Control=0x11;Win=0x5B;Meta=0x5B}
   if ($m.ContainsKey($k)) { return $m[$k] }
   if ($k -match '^F([1-9]|1[0-2])$') { return 0x70+[int]$matches[1]-1 }
   if ($k) { return [int][char][char]::ToUpper($k[0]) }
@@ -2120,6 +2194,17 @@ Walk (FH $HWND) 0 ([ref]0) @()
   if (-not $el) { if ($R.locatorB64) { OE 'TARGET_NOT_FOUND' 'Element not found by id or locator; refresh the snapshot and retry' } else { OE 'ELEMENT_STALE_TREE' 'Stale element; refresh the snapshot and retry' }; break }
   # AutoSetFocus=false is set on the raw IUIAutomation2 instance. Do not call
   # SetFocus/Legacy Select for FOC; caret focus needs an explicit physical route.
+  $cc=1; if ($R.clickCount -and [int]$R.clickCount -gt 1) { $cc=[int]$R.clickCount }
+  $d=[CuaUia]::Describe($el)
+  $hasBox=($null -ne $d -and [int]$d.width -gt 0 -and [int]$d.height -gt 0)
+  $cx=0; $cy=0
+  if ($hasBox) { $cx=[int]($d.x + [math]::Floor([int]$d.width/2)); $cy=[int]($d.y + [math]::Floor([int]$d.height/2)) }
+  if ($cc -ge 2) {
+    if (-not $hasBox) { OE 'ELEMENT_NO_BOUNDS' 'Element has no clickable bounds; use click with coordinates'; break }
+    PostClick $HWND $cx $cy $cc $false > $null
+    OK @{clicked=$true;mechanism='postmessage:double-click';focusStolen=$false;foregroundRestored=$false}
+    break
+  }
   $ok=Shield $HWND {
   $r=$false
   switch ($cm[(Role $el)]) {
@@ -2127,7 +2212,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
   'INV' { $r=[CuaUia]::Invoke($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) } }
   'SEL' { $r=[CuaUia]::Select($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
   'TOG' { $r=[CuaUia]::Toggle($el) }
-  'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::Invoke($el) } }
+  'EXP' { $r=[CuaUia]::Expand($el); if (-not $r) { $r=[CuaUia]::LegacyDefault($el) }; if (-not $r) { $r=[CuaUia]::Invoke($el) } }
   'RNG' { $r=[CuaUia]::RangeIncrement($el) }
   'DD' { $r=[CuaUia]::LegacyDefault($el) }
   }
@@ -2143,6 +2228,11 @@ Walk (FH $HWND) 0 ([ref]0) @()
       default { 'uia:pattern' }
     }
     OK @{clicked=$true;mechanism=$mech;focusStolen=$false;foregroundRestored=$false}
+  } elseif ($hasBox -and (@('menuitem','menubar','menu') -contains (Role $el))) {
+    # Pattern action unavailable on a menu: background PostMessage click at the
+    # element center (menus often react only to the mouse).
+    PostClick $HWND $cx $cy 1 $false > $null
+    OK @{clicked=$true;mechanism='postmessage:click';focusStolen=$false;foregroundRestored=$false}
   } else { OE 'ELEMENT_NO_ACTION' 'No action' }
 }`,
   'type-text': `'type-text' {
@@ -2187,7 +2277,12 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $hwnd=HW $R.hwnd
   if ($hwnd -eq $z) { $hwnd=$N::GetForegroundWindow() }
   if ($hwnd -eq $z) { OE 'SERVER_ERROR' 'hwnd required'; break }
-  $vk=Vk $R.key
+  $kp=KeyParts $R.key
+  $vk=Vk $kp.key
+  $modVks=@(); $modOk=$true
+  foreach ($m in $kp.mods) { $mv=Vk $m; if ($mv -eq 0) { $modOk=$false } else { $modVks += $mv } }
+  $altHeld=($kp.mods -contains 'Alt')
+  if (-not $modOk) { OE 'SERVER_ERROR' ("Unknown modifier: " + $R.key); break }
   if ($vk -eq 0) { OE 'SERVER_ERROR' ("Unknown key: " + $R.key); break }
   $rootEl=FH $hwnd
   $fe=[CuaUia]::Focused($rootEl)
@@ -2196,14 +2291,14 @@ Walk (FH $HWND) 0 ([ref]0) @()
   # Editable-document detection uses the same raw IUIAutomation2 tree. Find the
   # editor document and apply Enter/Tab/BackSpace via ValuePattern append.
   $doc=[CuaUia]::Document($rootEl)
-  if ($null -ne $doc) {
+  if ($null -ne $doc -and $kp.mods.Count -eq 0) {
     $vpOk=Shield $hwnd {
     $r=$false
     try {
       $cur2=[CuaUia]::Value($doc)
       if ($null -ne $cur2) {
         $nextVal=$null
-        switch ($R.key) {
+        switch ($kp.key) {
           'Enter' { $nextVal=$cur2 + [char]10 }
           'Tab' { $nextVal=$cur2 + [char]9 }
           'BackSpace' { if ($cur2.Length -gt 0) { $nextVal=$cur2.Substring(0,$cur2.Length-1) } }
@@ -2224,18 +2319,24 @@ Walk (FH $HWND) 0 ([ref]0) @()
   #    window is a no-op there, so fall through to real key injection.
   if ($null -eq $doc -and [int64]$w -ne 0 -and [int64]$w -ne [int64]$hwnd) {
     if (UipiBlocked $w) { OE 'UIPI_BLOCKED' 'Target window is elevated; input injection blocked by UIPI from this process'; break }
-    $N::PostMessage($w,0x0100,[IntPtr]$vk,$z) > $null
-    $ch=0; if ($R.key -eq 'Space') { $ch=0x20 } elseif ($R.key.Length -eq 1) { $ch=[int][char]$R.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,0x0102,[IntPtr]$ch,$z) > $null }
-    $N::PostMessage($w,0x0101,[IntPtr]$vk,$z) > $null
+    $down=0x0100; $up=0x0101; $chm=0x0102
+    if ($altHeld) { $down=0x0104; $up=0x0105; $chm=0x0106 }
+    foreach ($mv in $modVks) { $N::PostMessage($w,$down,[IntPtr]$mv,$z) > $null }
+    $N::PostMessage($w,$down,[IntPtr]$vk,$z) > $null
+    $ch=0; if ($kp.key -eq 'Space') { $ch=0x20 } elseif ($kp.key.Length -eq 1) { $ch=[int][char]$kp.key[0] }; if ($ch -ne 0) { $N::PostMessage($w,$chm,[IntPtr]$ch,$z) > $null }
+    $N::PostMessage($w,$up,[IntPtr]$vk,$z) > $null
+    for ($mi=$modVks.Count-1; $mi -ge 0; $mi--) { $N::PostMessage($w,$up,[IntPtr]$modVks[$mi],$z) > $null }
     OK @{key=$R.key}
   } else {
     # 2) Modern apps (Chrome/Edge - UIA elements have no native hwnd) or
     #    keys without text semantics: foreground the target and inject a
     #    real key (same trade-off as Linux xdotool).
-    $semMech=[CuaUia]::KeyDefaultAction($fe,$R.key)
+    $semMech=$null
+    if ($kp.mods.Count -eq 0) { $semMech=[CuaUia]::KeyDefaultAction($fe,$R.key) }
     if ($semMech) { OK @{key=$R.key;mechanism=$semMech;focusStolen=$false}; break }
-    $sk=SK $R.key
-    if (-not $sk) { OE 'SERVER_ERROR' ("Unsupported key: " + $R.key); break }
+    $sk=SendKeySeq $kp
+    $altTap=($kp.key -eq 'Alt' -and $kp.mods.Count -eq 0)
+    if (-not $sk -and -not $altTap) { OE 'SERVER_ERROR' ("Unsupported key: " + $R.key); break }
     else {
       # Foreground fallback is explicit: only when the declared effects include
       # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
@@ -2258,7 +2359,10 @@ Walk (FH $HWND) 0 ([ref]0) @()
       $fg=$N::GetForegroundWindow()
       if ($fg -ne $hwnd) { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
       $sent=$false
-      try { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+      try {
+        if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+        else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+      }
       finally {
         # SendKeys is async (SendInput enqueues and returns): let the key reach
         # the target before handing the foreground back. Restore on failure too.

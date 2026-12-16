@@ -316,6 +316,13 @@ describe('win-uia server script (PowerShell template)', () => {
 
     // Never name a helper after a built-in alias (LP -> Out-Printer wins
     // over a function of the same name and breaks every lParam construction).
+    // Modifier keys, menu expansion and element double-click.
+    expect(script).toContain('function KeyParts($k)');
+    expect(script).toContain('Alt=0x12;Shift=0x10;Ctrl=0x11');
+    expect(script).toContain('0x0104');
+    expect(script).toContain("menuitem='EXP';menubar='EXP'");
+    expect(script).toContain('clickCount');
+    expect(script).toContain('postmessage:double-click');
     expect(script).toContain('function MakeLParam(');
     expect(script).not.toMatch(/function LP\(/);
     expect(script).toContain('function WaitUserIdle($maxWaitMs)');
@@ -378,9 +385,9 @@ describe('win-uia server script (PowerShell template)', () => {
     // WM_CHAR carries the character, never the virtual key ('a' -> 0x61, not
     // the uppercased VK 0x41); Enter/Tab stay WM_KEYDOWN/UP only.
     expect(pressKey).toContain(
-      "$ch=0; if ($req.key -eq 'Space') { $ch=0x20 } elseif ($req.key.Length -eq 1) { $ch=[int][char]$req.key[0] }",
+      "$ch=0; if ($kp.key -eq 'Space') { $ch=0x20 } elseif ($kp.key.Length -eq 1) { $ch=[int][char]$kp.key[0] }",
     );
-    expect(pressKey).toContain('PostMessage($w,0x0102,[IntPtr]$ch,$z)');
+    expect(pressKey).toContain('PostMessage($w,$chm,[IntPtr]$ch,$z)');
     expect(pressKey).not.toContain('0x0102,[IntPtr]$vk');
     // The foreground is restored in a finally block and a failed SendKeys
     // reports focus evidence instead of silently leaving the target in front.
@@ -442,9 +449,10 @@ describe('win-uia server script (PowerShell template)', () => {
   // The raw IUIAutomation2 COM interface/facade block is larger than the old
   // managed pattern variables; locator rebinding, raw timeout slots, the
   // keep_foreground activation/restore branches and the drag burst grew it
-  // further, so the budget was raised from 68KB to 72KB.
-  it('stays under the 72KB length budget', () => {
-    expect(script.length).toBeLessThan(72_000);
+  // further, so the budget was raised from 68KB to 72KB, and to 76KB for
+  // modifier keys, menu expansion and element double-click.
+  it('stays under the 76KB length budget', () => {
+    expect(script.length).toBeLessThan(76_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {
@@ -592,7 +600,7 @@ describe('Computer Use hardening (user-active wait, force, semantic keys, retryA
     // No fake witness: the semantic OK line has no verified/observedChanges.
     const semantic = script.slice(
       script.indexOf('[CuaUia]::KeyDefaultAction($fe,$req.key)'),
-      script.indexOf('$sk=SK $req.key'),
+      script.indexOf('$sk=SendKeySeq $kp'),
     );
     expect(semantic).not.toContain('verified=');
     expect(semantic).not.toContain('observedChanges=');

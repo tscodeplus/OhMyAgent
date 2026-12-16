@@ -72,6 +72,7 @@ describe('LocalWindowsProvider', () => {
     expect(provider.capabilities.textInput).toBe('semantic');
     expect(provider.capabilities.backgroundControl).toBe('full');
     expect(provider.capabilities.requiresForegroundForInput).toBe(false);
+    expect(provider.capabilities.elementDoubleClick).toBe(true);
   });
 
   it('getAppState maps a single get-app-state round trip', async () => {
@@ -231,6 +232,24 @@ describe('LocalWindowsProvider', () => {
     expect(result.ok).toBe(true);
     expect(requests[0].cmd).toBe('click-point');
     expect(requests[0].payload).toEqual({ x: 500, y: 300, hwnd: 524318 });
+  });
+
+  it('double_click on an element routes to click-element with clickCount 2', async () => {
+    MOCK_RESPONSES['click-element'] = {
+      ok: true,
+      result: { clicked: true, mechanism: 'postmessage:double-click' },
+    };
+    const provider = new LocalWindowsProvider();
+
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'double_click',
+      elementId: 'win-524318:1:3',
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('postmessage:double-click');
+    expect(requests[0].cmd).toBe('click-element');
+    expect(requests[0].payload).toEqual({ elementId: 'win-524318:1:3', clickCount: 2 });
   });
 
   it('double_click posts a single double-click command with the lease hwnd', async () => {
