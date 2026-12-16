@@ -972,3 +972,130 @@ describe('persistMessages row timestamps', () => {
     expect(rows.some((r) => r.content.includes('\n\n'))).toBe(false);
   });
 });
+
+describe('persistMessages task anchors', () => {
+  /** A worker tool result: the job rides in `details`, which the model never sees. */
+  function workerTaskResult(jobId: string, title: string | undefined, toolCallId: string) {
+    return {
+      role: 'toolResult',
+      toolName: 'worker_run',
+      toolCallId,
+      content: [{ type: 'text', text: `job ${jobId} running` }],
+      details: {
+        jobId,
+        status: 'running',
+        workerTask: { jobId, ...(title ? { title } : {}) },
+      },
+      timestamp: Date.now(),
+    };
+  }
+
+  it('writes the task anchor on the row that owns the tool call', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('跑一下'),
+        assistantToolCall('tc1'),
+        workerTaskResult('j1', 'deploy the shop', 'tc1'),
+        assistantMsg('已派发'),
+      ]),
+      sessionKey: 's-task',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    const meta = JSON.parse(String(assistant.metadata));
+    expect(meta.tasks).toEqual([{ jobId: 'j1', title: 'deploy the shop', toolCallId: 'tc1' }]);
+    // The call itself is on the same row, which is what lets the UI place the card.
+    expect(meta.tool_calls.map((tc: { id: string }) => tc.id)).toEqual(['tc1']);
+  });
+
+  it('carries a task to the next written row when its group is dropped', async () => {
+    // A tool-only round is not a reply, so its row is dropped; the task it
+    // started must ride into the next row exactly like the call does, or the
+    // dispatch loses its record while the wake notice still arrives.
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('q'),
+        assistantToolCall('tc1'),
+        workerTaskResult('j1', 'deploy', 'tc1'),
+        userMsg('steer'),
+        assistantMsg('answer'),
+      ]),
+      sessionKey: 's-task-carried',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    const meta = JSON.parse(String(assistant.metadata));
+    expect(meta.tool_calls.map((tc: { id: string }) => tc.id)).toEqual(['tc1']);
+    expect(meta.tasks).toEqual([{ jobId: 'j1', title: 'deploy', toolCallId: 'tc1' }]);
+  });
+
+  it('writes one anchor per job, even when two results report it', async () => {
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('q'),
+        assistantToolCall('tc1'),
+        workerTaskResult('j1', 'deploy', 'tc1'),
+        assistantToolCall('tc2'),
+        workerTaskResult('j1', 'deploy again', 'tc2'),
+        assistantMsg('done'),
+      ]),
+      sessionKey: 's-task-dedupe',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    const meta = JSON.parse(String(assistant.metadata));
+    expect(meta.tasks).toHaveLength(1);
+    expect(meta.tasks[0]).toMatchObject({ jobId: 'j1', title: 'deploy' });
+  });
+
+  it('ignores a malformed details blob instead of failing the turn', async () => {
+    // `details` is JSON from another process: a wrong shape must cost the card,
+    // not the transcript.
+    const { rows, repo } = setup();
+    await persistMessages({
+      agent: makeAgent([
+        userMsg('q'),
+        assistantToolCall('tc1'),
+        {
+          role: 'toolResult',
+          toolName: 'worker_run',
+          toolCallId: 'tc1',
+          content: [],
+          details: 'nope',
+        },
+        assistantToolCall('tc2'),
+        {
+          role: 'toolResult',
+          toolName: 'worker_run',
+          toolCallId: 'tc2',
+          content: [],
+          details: { workerTask: { title: 'no id' } },
+        },
+        assistantMsg('done'),
+      ]),
+      sessionKey: 's-task-malformed',
+      runtime: { persistedMessageCount: 0 },
+      messageRepository: repo,
+      logger: makeLogger(),
+      ensureSession: () => {},
+    } as never);
+
+    const assistant = rows.find((r) => r.role === 'assistant')!;
+    expect(JSON.parse(String(assistant.metadata)).tasks).toBeUndefined();
+  });
+});

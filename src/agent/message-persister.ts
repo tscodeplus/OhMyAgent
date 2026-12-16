@@ -118,6 +118,21 @@ type GuardSegment = {
   status?: string;
 };
 
+/**
+ * A worker dispatch anchored to the assistant row that made the call.
+ *
+ * The tool result carries it in `details` (never sent to the model), so the
+ * transcript can draw the task card at the dispatch point after a reload: the
+ * later wake notice is only a reference to this task.
+ */
+type TaskAnchor = {
+  jobId: string;
+  /** Human title, when the dispatch had one. */
+  title?: string;
+  /** The tool call this task belongs to, so the UI can place it in the timeline. */
+  toolCallId: string;
+};
+
 export async function persistMessages(opts: PersistMessagesOptions): Promise<void> {
   const { agent, sessionKey, runtime, messageRepository, logger, ensureSession } = opts;
 
@@ -262,6 +277,42 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       logger.info({ urls: batchImages.map((i) => i.url.slice(0, 80)) }, 'Pre-scan images found');
     if (batchFiles.length > 0)
       logger.info({ paths: batchFiles.map((f) => f.path.slice(0, 80)) }, 'Pre-scan files found');
+
+    // ── Task anchors ──
+    // A worker dispatch's tool result carries the job it started in `details`
+    // (never sent to the model), so the assistant row owning the call can be
+    // stamped with it and the transcript renders the task card at the dispatch
+    // point instead of only at the later wake notice. `details` is JSON written
+    // by another process, so every field is guarded.
+    const batchToolCallIds = new Set<string>();
+    for (const m of batchMessages) {
+      if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
+      for (const block of m.content) {
+        if (block.type === 'toolCall' && block.id) batchToolCallIds.add(block.id);
+      }
+    }
+    /** Tasks not yet written to a row; a dropped group leaves them pending. */
+    let pendingTasks: TaskAnchor[] = [];
+    /** Jobs already anchored in a written row, so one dispatch is one card. */
+    const anchoredJobIds = new Set<string>();
+    for (const m of batchRawMessages) {
+      if (m.role !== 'toolResult') continue;
+      const raw = m as { toolCallId?: unknown; details?: unknown };
+      if (typeof raw.toolCallId !== 'string' || !batchToolCallIds.has(raw.toolCallId)) continue;
+      const details = raw.details;
+      if (!details || typeof details !== 'object' || Array.isArray(details)) continue;
+      const workerTask = (details as { workerTask?: unknown }).workerTask;
+      if (!workerTask || typeof workerTask !== 'object' || Array.isArray(workerTask)) continue;
+      const jobId = (workerTask as { jobId?: unknown }).jobId;
+      if (typeof jobId !== 'string' || jobId.length === 0) continue;
+      if (anchoredJobIds.has(jobId) || pendingTasks.some((task) => task.jobId === jobId)) continue;
+      const title = (workerTask as { title?: unknown }).title;
+      pendingTasks.push({
+        jobId,
+        toolCallId: raw.toolCallId,
+        ...(typeof title === 'string' && title.length > 0 ? { title } : {}),
+      });
+    }
 
     // Group consecutive assistant messages to preserve block-level ordering
     interface PendingAssistant {
@@ -498,6 +549,23 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         return;
       }
 
+      // Task anchors this row owns: one per worker dispatch whose call is in
+      // `toolCallIds`. Taken past the drop check, so a dropped group leaves them
+      // pending for the next written row, exactly like its carried calls.
+      const rowTasks: TaskAnchor[] = [];
+      if (pendingTasks.length > 0) {
+        const remainingTasks: TaskAnchor[] = [];
+        for (const task of pendingTasks) {
+          if (toolCallIds.has(task.toolCallId)) {
+            rowTasks.push(task);
+            anchoredJobIds.add(task.jobId);
+          } else {
+            remainingTasks.push(task);
+          }
+        }
+        pendingTasks = remainingTasks;
+      }
+
       // 3. Build segments from block order when tool calls or skill are present
       let segments:
         | Array<
@@ -533,6 +601,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       }
       if (segments) meta.segments = segments;
       if (toolCalls.length > 0) meta.tool_calls = toolCalls;
+      if (rowTasks.length > 0) meta.tasks = rowTasks;
       if (isFinal) {
         if (batchImages.length > 0) meta.images = batchImages;
         if (batchFiles.length > 0) meta.files = batchFiles;

@@ -196,7 +196,12 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
             ` and answer then. worker_status("${result.jobId}") only to check it is alive,` +
             ` worker_output("${result.jobId}") for more than the tail.`,
         );
-        return textResult(lines.join('\n'), metadata);
+        return textResult(lines.join('\n'), {
+          ...metadata,
+          // The transcript anchors the task card at this call. `details` never
+          // reaches the model, so the title costs no context.
+          workerTask: { jobId: result.jobId, title: result.title },
+        });
       }
 
       // Settled inside the grace: report it as a finished job, tail included, so
@@ -214,6 +219,7 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
       return textResult(lines.join('\n'), {
         ...metadata,
         ...(view ? { status: view.status } : {}),
+        workerTask: { jobId: result.jobId, title: result.title },
       });
     },
   };

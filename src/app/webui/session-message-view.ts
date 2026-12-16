@@ -251,6 +251,27 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
     // tokens persisted in history).
     refreshPersistedDownloadUrls(images, files);
 
+    // Task anchors (OhMyAgent): a worker dispatch persisted beside its tool
+    // call. The metadata is JSON written by the persister, but a row can be old
+    // or hand-edited, so each entry is validated and a malformed one is dropped
+    // instead of failing the whole transcript.
+    const metaTasks = meta?.tasks;
+    const tasks: Array<{ jobId: string; title?: string; toolCallId?: string }> = [];
+    if (Array.isArray(metaTasks)) {
+      for (const entry of metaTasks) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const jobId = (entry as { jobId?: unknown }).jobId;
+        if (typeof jobId !== 'string' || jobId.length === 0) continue;
+        const title = (entry as { title?: unknown }).title;
+        const toolCallId = (entry as { toolCallId?: unknown }).toolCallId;
+        tasks.push({
+          jobId,
+          ...(typeof title === 'string' && title.length > 0 ? { title } : {}),
+          ...(typeof toolCallId === 'string' && toolCallId.length > 0 ? { toolCallId } : {}),
+        });
+      }
+    }
+
     const result: any = {
       id: m.id,
       session_id: m.session_id,
@@ -258,6 +279,7 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
       content,
       tool_calls: meta?.tool_calls,
       created_at: m.created_at,
+      ...(tasks.length > 0 ? { tasks } : {}),
       ...(meta?.approval ? { approval: meta.approval } : {}),
       ...(meta?.userQuestion ? { userQuestion: meta.userQuestion } : {}),
       ...(meta?.skill_activated ? { skill_activated: meta?.skill_activated } : {}),

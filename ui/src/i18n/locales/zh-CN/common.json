@@ -2100,6 +2100,7 @@
     "repeat_success": "同一调用反复成功，已提醒模型换方法",
     "job_result": "后台作业已结束，模型被唤醒答复",
     "job_resultDone": "后台作业已结束，耗时 {{duration}}",
+    "job_resultOpen": "查看任务",
     "unknown": "已向模型注入引导提示"
   },
   "jobNotice": {

@@ -390,6 +390,25 @@ describe('worker_run', () => {
     await tools.run.execute(runArgs({ session_ref: '019a-codex' }), ctx());
     expect(transport.requests[0].command).toContain('--resume 019a-codex');
   });
+
+  it('anchors the task in the tool metadata, leaving the text alone', async () => {
+    // The transcript renders the task card at the dispatch point from `details`
+    // (never sent to the model); the model-facing sentence is unchanged.
+    const { tools, repo } = setup({ lines: CODEX_LINES, resolveAfterMs: 5 });
+    const result = await tools.run.execute(runArgs(), ctx());
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+
+    expect((result.metadata as { workerTask?: unknown }).workerTask).toEqual({
+      jobId,
+      title: 'Run the tests',
+    });
+    expect((result.metadata as { workerTask?: { title?: string } }).workerTask?.title).toBe(
+      repo.findById(jobId)?.title,
+    );
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain(`job ${jobId}`);
+    expect(text).not.toContain('workerTask');
+  });
 });
 
 describe('worker_status / worker_output / worker_cancel', () => {
@@ -532,6 +551,20 @@ describe('worker_exec', () => {
     // The row records the resolved directory the job actually ran in.
     expect(repo.findById(jobId)?.cwd).toContain('Code');
     expect(transport.requests[0].command).toContain('--cwd');
+  });
+
+  it('anchors the task in the tool metadata, with the row’s derived title', async () => {
+    // `title` is optional for exec: the plane derives one from the script and
+    // the tool metadata reports what the row stored, so the card and the job
+    // page never disagree.
+    const { tools, repo } = setup({ lines: ['ok'], resolveAfterMs: 5 });
+    const result = await tools.exec.execute({ script: 'Get-Date' }, ctx());
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+
+    expect((result.metadata as { workerTask?: unknown }).workerTask).toEqual({
+      jobId,
+      title: repo.findById(jobId)?.title,
+    });
   });
 
   it('relays the elevation refusal instead of dispatching in silence', async () => {

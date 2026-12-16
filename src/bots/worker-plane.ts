@@ -236,6 +236,12 @@ export interface WorkerRunResult {
   workerId: string;
   harness: string;
   status: WorkerJobStatus;
+  /**
+   * Human title of the job, as the worker_jobs row stored it. The tool result
+   * carries it into the transcript so the task card names the task at the
+   * dispatch point, before any detail is fetched.
+   */
+  title?: string;
   /** Set when `status === 'rejected'`: the machine-readable refusal (§15.4). */
   rejection?: WorkerRejection;
   /** Present on the synchronous (`wait: true`) path. */
@@ -489,6 +495,9 @@ export class WorkerPlane {
         harness: input.harness,
         status: 'rejected',
         rejection: planResult.rejection,
+        // A refusal still has a row (recordRejection wrote it), so the card
+        // anchored at the dispatch point can name the task too.
+        title: this.jobs.findById(jobId)?.title ?? undefined,
       };
     }
 
@@ -578,6 +587,7 @@ export class WorkerPlane {
         workerId: plan.workerId,
         harness: plan.adapter.id,
         status: row?.status ?? 'error',
+        title: row?.title ?? title,
         exitCode: row?.exit_code ?? null,
         summary: plan.adapter.summarize(row?.output_tail ?? row?.output_head ?? ''),
         sessionRef: row?.session_ref ?? undefined,
@@ -595,6 +605,7 @@ export class WorkerPlane {
       workerId: plan.workerId,
       harness: plan.adapter.id,
       status: slot ? 'running' : 'queued',
+      title: inserted?.title ?? title,
       pid: state.pid,
     };
   }

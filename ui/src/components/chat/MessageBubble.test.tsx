@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import i18n from '../../i18n/config';
 import type { Message } from '../../types/session';
 import MessageBubble from './MessageBubble';
@@ -100,5 +101,82 @@ describe('guard notices', () => {
     render(<MessageBubble message={withGuard('budget_warning')} />);
     const note = screen.getByText('Tool budget nearly used up — the model was told to wrap up');
     expect(note.parentElement?.className).toContain('amber');
+  });
+});
+
+describe('task anchors', () => {
+  it('renders the task card right after its tool call, not at the end', () => {
+    const { container } = render(
+      <MessageBubble
+        message={msg({
+          id: 'a-task',
+          content: '',
+          segments: [
+            { type: 'text', content: 'before' },
+            {
+              type: 'tool_call',
+              toolCall: { id: 'tc1', name: 'worker_run', arguments: {}, status: 'success' },
+            },
+            { type: 'text', content: 'after' },
+          ],
+          tasks: [{ jobId: 'job_1', title: 'deploy the shop', toolCallId: 'tc1' }],
+        })}
+      />,
+    );
+
+    // The title comes from the anchor, so the card is named before any fetch.
+    const text = container.textContent ?? '';
+    const anchorAt = text.indexOf('deploy the shop');
+    expect(anchorAt).toBeGreaterThan(text.indexOf('before'));
+    expect(anchorAt).toBeLessThan(text.indexOf('after'));
+  });
+
+  it('falls back to the end when the call is not a segment (folded turn)', () => {
+    const { container } = render(
+      <MessageBubble
+        message={msg({
+          id: 'a-task-folded',
+          content: 'answer',
+          trace: { reasoningMs: 0, toolCount: 1 },
+          tool_calls: [{ id: 'tc1', name: 'worker_run', arguments: {}, status: 'success' }],
+          tasks: [{ jobId: 'job_1', title: 'deploy the shop', toolCallId: 'tc1' }],
+        })}
+      />,
+    );
+
+    expect(container.textContent).toContain('deploy the shop');
+  });
+
+  it('converges a job_result guard into a one-line reference to the task', () => {
+    render(
+      <MemoryRouter>
+        <MessageBubble
+          message={msg({
+            id: 'g-ref',
+            content: 'answered',
+            segments: [
+              {
+                type: 'guard',
+                kind: 'job_result',
+                text: '[system] job finished',
+                id: 'job_9',
+                elapsedMs: 89_000,
+                status: 'success',
+              },
+              { type: 'text', content: 'answered' },
+            ],
+          })}
+        />
+      </MemoryRouter>,
+    );
+
+    const link = screen.getByRole('link', { name: /Open task/ });
+    expect(link).toHaveAttribute('href', '/bots/jobs/job_9');
+    // Status word, wall clock and the job id survive a reload with no request.
+    expect(link.textContent).toContain('Done');
+    expect(link.textContent).toContain('1m 29s');
+    expect(link.textContent).toContain('job_9');
+    // A reference, not a second task card: nothing to expand here.
+    expect(screen.queryByRole('button', { name: /job_9/ })).toBeNull();
   });
 });

@@ -45,6 +45,11 @@ export interface JobNoticeCardProps {
   status?: string;
   /** Model-facing wording, kept as the fallback when the job row is gone. */
   fallbackText?: string;
+  /**
+   * Task title carried by the anchor that rendered this card, shown before the
+   * job row is fetched (the dispatch result already knows it).
+   */
+  title?: string;
 }
 
 export default function JobNoticeCard({
@@ -52,6 +57,7 @@ export default function JobNoticeCard({
   elapsedMs,
   status: statusHint,
   fallbackText,
+  title,
 }: JobNoticeCardProps) {
   const { t } = useTranslation('common');
   const [open, setOpen] = useState(false);
@@ -125,7 +131,7 @@ export default function JobNoticeCard({
 
   return (
     <TaskCard
-      title={detail?.title ?? live?.title}
+      title={detail?.title ?? live?.title ?? title}
       jobId={jobId}
       status={status ?? null}
       harness={detail?.harness}

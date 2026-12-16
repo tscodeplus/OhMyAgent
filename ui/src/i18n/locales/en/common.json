@@ -2100,6 +2100,7 @@
     "repeat_success": "The same call kept succeeding — the model was told to change approach",
     "job_result": "A background job settled; the model was woken to answer",
     "job_resultDone": "Background job finished in {{duration}}",
+    "job_resultOpen": "Open task",
     "unknown": "A steering notice was injected"
   },
   "jobNotice": {
