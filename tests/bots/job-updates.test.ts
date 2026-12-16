@@ -186,7 +186,12 @@ describe('the plane’s chat-update sink', () => {
     const result = await plane.run(dispatch({ wait: true }));
     expect(result.status).toBe('success');
 
-    const running = updates.filter((update) => update.phase === 'running');
+    // Output lines only: the dispatch and started ticks are lifecycle updates
+    // (kind 'state'), covered by their own test, and counting them here would
+    // hide whether the 3 s throttle still holds for harness output.
+    const running = updates.filter(
+      (update) => update.phase === 'running' && update.kind !== 'state',
+    );
     expect(running).toHaveLength(1);
     expect(running[0].line).toContain('reading the failing test');
 
