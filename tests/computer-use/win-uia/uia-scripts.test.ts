@@ -324,6 +324,10 @@ describe('win-uia server script (PowerShell template)', () => {
     // TOKEN_MANDATORY_LABEL: the SID follows the PSID+DWORD header, never at
     // offset 0 (a wrong offset silently disables the whole UIPI guard).
     expect(script).toContain('int sidOff=(IntPtr.Size==8)?16:8;');
+    // Locked session: a notice on the state and a refusal for foreground keys.
+    expect(script).toContain('public static bool SessionLocked()');
+    expect(script).toContain("$gs.notice='screen locked'");
+    expect(script).toContain("'Screen is locked; foreground input is not possible'");
     expect(script).toContain('public static bool Collapse(object el)');
     expect(script).toContain('if ($es -eq 1) { $r=[CuaUia]::Collapse($el) }');
     expect(script).toContain('clickCount');

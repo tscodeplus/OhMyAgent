@@ -594,6 +594,10 @@ public static IntPtr FirstWindow(IntPtr pid){IntPtr f=IntPtr.Zero;long best=0;En
 [DllImport("advapi32.dll")]public static extern bool OpenProcessToken(IntPtr h,uint a,out IntPtr t);
 [DllImport("advapi32.dll")]public static extern bool GetTokenInformation(IntPtr t,uint c,byte[] b,uint n,out uint r);
 public static int GetIntegrityLevel(int pid){IntPtr h=OpenProcess(0x1000,false,(uint)pid);if(h==IntPtr.Zero){return 0;}IntPtr t;if(!OpenProcessToken(h,0x0008,out t)){CloseHandle(h);return 0;}byte[] b=new byte[64];uint n=0;bool ok=GetTokenInformation(t,25,b,(uint)b.Length,out n);CloseHandle(t);CloseHandle(h);if(!ok||n<12){return 0;}int sidOff=(IntPtr.Size==8)?16:8;int c=b[sidOff+1];if(c<1){return 0;}int off=sidOff+8+(c-1)*4;if(off+4>b.Length){return 0;}return System.BitConverter.ToInt32(b,off);}
+[DllImport("user32.dll")]public static extern IntPtr OpenInputDesktop(uint f,bool i,uint a);
+[DllImport("user32.dll")]public static extern bool CloseDesktop(IntPtr h);
+[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern bool GetUserObjectInformation(IntPtr h,int i,System.Text.StringBuilder p,int n,out int need);
+public static bool SessionLocked(){try{foreach(var p in System.Diagnostics.Process.GetProcessesByName("LogonUI")){try{if(p.SessionId==System.Diagnostics.Process.GetCurrentProcess().SessionId){return true;}}finally{p.Dispose();}}}catch{}IntPtr h=OpenInputDesktop(0,false,0x0001);if(h==IntPtr.Zero){return false;}try{var sb=new System.Text.StringBuilder(256);int need=0;if(!GetUserObjectInformation(h,2,sb,256,out need)){return false;}return !string.Equals(sb.ToString(),"Default",System.StringComparison.OrdinalIgnoreCase);}finally{CloseDesktop(h);}}
 public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 [DllImport("user32.dll")]public static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
 [DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);
@@ -700,6 +704,7 @@ function RestoreFg($prev,$tgt) {
 # SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
 function Activate($hwnd,$th,$force,$waitMs) {
+  if ([CuaNative]::SessionLocked()) { return 'LOCKED' }
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
   if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
   if ($th -gt 0 -and $force -ne $true -and -not (WaitUserIdle $waitMs)) { return 'USER_ACTIVE' }
@@ -960,7 +965,9 @@ if ([CuaUia]::WindowIsIconic($hwnd)) {
 Walk (FH $hwnd) 0 ([ref]0) @()
 $shot=''
 if ($req.screenshot -ne $false) { $shot=Shot $hwnd }
-OK $id @{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=$shot;truncated=$S.Trunc;windowRestored=$restoreInfo}
+$gs=@{hwnd=[int64]$hwnd;gen=$S.Gen;windowTitle=(Ttl $hwnd);windowRect=(Rct $hwnd);display=(Dsp);elements=$S.List;screenshot=$shot;truncated=$S.Trunc;windowRestored=$restoreInfo}
+if ([CuaNative]::SessionLocked()) { $gs.notice='screen locked' }
+OK $id $gs
 }
 'click-element' {
 $el=GE2 $req
@@ -1116,6 +1123,7 @@ else {
 # Foreground fallback is explicit: only when the declared effects include
 # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
 if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
+if ([CuaNative]::SessionLocked()) { OE $id 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
 # Real key injection needs the foreground - but only when the target is not
 # already there. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
@@ -1192,6 +1200,7 @@ else {
 # Foreground fallback is explicit: only when the declared effects include
 # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
 if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
+if ([CuaNative]::SessionLocked()) { OE $id 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
 # Real key injection needs the foreground - but only when the target is not
 # already there. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
@@ -1829,6 +1838,10 @@ public static IntPtr FirstWindow(IntPtr pid){IntPtr f=IntPtr.Zero;long best=0;En
 [DllImport("advapi32.dll")]public static extern bool OpenProcessToken(IntPtr h,uint a,out IntPtr t);
 [DllImport("advapi32.dll")]public static extern bool GetTokenInformation(IntPtr t,uint c,byte[] b,uint n,out uint r);
 public static int GetIntegrityLevel(int pid){IntPtr h=OpenProcess(0x1000,false,(uint)pid);if(h==IntPtr.Zero){return 0;}IntPtr t;if(!OpenProcessToken(h,0x0008,out t)){CloseHandle(h);return 0;}byte[] b=new byte[64];uint n=0;bool ok=GetTokenInformation(t,25,b,(uint)b.Length,out n);CloseHandle(t);CloseHandle(h);if(!ok||n<12){return 0;}int c=b[1];if(c<1){return 0;}int off=8+(c-1)*4;if(off+4>b.Length){return 0;}return System.BitConverter.ToInt32(b,off);}
+[DllImport("user32.dll")]public static extern IntPtr OpenInputDesktop(uint f,bool i,uint a);
+[DllImport("user32.dll")]public static extern bool CloseDesktop(IntPtr h);
+[DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern bool GetUserObjectInformation(IntPtr h,int i,System.Text.StringBuilder p,int n,out int need);
+public static bool SessionLocked(){try{foreach(var p in System.Diagnostics.Process.GetProcessesByName("LogonUI")){try{if(p.SessionId==System.Diagnostics.Process.GetCurrentProcess().SessionId){return true;}}finally{p.Dispose();}}}catch{}IntPtr h=OpenInputDesktop(0,false,0x0001);if(h==IntPtr.Zero){return false;}try{var sb=new System.Text.StringBuilder(256);int need=0;if(!GetUserObjectInformation(h,2,sb,256,out need)){return false;}return !string.Equals(sb.ToString(),"Default",System.StringComparison.OrdinalIgnoreCase);}finally{CloseDesktop(h);}}
 public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
 [DllImport("user32.dll")]public static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
 [DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);
@@ -1929,6 +1942,7 @@ function RestoreFg($prev,$tgt) {
 # SetForegroundWindow + AttachThreadInput sequence as the press-key fallback.
 # Returns OK, USER_ACTIVE or BLOCKED so the caller can report the right error.
 function Activate($hwnd,$th,$force,$waitMs) {
+  if ([CuaNative]::SessionLocked()) { return 'LOCKED' }
   if ($N::GetForegroundWindow() -eq $hwnd) { return 'OK' }
   if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
   if ($th -gt 0 -and $force -ne $true -and -not (WaitUserIdle $waitMs)) { return 'USER_ACTIVE' }
@@ -2184,7 +2198,9 @@ if ([CuaUia]::WindowIsIconic($HWND)) {
 Walk (FH $HWND) 0 ([ref]0) @()
   $shot=''
   if ($R.screenshot) { $shot=Shot $HWND }
-  OK @{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc;windowRestored=$restoreInfo}
+  $gs=@{hwnd=[int64]$HWND;gen=1;windowTitle=(Ttl $HWND);windowRect=(Rct $HWND);display=(Dsp);elements=$script:List;screenshot=$shot;truncated=$script:Trunc;windowRestored=$restoreInfo}
+  if ([CuaNative]::SessionLocked()) { $gs.notice='screen locked' }
+  OK $gs
 }`,
   'click-element': `'click-element' {
   if (-not $R.elementId) { OE 'SERVER_ERROR' 'elementId required'; break }
@@ -2342,6 +2358,7 @@ Walk (FH $HWND) 0 ([ref]0) @()
       # Foreground fallback is explicit: only when the declared effects include
       # focus_steal (policy-approved). Otherwise fail with a no-focus suggestion.
       if ($R.focusSteal -ne $true) { OE 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
+  if ([CuaNative]::SessionLocked()) { OE 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
       # Real key injection needs the foreground - but only when the target is
       # not already there. Refuse at >2 input events/s (human at the keys; an
       # idle wireless poke is filtered; userActiveMs 0 disables the guard).
