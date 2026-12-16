@@ -128,6 +128,20 @@ describe('LocalWindowsProvider', () => {
     expect(state.screenshot).toBeDefined();
   });
 
+  it('keeps the virtual-desktop origin from the helper display', async () => {
+    MOCK_RESPONSES['get-app-state'] = {
+      ok: true,
+      result: {
+        hwnd: 524318,
+        display: { x: -1920, y: 0, width: 3840, height: 1080 },
+        elements: [],
+      },
+    };
+    const provider = new LocalWindowsProvider();
+    const state = await provider.getAppState(DEFAULT_CTX, makeLease());
+    expect(state.display).toEqual({ x: -1920, y: 0, width: 3840, height: 1080 });
+  });
+
   it('passes depth and screenshot:false to the helper and maps offscreen', async () => {
     MOCK_RESPONSES['get-app-state'] = {
       ok: true,

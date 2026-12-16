@@ -96,6 +96,13 @@ function normalizeTimeout(value: number | undefined, fallback: number): number {
 // UIAutomationClient.idl / UIAutomationClient.h (10.0.26100.0). The script must
 // stay pure ASCII and must not contain PowerShell single quotes inside this
 // single-quoted Add-Type string.
+//
+// CuaUia.EnableDpi switches the helper process to per-monitor-v2 DPI awareness
+// before the first UIA/GDI call. Without it a 150% display looks 1280x720 wide
+// and CopyFromScreen (which copies physical pixels) captures only the top-left
+// fraction of the real 1920x1080 desktop. Screen bounds come from
+// SystemInformation.VirtualScreen (all monitors, negative origin included),
+// never from PrimaryScreen, so a capture spans the whole virtual desktop.
 const UIA_RAW_INTEROP = String.raw`
 [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IUiaAutomation {
@@ -252,6 +259,9 @@ public static class CuaUia {
  // B1: IUIAutomation2 connection/transaction timeouts through the raw vtable.
  // A hung provider call then fails with a UIA timeout instead of blocking the
  // resident helper forever. No managed UIAutomationClient instance is used.
+ public static void EnableDpi(){try{if(SetProcessDpiAwarenessContext(new IntPtr(-4)))return;}catch{}try{SetProcessDPIAware();}catch{}}
+ [DllImport("user32.dll")]static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+ [DllImport("user32.dll")]static extern bool SetProcessDPIAware();
  public static void SetTimeouts(int connectionMs, int transactionMs) {
   Init();
   IntPtr p=Marshal.GetComInterfaceForObject(_uia, typeof(IUiaAutomation2));
@@ -559,6 +569,7 @@ export function buildWinUiaServerScript(options: WinUiaScriptOptions = {}): stri
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -TypeDefinition 'using System;using System.Collections;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text; ${UIA_RAW_INTEROP}'
+[CuaUia]::EnableDpi()
 [CuaUia]::SetTimeouts(${connectTimeoutMs}, ${transactionTimeoutMs})
 Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;
 public struct CuaRect { public int L; public int T; public int R; public int B; }
@@ -619,7 +630,8 @@ function OE($id,$code,$msg,$extra) { $e=@{code=$code;message=$msg}; if ($null -n
 function OK($id,$r) { OJ @{id=$id;ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
-function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[int]$b.Width;height=[int]$b.Height} }
+function Scr { [System.Windows.Forms.SystemInformation]::VirtualScreen }
+function Dsp { $b=Scr; @{x=[int]$b.X;y=[int]$b.Y;width=[int]$b.Width;height=[int]$b.Height} }
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
 function SM($h,$t) {
   $c=ClassName $h
@@ -1268,7 +1280,7 @@ OK $id @{scrolled=$true;mechanism='uia:ScrollPattern';focusStolen=$false;verifie
 'screenshot' {
 if ($req.hwnd -and [int64]$req.hwnd -ne 0) { OK $id @{screenshot=(Shot (HW $req.hwnd))} }
 else {
-$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$b=Scr
 $bmp=[System.Drawing.Bitmap]::new($b.Width,$b.Height); $g=Gr $bmp; $g.CopyFromScreen($b.X,$b.Y,0,0,$b.Size)
 $ms=[System.IO.MemoryStream]::new(); $bmp.Save($ms,$png); $b64=[Convert]::ToBase64String($ms.ToArray()); $ms.Dispose(); $g.Dispose(); $bmp.Dispose()
 OK $id @{screenshot=$b64}
@@ -1708,6 +1720,7 @@ export function buildWinUiaOnceScript(
   );
   const reqLiteral = buildOnceRequestLiteral(cmd, payload);
   return `${WIN_UIA_ONCE_CORE}
+[CuaUia]::EnableDpi()
 [CuaUia]::SetTimeouts(${connectTimeoutMs}, ${transactionTimeoutMs})
 $MaxD=20; $MaxE=300
 $R=${reqLiteral}
@@ -1857,7 +1870,8 @@ function OE($code,$msg,$extra) { $e=@{code=$code;message=$msg}; if ($null -ne $e
 function OK($r) { OJ @{ok=$true;result=$r} }
 function Ttl($h) { $sb=[System.Text.StringBuilder]::new(512); $N::GetWindowText($h,$sb,512) > $null; $sb.ToString() }
 function Rct($h) { $r=New-Object CuaRect; $N::GetWindowRect($h,[ref]$r) > $null; @{x=[int]$r.L;y=[int]$r.T;width=[int]($r.R-$r.L);height=[int]($r.B-$r.T)} }
-function Dsp { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; @{width=[int]$b.Width;height=[int]$b.Height} }
+function Scr { [System.Windows.Forms.SystemInformation]::VirtualScreen }
+function Dsp { $b=Scr; @{x=[int]$b.X;y=[int]$b.Y;width=[int]$b.Width;height=[int]$b.Height} }
 function Gr($b) { [System.Drawing.Graphics]::FromImage($b) }
 function SM($h,$t) {
   $c=ClassName $h

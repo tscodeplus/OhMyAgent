@@ -19,6 +19,20 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain(UIA_HANDSHAKE_MARKER);
   });
 
+  it('enables DPI awareness before the first helper access and captures the virtual desktop', () => {
+    const once = buildWinUiaOnceScript('get-app-state');
+    for (const s of [script, once]) {
+      expect(s).toContain('[CuaUia]::EnableDpi()');
+      expect(s.indexOf('[CuaUia]::EnableDpi()')).toBeLessThan(s.indexOf('[CuaUia]::SetTimeouts('));
+      expect(s).toContain('[System.Windows.Forms.SystemInformation]::VirtualScreen');
+      expect(s).not.toContain('[System.Windows.Forms.Screen]::PrimaryScreen.Bounds');
+    }
+    // The desktop capture spans every monitor, origin included (negative for
+    // a monitor left of / above the primary one).
+    expect(script).toContain('$b=Scr');
+    expect(script).toContain('$g.CopyFromScreen($b.X,$b.Y,0,0,$b.Size)');
+  });
+
   it('uses raw IUIAutomation2 COM interop and does not load managed UIA assemblies', () => {
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationClient');
     expect(script).not.toContain('Add-Type -AssemblyName UIAutomationTypes');

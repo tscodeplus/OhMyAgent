@@ -65,6 +65,25 @@ describe('preflightAction', () => {
     ).toEqual({ ok: true });
   });
 
+  it('uses the display origin for a monitor left of the primary', () => {
+    const onLeftMonitor = element({ bounds: { x: -1500, y: 100, width: 200, height: 40 } });
+    expect(
+      preflightAction({
+        action: { type: 'click_element', elementId: 'e' },
+        element: onLeftMonitor,
+        display: { x: -1920, y: 0, width: 3840, height: 1080 },
+      }),
+    ).toEqual({ ok: true });
+    // Without the origin the same element looks offscreen (legacy behaviour).
+    expect(
+      preflightAction({
+        action: { type: 'click_element', elementId: 'e' },
+        element: onLeftMonitor,
+        display: DISPLAY,
+      }),
+    ).toMatchObject({ ok: false, code: 'ELEMENT_OFFSCREEN' });
+  });
+
   it('rejects a provider-reported offscreen element regardless of display bounds', () => {
     const offscreen = element({ offscreen: true });
     expect(

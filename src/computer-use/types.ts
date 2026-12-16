@@ -68,6 +68,11 @@ export interface AppState {
     data: string; // base64
   };
   display: {
+    /** Origin of the display rectangle in screen coordinates. Omitted when
+     *  the desktop starts at (0,0); a monitor left of / above the primary one
+     *  makes it negative. */
+    x?: number;
+    y?: number;
     width: number;
     height: number;
     scaleFactor?: number;

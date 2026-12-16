@@ -70,7 +70,7 @@ interface UiaAppStateResult {
   gen?: number;
   windowTitle?: string;
   windowRect?: { x: number; y: number; width: number; height: number };
-  display?: { width: number; height: number };
+  display?: { x?: number; y?: number; width: number; height: number };
   elements?: UiaElementResult[];
   screenshot?: string;
   truncated?: boolean;
@@ -462,6 +462,8 @@ export class LocalWindowsProvider implements ComputerUseProvider {
           }
         : undefined,
       display: {
+        ...(typeof state.display?.x === 'number' ? { x: state.display.x } : {}),
+        ...(typeof state.display?.y === 'number' ? { y: state.display.y } : {}),
         width: state.display?.width || 1920,
         height: state.display?.height || 1080,
       },

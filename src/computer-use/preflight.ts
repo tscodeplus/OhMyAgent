@@ -36,8 +36,10 @@ export interface PreflightInput {
   action: Action;
   /** Element resolved from the current snapshot; undefined for coordinate actions. */
   element?: UIElement | null;
-  /** Display bounds of the snapshot, when the provider reports them. */
-  display?: { width: number; height: number };
+  /** Display bounds of the snapshot, when the provider reports them. The
+   *  origin is the virtual-desktop corner (negative on a monitor left of /
+   *  above the primary one). */
+  display?: { x?: number; y?: number; width: number; height: number };
   /** Explicit opt-in for elements outside the visible display. */
   allowOffscreen?: boolean;
 }
@@ -146,8 +148,14 @@ export function preflightAction(input: PreflightInput): PreflightResult {
 
 export function isEntirelyOffscreen(
   element: UIElement,
-  display: { width: number; height: number },
+  display: { x?: number; y?: number; width: number; height: number },
 ): boolean {
   const { x, y, width, height } = element.bounds;
-  return x + width <= 0 || y + height <= 0 || x >= display.width || y >= display.height;
+  // The display rectangle is the virtual desktop: its origin is non-zero when
+  // a monitor sits left of / above the primary one.
+  const left = display.x ?? 0;
+  const top = display.y ?? 0;
+  return (
+    x + width <= left || y + height <= top || x >= left + display.width || y >= top + display.height
+  );
 }
