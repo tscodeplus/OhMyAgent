@@ -138,9 +138,7 @@ export function setupMessageHandlers(
           const groupOpenid = event.d.group_openid ?? event.d.group_id ?? channelCtx.channelId;
           await sendChunkedText(gateway, refusal, { groupOpenid }, config.textLimit, {
             warn: (msg, err) => logger.warn({ err, groupChatId }, msg),
-          }).catch((err: unknown) =>
-            logger.warn({ err, groupChatId }, 'QQ group refusal failed'),
-          );
+          }).catch((err: unknown) => logger.warn({ err, groupChatId }, 'QQ group refusal failed'));
         }
         return;
       }
