@@ -31,6 +31,7 @@ import {
   channelCapability,
   decideJobUpdateMode,
   deliverJobUpdate,
+  formatJobResultText,
   formatJobUpdateText,
   selectMilestone,
   type JobUpdateTarget,
@@ -328,5 +329,31 @@ describe('formatJobUpdateText', () => {
     expect(text).toContain('job_3');
     expect(text).toContain('6.0s');
     expect(text).toContain('codex: running the tests');
+  });
+});
+
+describe('formatJobResultText', () => {
+  const input = {
+    jobId: 'job_9',
+    line: 'tick 6\ntick 7',
+    elapsedMs: 404_000,
+    status: 'success' as const,
+    exitCode: 0,
+  };
+
+  it('says the output is only the tail, so the chat does not read it as the whole log', () => {
+    const text = formatJobResultText(input);
+    expect(text).toContain('last lines of output');
+    expect(text).toContain('tick 6');
+    expect(text).toContain('job_9');
+    // Plain channel (Telegram, Feishu text): no markdown syntax leaks through.
+    expect(text).not.toContain('**');
+  });
+
+  it('emphasises the label where the channel renders markdown (QQ, WeChat)', () => {
+    const text = formatJobResultText({ ...input, markdown: true });
+    expect(text).toContain('**');
+    expect(text).toContain('last lines of output');
+    expect(text).toContain('tick 6');
   });
 });

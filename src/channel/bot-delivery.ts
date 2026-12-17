@@ -63,6 +63,13 @@ export interface ChannelCapability {
   canEdit: boolean;
   canProactive: boolean;
   passiveWindowMs?: number;
+  /**
+   * The channel renders markdown in a plain text message (QQ's msg_type 2,
+   * WeChat's markdown renderer). Telegram is sent without `parse_mode` and
+   * Feishu's text message is literal, so a `**bold**` there would show the
+   * asterisks - the formatter asks this before styling anything.
+   */
+  rendersMarkdown?: boolean;
 }
 
 /**
@@ -73,10 +80,15 @@ export interface ChannelCapability {
  * table has not been taught about yet, so adding one is an entry, not a branch.
  */
 export const CHANNEL_CAPABILITIES: Readonly<Record<string, ChannelCapability>> = {
-  qq: { canEdit: false, canProactive: true, passiveWindowMs: PASSIVE_WINDOW_MS },
+  qq: {
+    canEdit: false,
+    canProactive: true,
+    passiveWindowMs: PASSIVE_WINDOW_MS,
+    rendersMarkdown: true,
+  },
   // A WeChat official account only answers the user's last message; there is no
   // proactive push. A result that cannot answer it is queued (§18).
-  wechat: { canEdit: false, canProactive: false },
+  wechat: { canEdit: false, canProactive: false, rendersMarkdown: true },
   telegram: { canEdit: true, canProactive: true },
   feishu: { canEdit: true, canProactive: true },
   webui: { canEdit: true, canProactive: true },
@@ -308,6 +320,8 @@ export function formatJobMilestoneText(input: { stage: string; elapsedMs: number
 
 export interface JobResultTextInput {
   jobId: string;
+  /** The channel renders markdown: the tail label may be emphasised. */
+  markdown?: boolean;
   line: string;
   elapsedMs: number;
   status?: WorkerJobStatus;
@@ -316,11 +330,14 @@ export interface JobResultTextInput {
 
 /** The final IM message: status, elapsed, exit code, last lines, job id. */
 export function formatJobResultText(input: JobResultTextInput): string {
+  const label = i18n.t('bots:update.tailLabel');
   return i18n.t('bots:update.result', {
     id: input.jobId,
     status: input.status ?? 'error',
     elapsed: formatElapsed(input.elapsedMs),
     exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
+    // Bold where the channel renders it (QQ, WeChat); the bare label elsewhere.
+    tailLabel: input.markdown ? `**${label}**` : label,
     lines: input.line.trim() || i18n.t('bots:update.noOutput'),
   });
 }

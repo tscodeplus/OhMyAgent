@@ -4,7 +4,8 @@
     "finished": "{{icon}} {{id}} — {{status}} · {{elapsed}} · exit {{exit}}\n{{lines}}",
     "start": "▶ Task started · {{title}}\njob {{id}}",
     "milestone": "· Stage {{stage}} · {{elapsed}} in",
-    "result": "■ Result {{status}} · {{elapsed}} · exit {{exit}}\n…last lines of output:\n{{lines}}\njob {{id}}",
+    "result": "■ Result {{status}} · {{elapsed}} · exit {{exit}}\n{{tailLabel}}\n{{lines}}\njob {{id}}",
+    "tailLabel": "…last lines of output:",
     "queued": "(resent: this result could not be delivered earlier)",
     "noOutput": "(no output)"
   },

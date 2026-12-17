@@ -43,6 +43,7 @@ import { RequesterIdentityStore } from '../../bots/requester-identity.js';
 import {
   decideJobUpdateMode,
   deliverJobUpdate,
+  channelCapability,
   formatJobMilestoneText,
   formatQueuedResultText,
   formatJobResultText,
@@ -970,6 +971,7 @@ export function createJobUpdates(
           // queue hands it to the chat's next inbound message instead of losing it.
           const resultText = formatJobResultText({
             jobId: job.jobId,
+            markdown: channelCapability(job.channel).rendersMarkdown === true,
             line: update.line,
             elapsedMs: update.elapsedMs,
             ...(update.status ? { status: update.status } : {}),
