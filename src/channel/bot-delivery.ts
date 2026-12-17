@@ -336,8 +336,8 @@ export function formatJobResultText(input: JobResultTextInput): string {
     status: input.status ?? 'error',
     elapsed: formatElapsed(input.elapsedMs),
     exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
-    // Bold where the channel renders it (QQ, WeChat); the bare label elsewhere.
-    tailLabel: input.markdown ? `**${label}**` : label,
+    // Italic where the channel renders it (QQ, WeChat); the bare label elsewhere.
+    tailLabel: input.markdown ? `*${label}*` : label,
     lines: input.line.trim() || i18n.t('bots:update.noOutput'),
   });
 }

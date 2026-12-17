@@ -350,9 +350,9 @@ describe('formatJobResultText', () => {
     expect(text).not.toContain('**');
   });
 
-  it('emphasises the label where the channel renders markdown (QQ, WeChat)', () => {
+  it('italicises the label where the channel renders markdown (QQ, WeChat)', () => {
     const text = formatJobResultText({ ...input, markdown: true });
-    expect(text).toContain('**');
+    expect(text).toContain('*…last lines of output:*');
     expect(text).toContain('last lines of output');
     expect(text).toContain('tick 6');
   });
