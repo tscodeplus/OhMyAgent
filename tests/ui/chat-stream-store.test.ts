@@ -595,6 +595,22 @@ describe('chat stream store — live activity strip', () => {
     expect(chatStreamStore.snapshot('session-1').activity?.phase).toBe('reasoning');
   });
 
+  it('keeps a dispatch progress line out of the strip', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'worker_exec', toolCallId: 'w1', data: {} });
+    send.onEvent({ type: 'tool_progress', toolCallId: 'w1', data: 'tick 1' });
+    // The task card shows the same ticks live; the strip stays a step list.
+    expect(toolRows()[0]!.progress).toBeUndefined();
+
+    send.onEvent({ type: 'tool_call_start', toolName: 'bash', toolCallId: 'b1', data: {} });
+    send.onEvent({ type: 'tool_progress', toolCallId: 'b1', data: 'running 42 tests' });
+    // An ordinary tool keeps its line.
+    expect(toolRows()[1]!.progress).toBe('running 42 tests');
+  });
+
   it('shows the judge as a phase, a row, and hands the strip back where it was', () => {
     // A judge call blocks the turn on its own provider. It is neither the
     // model thinking nor the tool running, so it gets its own phase — with the

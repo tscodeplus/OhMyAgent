@@ -255,6 +255,10 @@ export default function MessageList({
         hasMore: data.hasMore,
         refetchKey,
       });
+      // Prune BEFORE rendering the snapshot: the streaming bubble and its
+      // persisted copy hold the same task card, and a render in between shows
+      // the card twice for a frame.
+      onRefetched?.(data.messages || []);
       setMessages(data.messages || []);
       setHasMore(data.hasMore ?? false);
       const newest = data.messages?.[0];
@@ -265,7 +269,6 @@ export default function MessageList({
         setOldestCreatedAt(undefined);
         setOldestMessageId(undefined);
       }
-      onRefetched?.(data.messages || []);
     } catch (e) {
       devLog('[MessageList] API fetch FAILED', e);
     } finally {

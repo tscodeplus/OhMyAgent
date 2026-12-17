@@ -185,16 +185,10 @@ describe('JobNoticeCard', () => {
     await waitFor(() => expect(rerunBotJob).toHaveBeenCalledWith('job_1'));
   });
 
-  it('stops a live job on a long press, never on a click', async () => {
+  it('stops a live job on a click', async () => {
     render(<JobNoticeCard jobId="job_1" status="running" />);
-    const stop = screen.getByRole('button', { name: /Long-press to stop/iu });
 
-    fireEvent.click(stop);
-    expect(cancelBotJob).not.toHaveBeenCalled();
-
-    fireEvent.touchStart(stop, { touches: [{ clientX: 10, clientY: 10 }] });
-    await new Promise((resolve) => setTimeout(resolve, 550));
-    fireEvent.touchEnd(stop, { touches: [] as unknown as Touch[] });
+    fireEvent.click(screen.getByRole('button', { name: /^Stop$/u }));
 
     await waitFor(() => expect(cancelBotJob).toHaveBeenCalledWith('job_1'));
   });

@@ -2099,8 +2099,6 @@
     "repeat_failure": "同一工具反复失败，已提醒模型换方法",
     "repeat_success": "同一调用反复成功，已提醒模型换方法",
     "job_result": "后台作业已结束，模型被唤醒答复",
-    "job_resultDone": "后台作业已结束，耗时 {{duration}}",
-    "job_resultOpen": "查看任务",
     "unknown": "已向模型注入引导提示"
   },
   "jobNotice": {
@@ -2163,7 +2161,8 @@
       "notStarted": "任务未启动",
       "stageHistory": "阶段",
       "stageRunning": "进行中",
-      "silence": "{{duration}} 没有新输出",
+      "silence": "已 {{duration}} 没有新输出",
+      "silenceHint": "任务仍在运行,只是这段时间没有输出",
       "outputChars": "{{n}} 字符输出",
       "budget": "{{used}} / 上限 {{budget}}",
       "remaining": "剩余 {{duration}}",
@@ -2239,10 +2238,6 @@
       "unknown": "未探测",
       "lastSeen": "最后可达 {{ago}}",
       "neverSeen": "从未探测成功"
-    },
-    "activity": {
-      "runningTasks": "运行中的任务",
-      "moreTasks": "+{{n}} 个"
     }
   }
 }

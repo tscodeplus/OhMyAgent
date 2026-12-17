@@ -20,7 +20,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, Clock, Info } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, Info, Loader2 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { formatGuardDuration } from '../../utils/format-duration';
 import { isLiveStatus, jobStatusBadgeClass, jobStatusKey, shortenCwd } from './botsModel';
@@ -28,6 +28,12 @@ import type { BotJobStatus, StageSegment } from '../../types/bots';
 
 /** Fraction of the budget after which the bar switches to a warning tone. */
 const BUDGET_WARNING_RATIO = 0.8;
+/**
+ * Quiet time before the card says so. The live frame carries the silence on
+ * every tick; below this it is just "the last event was a moment ago" and the
+ * hint would flicker between every line of output.
+ */
+const SILENCE_HINT_MIN_MS = 10_000;
 
 export interface TaskCardProps {
   /** The task's title; the job id is the fallback. */
@@ -155,7 +161,9 @@ export default function TaskCard({
   // "nothing happened at the very end", which reads as a stalled task that is
   // actually finished.
   const silenceLabel =
-    !(status && !isLiveStatus(status)) && typeof silenceMs === 'number' && silenceMs > 0
+    !(status && !isLiveStatus(status)) &&
+    typeof silenceMs === 'number' &&
+    silenceMs >= SILENCE_HINT_MIN_MS
       ? t('bots.task.silence', { duration: formatGuardDuration(silenceMs) })
       : null;
   const meta = (
@@ -296,7 +304,10 @@ export default function TaskCard({
             </div>
           ) : null}
           {silenceLabel ? (
-            <div className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+            <div
+              title={t('bots.task.silenceHint')}
+              className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+            >
               <Clock size={11} className="shrink-0" />
               <span>{silenceLabel}</span>
             </div>
@@ -320,6 +331,11 @@ export default function TaskCard({
                   <span className="text-neutral-400 dark:text-neutral-500">
                     ({stageHistory.length})
                   </span>
+                  {status && isLiveStatus(status) ? (
+                    // The timeline is still growing: same spinner as the job's
+                    // own live rows, so "阶段 (3)" reads as current, not final.
+                    <Loader2 size={10} className="shrink-0 animate-spin" />
+                  ) : null}
                 </button>
               ) : null}
             </div>

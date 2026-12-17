@@ -54,11 +54,39 @@ describe('TaskCard', () => {
 
   it('hides the silence hint once the job is settled', () => {
     const { rerender } = render(<TaskCard jobId="job_1" status="running" silenceMs={40_000} />);
-    expect(screen.getByText('No output for 40s')).toBeInTheDocument();
+    expect(screen.getByText('No new output for 40s')).toBeInTheDocument();
 
     rerender(<TaskCard jobId="job_1" status="success" silenceMs={40_000} />);
     // A finished job cannot be quiet: the same number would read as a stall.
-    expect(screen.queryByText('No output for 40s')).toBeNull();
+    expect(screen.queryByText('No new output for 40s')).toBeNull();
+  });
+
+  it('spins next to the stage count while the job is still running', () => {
+    const { container, rerender } = render(
+      <TaskCard
+        jobId="job_1"
+        status="running"
+        stageHistory={[{ stage: 'tool:bash', startedAt: 0 }]}
+      />,
+    );
+    expect(container.querySelector('.animate-spin')).not.toBeNull();
+
+    rerender(
+      <TaskCard
+        jobId="job_1"
+        status="success"
+        stageHistory={[{ stage: 'tool:bash', startedAt: 0, endedAt: 5_000 }]}
+      />,
+    );
+    // Settled: the timeline is final, nothing to spin for.
+    expect(container.querySelector('.animate-spin')).toBeNull();
+  });
+
+  it('keeps a short silence to itself', () => {
+    // A live frame carries silenceMs on every tick; under the threshold it is
+    // noise, not a hint.
+    render(<TaskCard jobId="job_1" status="running" silenceMs={2_000} />);
+    expect(screen.queryByText(/No new output/)).toBeNull();
   });
 
   it('keeps the stage timeline collapsed until asked, then lists its segments', () => {
@@ -77,7 +105,7 @@ describe('TaskCard', () => {
 
     expect(screen.getByText('tool:bash')).toBeInTheDocument();
     expect(screen.getByText('Round 2')).toBeInTheDocument();
-    expect(screen.getByText('No output for 15s')).toBeInTheDocument();
+    expect(screen.getByText('No new output for 15s')).toBeInTheDocument();
     // Only the current stage is visible; the timeline is one click away.
     expect(screen.queryByText('thinking')).toBeNull();
 

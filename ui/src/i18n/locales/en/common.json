@@ -2099,8 +2099,6 @@
     "repeat_failure": "A tool kept failing — the model was told to change approach",
     "repeat_success": "The same call kept succeeding — the model was told to change approach",
     "job_result": "A background job settled; the model was woken to answer",
-    "job_resultDone": "Background job finished in {{duration}}",
-    "job_resultOpen": "Open task",
     "unknown": "A steering notice was injected"
   },
   "jobNotice": {
@@ -2163,7 +2161,8 @@
       "notStarted": "Task not started",
       "stageHistory": "Stages",
       "stageRunning": "running",
-      "silence": "No output for {{duration}}",
+      "silence": "No new output for {{duration}}",
+      "silenceHint": "The job is still running; it just has not printed anything for a while",
       "outputChars": "{{n}} chars of output",
       "budget": "{{used}} / limit {{budget}}",
       "remaining": "{{duration}} left",
@@ -2239,10 +2238,6 @@
       "unknown": "not probed",
       "lastSeen": "last reached {{ago}}",
       "neverSeen": "never reached"
-    },
-    "activity": {
-      "runningTasks": "Running tasks",
-      "moreTasks": "+{{n}} more"
     }
   }
 }

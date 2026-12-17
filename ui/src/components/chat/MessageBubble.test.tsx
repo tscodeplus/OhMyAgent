@@ -68,33 +68,14 @@ describe('guard notices', () => {
       ],
     } as Partial<Message> & { id: string });
 
-  it('renders a background-job notice as information, not as a warning', () => {
+  it('renders nothing for a background-job notice: the task card is the record', () => {
     const { container } = render(<MessageBubble message={withGuard('job_result')} />);
-    const note = screen.getByText('A background job settled; the model was woken to answer');
-
-    // A finished job is the system working: no amber "went wrong" palette.
-    expect(note.parentElement?.className).toContain('text-neutral-600');
-    expect(note.parentElement?.className).not.toContain('amber');
+    // Neither a warning nor a second summary - the card at the dispatch point
+    // already shows the verdict, the clock and the log.
+    expect(
+      screen.queryByText('A background job settled; the model was woken to answer'),
+    ).toBeNull();
     expect(container.querySelector('.text-amber-800')).toBeNull();
-  });
-
-  it('shows how long the job took when the row carries the wall clock', () => {
-    render(
-      <MessageBubble
-        message={msg({
-          id: 'g-done',
-          content: 'answered',
-          segments: [
-            { type: 'guard', kind: 'job_result', text: '[system] job finished', elapsedMs: 89_000 },
-            { type: 'text', content: 'answered' },
-          ],
-        } as Partial<Message> & { id: string })}
-      />,
-    );
-
-    // "89s" makes the operator do the division; minutes first is the shape they
-    // read at a glance.
-    expect(screen.getByText('Background job finished in 1m 29s')).toBeInTheDocument();
   });
 
   it('keeps the tool-cycle guards in the warning palette', () => {
@@ -181,88 +162,5 @@ describe('task anchors', () => {
     );
 
     expect(container.textContent).toContain('deploy the shop');
-  });
-
-  it('converges a job_result guard into a one-line reference to the task', () => {
-    render(
-      <MemoryRouter>
-        <MessageBubble
-          message={msg({
-            id: 'g-ref',
-            content: 'answered',
-            segments: [
-              {
-                type: 'guard',
-                kind: 'job_result',
-                text: '[system] job finished',
-                id: 'job_9',
-                elapsedMs: 89_000,
-                status: 'success',
-              },
-              { type: 'text', content: 'answered' },
-            ],
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    const link = screen.getByRole('link', { name: /Open task/ });
-    expect(link).toHaveAttribute('href', '/bots/jobs/job_9');
-    // Status word, wall clock and the job id survive a reload with no request.
-    expect(link.textContent).toContain('Done');
-    expect(link.textContent).toContain('1m 29s');
-    expect(link.textContent).toContain('job_9');
-    // A reference, not a second task card: nothing to expand here.
-    expect(screen.queryByRole('button', { name: /job_9/ })).toBeNull();
-  });
-
-  it('names the task from the persisted guard title instead of its id', () => {
-    render(
-      <MemoryRouter>
-        <MessageBubble
-          message={msg({
-            id: 'g-title',
-            content: 'answered',
-            segments: [
-              {
-                type: 'guard',
-                kind: 'job_result',
-                text: '[system] job finished',
-                id: 'job_9',
-                title: 'deploy the shop',
-                elapsedMs: 1_000,
-              },
-              { type: 'text', content: 'answered' },
-            ],
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    const link = screen.getByRole('link', { name: /Open task/ });
-    expect(link.textContent).toContain('deploy the shop');
-    expect(link.textContent).not.toContain('job_9');
-  });
-
-  it('drops the wake reference when the same row already anchors the task', () => {
-    render(
-      <MemoryRouter>
-        <MessageBubble
-          message={msg({
-            id: 'g-dup',
-            content: 'answered',
-            segments: [
-              { type: 'guard', kind: 'job_result', text: '[system] job finished', id: 'job_1' },
-              { type: 'text', content: 'answered' },
-            ],
-            tasks: [{ jobId: 'job_1', title: 'deploy the shop' }],
-          })}
-        />
-      </MemoryRouter>,
-    );
-
-    // The anchor card is the record; the reference would be the same task twice.
-    expect(screen.queryByRole('link', { name: /Open task/ })).toBeNull();
-    expect(screen.getByText('deploy the shop')).toBeInTheDocument();
   });
 });

@@ -39,7 +39,6 @@ import {
 import { formatGuardDuration } from '../../utils/format-duration';
 import { asJobStatus } from '../bots/botsModel';
 import { useToast } from '../ui/Toast';
-import { useLongPress } from '../../utils/useLongPress';
 import TaskCard from '../bots/TaskCard';
 import type { BotJobDetail, BotJobSummary, BotOutputPage } from '../../types/bots';
 
@@ -201,13 +200,6 @@ export default function JobNoticeCard({
     }
   }, [busy, reload, shownId, showToast, t]);
 
-  const stopRef = useLongPress(
-    useCallback(() => {
-      void onStop();
-    }, [onStop]),
-    500,
-  );
-
   const onContinue = useCallback(async () => {
     if (busy) return;
     setBusy('continue');
@@ -272,10 +264,10 @@ export default function JobNoticeCard({
         liveStatus ? (
           <button
             type="button"
-            {...stopRef}
+            onClick={() => void onStop()}
             disabled={busy !== null}
-            aria-label={t('bots.job.stopHint')}
-            title={t('bots.job.stopHint')}
+            aria-label={t('bots.job.stop')}
+            title={t('bots.job.stop')}
             className="flex touch-manipulation items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-red-950/40 dark:hover:text-red-400"
           >
             <Square size={12} />

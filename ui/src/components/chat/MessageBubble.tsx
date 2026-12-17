@@ -1,17 +1,14 @@
 import React, { useState, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   Bot,
   User,
   Download,
   FileText,
-  Info,
   X,
   Zap,
   CornerUpRight,
-  ChevronRight,
   Loader2,
 } from 'lucide-react';
 import type {
@@ -36,8 +33,6 @@ import { REMARK_PLUGINS } from '../ui/markdownPlugins';
 import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
-import { formatGuardDuration } from '../../utils/format-duration';
-import { useBotJobEvent } from '../../state/bot-progress';
 import JobNoticeCard from './JobNoticeCard';
 
 /** Thinking levels the reasoning dictionary has labels for (anything else renders raw). */
@@ -340,91 +335,22 @@ function buildRenderNodes(
 /**
  * One guard notice in the trace.
  *
- * A steering message the loop injected is a warning: something had to be stopped.
- * `job_result` is not — a background job finished and the model was woken to answer
- * it, which is the system working. Rendering that in the amber "went wrong" palette
- * told the operator the opposite of what had happened.
- */ const GUARD_WARNING_CLASS =
+ * A steering message the loop injected is a warning: something had to be
+ * stopped. (A `job_result` notice is not rendered at all - its task card shows
+ * the verdict, the time and the log.)
+ */
+const GUARD_WARNING_CLASS =
   'flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300';
-const GUARD_INFO_CLASS =
-  'flex items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/60 dark:text-neutral-300';
 
-function GuardNote({
-  kind,
-  text,
-  elapsedMs,
-}: {
-  kind?: string;
-  text?: string;
-  elapsedMs?: number;
-}) {
+function GuardNote({ kind, text }: { kind?: string; text?: string }) {
   const { t } = useTranslation('common');
-  const informational = kind === 'job_result';
-  const Icon = informational ? Info : AlertTriangle;
-  // A job notice with the wall clock reads "finished, 1m 29s" instead of
-  // "a job settled": the operator's next question is always how long it took.
-  const key =
-    informational && typeof elapsedMs === 'number'
-      ? 'guardKinds.job_resultDone'
-      : `guardKinds.${kind || 'unknown'}`;
   return (
-    <div title={text} className={informational ? GUARD_INFO_CLASS : GUARD_WARNING_CLASS}>
-      <Icon size={13} className="mt-0.5 shrink-0" />
+    <div title={text} className={GUARD_WARNING_CLASS}>
+      <AlertTriangle size={13} className="mt-0.5 shrink-0" />
       <span>
-        {t(key, {
-          defaultValue: text || t('guardKinds.unknown'),
-          ...(typeof elapsedMs === 'number' ? { duration: formatGuardDuration(elapsedMs) } : {}),
-        })}
+        {t(`guardKinds.${kind || 'unknown'}`, { defaultValue: text || t('guardKinds.unknown') })}
       </span>
     </div>
-  );
-}
-
-/**
- * One-line reference to a finished job.
- *
- * The wake notice used to draw a second full task card, but the card already
- * lives at the dispatch point (the anchor): this is only the pointer to it. The
- * title comes from the live frame when this tab saw one, so a running job is
- * named before any request; the row's persisted status and wall clock fill in
- * after a reload.
- */
-function JobTaskRef({
-  jobId,
-  title: titleHint,
-  elapsedMs,
-  status,
-  fallbackText,
-}: {
-  jobId: string;
-  title?: string;
-  elapsedMs?: number;
-  status?: string;
-  fallbackText?: string;
-}) {
-  const { t } = useTranslation('common');
-  const live = useBotJobEvent(jobId);
-  // The persisted title survives a reload; the live frame only fills the gap
-  // for a row written before the title was carried.
-  const title = titleHint ?? live?.title;
-  const verdict = live?.status ?? status;
-  const duration = typeof live?.elapsedMs === 'number' ? live.elapsedMs : elapsedMs;
-  const statusWord = verdict ? t(`bots.jobStatus.${verdict}`, { defaultValue: verdict }) : null;
-  return (
-    <Link
-      to={`/bots/jobs/${encodeURIComponent(jobId)}`}
-      title={fallbackText}
-      aria-label={`${t('guardKinds.job_resultOpen')}: ${title ?? jobId}`}
-      className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1 text-xs text-neutral-500 transition-colors hover:text-neutral-700 dark:text-neutral-400 dark:hover:text-neutral-200"
-    >
-      <Info size={12} className="shrink-0" />
-      <span className="min-w-0 truncate">{title ?? jobId}</span>
-      {statusWord ? <span className="shrink-0">· {statusWord}</span> : null}
-      {typeof duration === 'number' ? (
-        <span className="shrink-0 tabular-nums">· {formatGuardDuration(duration)}</span>
-      ) : null}
-      <ChevronRight size={11} className="shrink-0 opacity-60" />
-    </Link>
   );
 }
 
@@ -829,29 +755,15 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                         </div>
                       )
                     ) : seg.type === 'guard' ? (
-                      // Never a chat row: it surfaces here, in the trace. A job
-                      // notice knows its job id, so it opens into that job's row
-                      // and log instead of being a sentence with a tooltip.
-                      seg.kind === 'job_result' && seg.id ? (
-                        // One task, one card: when this row already anchors the
-                        // task (the dispatch and the wake landed together), the
-                        // reference would be the same thing twice.
-                        message.tasks?.some((task) => task.jobId === seg.id) ? null : (
-                          <JobTaskRef
-                            key={`guard-${seg.id}`}
-                            jobId={seg.id}
-                            title={seg.title}
-                            elapsedMs={seg.elapsedMs}
-                            status={seg.status}
-                            fallbackText={seg.text}
-                          />
-                        )
-                      ) : (
+                      // Never a chat row: it surfaces here, in the trace. A
+                      // `job_result` notice renders nothing at all - the task's
+                      // card already shows its verdict, elapsed time and log,
+                      // and the wake is visible as the answer that follows.
+                      seg.kind === 'job_result' ? null : (
                         <GuardNote
                           key={seg.id ? `guard-${seg.id}` : `guard-${i}`}
                           kind={seg.kind}
                           text={seg.text}
-                          elapsedMs={seg.elapsedMs}
                         />
                       )
                     ) : seg.type === 'media' && seg.media ? (

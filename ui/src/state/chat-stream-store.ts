@@ -1086,6 +1086,16 @@ class SessionStream {
    * The closed bubble is remembered: a tool card it holds may still be waiting
    * for its `tool_call_end` (which only arrives after the approval).
    */
+  /** Does a task card already report this call's progress? */
+  private ownsTaskProgress(toolCallId: string): boolean {
+    if (this.timeline.segments.some((seg) => seg.type === 'task' && seg.toolCallId === toolCallId))
+      return true;
+    // Before the card exists (a wrapper tool that has not announced yet), the
+    // call's own name is the only signal.
+    const running = this.runningTools.get(toolCallId);
+    return running !== undefined && DISPATCH_TOOLS.has(running.name);
+  }
+
   /** Remove task segments that never learned a job (call refused or gated). */
   private dropPendingTasks(): void {
     const segments = this.timeline.segments;
@@ -1966,6 +1976,10 @@ class SessionStream {
         // kept on the call itself.
         const id = event.toolCallId;
         if (!id || typeof event.data !== 'string' || !event.data) break;
+        // A dispatch's progress belongs to its task card: the card shows the
+        // same ticks, stages and elapsed live, and the strip would repeat them
+        // one line lower.
+        if (this.ownsTaskProgress(id)) break;
         const row = this.findToolEntry(id);
         if (!row) break;
         row.progress = event.data;
