@@ -17,12 +17,14 @@ function makeLogger(): Logger {
 function makeClient() {
   let nextId = 1;
   return {
-    sendMessage: vi.fn(async () => ({
+    sendMessage: vi.fn(async (_params: Record<string, unknown>) => ({
       code: 0,
       msg: 'ok',
       data: { message_id: `om_${nextId++}` },
     })),
-    updateMessage: vi.fn(async () => {}),
+    updateMessage: vi.fn(
+      async (_id: string, _msgType: string, _card: Record<string, unknown>) => {},
+    ),
     createCard: vi.fn(async () => 'card_1'),
     sendCardByCardId: vi.fn(async () => 'om_card'),
   };
@@ -59,16 +61,23 @@ describe('createFeishuCronDelivery', () => {
     };
   }
 
-  it('sends the first update as a plain text message', async () => {
+  it('sends the first update as an interactive card', async () => {
     await delivery.deliverJobUpdate!(update());
 
     expect(client.sendMessage).toHaveBeenCalledOnce();
-    expect(client.sendMessage).toHaveBeenCalledWith({
+    const params = client.sendMessage.mock.calls[0]![0] as {
+      receive_id_type: string;
+      receive_id: string;
+      msg_type: string;
+      content: string;
+    };
+    expect(params).toMatchObject({
       receive_id_type: 'chat_id',
       receive_id: 'chat-1',
-      msg_type: 'text',
-      content: JSON.stringify({ text: '▶ Task started' }),
+      msg_type: 'interactive',
     });
+    const card = JSON.parse(params.content);
+    expect(card.body.elements).toEqual([{ tag: 'markdown', content: '▶ Task started' }]);
     expect(client.updateMessage).not.toHaveBeenCalled();
   });
 
@@ -78,7 +87,11 @@ describe('createFeishuCronDelivery', () => {
 
     expect(client.sendMessage).toHaveBeenCalledOnce();
     expect(client.updateMessage).toHaveBeenCalledOnce();
-    expect(client.updateMessage).toHaveBeenCalledWith('om_1', 'text', { text: '· Stage build' });
+    const card = client.updateMessage.mock.calls[0]![2] as {
+      body: { elements: unknown[] };
+    };
+    expect(client.updateMessage.mock.calls[0]!.slice(0, 2)).toEqual(['om_1', 'interactive']);
+    expect(card.body.elements).toEqual([{ tag: 'markdown', content: '· Stage build' }]);
   });
 
   it('keeps jobs apart: a second job gets its own message', async () => {
@@ -98,7 +111,11 @@ describe('createFeishuCronDelivery', () => {
     expect(logger.warn).toHaveBeenCalled();
 
     await delivery.deliverJobUpdate!(update({ text: '■ Result' }));
-    expect(client.updateMessage).toHaveBeenLastCalledWith('om_2', 'text', { text: '■ Result' });
+    const last = client.updateMessage.mock.calls.at(-1)!;
+    expect(last.slice(0, 2)).toEqual(['om_2', 'interactive']);
+    expect((last[2] as { body: { elements: unknown[] } }).body.elements).toEqual([
+      { tag: 'markdown', content: '■ Result' },
+    ]);
     expect(client.sendMessage).toHaveBeenCalledTimes(2);
   });
 

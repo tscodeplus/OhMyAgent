@@ -64,10 +64,11 @@ export interface ChannelCapability {
   canProactive: boolean;
   passiveWindowMs?: number;
   /**
-   * The channel renders markdown in a plain text message (QQ's msg_type 2,
-   * WeChat's markdown renderer). Telegram is sent without `parse_mode` and
-   * Feishu's text message is literal, so a `**bold**` there would show the
-   * asterisks - the formatter asks this before styling anything.
+   * The channel renders markdown in the job-update message it sends (QQ's
+   * msg_type 2, WeChat's client-side renderer, Telegram's HTML parse mode,
+   * Feishu's card markdown element), so the formatter may style the text it
+   * builds. A channel that only sends literal text would show the asterisks -
+   * it asks this before styling anything.
    */
   rendersMarkdown?: boolean;
 }
@@ -89,8 +90,8 @@ export const CHANNEL_CAPABILITIES: Readonly<Record<string, ChannelCapability>> =
   // A WeChat official account only answers the user's last message; there is no
   // proactive push. A result that cannot answer it is queued (§18).
   wechat: { canEdit: false, canProactive: false, rendersMarkdown: true },
-  telegram: { canEdit: true, canProactive: true },
-  feishu: { canEdit: true, canProactive: true },
+  telegram: { canEdit: true, canProactive: true, rendersMarkdown: true },
+  feishu: { canEdit: true, canProactive: true, rendersMarkdown: true },
   webui: { canEdit: true, canProactive: true },
 };
 

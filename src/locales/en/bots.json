@@ -11,5 +11,8 @@
   },
   "group": {
     "refused": "Group chats are not supported yet — please message me privately."
+  },
+  "card": {
+    "jobTitle": "Job"
   }
 }

@@ -44,6 +44,38 @@ export interface ChannelServices {
   botIdentity: BotIdentityRegistry;
 }
 
+/**
+ * The interactive card a job's updates live in: a header that colours the
+ * outcome, and the formatted update as its markdown body.
+ *
+ * The body is the same text every text-only channel receives - the card only
+ * changes how Feishu renders it, not what it says.
+ */
+function jobCard(input: {
+  jobId: string;
+  text: string;
+  phase: 'progress' | 'final';
+  status?: string;
+}): Record<string, unknown> {
+  const template =
+    input.phase !== 'final'
+      ? 'wathet'
+      : input.status === 'success'
+        ? 'green'
+        : input.status === 'cancelled' || input.status === 'orphaned'
+          ? 'grey'
+          : 'red';
+  return {
+    schema: '2.0',
+    config: { streaming_mode: false },
+    header: {
+      title: { tag: 'plain_text', content: `${i18n.t('bots:card.jobTitle')} ${input.jobId}` },
+      template,
+    },
+    body: { elements: [{ tag: 'markdown', content: input.text }] },
+  };
+}
+
 function buildCronFooter(
   modelLabel: string,
   agentName: string | undefined,
@@ -104,16 +136,20 @@ export function createFeishuCronDelivery(
       await sendText(chatId, text);
     },
     /**
-     * One message per job, edited for every later update (§18). Feishu's message
-     * edit only accepts a message the app sent and only for so long, so a failed
-     * edit (too old, recalled) falls back to a fresh message instead of losing
-     * the update; the map then points at the new one.
+     * One card per job, rewritten for every later update (§18). A card, not a
+     * text message: Feishu renders no markdown in `text` messages, so the
+     * status line, the code-styled tail and the job id would all arrive as
+     * literal punctuation - the card's markdown element renders them.
+     * Feishu's message edit only accepts a message the app sent and only for so
+     * long, so a failed edit (too old, recalled) falls back to a fresh card
+     * instead of losing the update; the map then points at the new one.
      */
-    async deliverJobUpdate({ chatId, text, jobId, phase }) {
+    async deliverJobUpdate({ chatId, text, jobId, phase, task }) {
+      const card = jobCard({ jobId, text, phase, ...(task ? { status: task.status } : {}) });
       const messageId = jobMessages.get(jobId);
       if (messageId) {
         try {
-          await feishuClient.updateMessage(messageId, 'text', { text });
+          await feishuClient.updateMessage(messageId, 'interactive', card);
           if (phase === 'final') jobMessages.delete(jobId);
           return;
         } catch (err) {
@@ -124,7 +160,13 @@ export function createFeishuCronDelivery(
           jobMessages.delete(jobId);
         }
       }
-      const sentId = await sendText(chatId, text);
+      const response = await feishuClient.sendMessage({
+        receive_id_type: 'chat_id',
+        receive_id: chatId,
+        msg_type: 'interactive',
+        content: JSON.stringify(card),
+      });
+      const sentId = response?.data?.message_id;
       // The result is the job's last message: forgetting it here keeps the map
       // from growing for every job the process ever delivered.
       if (sentId && phase !== 'final') jobMessages.set(jobId, sentId);

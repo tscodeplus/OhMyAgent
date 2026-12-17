@@ -11,7 +11,9 @@ const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any;
 
 function makeApi() {
   let nextMessageId = 100;
-  const sendMessage = vi.fn(async () => ({ message_id: nextMessageId++ }));
+  const sendMessage = vi.fn(async (_chatId: number, _html: string, _options: unknown) => ({
+    message_id: nextMessageId++,
+  }));
   const editMessageText = vi.fn(async () => true);
   return { api: { sendMessage, editMessageText } as any, sendMessage, editMessageText };
 }
@@ -41,9 +43,25 @@ describe('telegram delivery client', () => {
     await client.deliverJobUpdate!(update({ text: '■ done', phase: 'final' }));
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(42, '▶ job started', expect.anything());
-    expect(editMessageText).toHaveBeenNthCalledWith(1, 42, 100, '· stage one', expect.anything());
-    expect(editMessageText).toHaveBeenNthCalledWith(2, 42, 100, '■ done', expect.anything());
+    expect(sendMessage).toHaveBeenCalledWith(
+      42,
+      '▶ job started',
+      expect.objectContaining({ parse_mode: 'HTML' }),
+    );
+    expect(editMessageText).toHaveBeenNthCalledWith(
+      1,
+      42,
+      100,
+      '· stage one',
+      expect.objectContaining({ parse_mode: 'HTML' }),
+    );
+    expect(editMessageText).toHaveBeenNthCalledWith(
+      2,
+      42,
+      100,
+      '■ done',
+      expect.objectContaining({ parse_mode: 'HTML' }),
+    );
   });
 
   it('falls back to a new message when the edit fails, and edits that one afterwards', async () => {
@@ -56,8 +74,20 @@ describe('telegram delivery client', () => {
     await client.deliverJobUpdate!(update({ text: '· stage two' }));
 
     expect(sendMessage).toHaveBeenCalledTimes(2);
-    expect(editMessageText).toHaveBeenNthCalledWith(1, 42, 100, '· stage one', expect.anything());
-    expect(editMessageText).toHaveBeenNthCalledWith(2, 42, 101, '· stage two', expect.anything());
+    expect(editMessageText).toHaveBeenNthCalledWith(
+      1,
+      42,
+      100,
+      '· stage one',
+      expect.objectContaining({ parse_mode: 'HTML' }),
+    );
+    expect(editMessageText).toHaveBeenNthCalledWith(
+      2,
+      42,
+      101,
+      '· stage two',
+      expect.objectContaining({ parse_mode: 'HTML' }),
+    );
   });
 
   it('starts a new message for a different job', async () => {
@@ -91,6 +121,20 @@ describe('telegram delivery client', () => {
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(editMessageText).not.toHaveBeenCalled();
+  });
+
+  it('escapes job output and converts its markdown to Telegram HTML', async () => {
+    const { api, sendMessage } = makeApi();
+    const client = createTelegramDeliveryClient({ api, logger });
+
+    await client.deliverJobUpdate!(
+      update({ text: '■ Result\n`…last lines of output:`\na < b && c\njob job_1' }),
+    );
+
+    const [, html] = sendMessage.mock.calls[0] as [number, string, unknown];
+    expect(html).toContain('<code>…last lines of output:</code>');
+    expect(html).toContain('a &lt; b &amp;&amp; c');
+    expect(html).not.toContain('< b');
   });
 
   it('warns and sends nothing for an invalid chat id', async () => {

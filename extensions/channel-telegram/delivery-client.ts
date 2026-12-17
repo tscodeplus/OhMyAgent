@@ -16,6 +16,7 @@ import type {
   CronDeliveryClient,
   JobUpdateDeliveryParams,
 } from '../../src/cron/delivery-registry.js';
+import { escapeHtml, markdownToHtml } from './markdown-to-html.js';
 
 export interface TelegramDeliveryClientDeps {
   api: Api;
@@ -82,28 +83,32 @@ export function createTelegramDeliveryClient({
     /**
      * Job progress / completion: edit the job's message, or send the first one.
      *
-     * `mode`, `triggerMsgId` and `task` are not used: Telegram needs no reply
-     * window and renders text only. A final update forgets the message, so a
-     * late duplicate starts a new one instead of editing a result that is done.
+     * The text is escaped first and converted to Telegram's HTML dialect after
+     * (the same `markdownToHtml` the assistant replies use), because a job tail
+     * is arbitrary command output: an unescaped `<` would make Telegram reject
+     * the whole message as broken HTML. `mode`, `triggerMsgId` and `task` are
+     * not used: Telegram needs no reply window. A final update forgets the
+     * message, so a late duplicate starts a new one instead of editing a
+     * result that is done.
      */
     async deliverJobUpdate({ chatId, text, jobId, phase }: JobUpdateDeliveryParams) {
       const chatIdNum = parseChatId(chatId, 'job update');
       if (chatIdNum === undefined) return;
+      const html = markdownToHtml(escapeHtml(text));
+      const options = { parse_mode: 'HTML' as const, link_preview_options: { is_disabled: true } };
 
       const previous = jobMessages.get(jobId);
       if (previous && previous.chatId === chatIdNum) {
         // Telegram errors on an edit that changes nothing; it is not a reason
         // to send the update a second time.
-        if (previous.text === text) {
+        if (previous.text === html) {
           if (phase === 'final') jobMessages.delete(jobId);
           return;
         }
         try {
-          await api.editMessageText(chatIdNum, previous.messageId, text, {
-            link_preview_options: { is_disabled: true },
-          });
+          await api.editMessageText(chatIdNum, previous.messageId, html, options);
           if (phase === 'final') jobMessages.delete(jobId);
-          else previous.text = text;
+          else previous.text = html;
           return;
         } catch (err) {
           // Too old to edit or deleted: a new message still carries the
@@ -116,11 +121,9 @@ export function createTelegramDeliveryClient({
       }
 
       try {
-        const sent = await api.sendMessage(chatIdNum, text, {
-          link_preview_options: { is_disabled: true },
-        });
+        const sent = await api.sendMessage(chatIdNum, html, options);
         if (phase === 'final') jobMessages.delete(jobId);
-        else jobMessages.set(jobId, { chatId: chatIdNum, messageId: sent.message_id, text });
+        else jobMessages.set(jobId, { chatId: chatIdNum, messageId: sent.message_id, text: html });
       } catch (err) {
         logger.warn({ err, chatId, jobId }, 'Telegram job update delivery failed');
         throw err;

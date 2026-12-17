@@ -190,7 +190,7 @@ function padRight(s: string, width: number): string {
   return s + (pad > 0 ? ' '.repeat(pad) : ' ');
 }
 
-function escapeHtml(s: string): string {
+export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
