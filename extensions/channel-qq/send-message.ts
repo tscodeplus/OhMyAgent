@@ -128,6 +128,21 @@ export function parseInlineMediaTags(text: string): Array<{
 }
 
 /**
+ * What one chunked send managed to do.
+ *
+ * QQ accepts or rejects each message on its own, so a send is not a yes/no
+ * answer: a long text can deliver its first chunk and lose the rest to the
+ * daily quota. Callers that must know whether anything reached the chat (job
+ * results) read these counts instead of guessing from the absence of an error.
+ */
+export interface SendChunkedTextResult {
+  /** Messages the QQ API accepted. */
+  sent: number;
+  /** Messages it rejected; each one was already reported through `warn`. */
+  failed: number;
+}
+
+/**
  * Split long text into chunks at `textLimit` and send each chunk
  * as a separate QQ Bot API message with markdown formatting.
  *
@@ -135,7 +150,9 @@ export function parseInlineMediaTags(text: string): Array<{
  * parsed and sent as media messages. When no media tags are present
  * the text is sent as markdown (existing behaviour).
  *
- * Individual chunk/media failures are silently skipped.
+ * Individual chunk/media failures are reported through `warn` and counted in
+ * the result. Plain text keeps the old contract of throwing when *every* chunk
+ * failed; the media path never throws, it only reports.
  */
 export async function sendChunkedText(
   gateway: QQGateway,
@@ -143,8 +160,8 @@ export async function sendChunkedText(
   target: QQTarget,
   textLimit: number,
   logger?: { warn: (msg: string, err?: unknown) => void },
-): Promise<void> {
-  if (!text) return;
+): Promise<SendChunkedTextResult> {
+  if (!text) return { sent: 0, failed: 0 };
 
   // Parse inline media tags
   const items = parseInlineMediaTags(text);
@@ -152,23 +169,27 @@ export async function sendChunkedText(
   // Fast path: no media tags — send as markdown text (existing behaviour)
   if (items.length === 1 && items[0].type === 'text') {
     const chunks = splitText(text, textLimit);
+    let sent = 0;
     let failed = 0;
     for (const chunk of chunks) {
       if (!chunk.trim()) continue;
       try {
         await sendSingleMessage(gateway, chunk, target);
+        sent++;
       } catch (err) {
         failed++;
         logger?.warn('QQ sendChunkedText: failed to send chunk', err);
       }
     }
-    if (failed > 0 && failed === chunks.filter((c) => c.trim()).length) {
+    if (failed > 0 && sent === 0) {
       throw new Error(`QQ sendChunkedText: all ${failed} chunks failed`);
     }
-    return;
+    return { sent, failed };
   }
 
   // Process items in sequence (text + media interleaved)
+  let sent = 0;
+  let failed = 0;
   for (const item of items) {
     try {
       if (item.type === 'text') {
@@ -176,13 +197,39 @@ export async function sendChunkedText(
         for (const chunk of chunks) {
           if (!chunk.trim()) continue;
           await sendSingleMessage(gateway, chunk, target);
+          sent++;
         }
       } else {
         await sendSingleMediaMessage(gateway, item.type, item.content, target);
+        sent++;
       }
-    } catch {
-      // Skip failed item
+    } catch (err) {
+      failed++;
+      logger?.warn(`QQ sendChunkedText: failed to send ${item.type} item`, err);
     }
+  }
+  return { sent, failed };
+}
+
+/**
+ * Send one job update, treating "nothing got through" as a failure.
+ *
+ * The bot core queues a final result when its send reports failure, so a
+ * proactive message rejected for quota or permission must reject here instead
+ * of looking delivered. `sendChunkedText` reports per-message outcomes rather
+ * than throwing on partial failure, which is exactly the distinction this
+ * wrapper turns into the one answer the core needs.
+ */
+export async function sendJobUpdateText(
+  gateway: QQGateway,
+  text: string,
+  target: QQTarget,
+  textLimit: number,
+  logger?: { warn: (msg: string, err?: unknown) => void },
+): Promise<void> {
+  const { sent, failed } = await sendChunkedText(gateway, text, target, textLimit, logger);
+  if (failed > 0 && sent === 0) {
+    throw new Error(`QQ job update was not delivered: all ${failed} message(s) failed`);
   }
 }
 

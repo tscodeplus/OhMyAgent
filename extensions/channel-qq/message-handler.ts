@@ -33,6 +33,7 @@ import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatQueue } from '../../src/channel/chat-queue.js';
+import { GroupGate } from '../../src/channel/group-gate.js';
 
 export function setupMessageHandlers(
   gateway: QQGateway,
@@ -50,6 +51,10 @@ export function setupMessageHandlers(
   // Create a per-session task queue to serialize agent executions
   const chatQueue = new ChatQueue();
   chatQueue.setLogger(logger);
+
+  // Group chats are not supported (MyDocs/BOT_TASK_DISPLAY_REDESIGN.md §18);
+  // this keeps the courtesy refusal to one per group per hour.
+  const groupGate = new GroupGate();
 
   // Wire approval AND question button callbacks via INTERACTION_CREATE
   gateway.setApprovalHandler(async (event: QQInteractionEvent) => {
@@ -109,18 +114,10 @@ export function setupMessageHandlers(
         return;
       }
 
-      // ── Stage 5: Build session context (needed by the Stage-4 triage gate) ──
-      const text = channelCtx.message.text;
-      const slot = isGroupMessage(payload)
-        ? `qq:group:${event.d.group_openid ?? event.d.group_id}`
-        : `qq:c2c:${event.d.author.user_openid}`;
-      // Resolved, not raw: /new opened a new transcript for this conversation.
-      const sessionKey =
-        api
-          .getService<{ resolve(slotOrSessionId: string): string }>('conversations')
-          ?.resolve(slot) ?? slot;
-
-      // ── Stage 4: Group message gating ──
+      // ── Stage 4: Group gate ──
+      // A group is never served: answer with the refusal (throttled per group)
+      // and stop before commands, sessions, steering or the agent. C2C continues
+      // below unchanged.
       if (isGroupMessage(payload)) {
         if (!isAllowedGroup(event, config.allowedGroups)) {
           logger.debug(
@@ -129,16 +126,42 @@ export function setupMessageHandlers(
           );
           return;
         }
+        // Prefixed chatId, the same id the rest of the channel uses for a group
+        // (`g:<group_openid>`), so the throttle key matches the delivery target.
+        const groupChatId = `g:${channelCtx.channelId}`;
+        const refusal = groupGate.takeRefusal({
+          channel: 'qq',
+          chatId: groupChatId,
+          chatType: 'group',
+        });
+        if (refusal) {
+          const groupOpenid = event.d.group_openid ?? event.d.group_id ?? channelCtx.channelId;
+          await sendChunkedText(gateway, refusal, { groupOpenid }, config.textLimit, {
+            warn: (msg, err) => logger.warn({ err, groupChatId }, msg),
+          }).catch((err: unknown) =>
+            logger.warn({ err, groupChatId }, 'QQ group refusal failed'),
+          );
+        }
+        return;
       }
-      // Prefixed chatId so cron delivery knows whether to use user or group endpoint
-      const chatId = isGroupMessage(payload)
-        ? `g:${channelCtx.channelId}`
-        : `u:${channelCtx.channelId}`;
+
+      // ── Stage 5: Build session context ──
+      const slot = `qq:c2c:${event.d.author.user_openid}`;
+      // Resolved, not raw: /new opened a new transcript for this conversation.
+      const sessionKey =
+        api
+          .getService<{ resolve(slotOrSessionId: string): string }>('conversations')
+          ?.resolve(slot) ?? slot;
+
+      // C2C only from here on: the group gate above returned for every group
+      // message, so the chat id is always the user's openid side.
+      const chatId = `u:${channelCtx.channelId}`;
       const messageId = event.d.id;
       const openid = event.d.author.user_openid;
 
       // v5 P2: Handle voice messages
       // QQ provides built-in ASR (asr_refer_text); prefer it over downloading.
+      const text = channelCtx.message.text;
       let agentText = text;
       const attachments = event.d.attachments;
       if (attachments?.length) {

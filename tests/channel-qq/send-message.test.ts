@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { sendReply } from '../../extensions/channel-qq/send-message.js';
+import {
+  sendChunkedText,
+  sendJobUpdateText,
+  sendReply,
+} from '../../extensions/channel-qq/send-message.js';
 import type { QQGateway } from '../../extensions/channel-qq/qq-gateway.js';
 import type { QQConfig } from '../../extensions/channel-qq/qq-types.js';
 
@@ -56,5 +60,53 @@ describe('QQ sendReply — markdown body', () => {
     await sendReply(gateway, { text: quoted }, { groupOpenid: 'group-1' }, fakeConfig());
 
     expect(lastBody(sendRestApi).markdown.content).toContain(`**${ZWSP}“一般账户”`);
+  });
+});
+
+describe('QQ job-update delivery', () => {
+  function failingGateway(): { gateway: QQGateway; sendRestApi: ReturnType<typeof vi.fn> } {
+    const sendRestApi = vi.fn(async () => {
+      throw new Error('QQ API POST /v2/users/user-1/messages failed (403): quota exhausted');
+    });
+    return { gateway: { sendRestApi } as unknown as QQGateway, sendRestApi };
+  }
+
+  it('counts a successful plain-text send', async () => {
+    const { gateway } = fakeGateway();
+    const result = await sendChunkedText(gateway, 'hello', { openid: 'user-1' }, 2000);
+    expect(result).toEqual({ sent: 1, failed: 0 });
+  });
+
+  it('counts a failed media send instead of throwing it away', async () => {
+    const { gateway } = failingGateway();
+    const warn = vi.fn();
+    const result = await sendChunkedText(
+      gateway,
+      '<qqimg>https://example.com/a.png</qqimg>',
+      { openid: 'user-1' },
+      2000,
+      { warn },
+    );
+    expect(result).toEqual({ sent: 0, failed: 1 });
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('rejects a job update when nothing was sent, so the core can queue the result', async () => {
+    const { gateway } = failingGateway();
+    await expect(
+      sendJobUpdateText(gateway, 'plain result', { openid: 'user-1' }, 2000),
+    ).rejects.toThrow();
+  });
+
+  it('rejects a job update whose media path sent nothing', async () => {
+    const { gateway } = failingGateway();
+    await expect(
+      sendJobUpdateText(
+        gateway,
+        '<qqimg>https://example.com/a.png</qqimg>',
+        { openid: 'user-1' },
+        2000,
+      ),
+    ).rejects.toThrow(/not delivered/);
   });
 });
