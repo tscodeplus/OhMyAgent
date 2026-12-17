@@ -235,6 +235,8 @@ export interface BotJobPayload {
   enabled: boolean;
   job: BotJobDetail | null;
   botId: string;
+  /** Rounds of this task, newest first (the card follows the family). */
+  family?: BotJobSummary[];
 }
 
 // ── Editable config (Settings → Bot 实验层) ──

@@ -2158,6 +2158,7 @@
     },
     "task": {
       "round": "Round {{round}}",
+      "rounds": "Rounds",
       "stageHistory": "Stages",
       "stageRunning": "running",
       "silence": "No output for {{duration}}",

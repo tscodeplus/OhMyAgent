@@ -10,15 +10,27 @@
  * line is the same `bots.job.updated` event the bot board listens to. So the card
  * is a view over data that exists, not another copy of it in the message.
  *
+ * A task is a family now: a rerun or a continue is the next round of the same
+ * task, and the row's dispatch is only the first round. The card therefore
+ * follows the family - it opens on the newest round and lets the operator walk
+ * back through the earlier ones - instead of freezing on the round that happened
+ * to be dispatched in this turn.
+ *
  * The chrome is `TaskCard`'s: the header stays a summary (title, status,
- * elapsed, live stage) and only expanding fetches the row and the first output
+ * elapsed, live stage) and expanding fetches that round's row and first output
  * page.
  */
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Loader2, Play, RotateCw } from 'lucide-react';
-import { continueBotJob, fetchBotJob, fetchBotJobOutput, rerunBotJob } from '../../utils/api';
+import { Loader2, Play, RotateCw, Square } from 'lucide-react';
+import {
+  cancelBotJob,
+  continueBotJob,
+  fetchBotJob,
+  fetchBotJobOutput,
+  rerunBotJob,
+} from '../../utils/api';
 import {
   stageHistoryFromEvent,
   stageLineFromEvent,
@@ -27,8 +39,9 @@ import {
 import { formatGuardDuration } from '../../utils/format-duration';
 import { asJobStatus } from '../bots/botsModel';
 import { useToast } from '../ui/Toast';
+import { useLongPress } from '../../utils/useLongPress';
 import TaskCard from '../bots/TaskCard';
-import type { BotJobDetail, BotOutputPage } from '../../types/bots';
+import type { BotJobDetail, BotJobSummary, BotOutputPage } from '../../types/bots';
 
 /** Bytes per output page: a screenful, and the same order the pane asks for. */
 const OUTPUT_PAGE_BYTES = 4000;
@@ -62,59 +75,73 @@ export default function JobNoticeCard({
 }: JobNoticeCardProps) {
   const { t } = useTranslation('common');
   const [open, setOpen] = useState(false);
+  /** The round on screen; starts at the anchored job and follows the family. */
+  const [shownId, setShownId] = useState(jobId);
+  /** Set when the operator picked an older round: stop following the newest. */
+  const [pinned, setPinned] = useState(false);
+  const [family, setFamily] = useState<BotJobSummary[]>([]);
   const [detail, setDetail] = useState<BotJobDetail | null>(null);
   const [output, setOutput] = useState<(BotOutputPage & { enabled: boolean }) | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The newest pushed line for this job, if this tab has seen one. It is what
+  /** Bumped to re-read the row after an action changed it. */
+  const [version, setVersion] = useState(0);
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
+  // The newest pushed line for this round, if this tab has seen one. It is what
   // makes the header live while the job runs, with no extra request.
-  const live = useBotJobEvent(jobId);
+  const live = useBotJobEvent(shownId);
   const { showToast } = useToast();
-  const [busy, setBusy] = useState<'continue' | 'rerun' | null>(null);
+  const [busy, setBusy] = useState<'stop' | 'continue' | 'rerun' | null>(null);
 
-  const loadJob = useCallback(async () => {
+  // One read per shown round (and per reload): the row, the family it belongs
+  // to, and - unless the operator pinned a round - a hop to the newest one.
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
-    try {
-      const job = await fetchBotJob(jobId);
-      setDetail(job.job);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [jobId]);
-
-  const loadOutput = useCallback(async () => {
-    try {
-      const page = await fetchBotJobOutput(jobId, { offset: 0, limit: OUTPUT_PAGE_BYTES });
-      setOutput(page);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [jobId]);
-
-  // The row, once on mount: after a reload it is the only source of the verdict
-  // and the wall clock, and a collapsed card that says nothing but its title is
-  // not a summary. One small request per anchored task, not per update.
-  useEffect(() => {
-    if (detail || loading || error) return;
-    void loadJob();
-  }, [detail, loading, error, loadJob]);
+    setOutput(null);
+    fetchBotJob(shownId)
+      .then((payload) => {
+        if (cancelled) return;
+        setDetail(payload.job);
+        setFamily(payload.family ?? []);
+        const newest = payload.family?.[0];
+        if (!pinned && newest && newest.id !== shownId) setShownId(newest.id);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shownId, pinned, version]);
 
   // The output page is the heavy half: only when the card is opened, and never
-  // twice for the same card.
+  // twice for the same round.
   useEffect(() => {
     if (!open || output || !detail) return;
-    void loadOutput();
-  }, [open, output, detail, loadOutput]);
+    let cancelled = false;
+    fetchBotJobOutput(shownId, { offset: 0, limit: OUTPUT_PAGE_BYTES })
+      .then((page) => {
+        if (!cancelled) setOutput(page);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, output, detail, shownId]);
 
   const loadMore = async (): Promise<void> => {
     if (!output || output.eof || loadingMore) return;
     setLoadingMore(true);
     try {
-      const next = await fetchBotJobOutput(jobId, {
+      const next = await fetchBotJobOutput(shownId, {
         offset: output.nextOffset,
         limit: OUTPUT_PAGE_BYTES,
       });
@@ -130,16 +157,17 @@ export default function JobNoticeCard({
   // log (`-- typescript@5.9.2`, a PowerShell error fragment), which says nothing
   // the verdict and the duration do not already say.
   const liveLine = live?.phase === 'progress' ? stageLineFromEvent(live) : null;
+  // The notice's own hints describe the anchored job, so they only apply while
+  // that is the round on screen.
+  const onAnchor = shownId === jobId;
   const duration =
-    typeof elapsedMs === 'number'
-      ? elapsedMs
-      : detail && detail.endedAt
-        ? detail.endedAt - detail.startedAt
-        : live?.elapsedMs;
+    detail && detail.endedAt
+      ? detail.endedAt - detail.startedAt
+      : (live?.elapsedMs ?? (onAnchor ? elapsedMs : undefined));
   const status =
     detail?.status ??
     asJobStatus(live?.status) ??
-    asJobStatus(statusHint) ??
+    (onAnchor ? asJobStatus(statusHint) : undefined) ??
     (live?.phase === 'progress' ? 'running' : undefined);
   const stageHistory =
     live?.phase === 'progress' && (live.stageHistory?.length ?? 0) > 0
@@ -147,16 +175,44 @@ export default function JobNoticeCard({
       : (detail?.stageHistory ?? []);
   const stage = liveLine ?? stageHistory.at(-1)?.stage ?? null;
 
-  // The actions the row supports: a settled job can be continued (only with a
-  // harness session) or rerun. A live one is left to the board's stop control -
-  // killing from a chat card is one misclick away.
-  const settled = status !== undefined && status !== 'queued' && status !== 'running';
+  // The actions the row supports: a live job can be stopped, a settled one can
+  // be continued (only with a harness session) or rerun. Stop is a long press,
+  // like the board's: this layer has no confirmation dialog, and a single tap
+  // next to a link is not a kill gesture.
+  const liveStatus = status === 'queued' || status === 'running';
+  const settled = status !== undefined && !liveStatus;
+
+  const onStop = useCallback(async () => {
+    if (busy) return;
+    setBusy('stop');
+    try {
+      const result = await cancelBotJob(shownId);
+      showToast(
+        result.cancelled
+          ? t('bots.job.stopped', { id: shownId })
+          : t('bots.job.stopSettled', { id: shownId }),
+        result.cancelled ? 'success' : 'error',
+      );
+    } catch {
+      showToast(t('bots.job.actionFailed'), 'error');
+    } finally {
+      setBusy(null);
+      reload();
+    }
+  }, [busy, reload, shownId, showToast, t]);
+
+  const stopRef = useLongPress(
+    useCallback(() => {
+      void onStop();
+    }, [onStop]),
+    500,
+  );
 
   const onContinue = useCallback(async () => {
     if (busy) return;
     setBusy('continue');
     try {
-      const result = await continueBotJob(jobId);
+      const result = await continueBotJob(shownId);
       if (result.ok && result.jobId) showToast(t('bots.job.continueStarted'), 'success');
       else showToast(t('bots.job.continueRefused'), 'error');
     } catch (err) {
@@ -167,27 +223,38 @@ export default function JobNoticeCard({
       );
     } finally {
       setBusy(null);
+      // A new round exists: follow it instead of staying on the old one.
+      setPinned(false);
+      reload();
     }
-  }, [busy, jobId, showToast, t]);
+  }, [busy, reload, shownId, showToast, t]);
 
   const onRerun = useCallback(async () => {
     if (busy) return;
     setBusy('rerun');
     try {
-      const result = await rerunBotJob(jobId);
+      const result = await rerunBotJob(shownId);
       if (result.ok && result.jobId) showToast(t('bots.job.rerunStarted'), 'success');
       else showToast(t('bots.job.rerunRefused'), 'error');
     } catch {
       showToast(t('bots.job.actionFailed'), 'error');
     } finally {
       setBusy(null);
+      setPinned(false);
+      reload();
     }
-  }, [busy, jobId, showToast, t]);
+  }, [busy, reload, shownId, showToast, t]);
+
+  const pickRound = (id: string): void => {
+    if (id === shownId) return;
+    setPinned(true);
+    setShownId(id);
+  };
 
   return (
     <TaskCard
-      title={detail?.title ?? live?.title ?? title}
-      jobId={jobId}
+      title={detail?.title ?? live?.title ?? (onAnchor ? title : undefined)}
+      jobId={shownId}
       status={status ?? null}
       harness={detail?.harness}
       workerId={detail?.workerId}
@@ -202,7 +269,19 @@ export default function JobNoticeCard({
       onToggle={() => setOpen((value) => !value)}
       expanded={open}
       actions={
-        settled && detail ? (
+        liveStatus ? (
+          <button
+            type="button"
+            {...stopRef}
+            disabled={busy !== null}
+            aria-label={t('bots.job.stopHint')}
+            title={t('bots.job.stopHint')}
+            className="flex touch-manipulation items-center gap-1 rounded px-2 py-0.5 text-xs text-neutral-500 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40 dark:text-neutral-400 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+          >
+            <Square size={12} />
+            {t('bots.job.stop')}
+          </button>
+        ) : settled && detail ? (
           <>
             {detail.sessionRef ? (
               <button
@@ -242,6 +321,52 @@ export default function JobNoticeCard({
           {fallbackText ? (
             <div className="mt-1 whitespace-pre-wrap text-[11px] opacity-70">{fallbackText}</div>
           ) : null}
+        </div>
+      ) : null}
+
+      {family.length > 1 ? (
+        <div className="mb-2">
+          <div className="mb-1 text-[11px] font-medium uppercase tracking-wide opacity-50">
+            {t('bots.task.rounds')}
+          </div>
+          <ul className="space-y-0.5">
+            {family.map((round) => {
+              const selected = round.id === shownId;
+              const roundElapsed =
+                (round.endedAt ?? Date.now()) - round.startedAt > 0
+                  ? (round.endedAt ?? Date.now()) - round.startedAt
+                  : undefined;
+              return (
+                <li key={round.id}>
+                  <button
+                    type="button"
+                    onClick={() => pickRound(round.id)}
+                    aria-current={selected ? 'true' : undefined}
+                    className={`flex w-full items-center gap-2 rounded px-1 py-0.5 text-left text-[11px] transition-colors ${
+                      selected
+                        ? 'bg-neutral-200/70 text-neutral-800 dark:bg-neutral-700/60 dark:text-neutral-100'
+                        : 'text-neutral-500 hover:bg-neutral-200/40 dark:text-neutral-400 dark:hover:bg-neutral-700/30'
+                    }`}
+                  >
+                    <span className="shrink-0 font-medium">
+                      {t('bots.task.round', { round: round.round })}
+                    </span>
+                    <span className="shrink-0">
+                      {t(`bots.jobStatus.${round.status}`, { defaultValue: round.status })}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-mono opacity-60">
+                      {round.title ?? round.id}
+                    </span>
+                    {roundElapsed !== undefined ? (
+                      <span className="shrink-0 tabular-nums opacity-60">
+                        {formatGuardDuration(roundElapsed)}
+                      </span>
+                    ) : null}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       ) : null}
 

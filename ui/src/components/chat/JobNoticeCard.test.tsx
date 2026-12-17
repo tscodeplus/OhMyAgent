@@ -7,12 +7,14 @@ const fetchBotJob = vi.fn();
 const fetchBotJobOutput = vi.fn();
 const continueBotJob = vi.fn();
 const rerunBotJob = vi.fn();
+const cancelBotJob = vi.fn();
 
 vi.mock('../../utils/api', () => ({
   fetchBotJob: (...args: unknown[]) => fetchBotJob(...args),
   fetchBotJobOutput: (...args: unknown[]) => fetchBotJobOutput(...args),
   continueBotJob: (...args: unknown[]) => continueBotJob(...args),
   rerunBotJob: (...args: unknown[]) => rerunBotJob(...args),
+  cancelBotJob: (...args: unknown[]) => cancelBotJob(...args),
 }));
 
 const liveState = vi.hoisted(() => ({
@@ -102,6 +104,8 @@ describe('JobNoticeCard', () => {
     fetchBotJobOutput.mockReset();
     continueBotJob.mockReset();
     rerunBotJob.mockReset();
+    cancelBotJob.mockReset();
+    cancelBotJob.mockResolvedValue({ ok: true, cancelled: true, status: 'cancelled' });
     fetchBotJob.mockResolvedValue({ enabled: true, job: detail, botId: 'dev' });
   });
 
@@ -179,6 +183,49 @@ describe('JobNoticeCard', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Rerun/ }));
     await waitFor(() => expect(rerunBotJob).toHaveBeenCalledWith('job_1'));
+  });
+
+  it('stops a live job on a long press, never on a click', async () => {
+    render(<JobNoticeCard jobId="job_1" status="running" />);
+    const stop = screen.getByRole('button', { name: /Long-press to stop/iu });
+
+    fireEvent.click(stop);
+    expect(cancelBotJob).not.toHaveBeenCalled();
+
+    fireEvent.touchStart(stop, { touches: [{ clientX: 10, clientY: 10 }] });
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    fireEvent.touchEnd(stop, { touches: [] as unknown as Touch[] });
+
+    await waitFor(() => expect(cancelBotJob).toHaveBeenCalledWith('job_1'));
+  });
+
+  it('follows the task family to its newest round', async () => {
+    const roundTwo = { ...detail, id: 'job_2', round: 2, title: 'deploy the shop · rerun round 2' };
+    fetchBotJob.mockImplementation((id: string) =>
+      Promise.resolve({
+        enabled: true,
+        botId: 'dev',
+        job: id === 'job_2' ? roundTwo : detail,
+        family: [roundTwo, detail],
+      }),
+    );
+    fetchBotJobOutput.mockResolvedValue({
+      enabled: true,
+      text: 'line one\n',
+      offset: 0,
+      nextOffset: 9,
+      totalBytes: 20,
+      eof: true,
+    });
+
+    render(<JobNoticeCard jobId="job_1" />);
+
+    // It opens on the anchored round, then hops to the newest one.
+    await waitFor(() => expect(fetchBotJob).toHaveBeenCalledWith('job_2'));
+    expect(await screen.findByText('deploy the shop · rerun round 2')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /rerun round 2/ }));
+    expect(await screen.findByText('Rounds')).toBeInTheDocument();
   });
 
   it('opens into the job row and the first output page', async () => {

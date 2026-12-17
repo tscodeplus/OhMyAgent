@@ -44,6 +44,8 @@ import { i18n } from '../../i18n/index.js';
 /** Rows per job list. The board shows a page, the detail page shows one job. */
 const DEFAULT_JOB_LIMIT = 20;
 const MAX_JOB_LIMIT = 100;
+/** Rounds of one task the detail payload carries (the card shows them in a list). */
+const FAMILY_LIMIT = 10;
 /** Output page size: the same 8 KB `worker_output` defaults to (§16.5). */
 const DEFAULT_OUTPUT_LIMIT = 8 * 1024;
 const MAX_OUTPUT_LIMIT = 64 * 1024;
@@ -547,6 +549,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       enabled: true,
       job: toJobDetail(cfg.getConfig(), row),
       botId: row.bot_id,
+      // The rounds of this task, newest first. A rerun/continue is a new row, so
+      // a card keyed on the dispatch would otherwise freeze on round 1 forever;
+      // the family is what lets it follow the task instead of one row of it.
+      family: runtime.workerJobRepository
+        .listByRoot(row.root_job_id ?? row.id, FAMILY_LIMIT)
+        .map(toJobSummary),
     });
   });
 

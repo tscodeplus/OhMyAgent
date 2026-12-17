@@ -319,24 +319,27 @@ export class WorkerJobRepository {
    * ever appended, so a timestamp is enough at a page boundary.
    */
   listByRoot(rootJobId: string, limit = 20, before?: number): WorkerJobRow[] {
+    // `id = ?` as well as `root_job_id = ?`: a row written before v45 (or by a
+    // caller that did not set a root) has a NULL root, and the head of the chain
+    // must still be part of its own family.
     const rows =
       before === undefined
         ? (this.db
             .prepare(
               `SELECT * FROM worker_jobs
-               WHERE root_job_id = ?
+               WHERE root_job_id = ? OR id = ?
                ORDER BY started_at DESC, rowid DESC
                LIMIT ?`,
             )
-            .all(rootJobId, limit) as Array<Record<string, unknown>>)
+            .all(rootJobId, rootJobId, limit) as Array<Record<string, unknown>>)
         : (this.db
             .prepare(
               `SELECT * FROM worker_jobs
-               WHERE root_job_id = ? AND started_at < ?
+               WHERE (root_job_id = ? OR id = ?) AND started_at < ?
                ORDER BY started_at DESC, rowid DESC
                LIMIT ?`,
             )
-            .all(rootJobId, before, limit) as Array<Record<string, unknown>>);
+            .all(rootJobId, rootJobId, before, limit) as Array<Record<string, unknown>>);
     return rows.map(toWorkerJobRow);
   }
 

@@ -433,6 +433,26 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(body.job.command).toContain('--harness claude');
     expect(body.job.command).toContain('--prompt-file -');
     expect(body.job.spilled).toBe(false);
+
+    // A rerun is the next round of the same task: the detail carries the family,
+    // newest first, so the card follows the task instead of freezing on round 1.
+    jobs.insert({
+      id: 'job_2',
+      botId: 'dev',
+      workerId: 'win-main',
+      harness: 'claude',
+      prompt: 'run the suite',
+      cwd: 'E:/Code/shop',
+      channel: 'feishu',
+      chatId: 'oc_123',
+      requestedBy: 'ou_owner',
+      startedAt: 2_000,
+      rootJobId: 'job_1',
+      roundNo: 2,
+    });
+    const withFamily = (await app.inject({ method: 'GET', url: '/api/bots/jobs/job_1' })).json();
+    expect(withFamily.family.map((job: { id: string }) => job.id)).toEqual(['job_2', 'job_1']);
+    expect(withFamily.family[0].round).toBe(2);
   });
 
   it('pages the output through the plane', async () => {
