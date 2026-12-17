@@ -94,6 +94,36 @@ export default function (api: ExtensionAPI) {
           throw new Error('WeChat cron delivery: all chunks failed to send');
         }
       },
+      /**
+       * Job progress/completion (MyDocs/BOT_TASK_DISPLAY_REDESIGN.md §18).
+       *
+       * WeChat can only answer the user's last message, so there is no
+       * proactive push: the update goes out with the stored context token for
+       * this chat. When there is no valid token the send fails loudly instead of
+       * returning quietly, so the bot runtime queues the result and delivers it
+       * on the chat's next inbound message rather than losing it.
+       */
+      async deliverJobUpdate({ chatId, text }) {
+        if (!wechatConfig.botToken) {
+          throw new Error('WeChat job update: bot token not available');
+        }
+        const tokenEntry = getTokenForCron(chatId);
+        if (!tokenEntry) {
+          throw new Error(`WeChat job update: no valid context token for chat '${chatId}'`);
+        }
+        const sent = await sendChunkedText(
+          wechatConfig.apiBase,
+          wechatConfig.botToken,
+          tokenEntry.toUserId,
+          tokenEntry.token,
+          text,
+          wechatConfig.textLimit,
+          logger,
+        );
+        if (sent.length === 0) {
+          throw new Error('WeChat job update: all chunks failed to send');
+        }
+      },
       // Plain-text one-liner without the result/footer chrome (system notice).
       async deliverNotice({ chatId, text }) {
         if (!wechatConfig.botToken) {
