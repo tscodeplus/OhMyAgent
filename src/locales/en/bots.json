@@ -63,10 +63,6 @@
     "refused": "The resume was refused ({{reason}}) — nothing ran. /bot job shows the job's record.",
     "started": "Continuing job {{id}} (session {{ref}}) — new job {{job}}. It reports here when it finishes."
   },
-  "title": {
-    "continue": "{{title}} · continue (round {{round}})",
-    "rerun": "{{title}} · rerun (round {{round}})"
-  },
   "update": {
     "progress": "⏳ {{id}} · {{elapsed}}\n{{line}}",
     "finished": "{{icon}} {{id}} — {{status}} · {{elapsed}} · exit {{exit}}\n{{lines}}",

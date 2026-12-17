@@ -39,7 +39,6 @@ import type {
 import { parseRejectionHead, type StageSegment, type WorkerRejection } from '../../bots/types.js';
 import { buildRemoteCommand } from '../../bots/ssh-transport.js';
 import { parseEpochMs } from '../../shared/timestamp.js';
-import { i18n } from '../../i18n/index.js';
 
 /** Rows per job list. The board shows a page, the detail page shows one job. */
 const DEFAULT_JOB_LIMIT = 20;
@@ -621,10 +620,13 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       triggerMsg: null,
       // A rerun is the next round of the same task: same root, round + 1.
       parentJobId: row.id,
-      title: i18n.t('bots:title.rerun', {
-        title: row.title ?? row.id,
-        round: row.round_no + 1,
-      }),
+      // Name every round after the task itself: chaining the parent's title
+      // grows "… · rerun round 2 · rerun round 3" once per round, and the round
+      // is already a badge on the card.
+      title:
+        runtime.workerJobRepository.findById(row.root_job_id ?? row.id)?.title ??
+        row.title ??
+        row.id,
     });
     return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
   });
@@ -662,10 +664,13 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       triggerMsg: null,
       // A continue is one more round of the same task: same root, round + 1.
       parentJobId: row.id,
-      title: i18n.t('bots:title.continue', {
-        title: row.title ?? row.id,
-        round: row.round_no + 1,
-      }),
+      // Same rule as a rerun: the task name, not the chain after the task itself: chaining the parent's title
+      // grows "… · round after round" once per round, and the round
+      // is already a badge on the card.
+      title:
+        runtime.workerJobRepository.findById(row.root_job_id ?? row.id)?.title ??
+        row.title ??
+        row.id,
     });
     return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
   });

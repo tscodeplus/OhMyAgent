@@ -538,11 +538,11 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(rerun?.prompt).toBe('git status');
     // A rerun is not a resume: the new job starts a fresh harness session.
     expect(rerun?.session_ref).toBeNull();
-    // …but it is the next round of the same task, with a title that says so.
+    // …but it is the next round of the same task, named after the task itself
+    // (the round is a badge on the card, not a suffix that grows every round).
     expect(rerun?.root_job_id).toBe('job_done');
     expect(rerun?.round_no).toBe(2);
-    expect(rerun?.title).toContain('Git status');
-    expect(rerun?.title).toContain('2');
+    expect(rerun?.title).toBe('Git status');
   });
 
   it('refuses to continue a job that has no session, and continues one that has', async () => {
