@@ -445,6 +445,16 @@ class SessionStream {
    * A replayed baseline must not resurrect the live card it replaced.
    */
   private settledGuards = new Set<string>();
+  /**
+   * Jobs already drawn as a task card in this turn.
+   *
+   * A turn splits into several bubbles (a guard notice closes one and the
+   * continuation opens the next), and the same job can be reported in more
+   * than one of them - the announcement before the notice, the tool result
+   * after it. The set is what keeps one task to one card across that split;
+   * it is turn-scoped, so a rerun in the next turn draws its own.
+   */
+  private drawnJobs = new Set<string>();
   /** Turn nesting count — `done` only stops the spinner on the last one. */
   private activeTurns = 0;
 
@@ -1051,6 +1061,7 @@ class SessionStream {
   /** Start a fresh assistant bubble for this turn. */
   private beginTurn(): void {
     this.startBubble();
+    this.drawnJobs.clear();
     this.activeTurns += 1;
   }
 
@@ -1201,6 +1212,7 @@ class SessionStream {
     this.assistantCreatedAt = '';
     this.toolCalls = [];
     this.closedBubbles = [];
+    this.drawnJobs.clear();
     this.runningTools.clear();
     this.activity = null;
     this.activityEntries = [];
@@ -1616,10 +1628,11 @@ class SessionStream {
         // is live (status, stage, elapsed) for the rest of the task instead of
         // showing a placeholder until the call returns.
         const task = event.task;
-        if (!task?.jobId) break;
+        if (!task?.jobId || this.drawnJobs.has(task.jobId)) break;
         const index = this.timeline.segments.findIndex(
           (seg) => seg.type === 'task' && seg.toolCallId === event.toolCallId && !seg.jobId,
         );
+        this.drawnJobs.add(task.jobId);
         if (index >= 0) {
           this.timeline.segments[index] = {
             type: 'task',
@@ -1743,6 +1756,7 @@ class SessionStream {
               (seg) => seg.type === 'task' && seg.toolCallId === toolCallId && !seg.jobId,
             )
           : -1;
+        const alreadyDrawn = event.task?.jobId ? this.drawnJobs.has(event.task.jobId) : false;
         if (pendingIndex >= 0) {
           const pending = this.timeline.segments[pendingIndex]!;
           this.timeline.segments[pendingIndex] = event.task?.jobId
@@ -1753,15 +1767,12 @@ class SessionStream {
                 ...(event.task.title ? { title: event.task.title } : {}),
               }
             : { ...pending, failed: true };
+          if (event.task?.jobId) this.drawnJobs.add(event.task.jobId);
           this.emitAssistantUpdate();
           break;
         }
-        if (
-          event.task?.jobId &&
-          !this.timeline.segments.some(
-            (seg) => seg.type === 'task' && seg.jobId === event.task?.jobId,
-          )
-        ) {
+        if (event.task?.jobId && !alreadyDrawn) {
+          this.drawnJobs.add(event.task.jobId);
           this.timeline.beginFragment({
             type: 'task',
             jobId: event.task.jobId,

@@ -306,6 +306,37 @@ describe('chat stream store — live activity strip', () => {
     expect(bubble()?.segments).toHaveLength(1);
   });
 
+  it('draws one card when a guard splits the bubble between job and call end', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'worker_exec', toolCallId: 'c1', data: {} });
+    send.onEvent({
+      type: 'task_started',
+      toolCallId: 'c1',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+    // The job settles while its call is still running: the notice closes the
+    // bubble, and the call's own result lands in the NEXT one.
+    send.onEvent({ type: 'guard', id: 'job_1', kind: 'job_result', text: 'done' });
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'worker_exec',
+      toolCallId: 'c1',
+      data: 'done',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+
+    const cards = chatStreamStore
+      .snapshot('session-1')
+      .messages.flatMap((m) => m.segments ?? [])
+      .filter((seg) => seg.type === 'task');
+    // One task, one card - the second bubble must not redraw it.
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ jobId: 'job_1' });
+  });
+
   it('retires the dispatch card when the call produced no job', () => {
     chatStreamStore.subscribe('session-1', () => {});
     chatStreamStore.send('session-1', 'project-1', sendParams());
