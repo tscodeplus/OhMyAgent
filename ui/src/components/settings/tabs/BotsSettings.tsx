@@ -28,7 +28,6 @@ import AccordionItem from '../../ui/AccordionItem';
 import Spinner from '../../ui/Spinner';
 import Toggle from '../../ui/Toggle';
 import Button from '../../ui/Button';
-import Input from '../../ui/Input';
 import Select from '../../ui/Select';
 import ConfirmDialog from '../../ui/ConfirmDialog';
 import { useToast } from '../../ui/Toast';
@@ -95,9 +94,6 @@ export default function BotsSettings() {
   /** Claim form: the plan's "a new channel in 10 seconds" (§16.6 ①). */
   const [claimBotId, setClaimBotId] = useState('');
   const [claimChannel, setClaimChannel] = useState('feishu');
-  const [claimChatId, setClaimChatId] = useState('');
-  /** Bind the whole channel (`*`) instead of one chat id. */
-  const [claimWholeChannel, setClaimWholeChannel] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const { bots: knownBots, reload: reloadBots } = useBotsOverview();
   /** Latest probe per worker — per-harness presence lives only in a probe answer. */
@@ -171,28 +167,21 @@ export default function BotsSettings() {
 
   const onClaim = useCallback(async () => {
     const botId = claimBotId || knownBots[0]?.id;
-    // `*` is "every chat on this channel": a deliberate channel-level default,
-    // exact chat bindings still win over it (BotRouter.resolve).
-    const chatId = claimWholeChannel ? '*' : claimChatId.trim();
-    if (!botId || !claimChannel.trim() || !chatId) return;
+    // One binding per channel, covering every chat on it ('*'): no chat id is
+    // needed to say "this QQ bot is the 运维 bot". An exact chat binding
+    // written elsewhere still wins over it (BotRouter.resolve).
+    if (!botId || !claimChannel.trim()) return;
     setClaiming(true);
     try {
-      await bindBotChat(botId, claimChannel.trim(), chatId);
-      showToast(
-        claimWholeChannel
-          ? t('settings.bots.boundWholeChannel', { channel: claimChannel.trim() })
-          : t('settings.bots.bound', { chat: chatId }),
-        'success',
-      );
-      setClaimChatId('');
-      setClaimWholeChannel(false);
+      await bindBotChat(botId, claimChannel.trim(), '*');
+      showToast(t('settings.bots.boundWholeChannel', { channel: claimChannel.trim() }), 'success');
       await load();
     } catch {
       showToast(t('bots.job.actionFailed'), 'error');
     } finally {
       setClaiming(false);
     }
-  }, [claimBotId, claimChannel, claimChatId, claimWholeChannel, knownBots, load, showToast, t]);
+  }, [claimBotId, claimChannel, knownBots, load, showToast, t]);
 
   const onTest = useCallback(
     async (workerId: string) => {
@@ -519,44 +508,22 @@ export default function BotsSettings() {
                   compact
                   value={claimChannel}
                   onChange={(event) => setClaimChannel(event.target.value)}
-                  options={['feishu', 'telegram', 'wechat', 'qq', 'webui'].map((channel) => ({
+                  options={['feishu', 'telegram', 'wechat', 'qq'].map((channel) => ({
                     value: channel,
                     label: channel,
                   }))}
                 />
               </div>
-              <div className="min-w-40 flex-1">
-                <Input
-                  compact
-                  placeholder={t('settings.bots.claimChatId')}
-                  value={claimWholeChannel ? '*' : claimChatId}
-                  disabled={claimWholeChannel}
-                  onChange={(event) => setClaimChatId(event.target.value)}
-                />
-              </div>
-              <label className="flex items-center gap-2 pb-1 text-[11px] text-neutral-600 dark:text-neutral-300">
-                <Toggle
-                  checked={claimWholeChannel}
-                  onChange={setClaimWholeChannel}
-                  ariaLabel={t('settings.bots.claimWholeChannel')}
-                />
-                {t('settings.bots.claimWholeChannel')}
-              </label>
               <Button
                 variant="secondary"
                 size="sm"
                 onClick={() => void onClaim()}
                 loading={claiming}
-                disabled={(!claimWholeChannel && !claimChatId.trim()) || knownBots.length === 0}
+                disabled={knownBots.length === 0}
               >
                 {t('settings.bots.claimAction')}
               </Button>
             </div>
-            {claimWholeChannel && (
-              <p className="mt-2 text-[11px] leading-relaxed text-amber-600 dark:text-amber-400">
-                {t('settings.bots.claimWholeChannelHint')}
-              </p>
-            )}
           </div>
         </AccordionItem>
       )}
