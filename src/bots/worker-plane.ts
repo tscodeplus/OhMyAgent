@@ -1016,11 +1016,20 @@ export class WorkerPlane {
     jobId: string,
   ): { title: string; rootJobId: string; roundNo: number } {
     const parent = input.parentJobId ? this.jobs.findById(input.parentJobId) : undefined;
-    return {
-      title: input.title?.trim() || deriveJobTitle(input.prompt),
-      rootJobId: parent ? (parent.root_job_id ?? parent.id) : jobId,
-      roundNo: parent ? parent.round_no + 1 : 1,
-    };
+    if (!parent) {
+      return {
+        title: input.title?.trim() || deriveJobTitle(input.prompt),
+        rootJobId: jobId,
+        roundNo: 1,
+      };
+    }
+    const rootJobId = parent.root_job_id ?? parent.id;
+    // The family's next round, not the parent's + 1: rerunning round 1 twice
+    // would otherwise produce two rows both labelled round 2, and the family
+    // list (ordered by start time, labelled by round) would show a duplicate.
+    const family = this.jobs.listByRoot(rootJobId, 100);
+    const roundNo = Math.max(parent.round_no, ...family.map((row) => row.round_no)) + 1;
+    return { title: input.title?.trim() || deriveJobTitle(input.prompt), rootJobId, roundNo };
   }
 
   /**

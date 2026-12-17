@@ -778,6 +778,13 @@ describe('worker plane task identity (v45)', () => {
       second.jobId,
       first.jobId,
     ]);
+
+    // Two reruns of round 1 are two rounds, not two rows both called round 2.
+    const sibling = await plane.run(dispatch({ wait: true, parentJobId: first.jobId }));
+    expect(repo.findById(sibling.jobId)?.round_no).toBe(4);
+    expect(new Set(repo.listByRoot(first.jobId).map((row) => row.round_no)).size).toBe(
+      repo.listByRoot(first.jobId).length,
+    );
   });
 });
 
