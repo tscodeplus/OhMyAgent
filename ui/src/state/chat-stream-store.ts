@@ -1610,13 +1610,28 @@ class SessionStream {
         const index = this.timeline.segments.findIndex(
           (seg) => seg.type === 'task' && seg.toolCallId === event.toolCallId && !seg.jobId,
         );
-        if (index < 0) break;
-        this.timeline.segments[index] = {
-          type: 'task',
-          toolCallId: event.toolCallId,
-          jobId: task.jobId,
-          ...(task.title ? { title: task.title } : {}),
-        };
+        if (index >= 0) {
+          this.timeline.segments[index] = {
+            type: 'task',
+            toolCallId: event.toolCallId,
+            jobId: task.jobId,
+            ...(task.title ? { title: task.title } : {}),
+          };
+        } else if (
+          // No placeholder to fill: the dispatch came through a wrapper tool
+          // (tool_search invoking worker_exec), so this frame is the first
+          // word of the task. Draw it here, at the moment the job exists.
+          !this.timeline.segments.some((seg) => seg.type === 'task' && seg.jobId === task.jobId)
+        ) {
+          this.timeline.beginFragment({
+            type: 'task',
+            toolCallId: event.toolCallId,
+            jobId: task.jobId,
+            ...(task.title ? { title: task.title } : {}),
+          });
+        } else {
+          break;
+        }
         this.emitAssistantUpdate();
         break;
       }

@@ -275,6 +275,37 @@ describe('chat stream store — live activity strip', () => {
     expect(bubble()?.segments).toHaveLength(1);
   });
 
+  it('draws the card from the announcement alone when a wrapper tool dispatched', () => {
+    // tool_search(invoke) runs worker_exec inside itself: the outer call is not
+    // a dispatch tool, so there is no placeholder - the announcement is first.
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({ type: 'tool_call_start', toolName: 'tool_search', toolCallId: 'c0', data: {} });
+    send.onEvent({
+      type: 'task_started',
+      toolCallId: 'c0',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+
+    const bubble = () =>
+      chatStreamStore.snapshot('session-1').messages.find((m) => m.role === 'assistant');
+    expect(bubble()?.segments).toEqual([
+      { type: 'task', toolCallId: 'c0', jobId: 'job_1', title: 'deploy the shop' },
+    ]);
+
+    // The call's own result repeats the same job: one card.
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'tool_search',
+      toolCallId: 'c0',
+      data: 'dispatched',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+    expect(bubble()?.segments).toHaveLength(1);
+  });
+
   it('retires the dispatch card when the call produced no job', () => {
     chatStreamStore.subscribe('session-1', () => {});
     chatStreamStore.send('session-1', 'project-1', sendParams());
