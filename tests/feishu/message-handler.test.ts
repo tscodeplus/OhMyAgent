@@ -199,36 +199,18 @@ describe('MessageHandler', () => {
       expect(mockAgentService.execute).toHaveBeenCalledOnce();
     });
 
-    it('should skip group messages that do not mention the bot', async () => {
+    it('should refuse a group message and never dispatch it', async () => {
+      const sendTextReply = vi.fn(async () => {});
       const groupHandler = new MessageHandler({
         agentService: mockAgentService,
         chatQueue: mockChatQueue,
         commandDeps: { agentService: mockAgentService },
-        sendTextReply: vi.fn(async () => {}),
+        sendTextReply,
         botAppId: 'cli_123',
       });
       const context = makeContext({
         chatType: 'group',
-        text: 'hello everyone',
-        rawEvent: { event: { message: { mentions: [] } } },
-      });
-
-      const handled = await groupHandler.handle(context);
-
-      expect(handled).toBe(false);
-      expect(mockAgentService.execute).not.toHaveBeenCalled();
-    });
-
-    it('should process group messages that mention the bot', async () => {
-      const groupHandler = new MessageHandler({
-        agentService: mockAgentService,
-        chatQueue: mockChatQueue,
-        commandDeps: { agentService: mockAgentService },
-        sendTextReply: vi.fn(async () => {}),
-        botAppId: 'cli_123',
-      });
-      const context = makeContext({
-        chatType: 'group',
+        chatId: 'group-chat-1',
         text: '@_bot_cli_123 hello',
         rawEvent: {
           event: {
@@ -239,12 +221,48 @@ describe('MessageHandler', () => {
         },
       });
 
+      const handled = await groupHandler.handle(context);
+
+      expect(handled).toBe(true);
+      expect(sendTextReply).toHaveBeenCalledOnce();
+      expect(sendTextReply).toHaveBeenCalledWith('group-chat-1', expect.any(String));
+      expect(mockChatQueue.enqueue).not.toHaveBeenCalled();
+      expect(mockAgentService.execute).not.toHaveBeenCalled();
+    });
+
+    it('should refuse a group at most once per hour', async () => {
+      const sendTextReply = vi.fn(async () => {});
+      const groupHandler = new MessageHandler({
+        agentService: mockAgentService,
+        chatQueue: mockChatQueue,
+        commandDeps: { agentService: mockAgentService },
+        sendTextReply,
+      });
+      const context = makeContext({ chatType: 'group', chatId: 'group-chat-2' });
+
       await groupHandler.handle(context);
+      await groupHandler.handle(context);
+
+      expect(sendTextReply).toHaveBeenCalledOnce();
+      expect(mockAgentService.execute).not.toHaveBeenCalled();
+    });
+
+    it('should keep answering private chats from the same handler', async () => {
+      const sendTextReply = vi.fn(async () => {});
+      const mixedHandler = new MessageHandler({
+        agentService: mockAgentService,
+        chatQueue: mockChatQueue,
+        commandDeps: { agentService: mockAgentService },
+        sendTextReply,
+      });
+
+      await mixedHandler.handle(makeContext({ chatType: 'group', chatId: 'group-chat-3' }));
+      await mixedHandler.handle(makeContext({ chatType: 'p2p', chatId: 'p2p-chat-1' }));
 
       expect(mockAgentService.execute).toHaveBeenCalledOnce();
       expect(mockAgentService.execute).toHaveBeenCalledWith(
-        '@_bot_cli_123 hello',
-        expect.objectContaining({ senderId: 'user-1' }),
+        'Hello, agent!',
+        expect.objectContaining({ chatId: 'p2p-chat-1' }),
       );
     });
   });

@@ -56,10 +56,28 @@ function buildCronFooter(
   return parts.join(' · ');
 }
 
-function createFeishuCronDelivery(
+export function createFeishuCronDelivery(
   feishuClient: FeishuClient,
   appFooterConfig: FooterConfig,
+  logger: AppServices['logger'],
 ): CronDeliveryClient {
+  /**
+   * jobId → the one message this job owns (§18: Feishu can edit a message).
+   * Progress, milestones and the result all rewrite it in place instead of
+   * growing the chat; the entry is dropped once the job's result is out.
+   */
+  const jobMessages = new Map<string, string>();
+
+  const sendText = async (chatId: string, text: string): Promise<string | undefined> => {
+    const response = await feishuClient.sendMessage({
+      receive_id_type: 'chat_id',
+      receive_id: chatId,
+      msg_type: 'text',
+      content: JSON.stringify({ text }),
+    });
+    return response?.data?.message_id;
+  };
+
   return {
     async deliver({ chatId, text, modelLabel, agentName, footer: footerConfig }) {
       const footerText = buildCronFooter(modelLabel, agentName, footerConfig ?? appFooterConfig);
@@ -83,12 +101,33 @@ function createFeishuCronDelivery(
     },
     // Plain-text one-liner without the cron card/footer chrome (system notice).
     async deliverNotice({ chatId, text }) {
-      await feishuClient.sendMessage({
-        receive_id_type: 'chat_id',
-        receive_id: chatId,
-        msg_type: 'text',
-        content: JSON.stringify({ text }),
-      });
+      await sendText(chatId, text);
+    },
+    /**
+     * One message per job, edited for every later update (§18). Feishu's message
+     * edit only accepts a message the app sent and only for so long, so a failed
+     * edit (too old, recalled) falls back to a fresh message instead of losing
+     * the update; the map then points at the new one.
+     */
+    async deliverJobUpdate({ chatId, text, jobId, phase }) {
+      const messageId = jobMessages.get(jobId);
+      if (messageId) {
+        try {
+          await feishuClient.updateMessage(messageId, 'text', { text });
+          if (phase === 'final') jobMessages.delete(jobId);
+          return;
+        } catch (err) {
+          logger.warn(
+            { err, jobId, messageId },
+            '[feishu] could not edit the job message — sending a new one',
+          );
+          jobMessages.delete(jobId);
+        }
+      }
+      const sentId = await sendText(chatId, text);
+      // The result is the job's last message: forgetting it here keeps the map
+      // from growing for every job the process ever delivered.
+      if (sentId && phase !== 'final') jobMessages.set(jobId, sentId);
     },
   };
 }
@@ -148,7 +187,10 @@ export function createChannelServices(input: {
   const cronDeliveryRegistry = new CronDeliveryRegistry();
   servicesMap.set('cronDeliveryRegistry', cronDeliveryRegistry);
   if (feishuClient) {
-    cronDeliveryRegistry.register('feishu', createFeishuCronDelivery(feishuClient, config.footer));
+    cronDeliveryRegistry.register(
+      'feishu',
+      createFeishuCronDelivery(feishuClient, config.footer, logger),
+    );
   }
 
   let extensionManagerRef: ExtensionManager | undefined;

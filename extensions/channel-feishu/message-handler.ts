@@ -31,6 +31,7 @@ import type { AttachmentSecurity } from '../../src/multimodal/attachments/attach
 import type { MultimodalRuntimeConfig } from '../../src/multimodal/types.js';
 import type { FeishuClient } from './feishu-client.js';
 import { handleCommand } from '../../src/commands/command-handler.js';
+import { GroupGate } from '../../src/channel/group-gate.js';
 import { isSenderAllowed } from '../../src/shared/access-control.js';
 import type { CommandDeps } from '../../src/commands/command-handler.js';
 import { createFeishuMediaTool, createFeishuDownloadTool } from './feishu-media-tool.js';
@@ -113,6 +114,13 @@ export interface MessageHandlerOptions {
 }
 
 export class MessageHandler {
+  /**
+   * Groups are answered with one courtesy refusal per group per hour and
+   * nothing else (§18: this deployment is private-chat only). Shared by every
+   * inbound path because the handler instance is.
+   */
+  private readonly groupGate = new GroupGate();
+
   constructor(private options: MessageHandlerOptions) {}
 
   /** Resolve STT transcriber lazily — only created on first audio message. */
@@ -196,12 +204,23 @@ export class MessageHandler {
       context.sessionKey = this.options.conversations.resolve(context.sessionKey);
     }
 
-    // ── Group gate: @bot mention baseline ──
-    if (context.chatType === 'group' && !this.isMentioningBot(context)) {
+    // ── Group gate: groups are not supported (§18) ──
+    // A group message never reaches the agent, mentioned or not. The first one
+    // in an hour gets a refusal so the silence does not read as a broken bot;
+    // the rest are dropped silently. Private chats are untouched.
+    if (context.chatType === 'group') {
+      const refusal = this.groupGate.takeRefusal({
+        channel: 'feishu',
+        chatId: context.chatId,
+        chatType: context.chatType,
+      });
+      if (refusal) {
+        await this.options.sendTextReply(context.chatId, refusal);
+      }
       this.options.logger?.warn(
-        `Feishu group message without @bot mention, skipping message ${context.messageId}`,
+        `Feishu group chat not supported, dropping message ${context.messageId}`,
       );
-      return false;
+      return true;
     }
 
     // ── Slash command routing ──
