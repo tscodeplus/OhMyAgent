@@ -337,11 +337,11 @@ export function formatJobResultText(input: JobResultTextInput): string {
     status: input.status ?? 'error',
     elapsed: formatElapsed(input.elapsedMs),
     exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
-    // The tail is verbatim output, so a channel that renders markdown gets it
-    // as a code block - WeChat renders fenced blocks reliably while emphasis
-    // around CJK punctuation is a lottery (the `**`/`*` did not show). Every
-    // other channel gets the bare label line.
-    tail: input.markdown ? `\`\`\`\n${label}\n${body}\n\`\`\`` : `${label}\n${body}`,
+    // Inline code is the one bit of markdown every markdown-rendering channel
+    // shows (probed on WeChat: `code` renders, while **bold**, *italic* and
+    // fenced blocks do not - a fence comes out as an empty block with the
+    // content dumped outside it). Plain channels get the bare label line.
+    tail: input.markdown ? `\`${label}\`\n${body}` : `${label}\n${body}`,
   });
 }
 

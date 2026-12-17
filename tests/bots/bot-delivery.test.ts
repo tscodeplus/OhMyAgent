@@ -348,14 +348,14 @@ describe('formatJobResultText', () => {
     expect(text).toContain('job_9');
     // Plain channel (Telegram, Feishu text): no markdown syntax leaks through.
     expect(text).not.toContain('**');
-    expect(text).not.toContain('```');
+    expect(text).not.toContain('`');
   });
 
-  it('renders the tail as a code block where the channel renders markdown (QQ, WeChat)', () => {
-    // Emphasis around CJK punctuation did not show on WeChat; a fenced block did.
+  it('marks the tail label as inline code where the channel renders markdown (QQ, WeChat)', () => {
+    // Probed on WeChat: inline code renders, bold/italic and fenced blocks do not.
     const text = formatJobResultText({ ...input, markdown: true });
-    expect(text).toContain('```');
-    expect(text).toContain('…last lines of output:');
+    expect(text).toContain('`…last lines of output:`');
+    expect(text).not.toContain('```');
     expect(text).toContain('tick 6');
   });
 });
