@@ -89,6 +89,27 @@ describe('formatJobWakeText', () => {
     expect(text).toContain('do not poll worker_status');
   });
 
+  it('reads a cancel as a user decision, not a failure to repair', () => {
+    const text = formatJobWakeText({
+      jobId: 'job_3',
+      title: 'task job_3',
+      sessionId: 's',
+      channel: 'webui',
+      chatId: 'webui:p1',
+      harness: 'exec',
+      cwd: 'E:/Code',
+      status: 'cancelled',
+      exitCode: 255,
+      elapsedMs: 9_000,
+      summary: 'tick 4',
+    });
+
+    expect(text).toContain('job_3 was cancelled after 9s');
+    // Without this the verdict reads as a broken job and the model redoes it.
+    expect(text).toContain('The user stopped it on purpose');
+    expect(text).toContain('do not dispatch the same work again');
+  });
+
   it('says so when a job produced nothing at all', () => {
     const text = formatJobWakeText({
       jobId: 'job_2',

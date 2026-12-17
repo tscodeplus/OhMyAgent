@@ -141,7 +141,7 @@ interface Harness {
   };
 }
 
-function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Harness {
+function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}, graceMs = 20): Harness {
   const db: Database.Database = openDatabase(':memory:');
   const repo = new WorkerJobRepository(db);
   const spillDir = mkdtempSync(path.join(tmpdir(), 'oma-worker-tools-spill-'));
@@ -167,7 +167,7 @@ function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Har
   const requester = new RequesterIdentityStore();
   // A dispatch waits for a short job (§16.3); the suite shortens that to a tick so
   // a hanging job is still returned as `running` immediately.
-  const deps = { plane, health, requester, botId: BOT.id, graceMs: 20 };
+  const deps = { plane, health, requester, botId: BOT.id, graceMs };
   return {
     plane,
     repo,
@@ -405,6 +405,27 @@ describe('worker_run', () => {
       }),
     );
     expect(seen[0]).toMatch(/^anchor:/);
+  });
+
+  it('tells the model a cancelled job was the user stopping it', async () => {
+    // A long grace so the cancel lands while the dispatch is still waiting -
+    // exactly what the stop button does.
+    const { tools, plane, repo } = setup({ lines: CODEX_LINES, hang: true }, 5_000);
+    const pending = tools.run.execute(runArgs(), ctx());
+    let jobId = '';
+    const started = Date.now();
+    while (!jobId && Date.now() - started < 2_000) {
+      jobId = repo.listLive()[0]?.id ?? '';
+      if (!jobId) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(jobId).not.toBe('');
+    await plane.cancel(BOT.id, jobId);
+
+    const result = await pending;
+    const text = (result.content[0] as { text: string }).text;
+    // Whose decision it was, so the model does not read it as a failure to fix.
+    expect(text).toContain('The user cancelled this job');
+    expect(text).toContain('Do not dispatch the same work again');
   });
 
   it('announces the job even when the call waits for it', async () => {

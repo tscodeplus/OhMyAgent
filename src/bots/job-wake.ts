@@ -119,6 +119,17 @@ export function formatJobWakeText(request: JobWakeRequest): string {
       'worker_output pages whatever log was captured before the restart.',
     ].join('\n\n');
   }
+  if (request.status === 'cancelled') {
+    // The user pressed stop. Without saying so, the verdict reads as a failure
+    // the model should repair - and it re-dispatches the work the user just
+    // cancelled.
+    return [
+      `[system] Background job ${request.jobId} was cancelled after ${seconds}s ` +
+        `(${request.harness}, cwd ${request.cwd}).`,
+      'The user stopped it on purpose: do not dispatch the same work again unless they ask. ' +
+        'Tell them it was stopped; worker_output still has whatever it printed.',
+    ].join('\n\n');
+  }
   const verdict =
     request.exitCode === null ? request.status : `${request.status}, exit ${request.exitCode}`;
   const summary = request.summary.trim();

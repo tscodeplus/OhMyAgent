@@ -181,6 +181,14 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
       }
 
       const view = deps.plane.getStatus(deps.botId, result.jobId);
+      if ((view?.status ?? result.status) === 'cancelled') {
+        // The user pressed stop while this call waited. Say whose decision it
+        // was, or the model reads a cancelled job as a failed one and redoes it.
+        lines.push(
+          '',
+          'The user cancelled this job. Do not dispatch the same work again unless they ask.',
+        );
+      }
       if (view?.lastLines) lines.push('', 'last lines:', view.lastLines);
       return textResult(lines.join('\n'), {
         ...metadata,
