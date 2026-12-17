@@ -47,7 +47,7 @@ import {
   jobStatusKey,
   tailLines,
 } from './botsModel';
-import type { BotJobDetail } from '../../types/bots';
+import type { BotJobDetail, BotJobSummary } from '../../types/bots';
 
 /** How much of a log "export" may pull before it stops and says so. */
 const EXPORT_MAX_BYTES = 4 * 1024 * 1024;
@@ -66,6 +66,56 @@ function clockTime(epochMs: number): string {
   }
 }
 
+/**
+ * The task's rounds, oldest first: the chain a rerun or a continue built.
+ *
+ * One chip per round, each its own detail page, the one on screen marked. The
+ * card in the conversation shows the same family; this is where the rounds can
+ * be compared side by side (the first round took 15 s, the rerun 2 min…).
+ */
+export function RoundsTimeline({
+  rounds,
+  currentId,
+  now,
+}: {
+  rounds: BotJobSummary[];
+  currentId: string;
+  now: number;
+}) {
+  const { t } = useTranslation('common');
+  if (rounds.length < 2) return null;
+  const ordered = [...rounds].sort((a, b) => a.round - b.round);
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1 pl-9 text-[11px]">
+      <span className="text-neutral-400 dark:text-neutral-500">{t('bots.task.rounds')}</span>
+      {ordered.map((round, index) => (
+        <span key={round.id} className="flex items-center gap-1">
+          {index > 0 ? (
+            <span className="text-neutral-300 dark:text-neutral-600" aria-hidden="true">
+              →
+            </span>
+          ) : null}
+          <Link
+            to={`/bots/jobs/${encodeURIComponent(round.id)}`}
+            aria-current={round.id === currentId ? 'page' : undefined}
+            className={
+              round.id === currentId
+                ? 'rounded bg-neutral-200/70 px-1 py-0.5 font-medium text-neutral-800 dark:bg-neutral-700/60 dark:text-neutral-100'
+                : 'rounded px-1 py-0.5 text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-200'
+            }
+          >
+            {t('bots.task.round', { round: round.round })}
+            {' · '}
+            {t(jobStatusKey(round.status))}
+            {' · '}
+            {formatToolDuration(jobElapsedMs(round, now))}
+          </Link>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export default function JobDetail() {
   const { botId = '', jobId = '' } = useParams();
   const { t } = useTranslation('common');
@@ -73,6 +123,8 @@ export default function JobDetail() {
   const { showToast } = useToast();
 
   const [job, setJob] = useState<BotJobDetail | null>(null);
+  /** The task's rounds, newest first (the family the API returns with the job). */
+  const [family, setFamily] = useState<BotJobSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [busy, setBusy] = useState<'rerun' | 'continue' | 'export' | null>(null);
@@ -91,6 +143,7 @@ export default function JobDetail() {
         return;
       }
       setJob(payload.job);
+      setFamily(payload.family ?? []);
       setNotFound(false);
     } catch (err) {
       const status = (err as { status?: number }).status;
@@ -295,6 +348,8 @@ export default function JobDetail() {
             <span className="tabular-nums">{t('bots.job.exitCode', { code: job.exitCode })}</span>
           )}
         </div>
+
+        <RoundsTimeline rounds={family} currentId={job.id} now={now} />
 
         {job.command && (
           <div className="mt-2 flex items-start gap-2 rounded-md bg-neutral-100 px-2.5 py-1.5 dark:bg-neutral-800/60">

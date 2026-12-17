@@ -84,6 +84,23 @@ describe('TaskCard', () => {
     expect(container.querySelector('.animate-spin')).toBeNull();
   });
 
+  it('escalates the silence hint once a minute passes', () => {
+    const { rerender } = render(
+      <TaskCard jobId="job_1" status="running" silenceMs={15_000} outputChars={100} />,
+    );
+    expect(screen.getByText(/No new output/).parentElement?.className).toContain(
+      'text-neutral-400',
+    );
+
+    rerender(<TaskCard jobId="job_1" status="running" silenceMs={70_000} outputChars={100} />);
+    expect(screen.getByText(/No new output/).parentElement?.className).toContain('text-amber-600');
+
+    // A minute of silence with nothing ever printed: the one shape that may
+    // really be stuck. It stays a hint - amber, never an automatic kill.
+    rerender(<TaskCard jobId="job_1" status="running" silenceMs={70_000} />);
+    expect(screen.getByText(/Possibly stuck/)).toBeInTheDocument();
+  });
+
   it('keeps a short silence to itself', () => {
     // A live frame carries silenceMs on every tick; under the threshold it is
     // noise, not a hint.

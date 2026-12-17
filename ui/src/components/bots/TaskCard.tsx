@@ -34,6 +34,16 @@ const BUDGET_WARNING_RATIO = 0.8;
  * hint would flicker between every line of output.
  */
 const SILENCE_HINT_MIN_MS = 10_000;
+/**
+ * Quiet time that stops reading as a pause.
+ *
+ * A minute with no output from any harness is unusual, and a job that has
+ * printed nothing at all by then is the one shape that may really be stuck
+ * (a login prompt, a dead token). It stays a hint - the doc's own codex case
+ * sat silent for 305 s and was fine - so it never auto-kills and never
+ * brightens the stop button.
+ */
+const SILENCE_WARN_MS = 60_000;
 
 export interface TaskCardProps {
   /** The task's title; the job id is the fallback. */
@@ -160,11 +170,19 @@ export default function TaskCard({
   // Only a live job can be "quiet": on a settled card the same number means
   // "nothing happened at the very end", which reads as a stalled task that is
   // actually finished.
-  const silenceLabel =
+  const silenceValue =
     !(status && !isLiveStatus(status)) &&
     typeof silenceMs === 'number' &&
     silenceMs >= SILENCE_HINT_MIN_MS
-      ? t('bots.task.silence', { duration: formatGuardDuration(silenceMs) })
+      ? silenceMs
+      : null;
+  const silenceWarn = silenceValue !== null && silenceValue >= SILENCE_WARN_MS;
+  // Nothing printed at all yet, and a minute of silence: the one case that can
+  // really be a stall rather than a harness thinking.
+  const silenceMaybeStuck = silenceWarn && !(typeof outputChars === 'number' && outputChars > 0);
+  const silenceLabel =
+    silenceValue !== null
+      ? `${silenceMaybeStuck ? `${t('bots.task.maybeStuck')} · ` : ''}${t('bots.task.silence', { duration: formatGuardDuration(silenceValue) })}`
       : null;
   const meta = (
     <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
@@ -306,7 +324,12 @@ export default function TaskCard({
           {silenceLabel ? (
             <div
               title={t('bots.task.silenceHint')}
-              className="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+              className={cn(
+                'flex items-center gap-1 text-[11px]',
+                silenceWarn
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-neutral-400 dark:text-neutral-500',
+              )}
             >
               <Clock size={11} className="shrink-0" />
               <span>{silenceLabel}</span>

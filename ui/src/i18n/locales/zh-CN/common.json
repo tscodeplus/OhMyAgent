@@ -2163,6 +2163,7 @@
       "stageRunning": "进行中",
       "silence": "已 {{duration}} 没有新输出",
       "silenceHint": "任务仍在运行,只是这段时间没有输出",
+      "maybeStuck": "可能卡住",
       "outputChars": "{{n}} 字符输出",
       "budget": "{{used}} / 上限 {{budget}}",
       "remaining": "剩余 {{duration}}",

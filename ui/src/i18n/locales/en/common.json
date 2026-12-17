@@ -2163,6 +2163,7 @@
       "stageRunning": "running",
       "silence": "No new output for {{duration}}",
       "silenceHint": "The job is still running; it just has not printed anything for a while",
+      "maybeStuck": "Possibly stuck",
       "outputChars": "{{n}} chars of output",
       "budget": "{{used}} / limit {{budget}}",
       "remaining": "{{duration}} left",
