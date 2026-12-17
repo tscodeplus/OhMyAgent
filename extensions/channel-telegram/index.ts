@@ -19,6 +19,7 @@ import { SlidingWindowRateLimiter } from '../../src/channel/rate-limiter.js';
 import { registerWebhookHandler } from './webhook-handler.js';
 import { registerTelegramQrRoute } from './telegram-qr.js';
 import { createTelegramUserQuestionSender } from './user-question-sender.js';
+import { createTelegramDeliveryClient } from './delivery-client.js';
 import type { UserQuestionSender } from '../../src/agent/user-question-port.js';
 
 export default function (api: ExtensionAPI) {
@@ -67,44 +68,7 @@ export default function (api: ExtensionAPI) {
   // Register Telegram cron delivery client
   const cronRegistry = api.getService<CronDeliveryRegistry>('cronDeliveryRegistry');
   if (cronRegistry) {
-    cronRegistry.register('telegram', {
-      async deliver({ chatId, text, modelLabel, agentName, footer: footerConfig }) {
-        const chatIdNum = Number(chatId);
-        if (isNaN(chatIdNum)) {
-          logger.warn({ chatId }, 'Cannot deliver cron result - invalid Telegram chat ID');
-          return;
-        }
-        const parts: string[] = [];
-        if (footerConfig.showAgentName && agentName) parts.push(agentName);
-        if (footerConfig.showModel && modelLabel) parts.push(modelLabel);
-        parts.push(new Date().toLocaleString('zh-CN'));
-        const footer = `\n\n${parts.join(' · ')}`;
-        try {
-          await bot.api.sendMessage(chatIdNum, text + footer, {
-            link_preview_options: { is_disabled: true },
-          });
-        } catch (err) {
-          logger.warn({ err, chatId }, 'Telegram cron delivery failed');
-          throw err;
-        }
-      },
-      // Plain-text one-liner without the result/footer chrome (system notice).
-      async deliverNotice({ chatId, text }) {
-        const chatIdNum = Number(chatId);
-        if (isNaN(chatIdNum)) {
-          logger.warn({ chatId }, 'Cannot deliver notice - invalid Telegram chat ID');
-          return;
-        }
-        try {
-          await bot.api.sendMessage(chatIdNum, text, {
-            link_preview_options: { is_disabled: true },
-          });
-        } catch (err) {
-          logger.warn({ err, chatId }, 'Telegram notice delivery failed');
-          throw err;
-        }
-      },
-    });
+    cronRegistry.register('telegram', createTelegramDeliveryClient({ api: bot.api, logger }));
     logger.info('Telegram cron delivery client registered');
   }
 

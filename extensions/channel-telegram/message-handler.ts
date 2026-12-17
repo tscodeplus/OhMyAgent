@@ -30,6 +30,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { i18n } from '../../src/i18n/index.js';
 import { ChatQueue } from '../../src/channel/chat-queue.js';
+import { GroupGate } from '../../src/channel/group-gate.js';
 
 export function setupMessageHandlers(
   bot: Bot,
@@ -43,6 +44,35 @@ export function setupMessageHandlers(
 ): void {
   const chatQueue = new ChatQueue();
   chatQueue.setLogger(logger);
+
+  // §18: private chats only. One refusal per group per hour, then silence.
+  const groupGate = new GroupGate();
+
+  /**
+   * Handle a group/supergroup message: send the throttled refusal and stop.
+   * Returns true when the message was a group message and must not go further.
+   */
+  async function refuseGroupChat(
+    ctx: any,
+    channelCtx: ReturnType<typeof buildMessageContext>,
+  ): Promise<boolean> {
+    if (!isGroup(channelCtx)) return false;
+    const replyMeta = channelCtx?.message.replyMeta;
+    const chatId = String(replyMeta?.chatId ?? ctx?.chat?.id ?? '');
+    const refusal = groupGate.takeRefusal({
+      channel: 'telegram',
+      chatId,
+      chatType: replyMeta?.chatType as string | undefined,
+    });
+    if (refusal) {
+      try {
+        await ctx.reply(refusal);
+      } catch (err) {
+        logger.warn({ err, chatId }, 'Telegram group refusal failed');
+      }
+    }
+    return true;
+  }
 
   /**
    * `/new` rotates this chat's transcript id (ConversationSessions), so the
@@ -87,11 +117,8 @@ export function setupMessageHandlers(
     const sessionKey = resolveSessionKey(`telegram:${(ctx as any).chat.id}`);
     const chatId = String((ctx as any).chat.id);
 
-    // Group gate: @mention (or reply-to-bot) baseline
-    if (isGroup(channelCtx)) {
-      const mentioned = isMentioningBot(ctx, botUsername) || isReplyToBot(ctx as any, botUsername);
-      if (!mentioned) return;
-    }
+    // Group gate: groups are not supported (§18) — refuse, never reach the agent.
+    if (await refuseGroupChat(ctx, channelCtx)) return;
 
     // ── /start — Telegram-specific welcome ──
     if (text === '/start' || text === '/start@' + botUsername) {
@@ -221,12 +248,8 @@ export function setupMessageHandlers(
 
       if (!isAllowed(channelCtx, config)) return;
 
-      // Group gate: @mention (or reply-to-bot) baseline
-      if (isGroup(channelCtx)) {
-        const mentioned =
-          isMentioningBot(ctx, botUsername) || isReplyToBot(ctx as any, botUsername);
-        if (!mentioned) return;
-      }
+      // Group gate: groups are not supported (§18) — refuse, never reach the agent.
+      if (await refuseGroupChat(ctx, channelCtx)) return;
 
       const chatIdNum = (ctx as any).chat?.id;
       if (!chatIdNum) return;
@@ -566,20 +589,6 @@ function isAllowed(ctx: ReturnType<typeof buildMessageContext>, config: Telegram
 function isGroup(ctx: ReturnType<typeof buildMessageContext>): boolean {
   const chatType = ctx?.message.replyMeta?.chatType as string;
   return chatType === 'group' || chatType === 'supergroup';
-}
-
-function isMentioningBot(ctx: any, botUsername: string): boolean {
-  const entities = ctx.message?.entities ?? [];
-  const text = ctx.message?.text ?? '';
-  return entities.some(
-    (e: any) =>
-      e.type === 'mention' && text.slice(e.offset, e.offset + e.length) === `@${botUsername}`,
-  );
-}
-
-function isReplyToBot(ctx: any, botUsername: string): boolean {
-  const replyTo = ctx.message?.reply_to_message;
-  return replyTo?.from?.username === botUsername || replyTo?.from?.is_bot === true;
 }
 
 async function handleStart(ctx: any): Promise<void> {
