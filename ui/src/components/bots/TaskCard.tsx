@@ -334,7 +334,10 @@ export default function TaskCard({
                   {status && isLiveStatus(status) ? (
                     // The timeline is still growing: same spinner as the job's
                     // own live rows, so "阶段 (3)" reads as current, not final.
-                    <Loader2 size={10} className="shrink-0 animate-spin" />
+                    <Loader2
+                      size={10}
+                      className="shrink-0 animate-spin text-blue-500 dark:text-blue-400"
+                    />
                   ) : null}
                 </button>
               ) : null}

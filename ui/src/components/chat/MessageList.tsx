@@ -5,6 +5,7 @@ import { apiRequest } from '../../utils/api';
 import { toEpochMs } from '../../lib/utils';
 import { onChatScrollToTop } from '../../lib/chat-scroll';
 import MessageBubble from './MessageBubble';
+import { mergeTranscript } from './merge-transcript';
 import type { ChatActivity } from '../../state/chat-stream-store';
 import type { Message } from '../../types/session';
 import Spinner from '../ui/Spinner';
@@ -547,24 +548,16 @@ export default function MessageList({
     return () => window.clearTimeout(timer);
   }, [focusMessageId, messages, externalMessages, setFollowing]);
 
-  // Merge API history with live streaming messages, deduplicating by ID.
+  // Merge API history with live streaming messages (see mergeTranscript: by id,
+  // and a task anchored in a row hides its live twin until the stream is pruned).
   const displayMessages = useMemo(() => {
-    if (!externalMessages || externalMessages.length === 0) return messages;
-    const seen = new Set(messages.map((m) => m.id));
-    const merged = [...messages];
-    for (const em of externalMessages) {
-      if (!seen.has(em.id)) {
-        merged.push(em);
-        seen.add(em.id);
-      }
-    }
-    const sorted = merged.sort((a, b) => toEpochMs(a.created_at) - toEpochMs(b.created_at));
+    const merged = mergeTranscript(messages, externalMessages);
     devLog('[MessageList] displayMessages merge', {
       apiCount: messages.length,
-      extCount: externalMessages.length,
-      mergedCount: sorted.length,
+      extCount: externalMessages?.length ?? 0,
+      mergedCount: merged.length,
     });
-    return sorted;
+    return merged;
   }, [messages, externalMessages]);
 
   return (

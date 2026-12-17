@@ -37,7 +37,7 @@ import {
   useBotJobEvent,
 } from '../../state/bot-progress';
 import { formatGuardDuration } from '../../utils/format-duration';
-import { asJobStatus } from '../bots/botsModel';
+import { asJobStatus, isLiveStatus } from '../bots/botsModel';
 import { useToast } from '../ui/Toast';
 import TaskCard from '../bots/TaskCard';
 import type { BotJobDetail, BotJobSummary, BotOutputPage } from '../../types/bots';
@@ -163,9 +163,16 @@ export default function JobNoticeCard({
     detail && detail.endedAt
       ? detail.endedAt - detail.startedAt
       : (live?.elapsedMs ?? (onAnchor ? elapsedMs : undefined));
+  // The row is fetched once; the frames keep coming. So a SETTLED verdict from
+  // the live frame wins over the snapshot (the card would otherwise keep a
+  // stop button on a job that already ended), while a running frame never
+  // overrules a settled row.
+  const frameStatus = asJobStatus(live?.status);
+  const settledLive = frameStatus && !isLiveStatus(frameStatus) ? frameStatus : undefined;
   const status =
+    settledLive ??
     detail?.status ??
-    asJobStatus(live?.status) ??
+    frameStatus ??
     (onAnchor ? asJobStatus(statusHint) : undefined) ??
     (live?.phase === 'progress' ? 'running' : undefined);
   const stageHistory =
@@ -175,9 +182,7 @@ export default function JobNoticeCard({
   const stage = liveLine ?? stageHistory.at(-1)?.stage ?? null;
 
   // The actions the row supports: a live job can be stopped, a settled one can
-  // be continued (only with a harness session) or rerun. Stop is a long press,
-  // like the board's: this layer has no confirmation dialog, and a single tap
-  // next to a link is not a kill gesture.
+  // be continued (only with a harness session) or rerun.
   const liveStatus = status === 'queued' || status === 'running';
   const settled = status !== undefined && !liveStatus;
 

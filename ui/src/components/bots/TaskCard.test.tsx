@@ -69,7 +69,9 @@ describe('TaskCard', () => {
         stageHistory={[{ stage: 'tool:bash', startedAt: 0 }]}
       />,
     );
-    expect(container.querySelector('.animate-spin')).not.toBeNull();
+    // An SVG: its class is an attribute, not the element's `className`.
+    const spinner = container.querySelector('.animate-spin')!;
+    expect(spinner.getAttribute('class')).toContain('text-blue-500');
 
     rerender(
       <TaskCard

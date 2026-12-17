@@ -185,6 +185,29 @@ describe('JobNoticeCard', () => {
     await waitFor(() => expect(rerunBotJob).toHaveBeenCalledWith('job_1'));
   });
 
+  it('trusts a settled live frame over a stale fetched row', async () => {
+    // The row is fetched once (still `running` here); the frame that says the
+    // job ended arrives later. The card must not keep offering "stop".
+    fetchBotJob.mockResolvedValue({
+      enabled: true,
+      botId: 'dev',
+      job: { ...detail, status: 'running', endedAt: undefined },
+    });
+    liveState.event = {
+      jobId: 'job_1',
+      phase: 'final',
+      text: 'done',
+      timestamp: Date.now(),
+      status: 'success',
+      elapsedMs: 50_000,
+    };
+
+    render(<JobNoticeCard jobId="job_1" />);
+
+    await waitFor(() => expect(screen.getByText('Done')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /^Stop$/u })).toBeNull();
+  });
+
   it('stops a live job on a click', async () => {
     render(<JobNoticeCard jobId="job_1" status="running" />);
 
