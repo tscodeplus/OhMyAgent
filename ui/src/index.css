@@ -141,6 +141,25 @@ body {
   animation: oma-sheet-up 220ms ease-out;
 }
 
+/* Task card entrance. The card appears mid-conversation - usually while the
+   page is already moving - so a short rise + fade reads as "this just
+   started" instead of a block that popped into place. It plays once per
+   mount: the live card is upgraded in place, and the CSS animation does not
+   restart on a re-render. */
+@keyframes task-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-task-card-in {
+  animation: task-card-in 260ms ease-out;
+}
+
 /* Safe-area helpers for fixed/absolute UI that ignores body padding */
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);

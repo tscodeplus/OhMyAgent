@@ -845,6 +845,24 @@ describe('worker plane stage ring (v45)', () => {
     expect(running[running.length - 1]?.stageHistory).toHaveLength(2);
   });
 
+  it('ends the stage timeline on the last line, even when the throttle dropped it', async () => {
+    // The ring keeps one line per ≥3 s; a harness that ends within that window
+    // would leave the timeline a sample short of the job's actual end.
+    const { plane, repo } = setup({
+      progressIntervalMs: 60_000,
+      script: {
+        lines: [message(1, 'reading files'), message(2, 'running tests'), message(3, 'done')],
+        exitCode: 0,
+      },
+    });
+    const result = await plane.run(dispatch({ wait: true }));
+
+    const stages = JSON.parse(repo.findById(result.jobId)!.stage_log!) as StageSegment[];
+    expect(stages.map((segment) => segment.stage)).toEqual(['reading files', 'done']);
+    // Closed history: the last segment is the job's end, not an open cursor.
+    expect(stages.every((segment) => segment.endedAt !== undefined)).toBe(true);
+  });
+
   it('keeps the newest 20 segments so a chatty harness cannot grow the column', async () => {
     const { plane, repo } = setup({
       progressIntervalMs: 0,

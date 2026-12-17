@@ -37,8 +37,8 @@ import {
   useBotJobEvent,
 } from '../../state/bot-progress';
 import { formatGuardDuration } from '../../utils/format-duration';
+import { devLog } from '../../utils/logger';
 import { asJobStatus, isLiveStatus } from '../bots/botsModel';
-import { useToast } from '../ui/Toast';
 import TaskCard from '../bots/TaskCard';
 import type { BotJobDetail, BotJobSummary, BotOutputPage } from '../../types/bots';
 
@@ -90,7 +90,6 @@ export default function JobNoticeCard({
   // The newest pushed line for this round, if this tab has seen one. It is what
   // makes the header live while the job runs, with no extra request.
   const live = useBotJobEvent(shownId);
-  const { showToast } = useToast();
   const [busy, setBusy] = useState<'stop' | 'continue' | 'rerun' | null>(null);
 
   // One read per shown round (and per reload): the row, the family it belongs
@@ -190,57 +189,44 @@ export default function JobNoticeCard({
     if (busy) return;
     setBusy('stop');
     try {
-      const result = await cancelBotJob(shownId);
-      showToast(
-        result.cancelled
-          ? t('bots.job.stopped', { id: shownId })
-          : t('bots.job.stopSettled', { id: shownId }),
-        result.cancelled ? 'success' : 'error',
-      );
-    } catch {
-      showToast(t('bots.job.actionFailed'), 'error');
+      await cancelBotJob(shownId);
+    } catch (err) {
+      devLog('[job-card] stop failed', err);
     } finally {
       setBusy(null);
+      // The row is the feedback: it comes back cancelled (or already settled).
       reload();
     }
-  }, [busy, reload, shownId, showToast, t]);
+  }, [busy, reload, shownId]);
 
   const onContinue = useCallback(async () => {
     if (busy) return;
     setBusy('continue');
     try {
-      const result = await continueBotJob(shownId);
-      if (result.ok && result.jobId) showToast(t('bots.job.continueStarted'), 'success');
-      else showToast(t('bots.job.continueRefused'), 'error');
+      await continueBotJob(shownId);
     } catch (err) {
-      const body = (err as { body?: { code?: string } }).body;
-      showToast(
-        body?.code === 'no_session' ? t('bots.job.continueNoSession') : t('bots.job.actionFailed'),
-        'error',
-      );
+      devLog('[job-card] continue failed', err);
     } finally {
       setBusy(null);
       // A new round exists: follow it instead of staying on the old one.
       setPinned(false);
       reload();
     }
-  }, [busy, reload, shownId, showToast, t]);
+  }, [busy, reload, shownId]);
 
   const onRerun = useCallback(async () => {
     if (busy) return;
     setBusy('rerun');
     try {
-      const result = await rerunBotJob(shownId);
-      if (result.ok && result.jobId) showToast(t('bots.job.rerunStarted'), 'success');
-      else showToast(t('bots.job.rerunRefused'), 'error');
-    } catch {
-      showToast(t('bots.job.actionFailed'), 'error');
+      await rerunBotJob(shownId);
+    } catch (err) {
+      devLog('[job-card] rerun failed', err);
     } finally {
       setBusy(null);
       setPinned(false);
       reload();
     }
-  }, [busy, reload, shownId, showToast, t]);
+  }, [busy, reload, shownId]);
 
   const pickRound = (id: string): void => {
     if (id === shownId) return;
@@ -250,6 +236,7 @@ export default function JobNoticeCard({
 
   return (
     <TaskCard
+      className="animate-task-card-in"
       title={detail?.title ?? live?.title ?? (onAnchor ? title : undefined)}
       jobId={shownId}
       status={status ?? null}

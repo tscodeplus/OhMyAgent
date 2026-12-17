@@ -1517,6 +1517,12 @@ export class WorkerPlane {
     // summarised tail — because the chat's result card renders exactly those
     // rows and cannot read the row itself (§16.4). The stage ring is closed and
     // persisted first, so the final event carries a timeline with an end time.
+    //
+    // The ring samples the output (one line per ≥3 s), so a chatty harness can
+    // end on a line the ring never saw: one closing segment puts the end of the
+    // timeline at the end of the job instead of at its last sample.
+    const lastStage = state.stages[state.stages.length - 1];
+    if (lastLine && lastStage?.stage !== lastLine) recordStage(lastLine);
     closeStages();
     emit('finished', plan.adapter.summarize(spill.tail || spill.head) || status, {
       status,

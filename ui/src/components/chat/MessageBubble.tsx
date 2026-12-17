@@ -735,7 +735,7 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                       ) : (
                         <div
                           key={`task-${seg.toolCallId ?? i}`}
-                          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                          className={`animate-task-card-in flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
                             seg.failed
                               ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
                               : 'border-neutral-200 bg-white text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400'
