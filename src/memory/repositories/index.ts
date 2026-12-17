@@ -70,3 +70,6 @@ export type {
   InsertWorkerJobInput,
   WorkerJobPatch,
 } from './worker-job-repository.js';
+
+export { BotResultQueueRepository } from './bot-result-queue-repository.js';
+export type { BotResultQueueRow, EnqueueBotResultInput } from './bot-result-queue-repository.js';

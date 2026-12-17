@@ -688,7 +688,7 @@ describe('createBotRuntime job delivery', () => {
     expect(String(completion.text)).toContain('success');
   });
 
-  it('speaks once, at the end, on a channel that only has the plain-text notice', async () => {
+  it('sends a start line and the result on a channel that only has the plain-text notice', async () => {
     const { registry, updates } = deliveryClient();
     const { runtime } = build({
       transport: new FakeTransport({ lines: CODEX_LINES }),
@@ -706,12 +706,13 @@ describe('createBotRuntime job delivery', () => {
       wait: true,
     });
 
-    // `deliverNotice` is chat text, not a card: a line every 3 s would be the log
-    // stream §16.4 rules out, so only the completion is sent (§8).
-    await waitFor(() => updates.length >= 1);
-    expect(updates).toHaveLength(1);
+    // `deliverNotice` is chat text, not a card: §18 gives it the start line and
+    // the result, not a line every 3 s.
+    await waitFor(() => updates.length >= 2);
+    expect(updates).toHaveLength(2);
     expect(updates[0]).toMatchObject({ chatId: 'oc_123' });
-    expect(String(updates[0].text)).toContain('success');
+    expect(String(updates[0].text)).toContain('Task started');
+    expect(String(updates[1].text)).toContain('success');
   });
 
   it('reports nothing when no delivery registry was supplied', async () => {
@@ -790,18 +791,41 @@ describe('the per-job chat sink', () => {
     expect(woken).toEqual(['job_7f3a']);
   });
 
-  it('spends four passive messages on progress and the fifth on the completion', async () => {
-    // QQ allows five messages inside the passive window (§8). Spending them all on
-    // progress is how the completion — the one message that matters — becomes the
-    // message QQ rejects.
+  it('spends the passive window on start, three milestones and the completion', async () => {
+    // QQ allows five messages inside the passive window (§8). §18 fills them as
+    // start + at most three milestones + result: the hundredth progress line is
+    // not worth one of them.
     const { sink, updates } = qqSink();
+    const stage = (i: number, from: number, to: number) =>
+      Array.from({ length: i + 1 }, (_, n) =>
+        n === i
+          ? { stage: `stage ${i + 1}`, startedAt: from, endedAt: to }
+          : { stage: `stage ${n + 1}`, startedAt: n * 10_000, endedAt: (n + 1) * 10_000 },
+      );
 
-    for (let i = 0; i < 5; i += 1) {
+    // The first lifecycle tick is the start line.
+    await sink({
+      jobId: 'job_7f3a',
+      phase: 'running',
+      kind: 'state',
+      line: 'Run the tests',
+      elapsedMs: 0,
+      status: 'queued',
+    });
+    // Each later update closes a stage: 62 s, then 250 s, then 500 s, then 800 s.
+    // The first three are milestones (>= 60 s, >= 3 min apart, max 3); the
+    // fourth is dropped by the cap.
+    const ends = [62_000, 250_000, 500_000, 800_000];
+    let opened = 0;
+    for (let i = 0; i < ends.length; i += 1) {
+      const from = opened;
+      opened = ends[i]!;
       await sink({
         jobId: 'job_7f3a',
         phase: 'running',
-        line: `progress ${i + 1}`,
-        elapsedMs: i * 1_000,
+        line: `stage ${i + 1}`,
+        elapsedMs: ends[i]!,
+        stageHistory: stage(i, from, ends[i]!),
       });
     }
     await sink({
@@ -810,11 +834,9 @@ describe('the per-job chat sink', () => {
       status: 'success',
       exitCode: 0,
       line: 'all green',
-      elapsedMs: 6_000,
+      elapsedMs: 900_000,
     });
 
-    // Four progress lines, one summary: the fifth progress update was skipped
-    // rather than spending the slot the completion needs.
     expect(updates.map((update) => update.phase)).toEqual([
       'progress',
       'progress',
@@ -822,14 +844,21 @@ describe('the per-job chat sink', () => {
       'progress',
       'final',
     ]);
+    expect(String(updates[0].text)).toContain('Task started');
+    expect(updates.slice(1, 4).map((update) => String(update.text))).toEqual([
+      expect.stringContaining('Stage stage 1'),
+      expect.stringContaining('Stage stage 2'),
+      expect.stringContaining('Stage stage 3'),
+    ]);
     // All five went out inside the window, so none of them spent quota.
     for (const update of updates) expect(update.mode).toBe('passive');
   });
 
-  it('keeps delivering later updates after one delivery throws', async () => {
+  it('queues a result whose send throws, and keeps the chain alive', async () => {
     // A rejected promise in the chain would otherwise wedge every later update for
-    // that job — including the completion.
+    // that job. A failed *result* is not lost either: it goes to the queue.
     const updates: string[] = [];
+    const queued: Array<{ jobId: string; text: string }> = [];
     const registry = new CronDeliveryRegistry();
     let calls = 0;
     registry.register('qq', {
@@ -840,9 +869,8 @@ describe('the per-job chat sink', () => {
         updates.push(params.phase);
       },
     });
-    const sink = createJobUpdates(
-      registry,
-      silentLogger,
+    const sink = createJobUpdates(registry, silentLogger, undefined, (result) =>
+      queued.push({ jobId: result.jobId, text: result.text }),
     )({
       jobId: 'job_7f3a',
       botId: 'dev',
@@ -869,7 +897,11 @@ describe('the per-job chat sink', () => {
       elapsedMs: 3_000,
     });
 
-    expect(updates).toEqual(['progress', 'final']);
+    // The start line went out, the result's send threw and was queued.
+    expect(updates).toEqual(['progress']);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.jobId).toBe('job_7f3a');
+    expect(queued[0]!.text).toContain('success');
   });
 
   it('carries the wall-clock budget into the structured task view', async () => {
@@ -885,7 +917,7 @@ describe('the per-job chat sink', () => {
     expect((updates[0].task as { budgetMs?: number }).budgetMs).toBe(60_000);
   });
 
-  it('drops lifecycle ticks on a text-only client and keeps them for the task view', async () => {
+  it('turns the first lifecycle tick into the start line, and keeps ticks for the task view', async () => {
     const { sink: textSink, updates: textUpdates } = qqSink();
     await textSink({
       jobId: 'job_7f3a',
@@ -895,9 +927,11 @@ describe('the per-job chat sink', () => {
       elapsedMs: 0,
       status: 'queued',
     });
-    // QQ spends a passive message per send: a tick that says nothing new is not
-    // worth one, so a text-only client never sees it.
-    expect(textUpdates).toHaveLength(0);
+    // The only lifecycle tick a text-only client gets is the first one: it is
+    // the start line (§18), and every later tick would spend a window message
+    // saying nothing new.
+    expect(textUpdates).toHaveLength(1);
+    expect(String(textUpdates[0]!.text)).toContain('Task started');
 
     const delivered: Array<Record<string, unknown>> = [];
     const registry = new CronDeliveryRegistry();
@@ -936,6 +970,100 @@ describe('the per-job chat sink', () => {
 
     expect(delivered).toHaveLength(1);
     expect((delivered[0].task as { status?: string }).status).toBe('queued');
+  });
+});
+
+describe('queued results', () => {
+  function sinkFor(
+    registry: CronDeliveryRegistry,
+    channel: string,
+    enqueue?: (result: { jobId: string; text: string }) => void,
+  ) {
+    return createJobUpdates(
+      registry,
+      silentLogger,
+      undefined,
+      enqueue,
+    )({
+      jobId: 'job_q1',
+      botId: 'dev',
+      sessionId: `${channel}:chat`,
+      workerId: 'win-main',
+      harness: 'codex',
+      channel,
+      chatId: 'chat',
+      triggerMsg: null,
+      startedAt: 1_000,
+      title: 'Run the tests',
+      rootJobId: 'job_q1',
+      round: 1,
+    })!;
+  }
+
+  it('queues instead of pushing a result on a channel that cannot push', async () => {
+    const sent: string[] = [];
+    const queued: Array<{ jobId: string; text: string }> = [];
+    const registry = new CronDeliveryRegistry();
+    registry.register('wechat', {
+      async deliver() {},
+      async deliverNotice(params) {
+        sent.push(params.text);
+      },
+    });
+
+    const sink = sinkFor(registry, 'wechat', (result) => queued.push(result));
+    await sink({
+      jobId: 'job_q1',
+      phase: 'finished',
+      status: 'success',
+      exitCode: 0,
+      line: 'done',
+      elapsedMs: 2_000,
+    });
+
+    expect(sent).toHaveLength(0);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.text).toContain('success');
+  });
+
+  it('delivers a queued result on the chat next inbound message, then deletes it', async () => {
+    const { registry, updates } = deliveryClient();
+    const { runtime } = build({ jobDelivery: registry });
+    runtime!.resultQueue.enqueue({
+      jobId: 'job_q1',
+      channel: 'qq',
+      chatId: 'g:123',
+      text: '■ Result success · 2.0s · exit 0',
+    });
+
+    await runtime!.flushQueuedResults({
+      channel: 'qq',
+      chatId: 'g:123',
+      triggerMsgId: 'om_new',
+    });
+
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ phase: 'final', mode: 'passive', triggerMsgId: 'om_new' });
+    expect(String(updates[0]!.text)).toContain('resent');
+    expect(runtime!.resultQueue.count()).toBe(0);
+  });
+
+  it('keeps the row when the late send fails too', async () => {
+    const registry = new CronDeliveryRegistry();
+    registry.register('qq', {
+      async deliver() {},
+      async deliverJobUpdate() {
+        throw new Error('quota still exhausted');
+      },
+    });
+    const { runtime } = build({ jobDelivery: registry });
+    runtime!.resultQueue.enqueue({ jobId: 'job_q1', channel: 'qq', chatId: 'g:123', text: 'done' });
+
+    await runtime!.flushQueuedResults({ channel: 'qq', chatId: 'g:123' });
+
+    const row = runtime!.resultQueue.findByJob('job_q1');
+    expect(row?.attempts).toBe(1);
+    expect(row?.last_error).toContain('quota still exhausted');
   });
 });
 

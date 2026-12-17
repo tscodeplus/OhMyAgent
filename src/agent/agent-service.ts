@@ -762,6 +762,34 @@ export class AgentService {
   }
 
   /**
+   * Hand a chat's queued job results to the bot runtime, on its next inbound
+   * message (MyDocs/BOT_TASK_DISPLAY_REDESIGN.md §18).
+   *
+   * Fire-and-forget on purpose: the new turn must not wait on an old send, and a
+   * failed one leaves its row for the following message. Wake turns
+   * (`silenceReply`) are not inbound messages and must not re-enter the queue.
+   */
+  private flushQueuedResults(options?: AgentServiceOptions): void {
+    if (options?.silenceReply) return;
+    const channel = options?.channel;
+    const chatId = options?.chatId;
+    const bots = this.getServices?.()?.bots;
+    if (!bots || !channel || !chatId) return;
+    void bots
+      .flushQueuedResults({
+        channel,
+        chatId,
+        ...(options.messageId ? { triggerMsgId: options.messageId } : {}),
+      })
+      .catch((err: unknown) => {
+        this.getServices?.()?.logger?.warn(
+          { err, channel, chatId },
+          'Queued bot result delivery failed',
+        );
+      });
+  }
+
+  /**
    * Execute a prompt — reuses the existing Agent for conversation continuity.
    * Creates a new Agent only on the first call or when the session changes.
    */
@@ -775,6 +803,11 @@ export class AgentService {
       // overlap to /steer; this is the backstop for callers that don't.
       throw new SessionBusyError(sessionId);
     }
+
+    // A result the channel could not push is delivered on this chat's next
+    // inbound message (§18) — before the reply, but never blocking it: the send
+    // is a side effect of the queued job, not a dependency of this turn.
+    this.flushQueuedResults(options);
 
     this.inferTurnSatisfaction(sessionId, input);
 

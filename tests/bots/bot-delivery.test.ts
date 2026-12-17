@@ -21,12 +21,18 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { Logger } from 'pino';
 import {
+  CHANNEL_CAPABILITIES,
+  MILESTONE_MAX_PER_JOB,
+  MILESTONE_MIN_GAP_MS,
+  MILESTONE_MIN_STAGE_MS,
   PASSIVE_REPLY_CHANNELS,
   PASSIVE_WINDOW_MS,
   buildJobUpdateTarget,
+  channelCapability,
   decideJobUpdateMode,
   deliverJobUpdate,
   formatJobUpdateText,
+  selectMilestone,
   type JobUpdateTarget,
 } from '../../src/channel/bot-delivery';
 
@@ -182,6 +188,99 @@ describe('deliverJobUpdate', () => {
       expect.objectContaining({ channel: 'qq', chatId: 'g:123' }),
       expect.stringContaining('job-update delivery failed'),
     );
+  });
+});
+
+describe('channel capabilities', () => {
+  it('keeps the passive window on the channel that has one', () => {
+    expect(PASSIVE_REPLY_CHANNELS).toEqual(['qq']);
+    expect(channelCapability('qq').passiveWindowMs).toBe(PASSIVE_WINDOW_MS);
+    expect(channelCapability('qq').canProactive).toBe(true);
+  });
+
+  it('marks WeChat as unable to push proactively', () => {
+    expect(channelCapability('wechat').canProactive).toBe(false);
+  });
+
+  it('describes editable channels as editable', () => {
+    for (const channel of ['telegram', 'feishu', 'webui']) {
+      expect(CHANNEL_CAPABILITIES[channel]?.canEdit).toBe(true);
+    }
+    expect(channelCapability('qq').canEdit).toBe(false);
+  });
+
+  it('falls back to pushable, text-only, no window for an unknown channel', () => {
+    expect(channelCapability('something-new')).toEqual({
+      canEdit: false,
+      canProactive: true,
+    });
+  });
+});
+
+describe('selectMilestone', () => {
+  const history = (segments: Array<{ stage: string; startedAt: number; endedAt?: number }>) =>
+    segments;
+
+  it('announces a stage that ended after at least a minute', () => {
+    const selection = selectMilestone({
+      stageHistory: history([
+        { stage: 'tests', startedAt: 1_000, endedAt: 1_000 + MILESTONE_MIN_STAGE_MS },
+      ]),
+      milestonesSent: 0,
+    });
+    expect(selection.milestone).toEqual({
+      stage: 'tests',
+      durationMs: MILESTONE_MIN_STAGE_MS,
+      endedAt: 1_000 + MILESTONE_MIN_STAGE_MS,
+    });
+  });
+
+  it('drops a short stage but remembers it was considered', () => {
+    const selection = selectMilestone({
+      stageHistory: history([{ stage: 'quick', startedAt: 1_000, endedAt: 2_000 }]),
+      milestonesSent: 0,
+    });
+    expect(selection.milestone).toBeUndefined();
+    expect(selection.consideredStageStartedAt).toBe(1_000);
+  });
+
+  it('never re-announces the stage it already considered', () => {
+    const selection = selectMilestone({
+      stageHistory: history([{ stage: 'tests', startedAt: 1_000, endedAt: 70_000 }]),
+      lastConsideredStageStartedAt: 1_000,
+      milestonesSent: 0,
+    });
+    expect(selection).toEqual({});
+  });
+
+  it('keeps milestones three minutes apart', () => {
+    const endedAt = 100_000;
+    const selection = selectMilestone({
+      stageHistory: history([{ stage: 'tests', startedAt: 10_000, endedAt }]),
+      milestonesSent: 1,
+      lastMilestoneEndedAt: endedAt - MILESTONE_MIN_GAP_MS + 1,
+    });
+    expect(selection.milestone).toBeUndefined();
+    expect(selection.consideredStageStartedAt).toBe(10_000);
+  });
+
+  it('stops at the cap', () => {
+    const selection = selectMilestone({
+      stageHistory: history([{ stage: 'tests', startedAt: 1_000, endedAt: 200_000 }]),
+      milestonesSent: MILESTONE_MAX_PER_JOB,
+    });
+    expect(selection).toEqual({});
+  });
+
+  it('ignores the stage that is still open', () => {
+    const selection = selectMilestone({
+      stageHistory: history([
+        { stage: 'tests', startedAt: 1_000, endedAt: 70_000 },
+        { stage: 'still running', startedAt: 70_000 },
+      ]),
+      milestonesSent: 0,
+    });
+    expect(selection.milestone?.stage).toBe('tests');
   });
 });
 

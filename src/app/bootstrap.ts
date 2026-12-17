@@ -852,14 +852,6 @@ async function runBootstrap(): Promise<BootstrapResult> {
   });
   if (botRuntime) {
     services.bots = botRuntime;
-    // `/bot` reads the same runtime; `deps.bots` is absent while the layer is off,
-    // so the command answers "not enabled" instead of reaching a repository.
-    commandDeps.bots = {
-      router: botRuntime.router,
-      plane: botRuntime.plane,
-      health: botRuntime.health,
-      jobs: botRuntime.workerJobRepository,
-    };
   }
 
   // ─── Register WebUI routes (after services are assembled) ───

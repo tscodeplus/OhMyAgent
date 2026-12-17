@@ -47,7 +47,6 @@ import {
 } from '../../src/tools/builtins/worker/health-definition';
 import { createBotRuntime } from '../../src/app/composers/bot-runtime';
 import { handleCommand, type CommandDeps } from '../../src/commands/command-handler';
-import { i18n } from '../../src/i18n/index';
 import { FakeTransport } from './fake-transport';
 
 const silentLogger = pino({ level: 'silent' });
@@ -440,12 +439,13 @@ describe('inert while `bots:` is absent', () => {
     expect(prepared).toBe(0);
   });
 
-  it('answers /bot health with the off message instead of forwarding to the model', async () => {
+  it('no longer recognises /bot health, so it falls through to the agent', async () => {
+    // §18 retired /bot: worker health is now a natural-language request the
+    // agent answers with its worker tools.
     const result = await handleCommand('/bot health', 'feishu:oc_1', {
       agentService: {} as CommandDeps['agentService'],
     });
 
-    expect(result?.reply).toBe(i18n.t('bots:off'));
-    expect(result?.forwardText).toBeUndefined();
+    expect(result).toBeNull();
   });
 });

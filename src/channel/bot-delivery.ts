@@ -38,18 +38,69 @@ import { i18n } from '../i18n/index.js';
 import { formatElapsed } from './reply-dispatcher-base.js';
 
 /**
- * Channels whose bot API answers inside a window opened by the triggering
- * message. Everything else is addressed by chat id alone.
- */
-export const PASSIVE_REPLY_CHANNELS: readonly string[] = ['qq'];
-
-/**
  * QQ's passive-reply window (§8): 5 minutes from the message that opened it.
  *
  * Measured from the dispatch, which is at or after that message — the window is
  * therefore never assumed to be open longer than it really is.
  */
 export const PASSIVE_WINDOW_MS = 5 * 60_000;
+
+/**
+ * What one channel's bot API can do with a job message (§18).
+ *
+ * The three facts every delivery decision reads, in one place instead of as
+ * scattered `channel === 'qq'` checks:
+ *
+ *  - `canEdit`   — the same message can be updated in place (the WebUI, and the
+ *    IM channels that speak a card API).
+ *  - `canProactive` — it may send with no inbound message to reply to. WeChat
+ *    cannot: a result that misses its reply window has to wait for the next
+ *    inbound message, which is exactly what the result queue is for.
+ *  - `passiveWindowMs` — how long an inbound message keeps a reply window open.
+ *    Absent means the channel has no such concept and every send is active.
+ */
+export interface ChannelCapability {
+  canEdit: boolean;
+  canProactive: boolean;
+  passiveWindowMs?: number;
+}
+
+/**
+ * Per-channel capabilities (§18's matrix).
+ *
+ * A channel id missing here gets {@link DEFAULT_CHANNEL_CAPABILITY}: text-only,
+ * able to push, no window. That is the old behaviour for every channel this
+ * table has not been taught about yet, so adding one is an entry, not a branch.
+ */
+export const CHANNEL_CAPABILITIES: Readonly<Record<string, ChannelCapability>> = {
+  qq: { canEdit: false, canProactive: true, passiveWindowMs: PASSIVE_WINDOW_MS },
+  // A WeChat official account only answers the user's last message; there is no
+  // proactive push. A result that cannot answer it is queued (§18).
+  wechat: { canEdit: false, canProactive: false },
+  telegram: { canEdit: true, canProactive: true },
+  feishu: { canEdit: true, canProactive: true },
+  webui: { canEdit: true, canProactive: true },
+};
+
+const DEFAULT_CHANNEL_CAPABILITY: ChannelCapability = {
+  canEdit: false,
+  canProactive: true,
+};
+
+/** Capabilities for one channel id, with the conservative default for unknowns. */
+export function channelCapability(channel: string): ChannelCapability {
+  return CHANNEL_CAPABILITIES[channel] ?? DEFAULT_CHANNEL_CAPABILITY;
+}
+
+/**
+ * Channels whose bot API answers inside a window opened by the triggering
+ * message. Everything else is addressed by chat id alone.
+ */
+export const PASSIVE_REPLY_CHANNELS: readonly string[] = Object.freeze(
+  Object.entries(CHANNEL_CAPABILITIES)
+    .filter(([, capability]) => capability.passiveWindowMs !== undefined)
+    .map(([channel]) => channel),
+);
 
 /**
  * How many messages QQ's passive window allows (§8: “5 分钟/5 条”).
@@ -161,9 +212,10 @@ export function decideJobUpdateMode(input: {
   startedAt: number;
   now?: number;
 }): JobUpdateMode {
-  if (!PASSIVE_REPLY_CHANNELS.includes(input.channel)) return 'active';
+  const windowMs = channelCapability(input.channel).passiveWindowMs;
+  if (windowMs === undefined) return 'active';
   const now = input.now ?? Date.now();
-  const windowOpen = Boolean(input.triggerMsgId) && now - input.startedAt <= PASSIVE_WINDOW_MS;
+  const windowOpen = Boolean(input.triggerMsgId) && now - input.startedAt <= windowMs;
   if (windowOpen) return 'passive';
   return input.phase === 'final' ? 'active' : 'skip';
 }
@@ -235,6 +287,127 @@ export function formatJobUpdateText(input: JobUpdateTextInput): string {
     lines: input.line.trim() || i18n.t('bots:update.noOutput'),
   });
 }
+
+/**
+ * The three §18 message shapes for an IM channel: start, milestone, result.
+ *
+ * Kept apart from {@link formatJobUpdateText} on purpose. That one still feeds
+ * the WebUI's task stream and every card client, and §18 does not touch the
+ * WebUI; these are only what a text-only IM chat receives.
+ */
+export function formatJobStartText(input: { jobId: string; title: string }): string {
+  return i18n.t('bots:update.start', { id: input.jobId, title: input.title });
+}
+
+export function formatJobMilestoneText(input: { stage: string; elapsedMs: number }): string {
+  return i18n.t('bots:update.milestone', {
+    stage: input.stage,
+    elapsed: formatElapsed(input.elapsedMs),
+  });
+}
+
+export interface JobResultTextInput {
+  jobId: string;
+  line: string;
+  elapsedMs: number;
+  status?: WorkerJobStatus;
+  exitCode?: number | null;
+}
+
+/** The final IM message: status, elapsed, exit code, last lines, job id. */
+export function formatJobResultText(input: JobResultTextInput): string {
+  return i18n.t('bots:update.result', {
+    id: input.jobId,
+    status: input.status ?? 'error',
+    elapsed: formatElapsed(input.elapsedMs),
+    exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
+    lines: input.line.trim() || i18n.t('bots:update.noOutput'),
+  });
+}
+
+/** Suffix that marks a result delivered after the fact, from the queue. */
+export function formatQueuedResultText(text: string): string {
+  return `${text}\n${i18n.t('bots:update.queued')}`;
+}
+
+/** A milestone may only report a stage that lasted at least this long (§18). */
+export const MILESTONE_MIN_STAGE_MS = 60_000;
+
+/** And at most one every this long, per job. */
+export const MILESTONE_MIN_GAP_MS = 3 * 60_000;
+
+/** And at most this many per job: start + milestones + result fits QQ's window. */
+export const MILESTONE_MAX_PER_JOB = 3;
+
+export interface MilestoneSelection {
+  /**
+   * Newest closed stage this call looked at. The caller remembers it so a short
+   * stage is not re-examined (and cannot become a milestone later) on every
+   * following update.
+   */
+  consideredStageStartedAt?: number;
+  /** Set when every §18 rule allowed this stage to be announced. */
+  milestone?: { stage: string; durationMs: number; endedAt: number };
+}
+
+/**
+ * Pick the next milestone from a job's stage timeline (§18).
+ *
+ * A milestone is a stage that **ended**, lasted at least a minute, is not one
+ * already considered, and arrives at least three minutes after the previous
+ * milestone. The cap is checked first so a job that already spent its three
+ * milestones stops scanning its history.
+ */
+export function selectMilestone(input: {
+  stageHistory: readonly StageSegment[];
+  lastConsideredStageStartedAt?: number;
+  milestonesSent: number;
+  lastMilestoneEndedAt?: number;
+}): MilestoneSelection {
+  if (input.milestonesSent >= MILESTONE_MAX_PER_JOB) return {};
+  const closed = input.stageHistory.filter((segment) => segment.endedAt !== undefined);
+  const latest = closed[closed.length - 1];
+  if (!latest?.endedAt) return {};
+  if (
+    input.lastConsideredStageStartedAt !== undefined &&
+    latest.startedAt <= input.lastConsideredStageStartedAt
+  ) {
+    return {};
+  }
+
+  const consideredStageStartedAt = latest.startedAt;
+  const durationMs = latest.endedAt - latest.startedAt;
+  if (durationMs < MILESTONE_MIN_STAGE_MS) return { consideredStageStartedAt };
+  if (
+    input.lastMilestoneEndedAt !== undefined &&
+    latest.endedAt - input.lastMilestoneEndedAt < MILESTONE_MIN_GAP_MS
+  ) {
+    return { consideredStageStartedAt };
+  }
+  return {
+    consideredStageStartedAt,
+    milestone: { stage: latest.stage, durationMs, endedAt: latest.endedAt },
+  };
+}
+
+/**
+ * A final update that could not reach its chat, kept for the next inbound message.
+ *
+ * Only ever a result: a progress line or a milestone is worth nothing once it is
+ * stale, so the queue refuses them by construction (the sink only calls this on
+ * `phase: 'final'`).
+ */
+export interface UnavailableJobResult {
+  jobId: string;
+  channel: string;
+  chatId: string;
+  sessionId?: string | null;
+  /** Already formatted result text; the late note is added when it is sent. */
+  text: string;
+}
+
+/** How the sink hands an undeliverable result to the persistent queue. */
+export type JobResultQueueWriter = (result: UnavailableJobResult) => void;
 
 export interface DeliverJobUpdateDeps {
   logger: Logger;

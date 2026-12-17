@@ -57,6 +57,12 @@ describe('handleCommand (shared)', () => {
     expect(await handleCommand('/unknown', 's1', deps)).toBeNull();
   });
 
+  it('no longer treats /bot as a command', async () => {
+    // §18: one bot per channel, so there is nothing to switch. The message falls
+    // through to the agent, whose worker tools handle stop/status/rerun.
+    expect(await handleCommand('/bot list', 's1', deps)).toBeNull();
+  });
+
   it('treats commands case-insensitively', async () => {
     const result = await handleCommand('/CLEAR', 's1', deps);
     expect(result).not.toBeNull();

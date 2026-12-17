@@ -41,13 +41,21 @@ import { WorkerHealthProbe } from '../../bots/health.js';
 import { SshTransport, type WorkerTransport } from '../../bots/ssh-transport.js';
 import { RequesterIdentityStore } from '../../bots/requester-identity.js';
 import {
+  channelCapability,
   decideJobUpdateMode,
   deliverJobUpdate,
+  formatJobMilestoneText,
+  formatQueuedResultText,
+  formatJobResultText,
+  formatJobStartText,
   formatJobUpdateText,
   PASSIVE_PROGRESS_MAX_MESSAGES,
+  selectMilestone,
+  type JobResultQueueWriter,
   type JobUpdateSender,
   type JobUpdateTaskView,
 } from '../../channel/bot-delivery.js';
+import { BotResultQueueRepository } from '../../memory/repositories/bot-result-queue-repository.js';
 import type { CronDeliveryRegistry } from '../../cron/delivery-registry.js';
 import { createJobWaker, type JobWakeRequest } from '../../bots/job-wake.js';
 import type { WorkerJobRepository } from '../../memory/repositories/worker-job-repository.js';
@@ -90,6 +98,25 @@ export interface BotRuntime {
   botRepository: BotRepository;
   /** Worker rows (status / last sighting) behind the settings table (§16.6 ②). */
   workerRepository: WorkerRepository;
+  /**
+   * Results a channel could not push (§18), one row per job at most. The
+   * WebUI's inbox can now show one, and `flushQueuedResults` is its only sender.
+   */
+  resultQueue: BotResultQueueRepository;
+  /**
+   * Deliver this chat's queued results, called on its next inbound message.
+   *
+   * Fire-and-forget from the inbound path: the new reply must not wait for a
+   * queued send, and a failure simply leaves the row for the following message.
+   * A row is deleted only after its send succeeded, so a result is never lost
+   * and never repeated.
+   */
+  flushQueuedResults(input: {
+    channel: string;
+    chatId: string;
+    /** This inbound message id, so QQ can answer inside the window it opened. */
+    triggerMsgId?: string;
+  }): Promise<void>;
   /**
    * The bot's five tools (§5.3), converted per turn through the same adapter the
    * platform registry uses, so their schemas and policy hooks are identical to
@@ -196,6 +223,9 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
   );
 
   const requesterIdentity = new RequesterIdentityStore();
+  // One row per job at most: the table's primary key is the job id, so a
+  // result retried after a failed wake replaces itself instead of repeating.
+  const resultQueue = new BotResultQueueRepository(db);
 
   const router = new BotRouter({ botRepository: botServices.botRepository, logger });
   // One transport for the plane and the probe: it owns the ControlMaster socket
@@ -303,21 +333,34 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     // exactly as it did before chat delivery existed.
     ...(jobDelivery
       ? {
-          jobUpdates: createJobUpdates(jobDelivery, logger, (jobId) => {
-            // A process that is going down cannot run a turn: the plane has already
-            // written `pending` (v44), and the next boot delivers the notice with
-            // the status the shutdown sweep gives the row (`orphaned`).
-            if (shuttingDown) {
-              logger.debug({ jobId }, '[bots] wake deferred to the next boot');
-              return;
-            }
-            // Fire-and-forget by design: the wake runs a whole agent turn, and the
-            // plane's sink chain must not be held open by it. `wakeJob` absorbs its
-            // own failures — a push is a side effect of the job, never a dependency.
-            void wakeJob(jobId).catch((err: unknown) => {
-              logger.warn({ err, jobId }, '[bots] wake task failed');
-            });
-          }),
+          jobUpdates: createJobUpdates(
+            jobDelivery,
+            logger,
+            (jobId) => {
+              // A process that is going down cannot run a turn: the plane has already
+              // written `pending` (v44), and the next boot delivers the notice with
+              // the status the shutdown sweep gives the row (`orphaned`).
+              if (shuttingDown) {
+                logger.debug({ jobId }, '[bots] wake deferred to the next boot');
+                return;
+              }
+              // Fire-and-forget by design: the wake runs a whole agent turn, and the
+              // plane's sink chain must not be held open by it. `wakeJob` absorbs its
+              // own failures — a push is a side effect of the job, never a dependency.
+              void wakeJob(jobId).catch((err: unknown) => {
+                logger.warn({ err, jobId }, '[bots] wake task failed');
+              });
+            },
+            // The result could not be pushed: keep it for the chat's next inbound
+            // message (§18). Progress and milestones are never queued.
+            (result) => {
+              try {
+                resultQueue.enqueue(result);
+              } catch (err) {
+                logger.warn({ err, jobId: result.jobId }, '[bots] could not queue a result');
+              }
+            },
+          ),
         }
       : {}),
   });
@@ -402,6 +445,9 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     wake: (jobId) => wakeJob(jobId),
   });
 
+  /** Chats whose queue is being delivered right now; a second inbound message waits. */
+  const flushingChats = new Set<string>();
+
   return {
     router,
     plane,
@@ -410,6 +456,55 @@ export function createBotRuntime(input: BotRuntimeInput): BotRuntime | undefined
     workerJobRepository: botServices.workerJobRepository,
     botRepository: botServices.botRepository,
     workerRepository: botServices.workerRepository,
+    resultQueue,
+    async flushQueuedResults({ channel, chatId, triggerMsgId }): Promise<void> {
+      if (!jobDelivery) return;
+      const key = `${channel}:${chatId}`;
+      if (flushingChats.has(key)) return;
+      const rows = resultQueue.listForChat(channel, chatId);
+      if (rows.length === 0) return;
+      const client = jobDelivery.get(channel);
+      if (!client) return;
+      flushingChats.add(key);
+      try {
+        for (const row of rows) {
+          const text = formatQueuedResultText(row.text);
+          try {
+            if (client.deliverJobUpdate) {
+              await client.deliverJobUpdate({
+                chatId,
+                text,
+                jobId: row.job_id,
+                phase: 'final',
+                mode: triggerMsgId ? 'passive' : 'active',
+                ...(triggerMsgId ? { triggerMsgId } : {}),
+              });
+            } else if (client.deliverNotice) {
+              await client.deliverNotice({ chatId, text });
+            } else {
+              logger.debug(
+                { channel, chatId },
+                '[bots] channel has no path for a queued result — keeping it',
+              );
+              return;
+            }
+          } catch (err) {
+            resultQueue.recordFailure(row.job_id, err instanceof Error ? err.message : String(err));
+            logger.warn(
+              { err, jobId: row.job_id, channel, chatId },
+              '[bots] queued result still could not be delivered',
+            );
+            continue;
+          }
+          // Only a successful send deletes the row: a failed one is retried on the
+          // chat's next message instead of being lost.
+          resultQueue.markDelivered(row.job_id);
+          logger.info({ jobId: row.job_id, channel, chatId }, '[bots] queued result delivered');
+        }
+      } finally {
+        flushingChats.delete(key);
+      }
+    },
     workerToolsFor,
     /**
      * Ask the workers what happened to the jobs a previous process left running.
@@ -675,12 +770,12 @@ function syncRegistry(
  *    chat (and QQ counts a passive reply per message, so the order is visible).
  *    The chain is created per job by the factory, so it needs no bookkeeping and
  *    dies with the job.
- *  - **the completion is the message, progress is the extra.** A channel with a
- *    card client (QQ, WebUI) sees throttled progress; every other channel only
- *    has the plain-text `deliverNotice`, where a line every 3 s is a log stream
- *    in the chat rather than a status — so there progress is skipped and the job
- *    speaks once, at the end. QQ's passive window additionally allows five
- *    messages, so progress stops at four and the fifth is the summary.
+ *  - **the WebUI keeps its stream; IM gets three shapes (§18).** A client with
+ *    `taskView` (the WebUI) receives every throttled update exactly as before.
+ *    A text-only chat receives at most one start line, milestone lines for
+ *    stages that ended after lasting a minute (passive window only, max three,
+ *    three minutes apart) and the result. QQ's passive window allows five
+ *    messages, so start + three milestones + result is the whole budget.
  *  - **a failure is logged, never rethrown into the job.** `deliverJobUpdate`
  *    already swallows channel errors; the chain is also terminated with a
  *    `catch`, so one rejection cannot chain every later update for that job off a
@@ -699,6 +794,12 @@ export function createJobUpdates(
    * id rather than the plan.
    */
   onFinished?: (jobId: string) => void,
+  /**
+   * Where a result goes when its chat cannot be reached: a channel with no
+   * proactive push (WeChat) or a send that failed (QQ's quota). The queue
+   * delivers it on that chat's next inbound message; progress is never queued.
+   */
+  enqueue?: JobResultQueueWriter,
 ): WorkerJobUpdateSinkFactory {
   const send: JobUpdateSender = async (target) => {
     const client = registry.get(target.channel);
@@ -740,24 +841,25 @@ export function createJobUpdates(
       );
       return undefined;
     }
-    // A card client renders a job update as a card; `deliverNotice` renders it as
-    // chat text. Only the card is a status line (§16.4).
-    const hasCard = client.deliverJobUpdate !== undefined;
-    // Only a client that renders the task view can use a lifecycle tick: on a
-    // text-only channel it is a message that says nothing new.
+    // Only a client that renders the task view keeps the 3 s stream: on a
+    // text-only chat it is a log tail, and §18 replaces it with start/milestone/result.
     const hasTaskView = client.taskView === true;
+    const capability = channelCapability(job.channel);
 
     let pending: Promise<void> = Promise.resolve();
     /** Passive sends this job has spent on QQ's five-message window (§8). */
     let passiveSent = 0;
+    /** The IM start line went out; the next progress update may be a milestone. */
+    let startSent = false;
+    /** Milestones this job has sent (§18 caps them at three). */
+    let milestonesSent = 0;
+    /** When the last milestone's stage ended; the three-minute gap is measured from it. */
+    let lastMilestoneEndedAt: number | undefined;
+    /** Newest closed stage already examined, so a short one is not revisited. */
+    let lastConsideredStageStartedAt: number | undefined;
 
     return (update) => {
       const phase = update.phase === 'finished' ? 'final' : 'progress';
-      // Nothing to say yet on a channel without a card: it hears from the job once.
-      if (phase === 'progress' && !hasCard) return;
-      // A state tick (dispatched / queued / started / heartbeat) is for a client
-      // that draws the task; a text channel would spend a message on it.
-      if (phase === 'progress' && update.kind === 'state' && !hasTaskView) return;
       const text = formatJobUpdateText({
         jobId: job.jobId,
         phase,
@@ -805,24 +907,95 @@ export function createJobUpdates(
             );
             return;
           }
-          const delivered = await deliverJobUpdate(
-            { logger, send },
-            {
+
+          const sendText = async (body: string): Promise<boolean> =>
+            deliverJobUpdate(
+              { logger, send },
+              {
+                channel: job.channel,
+                chatId: job.chatId,
+                jobId: job.jobId,
+                phase,
+                text: body,
+                triggerMsgId: job.triggerMsg,
+                startedAt: job.startedAt,
+                task,
+              },
+            );
+
+          // The WebUI (a taskView client) is unchanged: every throttled update.
+          if (hasTaskView) {
+            const delivered = await sendText(text);
+            if (delivered && mode === 'passive') passiveSent += 1;
+            if (phase === 'final') onFinished?.(job.jobId);
+            return;
+          }
+
+          if (phase === 'progress') {
+            // A closed window has nothing to say; a start line is never pushed.
+            if (mode === 'skip') return;
+            if (!startSent) {
+              if (await sendText(formatJobStartText({ jobId: job.jobId, title: job.title }))) {
+                startSent = true;
+                if (mode === 'passive') passiveSent += 1;
+              }
+              return;
+            }
+            // Milestones live inside the passive window only (§18): an active
+            // push would spend quota on a line nobody asked for.
+            if (mode !== 'passive') return;
+            const selection = selectMilestone({
+              stageHistory: update.stageHistory ?? [],
+              lastConsideredStageStartedAt,
+              milestonesSent,
+              lastMilestoneEndedAt,
+            });
+            if (selection.consideredStageStartedAt !== undefined) {
+              lastConsideredStageStartedAt = selection.consideredStageStartedAt;
+            }
+            if (!selection.milestone) return;
+            const sent = await sendText(
+              formatJobMilestoneText({
+                stage: selection.milestone.stage,
+                elapsedMs: selection.milestone.endedAt - job.startedAt,
+              }),
+            );
+            if (sent) {
+              milestonesSent += 1;
+              lastMilestoneEndedAt = selection.milestone.endedAt;
+              passiveSent += 1;
+            }
+            return;
+          }
+
+          // Final. A channel with no proactive push has nowhere to send it: the
+          // queue hands it to the chat's next inbound message instead of losing it.
+          const resultText = formatJobResultText({
+            jobId: job.jobId,
+            line: update.line,
+            elapsedMs: update.elapsedMs,
+            ...(update.status ? { status: update.status } : {}),
+            ...(update.exitCode !== undefined ? { exitCode: update.exitCode } : {}),
+          });
+          const queueResult = (): void =>
+            enqueue?.({
+              jobId: job.jobId,
               channel: job.channel,
               chatId: job.chatId,
-              jobId: job.jobId,
-              phase,
-              text,
-              triggerMsgId: job.triggerMsg,
-              startedAt: job.startedAt,
-              task,
-            },
-          );
-          if (delivered && mode === 'passive') passiveSent += 1;
-          // The human has been told; the conversation can now answer for itself.
-          // Fire-and-forget: a wake runs a whole turn and must not hold the job's
-          // sink open (the plane never awaits a sink, but the chain would).
-          if (phase === 'final') onFinished?.(job.jobId);
+              sessionId: job.sessionId,
+              text: resultText,
+            });
+          if (mode === 'active' && !capability.canProactive) {
+            queueResult();
+          } else {
+            const delivered = await sendText(resultText);
+            if (!delivered) queueResult();
+            else if (mode === 'passive') passiveSent += 1;
+          }
+          // The human has been told (or the result is safely queued); the
+          // conversation can now answer for itself. Fire-and-forget: a wake runs a
+          // whole turn and must not hold the job's sink open.
+          onFinished?.(job.jobId);
         })
         .catch((err: unknown) => {
           logger.debug({ err, jobId: job.jobId }, '[bots] job update failed — chain continues');

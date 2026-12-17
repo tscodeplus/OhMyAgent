@@ -31,6 +31,7 @@ import { migrateV43 } from './migration-v43.js';
 import { migrateV44 } from './migration-v44.js';
 import { migrateV45 } from './migration-v45.js';
 import { migrateV46 } from './migration-v46.js';
+import { migrateV47 } from './migration-v47.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -437,6 +438,17 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V46] worker_jobs.timeout_ms migration failed — continuing');
+  }
+
+  // v47: `bot_result_queue` — a final result a channel could not push waits for
+  // the chat's next inbound message instead of being lost (§18).
+  try {
+    const v47Result = migrateV47(db);
+    if (v47Result.created) {
+      logger.info('[V47] Bot result queue: created bot_result_queue');
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V47] bot_result_queue migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time
