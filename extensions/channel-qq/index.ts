@@ -31,7 +31,7 @@ import { resolveQQConfig } from './qq-config.js';
 import { QQAuth } from './qq-auth.js';
 import { QQGateway } from './qq-gateway.js';
 import { setupMessageHandlers } from './message-handler.js';
-import { sendReply, sendChunkedText, type QQTarget } from './send-message.js';
+import { sendReply, sendChunkedText, sendJobUpdateText, type QQTarget } from './send-message.js';
 import type { QQConfig } from './qq-types.js';
 import { registerQqQrRoutes } from './qq-qr.js';
 import { createQQUserQuestionSender } from './user-question-sender.js';
@@ -127,7 +127,9 @@ export default function (api: ExtensionAPI): void {
       async deliverJobUpdate({ chatId, text, mode, triggerMsgId }) {
         const target = qqTarget(chatId);
         if (mode === 'passive' && triggerMsgId) target.replyToMessageId = triggerMsgId;
-        await sendChunkedText(gateway, text, target, qqConfig.textLimit, {
+        // Rejects when nothing was sent, so the core queues the final result
+        // instead of treating a quota/permission failure as delivered.
+        await sendJobUpdateText(gateway, text, target, qqConfig.textLimit, {
           warn: (msg, err) => logger.warn({ err, chatId }, msg),
         });
       },
