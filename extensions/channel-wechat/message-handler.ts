@@ -259,7 +259,7 @@ export function setupMessageHandlers(
               sender.botToken,
               tokenEntry2.toUserId,
               tokenEntry2.token,
-              '✅ 已收到回答',
+              i18n.t('messages:question.answered'),
               config.textLimit,
               logger,
             ).catch(() => {});
@@ -681,14 +681,14 @@ async function processMessageMedia(
       if (transcribed.trim()) {
         result.finalText = transcribed.trim();
       } else {
-        result.finalText = `[已下载语音: ${voicePath}]`;
+        result.finalText = i18n.t('wechat:voiceSaved', { path: voicePath });
       }
     } catch (err) {
       logger.warn({ err }, 'WeChat voice transcription failed');
-      result.finalText = `[已下载语音: ${voicePath}]`;
+      result.finalText = i18n.t('wechat:voiceSaved', { path: voicePath });
     }
   } else if (voicePath) {
-    result.finalText = `[已下载语音: ${voicePath}]`;
+    result.finalText = i18n.t('wechat:voiceSaved', { path: voicePath });
   }
   if (images.length > 0) {
     result.images = images;

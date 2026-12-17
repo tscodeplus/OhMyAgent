@@ -1,0 +1,14 @@
+{
+  "quote": "[引用: {{text}}]",
+  "quotedMessage": "[引用消息]",
+  "voiceSaved": "[已下载语音: {{path}}]",
+  "qr": {
+    "title": "微信扫码登录",
+    "waiting": "📷 请使用微信扫码",
+    "scanned": "👀 已扫码，请在手机上确认",
+    "confirmed": "✅ 登录成功！",
+    "expired": "⏳ 二维码已过期，刷新页面重试",
+    "error": "⚠️ 网络错误，正在重试...",
+    "started": "✅ 登录成功！Bot 已启动"
+  }
+}

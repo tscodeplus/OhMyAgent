@@ -3,6 +3,7 @@ import { BaseReplyDispatcher } from '../../src/channel/reply-dispatcher-base.js'
 import { harnessApprovalRegistry } from '../../src/harness/harness-approval-registry.js';
 import type { Usage } from '../../src/app/types.js';
 import type { HarnessImprovementPrompt } from '../../src/harness/types.js';
+import { i18n } from '../../src/i18n/index.js';
 
 /** The smallest real subclass: records what the base asked it to send. */
 class FakeDispatcher extends BaseReplyDispatcher {
@@ -118,7 +119,7 @@ describe('BaseReplyDispatcher', () => {
     expect(footer.startsWith('\n\n')).toBe(true);
     expect(footer).toContain('OhMy');
     expect(footer).toContain('test/model');
-    expect(footer).toContain('耗时 ');
+    expect(footer).toContain(i18n.t('messages:footer.elapsed', { duration: '0.0s' }));
     expect(footer).toContain(' · ');
   });
 

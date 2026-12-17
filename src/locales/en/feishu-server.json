@@ -1,5 +1,9 @@
 {
   "rateLimited": "Too Many Requests",
+  "qr": {
+    "lark": "Scan with the Lark app to auto-create your bot",
+    "feishu": "Scan with the Feishu app to auto-create your bot"
+  },
   "tokenVerifyFailed": "token verification failed",
   "decryptFailed": "decryption failed",
   "signatureVerifyFailed": "signature verification failed",

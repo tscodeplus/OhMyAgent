@@ -25,6 +25,7 @@
 import QRCode from 'qrcode';
 import type { FastifyInstance } from 'fastify';
 import type { Logger } from 'pino';
+import { i18n } from '../../src/i18n/index.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -158,10 +159,7 @@ export function registerFeishuQrRoutes(server: FastifyInstance, logger: Logger):
         sessionId,
         qrcodeImageDataUrl,
         expiresIn: expireIn,
-        instructions:
-          region === 'lark'
-            ? 'Scan with the Lark app to auto-create your bot'
-            : '使用飞书 App 扫码即可自动创建机器人',
+        instructions: i18n.t(region === 'lark' ? 'feishu-server:qr.lark' : 'feishu-server:qr.feishu'),
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

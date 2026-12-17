@@ -884,6 +884,7 @@
       },
       "form": {
         "name": "Name",
+      "namePlaceholder": "MyBot",
         "command": "Command",
         "commandHint": "A single executable; leave blank to use npx",
         "args": "Arguments",

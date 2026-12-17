@@ -13,6 +13,7 @@
 import QRCode from 'qrcode';
 import type { FastifyInstance } from 'fastify';
 import type { Logger } from 'pino';
+import { i18n } from '../../src/i18n/index.js';
 
 const QQ_OPEN_PLATFORM_URL = 'https://q.qq.com';
 
@@ -40,8 +41,7 @@ export function registerQqQrRoutes(
         sessionId: 'qq-open-platform',
         qrcodeImageDataUrl,
         directUrl: QQ_OPEN_PLATFORM_URL,
-        instructions:
-          'Scan to open the QQ Open Platform. Create a bot, then paste the App ID and Client Secret below.',
+        instructions: i18n.t('qq:qr.instructions'),
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

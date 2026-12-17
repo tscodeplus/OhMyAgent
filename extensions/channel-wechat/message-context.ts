@@ -12,6 +12,7 @@
 import type { ChannelContext, MediaResource, MessageEnvelope } from '../../src/channel/types.js';
 import type { ILMessage, ILReferenceMessage } from './wechat-types.js';
 import { MessageItemType } from './wechat-types.js';
+import { i18n } from '../../src/i18n/index.js';
 
 /**
  * Convert a raw iLink ILMessage into a normalized ChannelContext.
@@ -44,8 +45,11 @@ export function buildMessageContext(msg: ILMessage): ChannelContext | null {
           // Handle media in ref_msg
           const refMediaNote = extractRefMsgMedia(ref);
 
-          const quotedPart = quotedText || refMediaNote || refTitle || '[Quoted message]';
-          const formatted = refText ? `[引用: ${quotedPart}]\n${refText}` : `[引用: ${quotedPart}]`;
+          const quotedPart =
+            quotedText || refMediaNote || refTitle || i18n.t('wechat:quotedMessage');
+          const formatted = refText
+            ? `${i18n.t('wechat:quote', { text: quotedPart })}\n${refText}`
+            : i18n.t('wechat:quote', { text: quotedPart });
 
           if (formatted) {
             textParts.push(formatted);

@@ -196,7 +196,7 @@ export abstract class BaseReplyDispatcher implements ReplyDispatcher {
     const parts: string[] = [];
     if (this.footerConfig.showAgentName && this.agentName) parts.push(this.agentName);
     if (this.footerConfig.showElapsed && this.startTime) {
-      parts.push(`耗时 ${formatElapsed(Date.now() - this.startTime)}`);
+      parts.push(i18n.t('messages:footer.elapsed', { duration: formatElapsed(Date.now() - this.startTime) }));
     }
     if (this.footerConfig.showModel && this.model) parts.push(this.model);
     const reasoning = formatReasoningStrength(this.reasoning, this.footerConfig);

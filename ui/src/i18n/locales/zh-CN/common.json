@@ -884,6 +884,7 @@
       },
       "form": {
         "name": "名称",
+      "namePlaceholder": "小D",
         "command": "命令",
         "commandHint": "一个可执行文件；留空默认使用 npx",
         "args": "参数",

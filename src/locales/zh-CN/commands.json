@@ -28,6 +28,8 @@
   "skill": {
     "notEnabled": "技能系统未启用",
     "noSkills": "当前没有已加载的技能",
+    "listItem": "- ${{id}}（或 /skill:{{id}}）— {{desc}}",
+    "invocation": "${{id}} 或 /skill:{{id}}",
     "list": "可用技能：\n{{list}}",
     "notFound": "未找到技能 \"{{name}}\"。使用 /skill 查看可用技能列表。",
     "info": "在消息中包含 {{command}} 来激活「{{name}}」技能。\n{{desc}}",

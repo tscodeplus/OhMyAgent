@@ -27,6 +27,7 @@ import { getQrcode, pollQrcodeStatus } from './wechat-auth.js';
 import { sendReply as sendWechatReply } from './send-message.js';
 import { sendChunkedText } from './wechat-sender.js';
 import { notifyStop } from './wechat-api.js';
+import { i18n } from '../../src/i18n/index.js';
 
 export default function (api: ExtensionAPI) {
   const config = api.getConfig();
@@ -402,12 +403,18 @@ img{max-width:300px;border:2px solid #ccc;border-radius:8px;margin:20px}
 .expired{background:#f8d7da;color:#721c24}
 .error{background:#f8d7da;color:#721c24}</style></head>
 <body>
-<h3>&#x5FAE;&#x4FE1;&#x626B;&#x7801;&#x767B;&#x5F55;</h3>
+<h3>${i18n.t('wechat:qr.title')}</h3>
 <img src="${result.qrcodeImageDataUrl}" alt="QR Code" id="qr">
 <div id="status" class="waiting">&#x8BF7;&#x4F7F;&#x7528;&#x5FAE;&#x4FE1;&#x626B;&#x7801;</div>
 <script>
 const statusEl = document.getElementById('status');
-var labels = { waiting: '\u{1F4F7} 请使用微信扫码', scanned: '\u{1F440} 已扫码，请在手机上确认', confirmed: '✅ 登录成功！', expired: '⏳ 二维码已过期，刷新页面重试', error: '⚠️ 网络错误，正在重试...' };
+var labels = ${JSON.stringify({
+  waiting: i18n.t('wechat:qr.waiting'),
+  scanned: i18n.t('wechat:qr.scanned'),
+  confirmed: i18n.t('wechat:qr.confirmed'),
+  expired: i18n.t('wechat:qr.expired'),
+  error: i18n.t('wechat:qr.error'),
+})};
 function poll() {
   fetch('/wechat/login/poll', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({qrcodeId:'${result.qrcodeId}'}) })
     .then(r => r.json())
@@ -416,7 +423,7 @@ function poll() {
       statusEl.textContent = labels[data.status] || data.status;
       // Bot activation happens server-side on confirm (poll response carries no token).
       if (data.status === 'confirmed') {
-        statusEl.textContent = '✅ 登录成功！Bot 已启动';
+        statusEl.textContent = ${JSON.stringify(i18n.t('wechat:qr.started'))};
       } else if (data.status !== 'expired') {
         setTimeout(poll, 2000);
       }

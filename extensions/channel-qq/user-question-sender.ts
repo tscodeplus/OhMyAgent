@@ -15,6 +15,7 @@ import type { UserQuestionSender, UserQuestionOption } from '../../src/agent/use
 import type { QQGateway } from './qq-gateway.js';
 import { sendKeyboardMessage, sendChunkedText } from './send-message.js';
 import { buildQuestionKeyboard } from './qq-keyboard.js';
+import { i18n } from '../../src/i18n/index.js';
 
 export interface QQUserQuestionDeps {
   gateway: QQGateway;
@@ -41,7 +42,7 @@ export function createQQUserQuestionSender(deps: QQUserQuestionDeps): UserQuesti
       let markdown = `**🤔 ${question}**`;
 
       if (options && options.length > 0) {
-        markdown += '\n\n_你也可以直接回复文字回答_';
+        markdown += `\n\n_${i18n.t('messages:question.replyHint')}_`;
 
         const keyboard = buildQuestionKeyboard(requestId, options);
 
@@ -59,7 +60,7 @@ export function createQQUserQuestionSender(deps: QQUserQuestionDeps): UserQuesti
         }
       } else {
         // No options — send text message only
-        markdown += '\n\n_请直接回复你的回答_';
+        markdown += `\n\n_${i18n.t('messages:question.replyPrompt')}_`;
         try {
           await sendChunkedText(gateway, markdown, target, 2000);
           return undefined;

@@ -1,5 +1,12 @@
 {
   "media": {
+  "question": {
+    "optionsPrompt": "Reply with an option number or type your answer:",
+    "replyHint": "You can also just reply with text",
+    "replyPrompt": "Just reply with your answer.",
+    "answered": "✅ Answer received",
+    "resolved": "🤔 **Question resolved**\n\n✅ Answer: {{answer}}"
+  },
     "imageSent": "[User sent an image]",
     "fileSent": "📎 File attachment received: {{name}}",
     "audioSent": "[Voice message {{duration}}s]",
@@ -44,6 +51,8 @@
     "rejectedOnce": "Rejected (this time)"
   },
   "footer": {
+    "cacheHit": "cache hit {{percent}}%",
+    "elapsed": "elapsed {{duration}}",
     "reasoningLevels": {
       "off": "off",
       "minimal": "minimal",

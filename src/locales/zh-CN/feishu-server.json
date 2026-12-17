@@ -1,5 +1,9 @@
 {
   "rateLimited": "请求过于频繁",
+  "qr": {
+    "lark": "Scan with the Lark app to auto-create your bot",
+    "feishu": "使用飞书 App 扫码即可自动创建机器人"
+  },
   "tokenVerifyFailed": "令牌验证失败",
   "decryptFailed": "解密失败",
   "signatureVerifyFailed": "签名验证失败",

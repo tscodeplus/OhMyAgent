@@ -195,7 +195,7 @@ export default function BotConfigDialog({
               label={t('settings.bots.form.name')}
               required
               value={form.name}
-              placeholder="小D"
+              placeholder={t('settings.bots.form.namePlaceholder')}
               onChange={(event) => patch({ name: event.target.value })}
             />
             <Select

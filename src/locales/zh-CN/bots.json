@@ -4,7 +4,7 @@
     "finished": "{{icon}} {{id}} —— {{status}} · {{elapsed}} · 退出码 {{exit}}\n{{lines}}",
     "start": "▶ 任务开始 · {{title}}\njob {{id}}",
     "milestone": "· 阶段 {{stage}} · 已跑 {{elapsed}}",
-    "result": "■ 结果 {{status}} · {{elapsed}} · 退出码 {{exit}}\n{{tailLabel}}\n{{lines}}\njob {{id}}",
+    "result": "■ 结果 {{status}} · {{elapsed}} · 退出码 {{exit}}\n{{tail}}\njob {{id}}",
     "tailLabel": "…最后几行输出：",
     "queued": "（补发：这条结果当时没能送达）",
     "noOutput": "（无输出）"

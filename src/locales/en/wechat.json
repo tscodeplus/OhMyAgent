@@ -1,0 +1,14 @@
+{
+  "quote": "[Quoted: {{text}}]",
+  "quotedMessage": "[Quoted message]",
+  "voiceSaved": "[Voice saved: {{path}}]",
+  "qr": {
+    "title": "Sign in to WeChat by QR code",
+    "waiting": "📷 Scan with WeChat",
+    "scanned": "👀 Scanned - confirm on your phone",
+    "confirmed": "✅ Signed in!",
+    "expired": "⏳ The QR code expired - refresh the page",
+    "error": "⚠️ Network error, retrying...",
+    "started": "✅ Signed in! The bot is running"
+  }
+}

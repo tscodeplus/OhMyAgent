@@ -1,5 +1,12 @@
 {
   "media": {
+  "question": {
+    "optionsPrompt": "请回复以下选项编号或直接输入你的回答：",
+    "replyHint": "你也可以直接回复文字回答",
+    "replyPrompt": "请直接回复你的回答。",
+    "answered": "✅ 已收到回答",
+    "resolved": "🤔 **问题已解决**\n\n✅ 回答: {{answer}}"
+  },
     "imageSent": "[用户发送了图片]",
     "fileSent": "📎 收到文件附件: {{name}}",
     "audioSent": "[用户发送了一条语音消息{{duration}}秒]",
@@ -44,6 +51,8 @@
     "rejectedOnce": "已拒绝（仅此次）"
   },
   "footer": {
+    "cacheHit": "缓存命中 {{percent}}%",
+    "elapsed": "耗时 {{duration}}",
     "reasoningLevels": {
       "off": "关闭",
       "minimal": "最小",

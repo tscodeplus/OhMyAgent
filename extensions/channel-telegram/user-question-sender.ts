@@ -14,6 +14,7 @@
 import type { UserQuestionSender, UserQuestionOption } from '../../src/agent/user-question-port.js';
 import { encodeCallbackAction } from './inline-keyboard.js';
 import type { Bot } from 'grammy';
+import { i18n } from '../../src/i18n/index.js';
 
 export function createTelegramUserQuestionSender(bot: Bot): UserQuestionSender {
   return {
@@ -28,7 +29,7 @@ export function createTelegramUserQuestionSender(bot: Bot): UserQuestionSender {
       let text = `🤔 **${escapeHtml(question)}**`;
 
       if (options && options.length > 0) {
-        text += '\n\n_你也可以直接回复文字回答_';
+        text += `\n\n_${i18n.t('messages:question.replyHint')}_`;
 
         // Each option in its own row to avoid horizontal truncation
         const keyboard = {
@@ -51,7 +52,7 @@ export function createTelegramUserQuestionSender(bot: Bot): UserQuestionSender {
         return String(msg.message_id);
       } else {
         // No options — just prompt for text reply
-        text += '\n\n_请直接回复你的回答_';
+        text += `\n\n_${i18n.t('messages:question.replyPrompt')}_`;
         const msg = await bot.api.sendMessage(chatIdNum, text, {
           parse_mode: 'HTML',
         });
@@ -73,7 +74,7 @@ export function createTelegramUserQuestionSender(bot: Bot): UserQuestionSender {
         await bot.api.editMessageText(
           chatIdNum,
           messageIdNum,
-          `🤔 **问题已解决**\n\n✅ 回答: ${escapeHtml(answer)}`,
+          i18n.t('messages:question.resolved', { answer: escapeHtml(answer) }),
           { parse_mode: 'HTML', reply_markup: undefined },
         );
       } catch {

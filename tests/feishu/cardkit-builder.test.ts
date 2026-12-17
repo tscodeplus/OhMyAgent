@@ -154,7 +154,7 @@ describe('buildCompletedCard', () => {
 
     const footerEl = elements[elements.length - 1];
     expect(footerEl.content).toContain('↓ 140 ↑ 50');
-    expect(footerEl.content).toContain('缓存命中 21.4%');
+    expect(footerEl.content).toContain(i18n.t('messages:footer.cacheHit', { percent: '21.4' }));
   });
 
   it('hides token usage and cache hit rate when footer config disables them', () => {
@@ -182,7 +182,7 @@ describe('buildCompletedCard', () => {
 
     const footerEl = elements[elements.length - 1];
     expect(footerEl.content).not.toContain('↓ 140 ↑ 50');
-    expect(footerEl.content).not.toContain('缓存命中');
+    expect(footerEl.content).not.toContain(i18n.t('messages:footer.cacheHit', { percent: '21.4' }));
   });
 });
 

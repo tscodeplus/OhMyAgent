@@ -331,14 +331,17 @@ export interface JobResultTextInput {
 /** The final IM message: status, elapsed, exit code, last lines, job id. */
 export function formatJobResultText(input: JobResultTextInput): string {
   const label = i18n.t('bots:update.tailLabel');
+  const body = input.line.trim() || i18n.t('bots:update.noOutput');
   return i18n.t('bots:update.result', {
     id: input.jobId,
     status: input.status ?? 'error',
     elapsed: formatElapsed(input.elapsedMs),
     exit: input.exitCode === null || input.exitCode === undefined ? '—' : input.exitCode,
-    // Italic where the channel renders it (QQ, WeChat); the bare label elsewhere.
-    tailLabel: input.markdown ? `*${label}*` : label,
-    lines: input.line.trim() || i18n.t('bots:update.noOutput'),
+    // The tail is verbatim output, so a channel that renders markdown gets it
+    // as a code block - WeChat renders fenced blocks reliably while emphasis
+    // around CJK punctuation is a lottery (the `**`/`*` did not show). Every
+    // other channel gets the bare label line.
+    tail: input.markdown ? `\`\`\`\n${label}\n${body}\n\`\`\`` : `${label}\n${body}`,
   });
 }
 

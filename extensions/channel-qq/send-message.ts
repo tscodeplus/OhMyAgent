@@ -395,11 +395,11 @@ function buildApprovalMarkdown(
   risk: 'low' | 'medium' | 'high',
   reason?: string,
 ): string {
-  const riskLabelMap: Record<string, string> = { low: '低', medium: '中', high: '高' };
+  const riskLabel = i18n.t(`qq-approval:risk${risk.charAt(0).toUpperCase()}${risk.slice(1)}`);
   const title = i18n.t(getApprovalTitleKey(command));
   const truncated = command.length > 100 ? command.slice(0, 100) + '...' : command;
-  let md = `**${title}**\n\n\`${truncated}\`\n\n风险: **${riskLabelMap[risk] ?? risk}**`;
-  if (reason) md += `\n原因: ${reason}`;
+  let md = `**${title}**\n\n\`${truncated}\`\n\n${i18n.t('qq-approval:field.risk')}: **${riskLabel}**`;
+  if (reason) md += `\n${i18n.t('qq-approval:field.reason')}: ${reason}`;
   return md;
 }
 

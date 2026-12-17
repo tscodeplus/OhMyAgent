@@ -24,7 +24,7 @@ export function formatUsageSummary(usage?: Usage, footerConfig?: FooterConfig): 
 
   const hitRate = computeCacheHitRate(usage);
   if ((footerConfig?.showCacheHitRate ?? false) && hitRate !== undefined) {
-    parts.push(`缓存命中 ${(hitRate * 100).toFixed(1)}%`);
+    parts.push(i18n.t('messages:footer.cacheHit', { percent: (hitRate * 100).toFixed(1) }));
   }
 
   return parts.length > 0 ? parts.join(' · ') : undefined;

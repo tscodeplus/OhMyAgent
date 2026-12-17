@@ -15,6 +15,7 @@
 import type { UserQuestionSender, UserQuestionOption } from '../../src/agent/user-question-port.js';
 import { sendChunkedText } from './wechat-sender.js';
 import type { Logger } from 'pino';
+import { i18n } from '../../src/i18n/index.js';
 
 export interface WechatUserQuestionDeps {
   apiBase: string;
@@ -38,12 +39,12 @@ export function createWechatUserQuestionSender(deps: WechatUserQuestionDeps): Us
       let text = `🤔 **${question}**`;
 
       if (options && options.length > 0) {
-        text += '\n\n请回复以下选项编号或直接输入你的回答：';
+        text += `\n\n${i18n.t('messages:question.optionsPrompt')}`;
         for (let i = 0; i < options.length; i++) {
           text += `\n${i + 1}. ${options[i].label}`;
         }
       } else {
-        text += '\n\n请直接回复你的回答。';
+        text += `\n\n${i18n.t('messages:question.replyPrompt')}`;
       }
 
       try {

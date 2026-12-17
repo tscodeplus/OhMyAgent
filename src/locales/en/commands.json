@@ -28,6 +28,8 @@
   "skill": {
     "notEnabled": "Skill system is not enabled",
     "noSkills": "No skills currently loaded",
+    "listItem": "- ${{id}} (or /skill:{{id}}) — {{desc}}",
+    "invocation": "${{id}} or /skill:{{id}}",
     "list": "Available skills:\n{{list}}",
     "notFound": "Skill \"{{name}}\" not found. Use /skill to view the available skills.",
     "info": "Include {{command}} in your message to activate the 「{{name}}」 skill.\n{{desc}}",
