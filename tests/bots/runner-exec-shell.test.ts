@@ -89,6 +89,18 @@ describe('runner exec interpreter', () => {
     expect(result.stderr).toContain('check ok (bash via bash)');
   });
 
+  it.skipIf(!HAS_POWERSHELL)('passes non-ASCII PowerShell output through as UTF-8', () => {
+    // A redirected stdout defaults to the console's ANSI code page (936 on a
+    // Chinese system), which turned `Get-ChildItem` dates into `����` in the job
+    // tail. The preamble pins the output encoding, so the bytes the gateway
+    // reads are the UTF-8 it decodes.
+    const result = run(['--exec-file', '-', '--exec-shell', 'powershell'], "'上午 10:46:28'\n");
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('上午 10:46:28');
+    expect(result.stdout).not.toContain('\uFFFD');
+  });
+
   it.skipIf(!HAS_POWERSHELL)('--check exits 0 for PowerShell too', () => {
     const result = run(['--check', '--exec-shell', 'powershell']);
 

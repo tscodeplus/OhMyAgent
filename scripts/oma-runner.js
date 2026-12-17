@@ -872,7 +872,15 @@ async function runScript(opts, script, cwd, recorder) {
   // an <Objs> blob in mojibake. It is noise about *our* invocation, not about the
   // command, so it is switched off in the script preamble instead of filtered out
   // of the output (a filter would risk eating a real error).
-  const preamble = execShell === 'powershell' ? "$ProgressPreference = 'SilentlyContinue'\n" : '';
+  // `[Console]::OutputEncoding`: stdout here is a pipe, so Windows PowerShell
+  // falls back to the console's ANSI code page (936 on a Chinese system) and
+  // every non-ASCII character leaves as invalid UTF-8 - the `����` a job tail
+  // showed for a `Get-ChildItem` date. The gateway reads the stream as UTF-8,
+  // so the script writes UTF-8.
+  const preamble =
+    execShell === 'powershell'
+      ? "$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+      : '';
   const source = `${preamble}${script}`;
   const argv =
     execShell === 'bash'
