@@ -845,6 +845,28 @@ describe('worker plane stage ring (v45)', () => {
     expect(running[running.length - 1]?.stageHistory).toHaveLength(2);
   });
 
+  it('releases the directory lock when the row cannot be written', async () => {
+    // A dispatch takes the (worker, cwd) lock before it writes the row. If the
+    // write fails, the lock used to stay taken with no job behind it - every
+    // later dispatch on that directory queued forever behind a ghost.
+    const { plane, repo } = setup({ script: { lines: CODEX_LINES, exitCode: 0 } });
+    const original = repo.insert.bind(repo);
+    let failed = false;
+    repo.insert = ((...args: Parameters<typeof original>) => {
+      if (!failed) {
+        failed = true;
+        throw new Error('database is locked');
+      }
+      return original(...args);
+    }) as typeof repo.insert;
+
+    await expect(plane.run(dispatch())).rejects.toThrow('database is locked');
+
+    // The next job on the same directory runs instead of queueing.
+    const next = await plane.run(dispatch({ wait: true }));
+    expect(repo.findById(next.jobId)?.status).toBe('success');
+  });
+
   it('ends the stage timeline on the last line, even when the throttle dropped it', async () => {
     // The ring keeps one line per ≥3 s; a harness that ends within that window
     // would leave the timeline a sample short of the job's actual end.

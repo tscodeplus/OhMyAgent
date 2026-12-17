@@ -540,25 +540,34 @@ export class WorkerPlane {
     const startedAt = this.now();
     const { title, rootJobId, roundNo } = this.taskIdentity(input, jobId);
 
-    this.jobs.insert({
-      id: jobId,
-      botId: input.botId,
-      workerId: plan.workerId,
-      harness: plan.adapter.id,
-      prompt: input.prompt,
-      cwd: plan.cwd,
-      channel: input.channel,
-      chatId: input.chatId,
-      requestedBy: input.requestedBy,
-      status: slot ? 'running' : 'queued',
-      triggerMsg: input.triggerMsg ?? null,
-      startedAt,
-      sessionId: input.sessionId ?? null,
-      title,
-      rootJobId,
-      roundNo,
-      timeoutMs,
-    });
+    try {
+      this.jobs.insert({
+        id: jobId,
+        botId: input.botId,
+        workerId: plan.workerId,
+        harness: plan.adapter.id,
+        prompt: input.prompt,
+        cwd: plan.cwd,
+        channel: input.channel,
+        chatId: input.chatId,
+        requestedBy: input.requestedBy,
+        status: slot ? 'running' : 'queued',
+        triggerMsg: input.triggerMsg ?? null,
+        startedAt,
+        sessionId: input.sessionId ?? null,
+        title,
+        rootJobId,
+        roundNo,
+        timeoutMs,
+      });
+    } catch (err) {
+      // The lock was taken before the row existed, and nothing else would ever
+      // release it: every later dispatch on this directory would queue behind
+      // a job that cannot be found (and the boot sweep cannot see either).
+      slot?.();
+      this.lockHolders.delete(lockKey);
+      throw err;
+    }
 
     if (!slot) {
       // A queued job waits on an in-process lock, so "who holds it" is the only
