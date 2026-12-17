@@ -51,6 +51,7 @@ import {
   apiRequest,
 } from '../../../utils/api';
 import { formatRelativeTime } from '../../../lib/utils';
+import { apiRequestShared } from '../../../utils/api';
 import { useBotsOverview, invalidateBotsOverview } from '../../../state/bots-store';
 import type {
   BotBinding,
@@ -63,6 +64,7 @@ import type {
   WorkerConfigView,
 } from '../../../types/bots';
 import type { Agent } from '../../../types/agent';
+import type { Project } from '../../../types/project';
 
 /** Status pill for `workers.status` (unknown = never probed, §7.5). */
 function workerStatusClass(status: string): string {
@@ -94,6 +96,9 @@ export default function BotsSettings() {
   /** Claim form: the plan's "a new channel in 10 seconds" (§16.6 ①). */
   const [claimBotId, setClaimBotId] = useState('');
   const [claimChannel, setClaimChannel] = useState('feishu');
+  /** WebUI needs a space: its chat handle is `webui:<projectId>` (§16.6 ①). */
+  const [claimProjectId, setClaimProjectId] = useState('');
+  const [spaces, setSpaces] = useState<Project[]>([]);
   const [claiming, setClaiming] = useState(false);
   const { bots: knownBots, reload: reloadBots } = useBotsOverview();
   /** Latest probe per worker — per-harness presence lives only in a probe answer. */
@@ -146,6 +151,9 @@ export default function BotsSettings() {
     apiRequest<Agent[]>('/api/agents')
       .then(setAgents)
       .catch(() => setAgents([]));
+    apiRequestShared<Project[]>('/api/projects')
+      .then(setSpaces)
+      .catch(() => setSpaces([]));
   }, []);
 
   const onUnlink = useCallback(
@@ -167,21 +175,29 @@ export default function BotsSettings() {
 
   const onClaim = useCallback(async () => {
     const botId = claimBotId || knownBots[0]?.id;
-    // One binding per channel, covering every chat on it ('*'): no chat id is
-    // needed to say "this QQ bot is the 运维 bot". An exact chat binding
-    // written elsewhere still wins over it (BotRouter.resolve).
-    if (!botId || !claimChannel.trim()) return;
+    // An IM channel is bound whole ('*'): no chat id is needed to say "this QQ
+    // bot is the 运维 bot", and an exact chat binding written elsewhere still
+    // wins over it (BotRouter.resolve). WebUI has no single bot but one handle
+    // per space, so it must name the space.
+    const chatId =
+      claimChannel === 'webui' ? (claimProjectId ? `webui:${claimProjectId}` : '') : '*';
+    if (!botId || !claimChannel.trim() || !chatId) return;
     setClaiming(true);
     try {
-      await bindBotChat(botId, claimChannel.trim(), '*');
-      showToast(t('settings.bots.boundWholeChannel', { channel: claimChannel.trim() }), 'success');
+      await bindBotChat(botId, claimChannel.trim(), chatId);
+      showToast(
+        claimChannel === 'webui'
+          ? t('settings.bots.bound', { chat: chatId })
+          : t('settings.bots.boundWholeChannel', { channel: claimChannel.trim() }),
+        'success',
+      );
       await load();
     } catch {
       showToast(t('bots.job.actionFailed'), 'error');
     } finally {
       setClaiming(false);
     }
-  }, [claimBotId, claimChannel, knownBots, load, showToast, t]);
+  }, [claimBotId, claimChannel, claimProjectId, knownBots, load, showToast, t]);
 
   const onTest = useCallback(
     async (workerId: string) => {
@@ -445,6 +461,9 @@ export default function BotsSettings() {
                             <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
                               {t('settings.bots.wholeChannel')}
                             </span>
+                          ) : binding.chatId.startsWith('webui:') ? (
+                            (spaces.find((space) => `webui:${space.id}` === binding.chatId)?.name ??
+                            binding.chatId)
                           ) : (
                             binding.chatId
                           )}
@@ -508,18 +527,31 @@ export default function BotsSettings() {
                   compact
                   value={claimChannel}
                   onChange={(event) => setClaimChannel(event.target.value)}
-                  options={['feishu', 'telegram', 'wechat', 'qq'].map((channel) => ({
+                  options={['feishu', 'telegram', 'wechat', 'qq', 'webui'].map((channel) => ({
                     value: channel,
                     label: channel,
                   }))}
                 />
               </div>
+              {claimChannel === 'webui' && (
+                <div className="w-40">
+                  <Select
+                    compact
+                    value={claimProjectId}
+                    onChange={(event) => setClaimProjectId(event.target.value)}
+                    options={[
+                      { value: '', label: t('settings.bots.claimSpace') },
+                      ...spaces.map((space) => ({ value: space.id, label: space.name })),
+                    ]}
+                  />
+                </div>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
                 onClick={() => void onClaim()}
                 loading={claiming}
-                disabled={knownBots.length === 0}
+                disabled={knownBots.length === 0 || (claimChannel === 'webui' && !claimProjectId)}
               >
                 {t('settings.bots.claimAction')}
               </Button>
