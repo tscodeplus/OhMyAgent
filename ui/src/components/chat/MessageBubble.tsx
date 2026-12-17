@@ -12,6 +12,7 @@ import {
   Zap,
   CornerUpRight,
   ChevronRight,
+  Loader2,
 } from 'lucide-react';
 import type {
   Message,
@@ -794,14 +795,39 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                           ：<strong>{seg.name}</strong>
                         </span>
                       </div>
-                    ) : seg.type === 'task' && seg.jobId ? (
+                    ) : seg.type === 'task' ? (
                       // A dispatch in this turn: the same card the row's task
-                      // anchor draws after a reload, at the same position.
-                      <JobNoticeCard
-                        key={`task-${seg.jobId}-${i}`}
-                        jobId={seg.jobId}
-                        title={seg.title}
-                      />
+                      // anchor draws after a reload, at the same position. Until
+                      // the call reports its job the card is a placeholder - the
+                      // dispatch is visible from its start, not from its end.
+                      seg.jobId ? (
+                        <JobNoticeCard
+                          key={`task-${seg.jobId}-${i}`}
+                          jobId={seg.jobId}
+                          title={seg.title}
+                        />
+                      ) : (
+                        <div
+                          key={`task-${seg.toolCallId ?? i}`}
+                          className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                            seg.failed
+                              ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300'
+                              : 'border-neutral-200 bg-white text-neutral-500 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400'
+                          }`}
+                        >
+                          {seg.failed ? (
+                            <AlertTriangle size={13} className="shrink-0" />
+                          ) : (
+                            <Loader2 size={13} className="shrink-0 animate-spin" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate font-medium text-neutral-700 dark:text-neutral-200">
+                            {seg.title || t('bots.task.dispatching')}
+                          </span>
+                          <span className="shrink-0">
+                            {seg.failed ? t('bots.task.notStarted') : t('bots.task.dispatching')}
+                          </span>
+                        </div>
+                      )
                     ) : seg.type === 'guard' ? (
                       // Never a chat row: it surfaces here, in the trace. A job
                       // notice knows its job id, so it opens into that job's row

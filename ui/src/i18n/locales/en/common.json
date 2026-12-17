@@ -2159,6 +2159,8 @@
     "task": {
       "round": "Round {{round}}",
       "rounds": "Rounds",
+      "dispatching": "Dispatching…",
+      "notStarted": "Task not started",
       "stageHistory": "Stages",
       "stageRunning": "running",
       "silence": "No output for {{duration}}",

@@ -331,6 +331,15 @@ function isStreamOnlyCard(m: Message): boolean {
  */
 const GUARD_MESSAGE_PREFIX = 'guard-';
 
+/**
+ * Tools whose call dispatches a background task.
+ *
+ * The card is anchored to the call, and the call is visible from its start: a
+ * dispatch that waits up to its 30 s grace before returning would otherwise
+ * show the card only after the task it started is already over.
+ */
+const DISPATCH_TOOLS = new Set(['worker_run', 'worker_exec']);
+
 function guardIdOf(m: Message): string | undefined {
   return m.id.startsWith(GUARD_MESSAGE_PREFIX)
     ? m.id.slice(GUARD_MESSAGE_PREFIX.length)
@@ -1077,6 +1086,15 @@ class SessionStream {
    * The closed bubble is remembered: a tool card it holds may still be waiting
    * for its `tool_call_end` (which only arrives after the approval).
    */
+  /** Remove task segments that never learned a job (call refused or gated). */
+  private dropPendingTasks(): void {
+    const segments = this.timeline.segments;
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      const seg = segments[i]!;
+      if (seg.type === 'task' && !seg.jobId) segments.splice(i, 1);
+    }
+  }
+
   private closeBubble(trace?: TurnTrace): void {
     if (!this.assistantId) return;
     if (!this.timeline.isEmpty || this.toolCalls.length > 0) {
@@ -1611,10 +1629,23 @@ class SessionStream {
           },
         });
         // The strip is where a call is visible — live and settled. Nothing is
-        // appended to the bubble's timeline: no tool card is rendered there
-        // any more, so a `tool_call` segment would only be dropped at render.
+        // appended to the bubble's timeline: no tool card is rendered there any
+        // more, so a `tool_call` segment would only be dropped at render.
         this.setActivity({ phase: 'tool', toolName: tc.name });
-        this.notify();
+        if (DISPATCH_TOOLS.has(tc.name)) {
+          // The task card opens here, not when the call returns: the title the
+          // model passed is already known, and the job id follows with the
+          // result. `tool_call_end` fills it in on this same segment.
+          const title = (tc.arguments as { title?: unknown }).title;
+          this.timeline.beginFragment({
+            type: 'task',
+            toolCallId: tc.id,
+            ...(typeof title === 'string' && title.trim() ? { title: title.trim() } : {}),
+          });
+          this.emitAssistantUpdate();
+        } else {
+          this.notify();
+        }
         break;
       }
 
@@ -1659,8 +1690,26 @@ class SessionStream {
           }
         }
         // A worker dispatch: the gateway sends the same anchor the persisted
-        // row will carry, so the task card lands at the call now - the row's
-        // copy renders it at the same place after a reload.
+        // row will carry. The card was opened at `tool_call_start`; this is
+        // where it learns its job (or that there is none).
+        const pendingIndex = toolCallId
+          ? this.timeline.segments.findIndex(
+              (seg) => seg.type === 'task' && seg.toolCallId === toolCallId && !seg.jobId,
+            )
+          : -1;
+        if (pendingIndex >= 0) {
+          const pending = this.timeline.segments[pendingIndex]!;
+          this.timeline.segments[pendingIndex] = event.task?.jobId
+            ? {
+                type: 'task',
+                toolCallId,
+                jobId: event.task.jobId,
+                ...(event.task.title ? { title: event.task.title } : {}),
+              }
+            : { ...pending, failed: true };
+          this.emitAssistantUpdate();
+          break;
+        }
         if (event.task?.jobId) {
           this.timeline.beginFragment({
             type: 'task',
@@ -1678,6 +1727,10 @@ class SessionStream {
       }
 
       case 'approval_required': {
+        // The call is gated, so no job exists yet: the pending task card would
+        // promise one above the approval and then reappear below it after the
+        // decision. Retire it here; a real dispatch anchors its own card later.
+        this.dropPendingTasks();
         // The approval is a pause in the reply: close the bubble so what comes
         // after the user's decision is a separate message BELOW the card.
         this.closeBubble(summarizeTurnTrace(event));

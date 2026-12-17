@@ -149,6 +149,14 @@ export interface MessageSegment {
   title?: string;
   /** Job a 'task' segment anchors (the live twin of `TaskAnchor`). */
   jobId?: string;
+  /**
+   * The tool call a 'task' segment belongs to. Set while the call runs, so the
+   * end of the call can fill in the job id (or retire the card).
+   */
+  toolCallId?: string;
+  /** The dispatch produced no job (refused, errored): the card says so instead
+   *  of promising a task that will never arrive. */
+  failed?: boolean;
 }
 
 export interface MessageApproval {

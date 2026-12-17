@@ -131,6 +131,21 @@ describe('task anchors', () => {
     expect(anchorAt).toBeLessThan(text.indexOf('after'));
   });
 
+  it('shows a dispatch card before the job id is known', () => {
+    render(
+      <MessageBubble
+        message={msg({
+          id: 'a-pending',
+          content: '',
+          segments: [{ type: 'task', toolCallId: 'tc1', title: 'deploy the shop' }],
+        })}
+      />,
+    );
+
+    expect(screen.getByText('deploy the shop')).toBeInTheDocument();
+    expect(screen.getAllByText('Dispatching…').length).toBeGreaterThan(0);
+  });
+
   it('renders a live task segment as a card between the text around it', () => {
     const { container } = render(
       <MessageBubble

@@ -208,6 +208,66 @@ describe('chat stream store — live activity strip', () => {
     }
   });
 
+  it('opens a dispatch card at the call start and fills its job in at the end', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'worker_run',
+      toolCallId: 'c1',
+      data: { title: 'deploy the shop', prompt: 'deploy' },
+    });
+
+    // The card is there while the call runs: the dispatch waits up to its
+    // grace for the job, so anchoring at the end would show it after the task.
+    const bubble = () =>
+      chatStreamStore.snapshot('session-1').messages.find((m) => m.role === 'assistant');
+    expect(bubble()?.segments).toEqual([
+      { type: 'task', toolCallId: 'c1', title: 'deploy the shop' },
+    ]);
+
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'worker_run',
+      toolCallId: 'c1',
+      data: 'dispatched',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+    // Filled in place: one card, now backed by a job.
+    expect(bubble()?.segments).toEqual([
+      { type: 'task', toolCallId: 'c1', jobId: 'job_1', title: 'deploy the shop' },
+    ]);
+  });
+
+  it('retires the dispatch card when the call produced no job', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'worker_exec',
+      toolCallId: 'c1',
+      data: { command: 'rm -rf /' },
+    });
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'worker_exec',
+      toolCallId: 'c1',
+      isError: true,
+      data: 'denied by policy',
+    });
+
+    const bubble = chatStreamStore
+      .snapshot('session-1')
+      .messages.find((m) => m.role === 'assistant');
+    // The card does not keep promising a task that will never arrive.
+    expect(bubble?.segments?.[0]).toMatchObject({ type: 'task', failed: true });
+    expect(bubble?.segments?.[0]?.jobId).toBeUndefined();
+  });
+
   it('drops a dispatched task into the bubble at the call, not at the end of the turn', () => {
     vi.useFakeTimers();
     try {

@@ -2159,6 +2159,8 @@
     "task": {
       "round": "第 {{round}} 轮",
       "rounds": "轮次",
+      "dispatching": "派发中…",
+      "notStarted": "任务未启动",
       "stageHistory": "阶段",
       "stageRunning": "进行中",
       "silence": "{{duration}} 没有新输出",
