@@ -41,7 +41,6 @@ import { WorkerHealthProbe } from '../../bots/health.js';
 import { SshTransport, type WorkerTransport } from '../../bots/ssh-transport.js';
 import { RequesterIdentityStore } from '../../bots/requester-identity.js';
 import {
-  channelCapability,
   decideJobUpdateMode,
   deliverJobUpdate,
   formatJobMilestoneText,

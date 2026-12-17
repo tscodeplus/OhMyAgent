@@ -136,9 +136,17 @@ export function setupMessageHandlers(
         });
         if (refusal) {
           const groupOpenid = event.d.group_openid ?? event.d.group_id ?? channelCtx.channelId;
-          await sendChunkedText(gateway, refusal, { groupOpenid }, config.textLimit, {
-            warn: (msg, err) => logger.warn({ err, groupChatId }, msg),
-          }).catch((err: unknown) => logger.warn({ err, groupChatId }, 'QQ group refusal failed'));
+          // Carries the trigger's id: without it the refusal is a proactive
+          // message and spends the daily quota (or is rejected outright).
+          await sendChunkedText(
+            gateway,
+            refusal,
+            { groupOpenid, replyToMessageId: event.d.id },
+            config.textLimit,
+            {
+              warn: (msg, err) => logger.warn({ err, groupChatId }, msg),
+            },
+          ).catch((err: unknown) => logger.warn({ err, groupChatId }, 'QQ group refusal failed'));
         }
         return;
       }
