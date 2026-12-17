@@ -394,6 +394,39 @@ describe('worker_run', () => {
     expect(transport.requests[0].command).toContain('--resume 019a-codex');
   });
 
+  it('announces before the first progress line', async () => {
+    const { tools } = setup({ lines: CODEX_LINES, resolveAfterMs: 50 });
+    const seen: string[] = [];
+    await tools.run.execute(
+      runArgs(),
+      ctx({
+        onProgress: (text) => seen.push(`progress:${text}`),
+        onTaskAnchor: (task) => seen.push(`anchor:${task.jobId}`),
+      }),
+    );
+    expect(seen[0]).toMatch(/^anchor:/);
+  });
+
+  it('announces the job even when the call waits for it', async () => {
+    // `wait: true` holds run() until the job is over - the card must not wait too.
+    const { tools, repo } = setup({ lines: CODEX_LINES, resolveAfterMs: 50 });
+    let anchoredJobId = '';
+    let endedAtAtAnchor: number | null | undefined;
+    const result = await tools.run.execute(
+      runArgs({ wait: true, timeout_ms: 5_000 }),
+      ctx({
+        onTaskAnchor: (task) => {
+          anchoredJobId = task.jobId;
+          endedAtAtAnchor = repo.findById(task.jobId)?.ended_at;
+        },
+      }),
+    );
+
+    expect(anchoredJobId).toBe(String((result.metadata as { jobId: string }).jobId));
+    // It fired before the job it names had finished.
+    expect(endedAtAtAnchor ?? undefined).toBeUndefined();
+  });
+
   it('announces the job before waiting for it, so the card opens with the call', async () => {
     // The wait can last the whole grace period; the anchor must not.
     const { tools, plane } = setup({ lines: CODEX_LINES, hang: true });

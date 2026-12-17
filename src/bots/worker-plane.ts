@@ -164,6 +164,13 @@ export interface WorkerRunInput {
   wait?: boolean;
   /** Throttled to `progressIntervalMs`; each call is one chat update. */
   onProgress?: (update: WorkerProgress) => void;
+  /**
+   * The job exists (the row is written, the process about to start).
+   *
+   * Called before {@link wait} can block, so a UI can open the task's card at
+   * the dispatch instead of at its result. Must not throw into the dispatch.
+   */
+  onStarted?: (task: { jobId: string; title?: string }) => void;
 }
 
 export interface WorkerProgress {
@@ -602,6 +609,17 @@ export class WorkerPlane {
       rootJobId: inserted?.root_job_id ?? rootJobId,
       round: inserted?.round_no ?? roundNo,
     });
+
+    // The task exists from here, not from its first output line. Tell the
+    // caller now: `wait` below may hold this promise until the job is over.
+    try {
+      input.onStarted?.({
+        jobId,
+        ...((inserted?.title ?? title) ? { title: inserted?.title ?? title } : {}),
+      });
+    } catch {
+      /* a caller's card must never fail the dispatch */
+    }
 
     // The task exists from here, not from its first output line: a queued job can
     // wait minutes and a harness can stay silent, and until now nothing reached

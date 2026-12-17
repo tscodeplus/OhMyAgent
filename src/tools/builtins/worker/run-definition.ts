@@ -133,17 +133,10 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
         // Progress reaches the turn as a tool update; the chat-push throttle is
         // the plane's (≥3 s, §16.4).
         ...(ctx.onProgress ? { onProgress: (update) => ctx.onProgress?.(update.line) } : {}),
+        // The card opens when the job exists, not when this call returns:
+        // `wait` can hold the call until the task is over.
+        ...(ctx.onTaskAnchor ? { onStarted: (task) => ctx.onTaskAnchor?.(task) } : {}),
       });
-
-      // The job exists now; the card can open now. The wait below can take
-      // the whole grace period, and anchoring at its end showed the card only
-      // after the task it describes was already over.
-      if (result.status !== 'rejected') {
-        ctx.onTaskAnchor?.({
-          jobId: result.jobId,
-          ...(result.title ? { title: result.title } : {}),
-        });
-      }
 
       const metadata = {
         jobId: result.jobId,
