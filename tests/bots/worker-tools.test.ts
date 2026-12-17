@@ -184,11 +184,14 @@ function setup(script: ConstructorParameters<typeof FakeTransport>[0] = {}): Har
   };
 }
 
-function ctx(): ReturnType<typeof createToolContext> {
+function ctx(
+  over: Partial<Parameters<typeof createToolContext>[1]> = {},
+): ReturnType<typeof createToolContext> {
   return createToolContext({} as AppServices, {
     sessionId: 'feishu:oc_test',
     channel: 'feishu',
     chatId: 'oc_test',
+    ...over,
   });
 }
 
@@ -389,6 +392,20 @@ describe('worker_run', () => {
     const { tools, transport } = setup({ lines: CODEX_LINES });
     await tools.run.execute(runArgs({ session_ref: '019a-codex' }), ctx());
     expect(transport.requests[0].command).toContain('--resume 019a-codex');
+  });
+
+  it('announces the job before waiting for it, so the card opens with the call', async () => {
+    // The wait can last the whole grace period; the anchor must not.
+    const { tools, plane } = setup({ lines: CODEX_LINES, hang: true });
+    const anchors: Array<{ jobId: string; title?: string }> = [];
+    const result = await tools.run.execute(
+      runArgs(),
+      ctx({ onTaskAnchor: (task) => anchors.push(task) }),
+    );
+    const jobId = String((result.metadata as { jobId: string }).jobId);
+
+    expect(anchors).toEqual([{ jobId, title: 'Run the tests' }]);
+    await tools.cancel.execute({ job_id: jobId }, ctx());
   });
 
   it('anchors the task in the tool metadata, leaving the text alone', async () => {

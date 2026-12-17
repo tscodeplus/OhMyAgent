@@ -241,6 +241,40 @@ describe('chat stream store — live activity strip', () => {
     ]);
   });
 
+  it('binds the dispatch card to its job as soon as the job exists', () => {
+    chatStreamStore.subscribe('session-1', () => {});
+    chatStreamStore.send('session-1', 'project-1', sendParams());
+    const send = mock.calls[0]!;
+    send.onEvent({ type: 'turn_start' });
+    send.onEvent({
+      type: 'tool_call_start',
+      toolName: 'worker_run',
+      toolCallId: 'c1',
+      data: { title: 'deploy the shop' },
+    });
+    send.onEvent({
+      type: 'task_started',
+      toolCallId: 'c1',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+
+    const bubble = () =>
+      chatStreamStore.snapshot('session-1').messages.find((m) => m.role === 'assistant');
+    expect(bubble()?.segments).toEqual([
+      { type: 'task', toolCallId: 'c1', jobId: 'job_1', title: 'deploy the shop' },
+    ]);
+
+    // The call's own result must not add a second card for the same job.
+    send.onEvent({
+      type: 'tool_call_end',
+      toolName: 'worker_run',
+      toolCallId: 'c1',
+      data: 'dispatched',
+      task: { jobId: 'job_1', title: 'deploy the shop' },
+    });
+    expect(bubble()?.segments).toHaveLength(1);
+  });
+
   it('retires the dispatch card when the call produced no job', () => {
     chatStreamStore.subscribe('session-1', () => {});
     chatStreamStore.send('session-1', 'project-1', sendParams());

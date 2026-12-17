@@ -116,6 +116,32 @@ describe('POST /chat — activity stream contract', () => {
     expect(done.trace.reasoningMs).toBeGreaterThan(0);
   });
 
+  it('announces a dispatched job as soon as the tool reports it', async () => {
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onToolStart('worker_run', { title: 'deploy' }, 'call-1');
+      d.onToolProgress(
+        'worker_run',
+        { content: [], details: { workerTask: { jobId: 'job_1', title: 'deploy' } } },
+        'call-1',
+      );
+      d.onToolEnd('worker_run', 'dispatched', false, 'call-1');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    const started = frames.find((f) => f.type === 'task_started')!;
+    expect(started).toMatchObject({
+      toolCallId: 'call-1',
+      task: { jobId: 'job_1', title: 'deploy' },
+    });
+    // While the call runs - not at its end.
+    expect(frames.indexOf(started)).toBeLessThan(
+      frames.findIndex((f) => f.type === 'tool_call_end'),
+    );
+    // A structured announcement is not also a progress line.
+    expect(frames.find((f) => f.type === 'tool_progress')).toBeUndefined();
+  });
+
   it('carries the task anchor a dispatch tool reported, and only that', async () => {
     const frames = await runTurn((d) => {
       d.onStart();

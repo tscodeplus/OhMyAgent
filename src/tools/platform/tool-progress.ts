@@ -44,3 +44,24 @@ export function toolUpdateFromProgress(
     if (text) onProgress(text);
   };
 }
+
+/**
+ * Structured progress for a task a tool just dispatched.
+ *
+ * Travels as a content-less update whose `details.workerTask` is the same
+ * shape the tool result carries at the end - so the dispatcher that sees it can
+ * anchor the task card immediately, and a dispatcher that only renders text
+ * has nothing to render.
+ */
+export function taskAnchorFromToolUpdate(
+  onUpdate?: AgentToolUpdateCallback,
+): ((task: { jobId: string; title?: string }) => void) | undefined {
+  if (!onUpdate) return undefined;
+  return (task: { jobId: string; title?: string }) => {
+    try {
+      onUpdate({ content: [], details: { workerTask: task } });
+    } catch {
+      // A progress sink must never break the tool it reports on.
+    }
+  };
+}

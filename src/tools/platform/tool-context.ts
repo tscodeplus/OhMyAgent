@@ -39,6 +39,13 @@ export interface ToolExecutionContext {
    * what the tool is waiting on. Absent when the caller has no update channel.
    */
   onProgress?: (text: string) => void;
+  /**
+   * Structured sibling of {@link onProgress}: a tool that starts a background
+   * task announces it here as soon as the job exists, so a UI can open the
+   * task's card while the call is still running (a dispatch may wait for its
+   * job before returning). Same transport, same no-throw contract.
+   */
+  onTaskAnchor?: (task: { jobId: string; title?: string }) => void;
   cwd: string;
   policyScope: AgentPolicyScope;
   services: AppServices;

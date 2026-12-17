@@ -5,6 +5,12 @@ export type SSEEventType =
   | 'text_delta'
   | 'tool_call_start'
   | 'tool_call_end'
+  /**
+   * The job a dispatch tool just created (OhMyAgent): `task` is the anchor the
+   * persisted row will carry, `toolCallId` the call whose card it belongs to.
+   * Sent as soon as the job exists, not when the call returns.
+   */
+  | 'task_started'
   /** Partial output of the tool in flight, throttled by the gateway (one line). */
   | 'tool_progress'
   | 'thinking'

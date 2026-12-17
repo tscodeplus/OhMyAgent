@@ -1600,6 +1600,27 @@ class SessionStream {
         break;
       }
 
+      case 'task_started': {
+        // The job a dispatch just created, while the call is still running.
+        // The card opened at the call's start learns its identity here, so it
+        // is live (status, stage, elapsed) for the rest of the task instead of
+        // showing a placeholder until the call returns.
+        const task = event.task;
+        if (!task?.jobId) break;
+        const index = this.timeline.segments.findIndex(
+          (seg) => seg.type === 'task' && seg.toolCallId === event.toolCallId && !seg.jobId,
+        );
+        if (index < 0) break;
+        this.timeline.segments[index] = {
+          type: 'task',
+          toolCallId: event.toolCallId,
+          jobId: task.jobId,
+          ...(task.title ? { title: task.title } : {}),
+        };
+        this.emitAssistantUpdate();
+        break;
+      }
+
       case 'tool_call_start': {
         this.thinkingFlag = false;
         this.retryStatusValue = null;
@@ -1710,7 +1731,12 @@ class SessionStream {
           this.emitAssistantUpdate();
           break;
         }
-        if (event.task?.jobId) {
+        if (
+          event.task?.jobId &&
+          !this.timeline.segments.some(
+            (seg) => seg.type === 'task' && seg.jobId === event.task?.jobId,
+          )
+        ) {
           this.timeline.beginFragment({
             type: 'task',
             jobId: event.task.jobId,

@@ -628,6 +628,14 @@ class SSEReplyDispatcher implements ReplyDispatcher {
    */
   onToolProgress(_name: string, partial: unknown, toolCallId?: string): void {
     if (!toolCallId) return;
+    // A dispatch announces its job through this same channel. It is a state
+    // change, not progress: not digested, not throttled - the card must open
+    // before the first output line, not three seconds after it.
+    const task = taskAnchorOf(partial);
+    if (task) {
+      this.callback({ type: 'task_started', task, toolCallId });
+      return;
+    }
     const text = progressDigest(partial);
     if (!text) return;
     if (this.lastProgressText.get(toolCallId) === text) return;
