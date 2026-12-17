@@ -115,17 +115,30 @@ describe('BotRouter.resolve', () => {
     expect(router.resolve('webui', 'webui:proj_2')?.id).toBe('dev');
   });
 
-  it('never lets a non-webui row claim every chat through the wildcard', () => {
-    // A hand-edited DB row (or a row written by an older build) must not widen a
-    // feishu/qq route: the wildcard is a webui-only concept, so the router keeps
-    // the same restriction the config schema enforces.
+  it('routes every chat on an IM channel through its wildcard binding', () => {
+    // The WebUI settings can bind a bot to a whole channel ("this QQ bot is the
+    // 运维 bot"): every chat on it is answered by that bot. Other channels are
+    // untouched - the wildcard is per channel.
     const repo = new BotRepository(openMemoryDb());
     seedBot(repo, 'dev');
-    repo.bind({ channel: 'feishu', chatId: ANY_CHAT, botId: 'dev' });
+    repo.bind({ channel: 'qq', chatId: ANY_CHAT, botId: 'dev' });
     const router = new BotRouter({ botRepository: repo, logger: asLogger(makeLogger()) });
 
+    expect(router.resolve('qq', 'openid_1')?.id).toBe('dev');
+    expect(router.resolve('qq', 'openid_2')?.id).toBe('dev');
     expect(router.resolve('feishu', 'oc_random')).toBeUndefined();
-    expect(router.resolve('feishu', ANY_CHAT)?.id).toBe('dev');
+  });
+
+  it('lets an exact IM chat binding override the channel wildcard', () => {
+    const repo = new BotRepository(openMemoryDb());
+    seedBot(repo, 'dev');
+    seedBot(repo, 'data');
+    repo.bind({ channel: 'qq', chatId: ANY_CHAT, botId: 'dev' });
+    repo.bind({ channel: 'qq', chatId: 'openid_vip', botId: 'data' });
+    const router = new BotRouter({ botRepository: repo, logger: asLogger(makeLogger()) });
+
+    expect(router.resolve('qq', 'openid_vip')?.id).toBe('data');
+    expect(router.resolve('qq', 'openid_other')?.id).toBe('dev');
   });
 
   it('treats a missing chat or channel as a miss', () => {

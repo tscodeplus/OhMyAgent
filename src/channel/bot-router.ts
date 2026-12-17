@@ -26,8 +26,11 @@ import type { BotRepository, BotRow } from '../memory/repositories/bot-repositor
  * The chat id that matches every chat on a channel (§9.2).
  *
  * `webui: *` is the case the plan names — the operator's own browser has no
- * stable chat id — but the binding table is keyed by the exact pair, so the
- * wildcard is resolved here as a second lookup rather than in SQL.
+ * stable chat id — and the WebUI settings can also write it for an IM channel
+ * ("this QQ bot is the 运维 bot": every chat on that channel routes here unless
+ * an exact chat binding says otherwise). The binding table is keyed by the
+ * exact pair, so the wildcard is resolved here as a second lookup rather than
+ * in SQL.
  */
 export const ANY_CHAT = '*';
 
@@ -107,13 +110,12 @@ export class BotRouter implements BotResolver {
   resolve(channel: string | undefined, chatId: string | undefined): ResolvedBot | undefined {
     if (!channel || !chatId) return undefined;
     try {
-      // `*` is the WebUI-only "every chat on this channel" binding (the schema
-      // rejects it elsewhere). Keeping the guard here too means a hand-edited DB
-      // row cannot widen a feishu/qq route either.
+      // The channel wildcard ("every chat on this channel") is a deliberate
+      // WebUI-settings action, never a config-file line: `config.yaml` still
+      // refuses `chat: "*"` for IM channels, where it would be a silent typo.
+      // An exact chat binding always wins over it.
       const wildcard =
-        channel === 'webui' && chatId !== ANY_CHAT
-          ? this.botRepository.findBinding(channel, ANY_CHAT)
-          : undefined;
+        chatId !== ANY_CHAT ? this.botRepository.findBinding(channel, ANY_CHAT) : undefined;
       const binding = this.botRepository.findBinding(channel, chatId) ?? wildcard;
       if (!binding) return undefined;
 

@@ -628,6 +628,23 @@ describe('bot WebUI routes while the layer is on', () => {
     expect(runtime?.botRepository.findBinding('feishu', 'oc_123')).toBeDefined();
   });
 
+  it('binds a bot to a whole channel from the settings form', async () => {
+    const { app, runtime } = await setup();
+
+    const bind = await app.inject({
+      method: 'POST',
+      url: '/api/bots/dev/bindings',
+      payload: { channel: 'qq', chatId: '*' },
+    });
+    expect(bind.json().ok).toBe(true);
+    expect(runtime?.botRepository.findBinding('qq', '*')?.bot_id).toBe('dev');
+
+    const list = (await app.inject({ method: 'GET', url: '/api/bots/bindings' })).json();
+    expect(list.bindings).toEqual(
+      expect.arrayContaining([{ botId: 'dev', channel: 'qq', chatId: '*', fromConfig: false }]),
+    );
+  });
+
   it('stops listing a binding the config no longer carries', async () => {
     const { app, runtime } = await setup();
 

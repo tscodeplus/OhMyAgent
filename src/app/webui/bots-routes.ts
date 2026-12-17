@@ -461,8 +461,10 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
     if (!runtime.botRepository.findById(botId)) {
       return reply.status(404).send({ error: 'Not Found', message: `no bot '${botId}'` });
     }
-    // `webui: '*'` is the operator's own browser (§9.2) — the only wildcard the
-    // router honours, so claiming one here cannot widen any other channel.
+    // `'*'` is "every chat on this channel": the operator's own browser for
+    // webui (§9.2), or a deliberate channel-level binding for an IM channel
+    // (e.g. qq → the 运维 bot). It is only reachable from here, never from
+    // `config.yaml`, and an exact chat binding still wins over it.
     runtime.botRepository.bind({ channel, chatId, botId });
     return reply.send({ enabled: true, ok: true });
   });

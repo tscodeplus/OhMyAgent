@@ -425,11 +425,12 @@ export const botChannelSchema = z
     chat: z.string().min(1),
   })
   .strict()
-  // The `*` wildcard means "every chat on this channel". Only WebUI may claim
-  // that: it is the operator's own browser. A `feishu`/`qq` binding written as
-  // `chat: "*"` would silently route every chat in that workspace to one bot —
-  // the most dangerous typo this layer can absorb, and zod is the only place
-  // that can refuse it before it becomes a live route.
+  // The `*` wildcard means "every chat on this channel". The WebUI settings
+  // may create one for any channel (an operator ticking "all chats" on purpose),
+  // but a config FILE may only spell it for WebUI: a `feishu`/`qq` binding
+  // written as `chat: "*"` would silently route every chat in that workspace to
+  // one bot — the most dangerous typo this layer can absorb, and zod is the only
+  // place that can refuse it before it becomes a live route.
   .superRefine((value, ctx) => {
     if (value.chat === '*' && value.channel !== 'webui') {
       ctx.addIssue({
