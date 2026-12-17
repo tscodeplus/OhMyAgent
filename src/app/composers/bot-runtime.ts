@@ -844,7 +844,6 @@ export function createJobUpdates(
     // Only a client that renders the task view keeps the 3 s stream: on a
     // text-only chat it is a log tail, and §18 replaces it with start/milestone/result.
     const hasTaskView = client.taskView === true;
-    const capability = channelCapability(job.channel);
 
     let pending: Promise<void> = Promise.resolve();
     /** Passive sends this job has spent on QQ's five-message window (§8). */
@@ -985,13 +984,15 @@ export function createJobUpdates(
               sessionId: job.sessionId,
               text: resultText,
             });
-          if (mode === 'active' && !capability.canProactive) {
-            queueResult();
-          } else {
-            const delivered = await sendText(resultText);
-            if (!delivered) queueResult();
-            else if (mode === 'passive') passiveSent += 1;
-          }
+          // Always attempt first, even on a channel with no proactive push:
+          // WeChat cannot start a message, but it can still answer while the
+          // context token of the user's last message lives, and only the channel
+          // knows that. A failed send is what queues the result (§18) - a
+          // pre-emptive queue would hold a result the chat could have read now
+          // and hand it over later, next to an unrelated new instruction.
+          const delivered = await sendText(resultText);
+          if (!delivered) queueResult();
+          else if (mode === 'passive') passiveSent += 1;
           // The human has been told (or the result is safely queued); the
           // conversation can now answer for itself. Fire-and-forget: a wake runs a
           // whole turn and must not hold the job's sink open.

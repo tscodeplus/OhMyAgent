@@ -1000,7 +1000,9 @@ describe('queued results', () => {
     })!;
   }
 
-  it('queues instead of pushing a result on a channel that cannot push', async () => {
+  it('still sends a result while the channel can answer', async () => {
+    // WeChat cannot start a message, but it can answer while the context token
+    // lives - so the attempt comes first and the queue is only the fallback.
     const sent: string[] = [];
     const queued: Array<{ jobId: string; text: string }> = [];
     const registry = new CronDeliveryRegistry();
@@ -1021,7 +1023,31 @@ describe('queued results', () => {
       elapsedMs: 2_000,
     });
 
-    expect(sent).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    expect(queued).toHaveLength(0);
+  });
+
+  it('queues a result the channel fails to send', async () => {
+    const queued: Array<{ jobId: string; text: string }> = [];
+    const registry = new CronDeliveryRegistry();
+    registry.register('wechat', {
+      async deliver() {},
+      // What the real client does when the context token is gone.
+      async deliverNotice() {
+        throw new Error('no valid context token');
+      },
+    });
+
+    const sink = sinkFor(registry, 'wechat', (result) => queued.push(result));
+    await sink({
+      jobId: 'job_q1',
+      phase: 'finished',
+      status: 'success',
+      exitCode: 0,
+      line: 'done',
+      elapsedMs: 2_000,
+    });
+
     expect(queued).toHaveLength(1);
     expect(queued[0]!.text).toContain('success');
   });
