@@ -127,7 +127,7 @@ export interface MediaSegmentItem {
 }
 
 export interface MessageSegment {
-  type: 'text' | 'tool_call' | 'media' | 'skill' | 'guard';
+  type: 'text' | 'tool_call' | 'media' | 'skill' | 'guard' | 'task';
   content?: string;
   toolCall?: ToolCall;
   media?: MediaSegmentItem;
@@ -147,6 +147,8 @@ export interface MessageSegment {
   status?: string;
   /** Human title of the task, so the notice names it instead of leading with its id. */
   title?: string;
+  /** Job a 'task' segment anchors (the live twin of `TaskAnchor`). */
+  jobId?: string;
 }
 
 export interface MessageApproval {

@@ -98,6 +98,12 @@ export interface SSEEvent {
   elapsedMs?: number;
   /** Verdict of the job a `job_result` notice reports (`success`, `error`, …). */
   status?: string;
+  /**
+   * The worker dispatch a finished tool call started (`tool_call_end`): the
+   * live twin of the persisted task anchor, so the card renders at the call
+   * instead of waiting for the row at the end of the turn.
+   */
+  task?: { jobId: string; title?: string };
   // User question fields
   requestId?: string;
   question?: string;

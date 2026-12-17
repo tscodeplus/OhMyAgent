@@ -116,6 +116,31 @@ describe('POST /chat — activity stream contract', () => {
     expect(done.trace.reasoningMs).toBeGreaterThan(0);
   });
 
+  it('carries the task anchor a dispatch tool reported, and only that', async () => {
+    const frames = await runTurn((d) => {
+      d.onStart();
+      d.onToolStart('worker_run', { prompt: 'deploy' }, 'call-1');
+      d.onToolEnd(
+        'worker_run',
+        {
+          content: [{ type: 'text', text: 'dispatched' }],
+          details: { workerTask: { jobId: 'job_1', title: 'deploy the shop' } },
+        },
+        false,
+        'call-1',
+      );
+      d.onToolStart('bash', { command: 'ls' }, 'call-2');
+      d.onToolEnd('bash', 'ok', false, 'call-2');
+      d.onComplete({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0 });
+    });
+
+    const ends = frames.filter((f) => f.type === 'tool_call_end');
+    // The live twin of the row's task anchor: same job, same title.
+    expect(ends[0].task).toEqual({ jobId: 'job_1', title: 'deploy the shop' });
+    // A tool that dispatched nothing carries no anchor.
+    expect(ends[1].task).toBeUndefined();
+  });
+
   it('timestamps tool calls so the strip can time them without a local clock', async () => {
     const frames = await runTurn((d) => {
       d.onStart();

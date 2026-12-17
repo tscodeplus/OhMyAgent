@@ -1658,6 +1658,18 @@ class SessionStream {
             break;
           }
         }
+        // A worker dispatch: the gateway sends the same anchor the persisted
+        // row will carry, so the task card lands at the call now - the row's
+        // copy renders it at the same place after a reload.
+        if (event.task?.jobId) {
+          this.timeline.beginFragment({
+            type: 'task',
+            jobId: event.task.jobId,
+            ...(event.task.title ? { title: event.task.title } : {}),
+          });
+          this.emitAssistantUpdate();
+          break;
+        }
         // Nothing on the live bubble to publish: emitting here would open an
         // empty bubble at the end of a turn that only resumed a paused tool.
         if (this.assistantId) this.emitAssistantUpdate();

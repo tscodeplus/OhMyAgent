@@ -295,8 +295,17 @@ function buildRenderNodes(
     byCall.set(task.toolCallId, list);
   }
   const nodes: RenderNode[] = [];
+  // One dispatch, one card: a live `task` segment and the persisted anchor can
+  // describe the same job in one message (a resumed bubble), so the segment
+  // claims the id first and the anchor is skipped.
+  const renderedJobs = new Set<string>();
+  for (const seg of segments) {
+    if (seg.type === 'task' && seg.jobId) renderedJobs.add(seg.jobId);
+  }
   const take = (toolCallId: string): void => {
     for (const anchor of byCall.get(toolCallId) ?? []) {
+      if (renderedJobs.has(anchor.jobId)) continue;
+      renderedJobs.add(anchor.jobId);
       nodes.push({ type: 'task', anchor, key: `task-${toolCallId}-${anchor.jobId}` });
     }
     byCall.delete(toolCallId);
@@ -314,10 +323,14 @@ function buildRenderNodes(
   let rest = 0;
   for (const list of byCall.values()) {
     for (const anchor of list) {
+      if (renderedJobs.has(anchor.jobId)) continue;
+      renderedJobs.add(anchor.jobId);
       nodes.push({ type: 'task', anchor, key: `task-loose-${anchor.jobId}-${rest++}` });
     }
   }
   for (const anchor of loose) {
+    if (renderedJobs.has(anchor.jobId)) continue;
+    renderedJobs.add(anchor.jobId);
     nodes.push({ type: 'task', anchor, key: `task-loose-${anchor.jobId}-${rest++}` });
   }
   return nodes;
@@ -781,6 +794,14 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                           ：<strong>{seg.name}</strong>
                         </span>
                       </div>
+                    ) : seg.type === 'task' && seg.jobId ? (
+                      // A dispatch in this turn: the same card the row's task
+                      // anchor draws after a reload, at the same position.
+                      <JobNoticeCard
+                        key={`task-${seg.jobId}-${i}`}
+                        jobId={seg.jobId}
+                        title={seg.title}
+                      />
                     ) : seg.type === 'guard' ? (
                       // Never a chat row: it surfaces here, in the trace. A job
                       // notice knows its job id, so it opens into that job's row

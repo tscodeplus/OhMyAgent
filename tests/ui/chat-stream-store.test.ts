@@ -208,6 +208,37 @@ describe('chat stream store — live activity strip', () => {
     }
   });
 
+  it('drops a dispatched task into the bubble at the call, not at the end of the turn', () => {
+    vi.useFakeTimers();
+    try {
+      chatStreamStore.subscribe('session-1', () => {});
+      chatStreamStore.send('session-1', 'project-1', sendParams());
+      const send = mock.calls[0]!;
+      send.onEvent({ type: 'turn_start' });
+      send.onEvent({ type: 'text_delta', data: 'starting the job' });
+      send.onEvent({ type: 'tool_call_start', toolName: 'worker_run', toolCallId: 'c1', data: {} });
+      send.onEvent({
+        type: 'tool_call_end',
+        toolName: 'worker_run',
+        toolCallId: 'c1',
+        data: 'dispatched',
+        task: { jobId: 'job_1', title: 'deploy the shop' },
+      });
+      send.onEvent({ type: 'text_delta', data: 'meanwhile, the answer continues' });
+      // Text deltas are flushed on a throttle; the segment boundary is not.
+      vi.advanceTimersByTime(60);
+
+      const bubble = chatStreamStore
+        .snapshot('session-1')
+        .messages.find((m) => m.role === 'assistant');
+      // In the timeline, between the text written before and after it.
+      expect(bubble?.segments?.map((seg) => seg.type)).toEqual(['text', 'task', 'text']);
+      expect(bubble?.segments?.[1]).toMatchObject({ jobId: 'job_1', title: 'deploy the shop' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('collapses to the server-measured trace summary when the turn settles', () => {
     chatStreamStore.subscribe('session-1', () => {});
     chatStreamStore.send('session-1', 'project-1', sendParams());

@@ -131,6 +131,27 @@ describe('task anchors', () => {
     expect(anchorAt).toBeLessThan(text.indexOf('after'));
   });
 
+  it('renders a live task segment as a card between the text around it', () => {
+    const { container } = render(
+      <MessageBubble
+        message={msg({
+          id: 'a-task-seg',
+          content: '',
+          segments: [
+            { type: 'text', content: 'before' },
+            { type: 'task', jobId: 'job_live', title: 'deploy the shop' },
+            { type: 'text', content: 'after' },
+          ],
+        })}
+      />,
+    );
+
+    const text = container.textContent ?? '';
+    const at = text.indexOf('deploy the shop');
+    expect(at).toBeGreaterThan(text.indexOf('before'));
+    expect(at).toBeLessThan(text.indexOf('after'));
+  });
+
   it('falls back to the end when the call is not a segment (folded turn)', () => {
     const { container } = render(
       <MessageBubble

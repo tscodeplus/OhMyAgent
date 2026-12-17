@@ -159,6 +159,24 @@ const SSE_HEADERS = {
   'X-Accel-Buffering': 'no',
 } as const;
 
+/**
+ * The worker dispatch a tool result reports, if it reports one.
+ *
+ * The transcript anchors a task card at the tool call from `details.workerTask`
+ * (message-persister), but the live view only sees this SSE event - so the same
+ * anchor rides along here and the card appears where the dispatch happened,
+ * not at the end of the turn when the row is persisted.
+ */
+function taskAnchorOf(result: unknown): { jobId: string; title?: string } | undefined {
+  const workerTask = (result as { details?: { workerTask?: unknown } } | null | undefined)?.details
+    ?.workerTask;
+  if (!workerTask || typeof workerTask !== 'object') return undefined;
+  const jobId = (workerTask as { jobId?: unknown }).jobId;
+  if (typeof jobId !== 'string' || jobId.length === 0) return undefined;
+  const title = (workerTask as { title?: unknown }).title;
+  return { jobId, ...(typeof title === 'string' && title.length > 0 ? { title } : {}) };
+}
+
 class SSEReplyDispatcher implements ReplyDispatcher {
   private callback: SSECallback;
   private replyMessageId?: string;
@@ -589,6 +607,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
       this.lastProgressAt.delete(toolCallId);
       this.lastProgressText.delete(toolCallId);
     }
+    const task = taskAnchorOf(result);
     this.callback({
       type: 'tool_call_end',
       toolName: name,
@@ -596,6 +615,7 @@ class SSEReplyDispatcher implements ReplyDispatcher {
       isError: !!isError,
       toolCallId,
       ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(task ? { task } : {}),
     });
   }
 
