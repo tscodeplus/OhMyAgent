@@ -409,12 +409,12 @@ img{max-width:300px;border:2px solid #ccc;border-radius:8px;margin:20px}
 <script>
 const statusEl = document.getElementById('status');
 var labels = ${JSON.stringify({
-  waiting: i18n.t('wechat:qr.waiting'),
-  scanned: i18n.t('wechat:qr.scanned'),
-  confirmed: i18n.t('wechat:qr.confirmed'),
-  expired: i18n.t('wechat:qr.expired'),
-  error: i18n.t('wechat:qr.error'),
-})};
+        waiting: i18n.t('wechat:qr.waiting'),
+        scanned: i18n.t('wechat:qr.scanned'),
+        confirmed: i18n.t('wechat:qr.confirmed'),
+        expired: i18n.t('wechat:qr.expired'),
+        error: i18n.t('wechat:qr.error'),
+      })};
 function poll() {
   fetch('/wechat/login/poll', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({qrcodeId:'${result.qrcodeId}'}) })
     .then(r => r.json())

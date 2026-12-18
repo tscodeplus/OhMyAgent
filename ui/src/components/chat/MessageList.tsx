@@ -2,7 +2,6 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDown } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
-import { toEpochMs } from '../../lib/utils';
 import { onChatScrollToTop } from '../../lib/chat-scroll';
 import MessageBubble from './MessageBubble';
 import { mergeTranscript } from './merge-transcript';

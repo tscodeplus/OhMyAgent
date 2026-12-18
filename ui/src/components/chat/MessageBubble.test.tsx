@@ -1,6 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
 import i18n from '../../i18n/config';
 import type { Message } from '../../types/session';
 import MessageBubble from './MessageBubble';

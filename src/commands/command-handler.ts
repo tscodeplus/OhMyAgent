@@ -317,8 +317,8 @@ async function handleSkill(args: string, deps: CommandDeps): Promise<CommandResu
     if (skills.length === 0) {
       return { reply: i18n.t('commands:skill.noSkills') };
     }
-    const lines = skills.map(
-      (s) => i18n.t('commands:skill.listItem', { id: s.manifest.id, desc: s.manifest.description }),
+    const lines = skills.map((s) =>
+      i18n.t('commands:skill.listItem', { id: s.manifest.id, desc: s.manifest.description }),
     );
     return { reply: i18n.t('commands:skill.list', { list: lines.join('\n\n') }) };
   }

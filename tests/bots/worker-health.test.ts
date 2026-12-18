@@ -27,7 +27,11 @@ import type {
 } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { WorkerRepository } from '../../src/memory/repositories/worker-repository';
-import { buildHealthProbeCommand, parseHealthProbeOutput, WorkerHealthProbe } from '../../src/bots/health';
+import {
+  buildHealthProbeCommand,
+  parseHealthProbeOutput,
+  WorkerHealthProbe,
+} from '../../src/bots/health';
 import type {
   WorkerTransport,
   WorkerTransportRequest,

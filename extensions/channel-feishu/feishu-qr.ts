@@ -159,7 +159,9 @@ export function registerFeishuQrRoutes(server: FastifyInstance, logger: Logger):
         sessionId,
         qrcodeImageDataUrl,
         expiresIn: expireIn,
-        instructions: i18n.t(region === 'lark' ? 'feishu-server:qr.lark' : 'feishu-server:qr.feishu'),
+        instructions: i18n.t(
+          region === 'lark' ? 'feishu-server:qr.lark' : 'feishu-server:qr.feishu',
+        ),
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

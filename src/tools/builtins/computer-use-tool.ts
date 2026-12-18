@@ -1,4 +1,5 @@
 import { Type } from 'typebox';
+import { asText } from '../../shared/coerce.js';
 import type { AgentTool } from '../../pi-mono/agent/types.js';
 import type { ComputerUseHost } from '../../computer-use/computer-host.js';
 import type {
@@ -191,6 +192,9 @@ function isFallbackRoute(result: ActionResult): boolean {
   return typeof result.mechanism === 'string' && FALLBACK_MECHANISM_RE.test(result.mechanism);
 }
 
+/** Marker for an observed value that cannot be printed as text. */
+const UNSERIALIZABLE = '[unserializable]';
+
 /** Render structured post-action observations as `key=value` pairs. */
 function formatObservedChanges(changes: Record<string, unknown> | undefined): string {
   if (!changes || typeof changes !== 'object') return '';
@@ -202,10 +206,10 @@ function formatObservedChanges(changes: Record<string, unknown> | undefined): st
       try {
         rendered = JSON.stringify(value);
       } catch {
-        rendered = String(value);
+        rendered = UNSERIALIZABLE;
       }
     } else {
-      rendered = String(value);
+      rendered = asText(value, UNSERIALIZABLE);
     }
     parts.push(`${key}=${rendered}`);
   }

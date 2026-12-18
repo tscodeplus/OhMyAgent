@@ -712,11 +712,10 @@ async function handleViaPolicyCenter(
   const scope: AgentPolicyScope = {
     ...(deps.policyScope ?? {
       toolsProfile: (deps.effectiveProfile || 'standard') as AgentPolicyScope['toolsProfile'],
-      readRoots: [] as string[],
+      readRoots: [],
       writeRoots: [] as string[],
       deniedPatterns: [] as string[],
-      shellExecMode: (deps.shellMode === 'read-only' ? 'safe' : 'balanced') as
-        'safe' | 'balanced' | 'trusted',
+      shellExecMode: deps.shellMode === 'read-only' ? 'safe' : 'balanced',
       sessionApprovals: [] as string[],
       appApprovals: [] as string[],
       readOnly: deps.shellMode === 'read-only',
