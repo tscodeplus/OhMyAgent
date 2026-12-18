@@ -204,7 +204,8 @@ Notes that save an afternoon:
 - `workers[].workspace_roots` is enforced twice: the gateway checks it textually after
   resolving `..` (a `cwd` outside it is a recorded refusal, `rejected`, never a silent run), and
   the runner re-checks the **real path** on the worker with the same list, so a junction or
-  symlink under a root cannot escape it.
+  symlink under a root cannot escape it. Update the worker's `oma-runner.js` together with the
+  gateway: an older runner exits on the unknown `--workspace-root` flag.
 - `bots[].agent` is cross-checked at boot. A bot pointing at a missing agent fails startup naming
   both ids.
 - **Editing `bots:` or `workers:` is hot-reloaded** (`[bots] runtime reloaded` in the log). Jobs

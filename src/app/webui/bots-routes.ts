@@ -569,6 +569,7 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       nextOffset: page.nextOffset,
       totalBytes: page.totalBytes,
       eof: page.eof,
+      ...(page.live ? { live: true } : {}),
     });
   });
 

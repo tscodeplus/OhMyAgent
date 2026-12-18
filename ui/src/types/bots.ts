@@ -151,6 +151,8 @@ export interface BotOutputPage {
   nextOffset: number;
   totalBytes: number;
   eof: boolean;
+  /** Served from the running job: the page grows as it writes, offsets are not final. */
+  live?: boolean;
 }
 
 /**
