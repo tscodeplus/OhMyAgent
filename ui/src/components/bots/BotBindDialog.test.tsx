@@ -95,6 +95,34 @@ describe('BotBindDialog', () => {
     );
   });
 
+  it('moves the check mark to the newly selected Bot', async () => {
+    // The current Bot keeps its "current" badge, but the tick is the selection
+    // indicator: leaving it on the old Bot made the dialog look like the click
+    // did nothing.
+    render(
+      <BotBindDialog
+        open
+        spaceName="测试空间"
+        bots={[dev, { ...bots[1]!, bound: true }]}
+        boundNames={['小O']}
+        onBind={vi.fn()}
+        onUnbind={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const devButton = screen.getByRole('button', { name: /小D/ });
+    const opsButton = screen.getByRole('button', { name: /小O/ });
+    // Each card always draws its avatar; the tick is the second svg.
+    expect(opsButton.querySelectorAll('svg')).toHaveLength(2);
+    expect(devButton.querySelectorAll('svg')).toHaveLength(1);
+
+    await userEvent.click(devButton);
+
+    expect(devButton.querySelectorAll('svg')).toHaveLength(2);
+    expect(opsButton.querySelectorAll('svg')).toHaveLength(1);
+  });
+
   it('offers both 确定 and 取消绑定 when something is bound', async () => {
     const onUnbind = vi.fn().mockResolvedValue(true);
     const onClose = vi.fn();

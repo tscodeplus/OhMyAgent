@@ -186,20 +186,18 @@ export default function BotBindDialog({
                     .join(' · ')}
                 </span>
               </span>
-              {isCurrent ? (
+              {isChoice ? (
                 <Check
-                  className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                  className={cn(
+                    'h-4 w-4 shrink-0',
+                    isCurrent
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-neutral-900 dark:text-neutral-100',
+                  )}
                   strokeWidth={2}
                 />
               ) : (
-                <span
-                  className={cn(
-                    'h-4 w-4 shrink-0 rounded-full border',
-                    isChoice
-                      ? 'border-neutral-900 dark:border-neutral-100'
-                      : 'border-neutral-300 dark:border-neutral-600',
-                  )}
-                />
+                <span className="h-4 w-4 shrink-0 rounded-full border border-neutral-300 dark:border-neutral-600" />
               )}
             </button>
           );
