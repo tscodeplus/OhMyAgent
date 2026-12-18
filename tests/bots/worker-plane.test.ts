@@ -284,11 +284,24 @@ describe('worker plane admission', () => {
     expect(queued?.holder?.jobId).toBe(first.jobId);
   });
 
+  it('treats Windows paths that differ only in case as one directory', async () => {
+    const { plane } = setup({ script: { hang: true } });
+    const first = await plane.run(dispatch({ cwd: 'E:/Code/a' }));
+    expect(first.status).toBe('running');
+
+    // Same directory on Windows: it must queue, not run beside the first job.
+    const second = await plane.run(dispatch({ cwd: 'e:/code/a' }));
+    expect(second.status).toBe('queued');
+
+    await plane.cancel('dev', second.jobId);
+    await plane.cancel('dev', first.jobId);
+  });
+
   it('reclaims a leaked directory lock instead of queuing behind a dead holder', async () => {
     const { plane, repo, transport } = setup({ script: { lines: CODEX_LINES } });
     // A dispatch that threw between taking the slot and registering its job:
     // the key is held, no live job owns it, and nothing can ever release it.
-    const key = 'win-main\u0000E:\\Code\\leak';
+    const key = 'win-main\u0000e:\\code\\leak';
     (plane as any).locks.tryAcquire(key);
     (plane as any).lockHolders.set(key, { jobId: 'job_phantom', at: Date.now() });
 

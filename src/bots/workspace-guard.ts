@@ -24,7 +24,7 @@
 
 import type { WorkerConfig } from '../app/types.js';
 
-type RemoteOs = WorkerConfig['os'];
+export type RemoteOs = WorkerConfig['os'];
 
 export interface WorkspaceCheck {
   allowed: boolean;

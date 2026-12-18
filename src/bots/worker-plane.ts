@@ -28,6 +28,7 @@ import type { Logger } from 'pino';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { AppConfig, BotConfig, WorkerConfig } from '../app/types.js';
+import type { RemoteOs } from './workspace-guard.js';
 import {
   type WorkerJobRepository,
   type WorkerJobRow,
@@ -406,8 +407,17 @@ export function deriveJobTitle(prompt: string): string {
   return `${stripped.slice(0, MAX_JOB_TITLE_CHARS - 1).trimEnd()}…`;
 }
 
-function lockKeyFor(workerId: string, cwd: string): string {
-  return `${workerId}\u0000${cwd}`;
+/**
+ * The `(worker, cwd)` key of the directory lock.
+ *
+ * Windows paths are case-insensitive, so `E:\Code\shop` and `e:\code\shop`
+ * are the same directory and must be the same key - otherwise a dispatch that
+ * spells the drive differently runs beside a job editing the same files, which
+ * is exactly what the lock exists to prevent. The rest of the path handling
+ * already compares case-insensitively; this is where it became a key.
+ */
+function lockKeyFor(workerId: string, cwd: string, os: RemoteOs): string {
+  return `${workerId}\u0000${os === 'windows' ? cwd.toLowerCase() : cwd}`;
 }
 
 function resolveTimeoutMs(requested: number | undefined, cap: number): number {
@@ -535,7 +545,7 @@ export class WorkerPlane {
     // this value: a second `resolveTimeoutMs` call in `runTransport` could only
     // drift from what the card was told the limit is.
     const timeoutMs = resolveTimeoutMs(input.timeoutMs, plan.bot.policy.max_wall_clock_ms);
-    const lockKey = lockKeyFor(plan.workerId, plan.cwd);
+    const lockKey = lockKeyFor(plan.workerId, plan.cwd, plan.worker.os);
     const slot = this.locks.tryAcquire(lockKey);
     if (slot) this.lockHolders.set(lockKey, { jobId, at: this.now() });
     const startedAt = this.now();
@@ -1129,7 +1139,7 @@ export class WorkerPlane {
         // lock and handing it over): reclaiming it here keeps one bad dispatch
         // from freezing the directory. The wait itself is bounded by the
         // job's own wall clock so a stuck holder cannot queue forever.
-        const waitKey = lockKeyFor(plan.workerId, plan.cwd);
+        const waitKey = lockKeyFor(plan.workerId, plan.cwd, plan.worker.os);
         const holder = this.lockHolders.get(waitKey);
         if (holder && !this.live.has(holder.jobId)) {
           this.logger.warn(
@@ -1171,7 +1181,10 @@ export class WorkerPlane {
         }
       }
 
-      this.lockHolders.set(lockKeyFor(plan.workerId, plan.cwd), { jobId, at: this.now() });
+      this.lockHolders.set(lockKeyFor(plan.workerId, plan.cwd, plan.worker.os), {
+        jobId,
+        at: this.now(),
+      });
       this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
       // Queued → running is a visible change: the card stops saying 排队中 and
       // the elapsed starts from the real start, not from the dispatch.
@@ -1189,7 +1202,7 @@ export class WorkerPlane {
         exitCode: null,
       });
     } finally {
-      const lockKey = lockKeyFor(plan.workerId, plan.cwd);
+      const lockKey = lockKeyFor(plan.workerId, plan.cwd, plan.worker.os);
       if (this.lockHolders.get(lockKey)?.jobId === jobId) this.lockHolders.delete(lockKey);
       slot?.();
       this.live.delete(jobId);
