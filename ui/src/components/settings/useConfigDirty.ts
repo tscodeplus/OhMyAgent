@@ -56,6 +56,12 @@ export function useConfigDirty(
    * values derived from this hook (e.g. the selected provider list).
    */
   requiredRules?: RequiredFieldRule[] | (() => RequiredFieldRule[]),
+  /**
+   * Final say over the PUT payload. Tabs whose editor state is a lossless
+   * draft (raw text, half-typed numbers) convert it to config shape here,
+   * once per save, instead of normalising on every keystroke.
+   */
+  transformPayload?: (payload: Record<string, unknown>) => Record<string, unknown>,
 ): UseConfigDirtyResult {
   const { t } = useTranslation('common');
   const { showToast } = useToast();
@@ -69,6 +75,9 @@ export function useConfigDirty(
 
   const restartPrefixesRef = useRef(restartFieldPrefixes);
   restartPrefixesRef.current = restartFieldPrefixes;
+
+  const transformPayloadRef = useRef(transformPayload);
+  transformPayloadRef.current = transformPayload;
 
   const fetchConfig = useCallback(
     async (showLoading = true) => {
@@ -177,7 +186,9 @@ export function useConfigDirty(
         for (const [path, value] of Object.entries(current)) {
           payload[path] = numericPaths.has(path) ? Number(value) : value;
         }
-        await putConfig(payload);
+        await putConfig(
+          transformPayloadRef.current ? transformPayloadRef.current(payload) : payload,
+        );
         if (!opts?.silent) {
           showToast(t('settings.saved'), 'success');
         }

@@ -125,6 +125,9 @@ function parseList(value: string): string[] {
 }
 
 function joinList(value: unknown): string {
+  // A dirty draft keeps the comma-separated text exactly as typed; only the
+  // saved config holds the parsed array.
+  if (typeof value === 'string') return value;
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === 'string').join(', ')
     : '';
@@ -138,6 +141,8 @@ function deviceFromConfig(id: string, value: unknown): DeviceDraft {
   const provider = normalizeProvider(raw.provider, raw);
   const isNode = provider === 'node';
   const isHelper = provider === 'windows-helper';
+  // No `|| '22'` here: the field is a draft while editing, and an emptied port
+  // must stay empty (the loader applies the 22 default when the key is absent).
   const port = firstString(raw.port, ssh.port);
 
   return {
@@ -152,7 +157,7 @@ function deviceFromConfig(id: string, value: unknown): DeviceDraft {
     token: firstString(raw.token, isNode ? node.token : isHelper ? helper.token : ''),
     host: firstString(raw.host, ssh.host),
     user: firstString(raw.user, ssh.user),
-    port: port || (provider === 'ssh' ? '22' : ''),
+    port,
     keyPath: firstString(raw.key_path, raw.keyPath, ssh.key_path, ssh.keyPath),
     jumpHost: firstString(raw.jump_host, raw.jumpHost, ssh.jump_host, ssh.jumpHost),
     display: firstString(raw.display, ssh.display),
@@ -213,7 +218,12 @@ function deviceToConfig(device: DeviceDraft): Record<string, unknown> {
     case 'ssh':
       config.host = device.host.trim();
       config.user = device.user.trim();
-      config.port = Number(device.port) || 22;
+      // An empty port is omitted so the loader default (22) applies rather
+      // than writing an invalid `port: ''`.
+      if (device.port.trim() !== '') {
+        const port = Number(device.port);
+        if (Number.isFinite(port) && port > 0) config.port = port;
+      }
       if (device.keyPath.trim()) config.keyPath = device.keyPath.trim();
       if (device.jumpHost.trim()) config.jumpHost = device.jumpHost.trim();
       if (device.display.trim()) config.display = device.display.trim();
@@ -224,6 +234,33 @@ function deviceToConfig(device: DeviceDraft): Record<string, unknown> {
       break;
   }
   return config;
+}
+
+/**
+ * Editor drafts stay verbatim in the dirty state (a trailing space or a
+ * half-typed number must never be normalised away mid-keystroke), so the
+ * payload is converted to config shape once, here, right before it is PUT.
+ */
+function transformComputerUsePayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...payload };
+  const devices = out['computerUse.devices'];
+  if (devices && typeof devices === 'object' && !Array.isArray(devices)) {
+    const converted: Record<string, unknown> = {};
+    for (const [id, value] of Object.entries(devices as Record<string, DeviceDraft>)) {
+      converted[id] = deviceToConfig(value);
+    }
+    out['computerUse.devices'] = converted;
+  }
+  // Raw text while typing; an empty or invalid value is dropped so the config
+  // default applies instead of writing `''` (which the zod schema rejects).
+  for (const path of ['computerUse.defaultMaxElements', 'computerUse.refTtlSeconds']) {
+    if (!(path in out)) continue;
+    const raw = asString(out[path]).trim();
+    const parsed = Number(raw);
+    if (raw !== '' && Number.isFinite(parsed) && parsed >= 1) out[path] = parsed;
+    else delete out[path];
+  }
+  return out;
 }
 
 function blankDevice(id: string): DeviceDraft {
@@ -268,6 +305,7 @@ export default function ComputerUseSettings({
     onDirtyChange,
     undefined,
     () => requiredRulesRef.current,
+    transformComputerUsePayload,
   );
 
   // Warn before leaving the page if there are unsaved changes
@@ -305,9 +343,11 @@ export default function ComputerUseSettings({
   const hasDevices = devices.length > 0;
 
   const commitDevices = (next: DeviceDraft[]) => {
-    const configDevices: Record<string, unknown> = {};
-    for (const device of next) configDevices[device.id] = deviceToConfig(device);
-    setField('computerUse.devices', configDevices);
+    // Store the drafts, not the normalised config: `transformComputerUsePayload`
+    // converts them on save. `deviceFromConfig` reads a draft back losslessly.
+    const drafts: Record<string, DeviceDraft> = {};
+    for (const device of next) drafts[device.id] = device;
+    setField('computerUse.devices', drafts);
   };
 
   const patchDevice = (id: string, patch: Partial<DeviceDraft>) => {
@@ -442,9 +482,7 @@ export default function ComputerUseSettings({
                 type="number"
                 min={1}
                 value={defaultMaxElements}
-                onChange={(e) =>
-                  setField('computerUse.defaultMaxElements', Number(e.target.value) || 1)
-                }
+                onChange={(e) => setField('computerUse.defaultMaxElements', e.target.value)}
               />
               <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                 {t('settings.computer.defaultMaxElementsHint')}
@@ -456,7 +494,7 @@ export default function ComputerUseSettings({
                 type="number"
                 min={1}
                 value={refTtlSeconds}
-                onChange={(e) => setField('computerUse.refTtlSeconds', Number(e.target.value) || 1)}
+                onChange={(e) => setField('computerUse.refTtlSeconds', e.target.value)}
               />
               <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
                 {t('settings.computer.refTtlSecondsHint')}
@@ -688,6 +726,7 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
                 <Input
                   label="Port"
                   type="number"
+                  placeholder="22"
                   value={device.port}
                   onChange={(e) => onChange({ port: e.target.value })}
                 />
