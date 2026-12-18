@@ -71,10 +71,7 @@ afterEach(async () => {
 
 function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
   return {
-    require_approval: [],
     deny_tools: [],
-    undo_window_ms: 30_000,
-    confirm_irreversible: ['git_push_force', 'push_to_main', 'drop_database'],
     max_concurrency: 2,
     max_jobs_per_hour: 10,
     max_wall_clock_ms: 1_800_000,
@@ -84,7 +81,6 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     final_grace_ms: 5_000,
     allow_elevated: false,
     max_output_bytes: 8_388_608,
-    allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
   };
 }
@@ -598,6 +594,23 @@ describe('worker_status / worker_output / worker_cancel', () => {
 });
 
 describe('worker_exec', () => {
+  it('applies the same wait ceiling as worker_run', async () => {
+    // `wait` exists for short work; without a ceiling an exec could block for the
+    // whole wall clock - including time queued behind another job.
+    const { tools, transport } = setup({ lines: ['ok'] });
+
+    const noTimeout = await tools.exec.execute({ script: 'Get-Date', wait: true }, ctx());
+    expect(noTimeout.isError).toBe(true);
+    expect((noTimeout.content[0] as { text: string }).text).toContain('timeout_ms <= 60000');
+
+    const tooLong = await tools.exec.execute(
+      { script: 'Get-Date', wait: true, timeout_ms: 600_000 },
+      ctx(),
+    );
+    expect(tooLong.isError).toBe(true);
+    expect(transport.requests).toHaveLength(0);
+  });
+
   it('sends the script on stdin, never in the command line', async () => {
     const { tools, transport, repo } = setup({ lines: ['Installed: 7-Zip'], resolveAfterMs: 5 });
 

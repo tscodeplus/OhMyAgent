@@ -7,7 +7,13 @@ import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
-import { DEFAULT_DISPATCH_GRACE_MS, describeRunResult, type WorkerToolDeps } from './deps.js';
+import {
+  DEFAULT_DISPATCH_GRACE_MS,
+  describeRunResult,
+  waitExceedsSyncCeiling,
+  WORKER_SYNC_TIMEOUT_CEILING_MS,
+  type WorkerToolDeps,
+} from './deps.js';
 
 /**
  * A single documented command, not an agent task.
@@ -95,6 +101,19 @@ export function createWorkerExecToolDefinition(deps: WorkerToolDeps): ToolDefini
     parametersSchema: WorkerExecParams,
     capability: workerExecCapability,
     execute: async (args: WorkerExecArgs, ctx: ToolExecutionContext) => {
+      // Same rule as worker_run: `wait` exists for short work only, and a wait
+      // with no timeout would otherwise block for the whole 30-minute budget -
+      // including time spent queued behind another job on the same directory.
+      if (args.wait) {
+        const timeoutMs = args.timeout_ms;
+        if (waitExceedsSyncCeiling(args.wait, timeoutMs)) {
+          return errorResult(
+            `wait: true requires timeout_ms <= ${WORKER_SYNC_TIMEOUT_CEILING_MS}. ` +
+              'Execs run asynchronously by default — drop wait and poll with worker_status.',
+          );
+        }
+      }
+
       const cwd = args.cwd ?? deps.plane.defaultCwd(deps.botId, args.worker);
       if (!cwd) {
         return errorResult(

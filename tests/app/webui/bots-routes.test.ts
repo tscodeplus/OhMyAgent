@@ -49,10 +49,7 @@ function botConfig(overrides: Partial<BotConfig> = {}): BotConfig {
     memory_scope: 'bot:dev',
     workers: ['win-main'],
     policy: {
-      require_approval: [],
       deny_tools: [],
-      undo_window_ms: 30_000,
-      confirm_irreversible: [],
       max_concurrency: 2,
       max_jobs_per_hour: 10,
       max_wall_clock_ms: 1_800_000,
@@ -62,7 +59,6 @@ function botConfig(overrides: Partial<BotConfig> = {}): BotConfig {
       wake_on_completion: true,
       allow_elevated: false,
       max_output_bytes: 8_388_608,
-      allow_chat_commands: ['run', 'status', 'kill'],
     },
     ...overrides,
   };
@@ -290,8 +286,6 @@ describe('bot WebUI routes while the layer is on', () => {
       workers: ['win-main'],
       running: 1,
       queued: 0,
-      needsYou: 0,
-      requireApprovalCount: 0,
       // The config binding is flagged as such: the settings table must not offer
       // an unlink that the next boot would silently undo.
       bindings: [{ channel: 'feishu', chatId: 'oc_123', fromConfig: true }],
@@ -527,6 +521,7 @@ describe('bot WebUI routes while the layer is on', () => {
       startedAt: 1_000,
       title: 'Git status',
       rootJobId: 'job_done',
+      sessionId: 'sess_panel',
     });
 
     const body = (
@@ -534,7 +529,11 @@ describe('bot WebUI routes while the layer is on', () => {
     ).json();
     expect(body.ok).toBe(true);
     expect(body.jobId).not.toBe('job_done');
+    // The wake runs in the conversation the job belongs to; without it the panel
+    // button would dispatch a job nothing ever reports back on.
+    expect(body.notify).toBe(true);
     const rerun = jobs.findById(body.jobId);
+    expect(rerun?.session_id).toBe('sess_panel');
     expect(rerun?.prompt).toBe('git status');
     // A rerun is not a resume: the new job starts a fresh harness session.
     expect(rerun?.session_ref).toBeNull();
@@ -588,6 +587,9 @@ describe('bot WebUI routes while the layer is on', () => {
       await app.inject({ method: 'POST', url: '/api/bots/jobs/job_session/continue' })
     ).json();
     expect(body.ok).toBe(true);
+    // No session on the row and none named by the caller: the panel is told not
+    // to expect a push instead of waiting for a wake that cannot happen.
+    expect(body.notify).toBe(false);
     expect(jobs.findById(body.jobId)?.session_ref).toBe('019a-session');
     expect(jobs.findById(body.jobId)).toMatchObject({ root_job_id: 'job_session', round_no: 2 });
     expect(jobs.findById(body.jobId)?.title).toContain('Investigate the flake');

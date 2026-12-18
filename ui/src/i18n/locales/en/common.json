@@ -1354,7 +1354,6 @@
         "maxWallClock": "Max wall clock (ms)",
         "firstOutputTimeout": "First output timeout (ms)",
         "denyTools": "Denied tools (comma separated)",
-        "requireApproval": "Approval tools (comma separated)",
         "allowElevated": "Allow elevated execution",
         "noAgents": "No agents available",
         "idRequired": "ID is required",
@@ -2123,7 +2122,6 @@
     "title": "Bots",
     "running": "Running",
     "done": "Recently finished",
-    "needsYou": "Needs you",
     "empty": {
       "title": "The bot layer is off",
       "hint": "The bot layer is experimental and absent by default. Add a bots: section to config.yaml to switch it on (it needs workers: and agents: to point at)."
@@ -2131,7 +2129,6 @@
     "board": {
       "bindings": "{{count}} entry point(s) · {{channels}}",
       "noWorker": "no worker",
-      "approvals": "{{count}} approval(s)",
       "allBots": "All bots",
       "idle": "Nothing is running",
       "noDone": "Nothing has finished yet",
@@ -2142,7 +2139,6 @@
     },
     "overview": {
       "runningCount": "{{count}} running",
-      "needsYouCount": "{{count}} need you",
       "queuedCount": "{{count}} queued",
       "idle": "Idle",
       "channels": "{{count}} entry point(s): {{channels}}"

@@ -753,21 +753,17 @@ export interface BotChannelConfig {
 }
 
 /**
- * The bot's dispatch budget (§15.4). None of this is an approval prompt:
- * `require_approval` defaults to empty, the four `max_*` knobs are circuit
- * breakers that stop and report, and `confirm_irreversible` only delays a
- * matching action for `undo_window_ms` instead of blocking on a human.
+ * The bot's dispatch budget (§15.4). None of this is an approval prompt: the
+ * `max_*` knobs are circuit breakers that stop and report. Tool approval is
+ * the global `policy.mode` gate's business, not a bot-level setting.
  */
 export interface BotPolicyConfig {
-  require_approval: string[];
   /**
    * Tool names this bot may never call (checked before every other policy
    * rule, and removed from the turn's tool list). `deny_tools: [shell]` makes
    * the worker plane the only path; denying a `worker_*` tool parks dispatch.
    */
   deny_tools: string[];
-  undo_window_ms: number;
-  confirm_irreversible: string[];
   max_concurrency: number;
   max_jobs_per_hour: number;
   max_wall_clock_ms: number;
@@ -794,7 +790,6 @@ export interface BotPolicyConfig {
    */
   allow_elevated: boolean;
   max_output_bytes: number;
-  allow_chat_commands: string[];
 }
 
 /** One `bots.items[]` entry: identity, the agent it inherits, and its bindings. */

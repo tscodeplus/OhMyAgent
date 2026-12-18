@@ -53,14 +53,14 @@ import {
   type OutputPage,
 } from './output-spill.js';
 import {
-  buildProbeCommand,
+  buildJobProbeCommand,
   buildRemoteCommand,
   SshTransport,
   toSshTarget,
   type WorkerTransport,
 } from './ssh-transport.js';
 import { checkWorkspaceRoots } from './workspace-guard.js';
-import { parseProbeOutput, type WorkerJobProbe } from './job-probe.js';
+import { parseJobProbeOutput, type WorkerJobProbe } from './job-probe.js';
 
 export type { WorkerJobProbe } from './job-probe.js';
 
@@ -316,6 +316,8 @@ export interface WorkerJobView {
 
 export interface WorkerOutputPage extends OutputPage {
   jobId: string;
+  /** Served from the running job's spill file: more pages may follow as it writes. */
+  live?: boolean;
 }
 
 export interface WorkerCancelResult {
@@ -323,6 +325,8 @@ export interface WorkerCancelResult {
   /** Local `ssh` pid we signalled; on Windows a follow-up `taskkill` uses it. */
   killedPid?: number;
   status?: WorkerJobStatus;
+  /** The kill was sent but the transport did not confirm the process died in time. */
+  killUnconfirmed?: boolean;
 }
 
 export interface ReadOutputOptions {
@@ -352,6 +356,8 @@ interface LiveJob {
   terminate?: (graceMs: number) => void;
   /** Newest output of the running job; set once its transport is up. */
   progress?: () => { tail: string; chars: number; lastOutputAt: number };
+  /** Spill file of the running job: the only full log that exists before it settles. */
+  spillPath?: string;
   /** When the harness last wrote a line (0 before the first one). */
   lastOutputAt?: number;
   /**
@@ -373,6 +379,56 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = res;
   });
   return { promise, resolve };
+}
+
+/**
+ * Await at most `ms`, reporting whether the promise settled in time.
+ *
+ * The timer is unref'd and cleared on settle: a synchronous dispatch must be
+ * able to give up on a job (a queued one, or one stuck on an SSH link) without
+ * holding the process open or leaving a timer behind.
+ */
+async function settleWithin<T>(promise: Promise<T>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([promise.then(() => true), deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** A sleep that ends early when the job is aborted (cancel still answers at once). */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+    // An abort between the check above and the listener would otherwise sleep
+    // the full slice before noticing.
+    if (signal.aborted) done();
+  });
+}
+
+/** Did this write lose the cross-process race for a directory's running slot? */
+function isRunningSlotConflict(err: unknown): boolean {
+  const code = (err as { code?: string }).code;
+  const message = (err as { message?: string }).message ?? '';
+  // SQLite names the columns, not the index: the primary key conflict says
+  // `worker_jobs.id`, the running-directory guard says worker_id + cwd.
+  return (
+    code === 'SQLITE_CONSTRAINT_UNIQUE' &&
+    message.includes('worker_jobs.worker_id') &&
+    message.includes('worker_jobs.cwd')
+  );
 }
 
 function createJobId(): string {
@@ -567,32 +623,48 @@ export class WorkerPlane {
     let execution: Promise<void>;
     let title: string;
     let inserted: WorkerJobRow | undefined;
+    let initialStatus: WorkerJobStatus = 'queued';
     try {
       const identity = this.taskIdentity(input, jobId);
       title = identity.title;
       const { rootJobId, roundNo } = identity;
 
-      this.jobs.insert({
-        id: jobId,
-        botId: input.botId,
-        workerId: plan.workerId,
-        harness: plan.adapter.id,
-        prompt: input.prompt,
-        cwd: plan.cwd,
-        channel: input.channel,
-        chatId: input.chatId,
-        requestedBy: input.requestedBy,
-        status: slot ? 'running' : 'queued',
-        triggerMsg: input.triggerMsg ?? null,
-        startedAt,
-        sessionId: input.sessionId ?? null,
-        title,
-        rootJobId,
-        roundNo,
-        timeoutMs,
-      });
+      const insertRow = (status: WorkerJobStatus): void => {
+        this.jobs.insert({
+          id: jobId,
+          botId: input.botId,
+          workerId: plan.workerId,
+          harness: plan.adapter.id,
+          prompt: input.prompt,
+          cwd: plan.cwd,
+          channel: input.channel,
+          chatId: input.chatId,
+          requestedBy: input.requestedBy,
+          status,
+          triggerMsg: input.triggerMsg ?? null,
+          startedAt,
+          sessionId: input.sessionId ?? null,
+          title,
+          rootJobId,
+          roundNo,
+          timeoutMs,
+        });
+      };
 
-      if (!slot) {
+      // A free in-process lock is not a free directory: another gateway process
+      // may hold the running slot (migration v48's partial unique index is the
+      // arbiter). Fall back to `queued`; `executeJob` waits for the slot before
+      // it starts the harness, exactly as it waits for a local holder.
+      initialStatus = slot ? 'running' : 'queued';
+      try {
+        insertRow(initialStatus);
+      } catch (err) {
+        if (initialStatus !== 'running' || !isRunningSlotConflict(err)) throw err;
+        initialStatus = 'queued';
+        insertRow(initialStatus);
+      }
+
+      if (initialStatus === 'queued') {
         // A queued job waits on an in-process lock, so "who holds it" is the only
         // question that separates a slow job from a stuck one. Without this line
         // the wait is invisible until it is cancelled at the next restart.
@@ -649,7 +721,7 @@ export class WorkerPlane {
       // wait minutes and a harness can stay silent, and until now nothing reached
       // the chat in that window. Text-only channels skip this tick; the WebUI shows
       // it, so the task is on screen from the dispatch.
-      this.publishState(sink, jobId, slot ? 'running' : 'queued', state);
+      this.publishState(sink, jobId, initialStatus, state);
 
       execution = this.executeJob({
         jobId,
@@ -671,16 +743,26 @@ export class WorkerPlane {
     }
 
     if (input.wait) {
-      await execution;
+      // The `wait` ceiling is the caller's whole promise, not just the job: a
+      // queued job waits on the directory lock for up to `max_wall_clock_ms`
+      // before it even starts, so awaiting `execution` here could block a tool
+      // call for 30 minutes. Give up at the resolved budget and report the job
+      // as still running - the wake delivers the result when it settles.
+      // give the plane's own timeout path (kill + final write) a moment to
+      // settle, so a job killed at the budget reports `timeout`, not `running`.
+      const waitBudgetMs = timeoutMs + this.killGraceMs * 2;
+      const settled = await settleWithin(execution, waitBudgetMs);
       const row = this.jobs.findById(jobId);
       return {
         jobId,
         workerId: plan.workerId,
         harness: plan.adapter.id,
-        status: row?.status ?? 'error',
+        status: row?.status ?? (settled ? 'error' : 'running'),
         title: row?.title ?? title,
         exitCode: row?.exit_code ?? null,
-        summary: plan.adapter.summarize(row?.output_tail ?? row?.output_head ?? ''),
+        summary: settled
+          ? plan.adapter.summarize(row?.output_tail ?? row?.output_head ?? '')
+          : `[plane] still running after ${waitBudgetMs}ms; the result is delivered when it settles`,
         sessionRef: row?.session_ref ?? undefined,
       };
     }
@@ -695,7 +777,7 @@ export class WorkerPlane {
       jobId,
       workerId: plan.workerId,
       harness: plan.adapter.id,
-      status: slot ? 'running' : 'queued',
+      status: initialStatus,
       title: inserted?.title ?? title,
       pid: state.pid,
     };
@@ -732,7 +814,7 @@ export class WorkerPlane {
     const worker = this.config.workers?.find((item) => item.id === row.worker_id);
     if (!worker?.state_dir && !worker?.elevated_root) return undefined;
 
-    const command = buildProbeCommand({
+    const command = buildJobProbeCommand({
       shell: worker.shell,
       runner: worker.runner,
       os: worker.os,
@@ -760,7 +842,7 @@ export class WorkerPlane {
     guard.unref?.();
     const result = await run.done.finally(() => clearTimeout(guard));
 
-    const parsed = parseProbeOutput(lines);
+    const parsed = parseJobProbeOutput(lines);
     if (!parsed) {
       this.logger.debug(
         { jobId, worker: worker.id, exitCode: result.exitCode, stderr: stderr.slice(0, 400) },
@@ -891,6 +973,28 @@ export class WorkerPlane {
     const offset = Math.max(0, Math.trunc(options.offset ?? 0));
     const limit = Math.max(1, Math.trunc(options.limit ?? DEFAULT_PAGE_BYTES));
 
+    // A running job has no head/tail on its row yet - those are written when it
+    // settles. Its spill file is already on disk once output passed the head
+    // window; before that the live tail in memory is all there is. Either way,
+    // answer from the run instead of returning an empty page for a job that is
+    // plainly writing output.
+    const live = this.live.get(jobId);
+    if (live) {
+      if (live.spillPath) {
+        try {
+          const page = await readSpillPage(live.spillPath, offset, limit);
+          return { jobId, ...page, live: true };
+        } catch (err) {
+          // The file opens only past the head window; a short job has none yet.
+          this.logger.debug({ err, jobId }, '[bots] live spill not readable yet');
+        }
+      }
+      const progress = live.progress?.();
+      if (progress && progress.tail.length > 0) {
+        return { jobId, ...pageText(progress.tail, offset, limit), live: true };
+      }
+    }
+
     if (row.output_full) {
       try {
         const page = await readSpillPage(row.output_full, offset, limit);
@@ -934,12 +1038,27 @@ export class WorkerPlane {
     state.terminatedBy = 'cancel';
     state.abort.abort();
     state.terminate?.(this.killGraceMs);
-    await state.finished;
+    // A transport stuck on a dead SSH link may never emit `close`, and
+    // `state.finished` only resolves in `executeJob`'s finally. Bound the wait:
+    // the kill was sent, and a user-facing stop must always answer.
+    const confirmed = await settleWithin(state.finished, this.killGraceMs * 2);
+    if (!confirmed) {
+      // The row is deliberately left `running`: the process may still be alive
+      // (a stuck SSH link is exactly the case where `close` never comes), and
+      // writing `cancelled` would release the cross-process directory slot
+      // (migration v48) to another dispatch on the same worktree. Boot recovery
+      // settles it once the state is readable again.
+      this.logger.warn(
+        { jobId, pid: state.pid },
+        '[bots] cancel could not confirm the process died within the grace deadline',
+      );
+    }
     const after = this.jobs.findById(jobId);
     return {
       cancelled: true,
       ...(state.pid !== undefined ? { killedPid: state.pid } : {}),
       status: after?.status,
+      ...(confirmed ? {} : { killUnconfirmed: true }),
     };
   }
 
@@ -951,7 +1070,18 @@ export class WorkerPlane {
       state.abort.abort();
       state.terminate?.(this.killGraceMs);
     }
-    await Promise.all(states.map((state) => state.finished));
+    // Shutdown must not hang on the same unresponsive transport cancel guards
+    // against: give the processes their grace period, then let the process exit.
+    const settled = await settleWithin(
+      Promise.all(states.map((state) => state.finished)),
+      this.killGraceMs * 2,
+    );
+    if (!settled) {
+      this.logger.warn(
+        { jobs: states.length },
+        '[bots] shutdown deadline reached with jobs still settling; continuing',
+      );
+    }
   }
 
   // ── Admission ──
@@ -1185,7 +1315,15 @@ export class WorkerPlane {
         jobId,
         at: this.now(),
       });
-      this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
+      // The in-process lock is ours, but the directory may still be busy in
+      // another gateway process sharing this database (migration v48). Claim the
+      // running slot before starting anything; the row stays `queued` until then.
+      if (
+        !this.tryClaimRunningSlot(jobId) &&
+        !(await this.waitForRunningSlot(jobId, plan, state, startedAt, timeoutMs, sink))
+      ) {
+        return;
+      }
       // Queued → running is a visible change: the card stops saying 排队中 and
       // the elapsed starts from the real start, not from the dispatch.
       this.publishState(sink, jobId, 'running', state);
@@ -1210,6 +1348,68 @@ export class WorkerPlane {
     }
   }
 
+  /**
+   * One attempt at the cross-process running slot; false means another process
+   * holds it. Synchronous on success on purpose: `executeJob` must reach the
+   * transport (which records pid/terminate) before `run()` hands control back.
+   */
+  private tryClaimRunningSlot(jobId: string): boolean {
+    try {
+      this.jobs.update(jobId, { status: 'running', startedAt: this.now() });
+      return true;
+    } catch (err) {
+      if (!isRunningSlotConflict(err)) throw err;
+      return false;
+    }
+  }
+
+  /**
+   * Wait for the cross-process running slot for `(worker, cwd)`.
+   *
+   * The in-memory lock already serialised this process; the unique index from
+   * migration v48 is what serialises two processes that share the database. A
+   * conflict means the other process is running a job here, so wait for it -
+   * bounded by the job's own wall clock and interruptible by cancel - instead
+   * of starting a second agent in the same worktree.
+   */
+  private async waitForRunningSlot(
+    jobId: string,
+    plan: JobPlan,
+    state: LiveJob,
+    startedAt: number,
+    timeoutMs: number,
+    sink: WorkerJobUpdateSink | undefined,
+  ): Promise<boolean> {
+    const deadline = this.now() + timeoutMs;
+    for (;;) {
+      if (this.tryClaimRunningSlot(jobId)) return true;
+      const cancelled = state.abort.signal.aborted || state.terminatedBy === 'cancel';
+      if (cancelled || this.now() >= deadline) {
+        const status: WorkerJobStatus = cancelled ? 'cancelled' : 'timeout';
+        const note = cancelled
+          ? '[plane] cancelled while waiting for another process to release the directory\n'
+          : `[plane] timed out waiting for another process's job on ${plan.cwd}\n`;
+        this.jobs.update(jobId, {
+          status,
+          endedAt: this.now(),
+          outputHead: note,
+          outputTail: note,
+        });
+        this.publish(sink, {
+          jobId,
+          phase: 'finished',
+          line: note.trim(),
+          elapsedMs: Math.max(0, this.now() - startedAt),
+          status,
+          exitCode: null,
+        });
+        this.logger.info({ jobId, status }, '[bots] worker job left the cross-process queue');
+        return false;
+      }
+      await sleepAbortable(Math.min(2_000, deadline - this.now()), state.abort.signal);
+    }
+  }
+
   private async runTransport(
     jobId: string,
     plan: JobPlan,
@@ -1224,6 +1424,7 @@ export class WorkerPlane {
       dir: this.spillDir,
       maxBytes: policy.max_output_bytes,
     });
+    state.spillPath = spill.currentPath;
     // From here on a status poll can see what the harness is doing (§16.3):
     // `state.progress` reads the spill's live tail, `state.lastOutputAt` answers
     // "has it said anything lately?". Both die with the live entry.
@@ -1428,6 +1629,9 @@ export class WorkerPlane {
       jobId,
       ...(input.sessionRef ? { resume: input.sessionRef } : {}),
       ...(plan.worker.state_dir ? { stateDir: plan.worker.state_dir } : {}),
+      // The same allowlist this side checked textually: the runner resolves the
+      // real path and refuses a junction that escaped it.
+      workspaceRoots: plan.worker.workspace_roots,
       // `elevated` was admitted with a root present; passing it here is what
       // turns the runner into a client of the administrator bridge.
       ...(plan.elevated && plan.worker.elevated_root

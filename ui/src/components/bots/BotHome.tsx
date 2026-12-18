@@ -18,7 +18,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router-dom';
-import { ChevronDown, ChevronRight, Clock, ExternalLink, TriangleAlert } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, ExternalLink } from 'lucide-react';
 import { cancelBotJob, fetchBotBoard, fetchBotJobs } from '../../utils/api';
 import { useToast } from '../ui/Toast';
 import Spinner from '../ui/Spinner';
@@ -231,9 +231,6 @@ export default function BotHome() {
           <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
             {bot.workers.join(', ') || t('bots.board.noWorker')}
           </span>
-          <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
-            {t('bots.board.approvals', { count: bot.requireApprovalCount })}
-          </span>
           <Link
             to="/bots"
             className="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400"
@@ -247,27 +244,6 @@ export default function BotHome() {
       {/* ── Board + chat ── */}
       <div className="flex min-h-0 flex-1">
         <div className="min-w-0 flex-1 overflow-y-auto px-4 py-3">
-          {/* Needs you — nothing when it is empty, by design (§16.8 4). */}
-          {board.needsApproval.length > 0 && (
-            <section className="mb-4">
-              <h2 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-amber-600 dark:text-amber-400">
-                <TriangleAlert size={12} />
-                {t('bots.needsYou')}
-                <span className="text-neutral-400 dark:text-neutral-500">
-                  ({board.needsApproval.length})
-                </span>
-              </h2>
-              <div className="space-y-2">
-                <JobFamilyList
-                  jobs={board.needsApproval}
-                  now={now}
-                  onStop={onStop}
-                  onRefresh={load}
-                />
-              </div>
-            </section>
-          )}
-
           <section className="mb-4">
             <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
               {t('bots.running')}

@@ -62,11 +62,17 @@ export function createWorkerCancelToolDefinition(deps: WorkerToolDeps): ToolDefi
             '`taskkill /IM <agent>.exe /T /F` (Get-Process to find it).',
         );
       }
+      if (result.killUnconfirmed) {
+        lines.push(
+          'The transport did not confirm the process exited within the grace deadline, so the job row still says running. Check the worker before re-dispatching; a restart lets boot recovery settle it.',
+        );
+      }
       return textResult(lines.join('\n'), {
         jobId: args.job_id,
         cancelled: true,
         status: result.status,
         killedPid: result.killedPid,
+        ...(result.killUnconfirmed ? { killUnconfirmed: true } : {}),
       });
     },
   };

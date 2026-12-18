@@ -65,10 +65,7 @@ function botConfig(channels: BotConfig['channels']): BotConfig {
     memory_scope: 'bot:dev',
     workers: [],
     policy: {
-      require_approval: [],
       deny_tools: [],
-      undo_window_ms: 30_000,
-      confirm_irreversible: [],
       max_concurrency: 1,
       max_jobs_per_hour: 1,
       max_wall_clock_ms: 60_000,
@@ -78,7 +75,6 @@ function botConfig(channels: BotConfig['channels']): BotConfig {
       final_grace_ms: 5_000,
       allow_elevated: false,
       max_output_bytes: 4_096,
-      allow_chat_commands: [],
     },
   };
 }

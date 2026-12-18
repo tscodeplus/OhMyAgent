@@ -107,7 +107,7 @@ export interface WorkerProbeResult {
  * `--check`, which tests what an exec job actually needs: the interpreter named
  * by `exec_shell` is runnable, and the elevation bridge exists when configured.
  */
-export function buildProbeCommand(worker: WorkerConfig): string {
+export function buildHealthProbeCommand(worker: WorkerConfig): string {
   const checks: Array<{ key: string; command: string }> = [
     { key: 'node', command: `${quoteRemoteArg(worker.shell, worker.os)} -v` },
     ...worker.harnesses.map((harness) => ({
@@ -159,7 +159,10 @@ export interface ProbeOutput {
  * marker, which is how `<harness> --version` reports itself without the far side
  * having to capture output (impossible in one line across three shells).
  */
-export function parseProbeOutput(worker: WorkerConfig, lines: readonly string[]): ProbeOutput {
+export function parseHealthProbeOutput(
+  worker: WorkerConfig,
+  lines: readonly string[],
+): ProbeOutput {
   const states = new Map<string, { present: boolean; version: string | null }>();
   let lastPlain: string | null = null;
 
@@ -290,7 +293,7 @@ export class WorkerHealthProbe {
     const stderr: string[] = [];
     const run = this.transport.run({
       target: toSshTarget(worker),
-      command: buildProbeCommand(worker),
+      command: buildHealthProbeCommand(worker),
       // Nothing to send: the probe command reads no stdin, and closing it is what
       // keeps a far-side shell from waiting for input (§7.2).
       prompt: '',
@@ -316,7 +319,7 @@ export class WorkerHealthProbe {
         run.done,
         deadline.promise,
       ]);
-      const parsed = parseProbeOutput(worker, lines);
+      const parsed = parseHealthProbeOutput(worker, lines);
       const status: WorkerStatus = parsed.nodePresent ? 'ok' : 'unreachable';
 
       const checkedAt = this.now();

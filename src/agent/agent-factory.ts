@@ -141,6 +141,55 @@ function parseDeniedTools(policyJson: string): string[] {
 }
 
 /**
+ * One worker's operational state, folded into the capability block.
+ *
+ * Deliberately small and coarse: the block is part of the system prompt, so a
+ * value that changes every turn would re-bill the whole prompt cache. Status is
+ * only shown when it is not `ok`, and ages are bucketed.
+ */
+export interface WorkerHealthFact {
+  status: string;
+  lastSeenAt: number | null;
+  lastFailure?: { harness: string; status: string; at: number; reason: string };
+}
+
+export type WorkerHealthSnapshot = ReadonlyMap<string, WorkerHealthFact>;
+
+/** Coarse age: stable within a bucket, so the prompt does not churn per minute. */
+function ageBucket(ms: number): string {
+  if (ms < 60_000) return 'just now';
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
+  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
+  return `${Math.floor(ms / 86_400_000)}d ago`;
+}
+
+/** Last meaningful line of a failed job, short enough for one prompt line. */
+function failureReason(outputTail: string | null, outputHead: string | null): string {
+  const line =
+    (outputTail ?? '')
+      .split('\n')
+      .filter((entry) => entry.trim().length > 0)
+      .pop() ??
+    (outputHead ?? '')
+      .split('\n')
+      .filter((entry) => entry.trim().length > 0)
+      .pop() ??
+    '';
+  const compact = line
+    .replace(/\s+/g, ' ')
+    .trim()
+    // A failing CLI often prints the credential it failed with. The prompt is
+    // sent to the same provider the job already talked to, but a token has no
+    // business being quoted back into a system prompt (or its logs).
+    .replace(
+      /\b((?:token|password|passwd|secret|api[_-]?key|authorization)\s*[:=]\s*)\S+/gi,
+      '$1<redacted>',
+    )
+    .replace(/\b(Bearer)\s+\S+/gi, '$1 <redacted>');
+  return compact.length > 160 ? `${compact.slice(0, 157)}…` : compact;
+}
+
+/**
  * The compact capability block a bot turn gets (MyDocs/BOT_FEATURE_PLAN.md
  * §17.2).
  *
@@ -148,13 +197,20 @@ function parseDeniedTools(policyJson: string): string[] {
  * model that had a `shell` tool and a readable SSH key reached the Windows box
  * with `ssh … npm install -g …` — no audit row, no budget, no `/bot kill`. The
  * facts (which workers, which harnesses, where) come from `config.yaml`, the
- * only place they are declared; the three rules are constant.
+ * only place they are declared; the rules below are constant, and `health` adds
+ * what the last probe and the last failed job know (status, last seen, why it
+ * failed) so the model does not rediscover a dead worker by trial and error.
  *
  * Returns `undefined` when the bot lists no workers (a plain answering bot) or
  * when none of the listed ids resolve to a `workers:` entry — an unresolvable
  * id must not advertise a host the plane cannot reach.
  */
-function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string | undefined {
+function buildWorkerCapabilityBlock(
+  config: AppConfig,
+  bot: ResolvedBot,
+  health?: WorkerHealthSnapshot,
+  now = Date.now(),
+): string | undefined {
   const botConfig = config.bots?.items?.find((item) => item.id === bot.id);
   if (!botConfig || botConfig.workers.length === 0) return undefined;
 
@@ -170,13 +226,33 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     lines.push(
       `- ${worker.id} — ${worker.os}, host ${worker.host}, harnesses: ${harnesses}${exec}`,
     );
+    const fact = health?.get(worker.id);
+    if (!fact) continue;
+    // `ok` is the quiet default: printing it (with an ever-moving last-seen)
+    // would change the system prompt every turn for no decision.
+    if (fact.status !== 'ok') {
+      const seen =
+        fact.lastSeenAt === null
+          ? 'never seen'
+          : `last seen ${ageBucket(Math.max(0, now - fact.lastSeenAt))}`;
+      lines.push(`  health: ${fact.status} (${seen})`);
+    }
+    if (fact.lastFailure && now - fact.lastFailure.at < 24 * 3_600_000) {
+      const reason = fact.lastFailure.reason ? ` — ${fact.lastFailure.reason}` : '';
+      lines.push(
+        `  last failure: ${fact.lastFailure.harness} · ${fact.lastFailure.status} · ${ageBucket(
+          Math.max(0, now - fact.lastFailure.at),
+        )}${reason}`,
+      );
+    }
   }
   if (lines.length === 2) return undefined;
 
   lines.push(
     '',
     '- Use `worker_run` for harness tasks.',
-    '- Use `worker_health` first when a worker’s availability is unknown.',
+    '- Use `worker_health` before dispatching when a worker’s health above is not `ok` (or is absent), or when the last failure is recent: a stale token or an unreachable host is cheaper to find out this way than with a failed job.',
+    '- After an authentication failure on a harness, do not retry the same harness on that worker: switch harness once, or report that the worker needs a login.',
     '- Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
     // Sizing rules, from a real dispatch: one prompt asking for a thirteen-step
     // PATH + registry + npm + plugin sweep ran 714s and was cancelled, while the
@@ -197,6 +273,51 @@ function buildWorkerCapabilityBlock(config: AppConfig, bot: ResolvedBot): string
     '- A job whose log says `cannot authenticate` has a broken credential for that harness. Retrying it, or re-running the same prompt with the same harness, wastes the whole budget: switch harness once, and if that fails too, report the credential problem instead of retrying again.',
   );
   return lines.join('\n');
+}
+
+/**
+ * Fold the worker registry and the job ledger into the facts the capability
+ * block prints.
+ *
+ * Read per turn from the services (not from config): `workers.status` is the
+ * health probe's verdict and `worker_jobs` is where a failure's actual reason
+ * lives. Missing services or rows degrade to `unknown` - an experimental layer
+ * must not fail a turn because a table has not been written yet.
+ */
+function workerHealthSnapshot(
+  bots: AppServices['bots'] | undefined,
+  workerIds: readonly string[],
+  logger?: Logger,
+): WorkerHealthSnapshot | undefined {
+  const workers = bots?.workerRepository;
+  const jobs = bots?.workerJobRepository;
+  if (!workers || !jobs) return undefined;
+  try {
+    const snapshot = new Map<string, WorkerHealthFact>();
+    for (const id of workerIds) {
+      const row = workers.findById(id);
+      const failure = jobs.latestFailure(id);
+      const fact: WorkerHealthFact = {
+        status: row?.status ?? 'unknown',
+        lastSeenAt: row?.last_seen_at ?? null,
+      };
+      if (failure) {
+        fact.lastFailure = {
+          harness: failure.harness,
+          status: failure.status,
+          at: failure.ended_at ?? failure.started_at,
+          reason: failureReason(failure.output_tail, failure.output_head),
+        };
+      }
+      snapshot.set(id, fact);
+    }
+    return snapshot;
+  } catch (err) {
+    // Health is advisory: a broken read must not fail the turn (the same rule
+    // `resolveBot` follows for the router).
+    logger?.warn({ err }, '[agent-factory] worker health snapshot failed - prompt stays static');
+    return undefined;
+  }
 }
 
 /**
@@ -1151,7 +1272,13 @@ export function createAgentFactory(
       // persona tail so `persona_append` stays the last thing the model reads;
       // absent for a non-bot turn and for a bot that lists no workers.
       if (bot) {
-        const workerCapabilities = buildWorkerCapabilityBlock(configRef.current, bot);
+        const botWorkers =
+          configRef.current.bots?.items?.find((item) => item.id === bot.id)?.workers ?? [];
+        const workerCapabilities = buildWorkerCapabilityBlock(
+          configRef.current,
+          bot,
+          workerHealthSnapshot(getServices?.()?.bots, botWorkers, logger),
+        );
         if (workerCapabilities) {
           systemPrompt = systemPrompt
             ? `${systemPrompt}\n\n${workerCapabilities}`

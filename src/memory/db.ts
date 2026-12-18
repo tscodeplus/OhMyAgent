@@ -32,6 +32,7 @@ import { migrateV44 } from './migration-v44.js';
 import { migrateV45 } from './migration-v45.js';
 import { migrateV46 } from './migration-v46.js';
 import { migrateV47 } from './migration-v47.js';
+import { migrateV48 } from './migration-v48.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -449,6 +450,20 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V47] bot_result_queue migration failed — continuing');
+  }
+
+  // v48: one running job per (worker, cwd) at the database, not just in one
+  // process's memory - the ledger is the only thing two gateways share.
+  try {
+    const v48Result = migrateV48(db);
+    if (v48Result.created) {
+      logger.info(
+        { repaired: v48Result.repaired },
+        '[V48] Worker directory guard: running and lookup indexes ready',
+      );
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V48] worker_jobs running-directory index failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

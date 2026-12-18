@@ -53,6 +53,14 @@ export class OutputSpill {
     this.maxBytes = options.maxBytes;
   }
 
+  /**
+   * The file output is being appended to. Readable while the job runs, which
+   * is what gives `worker_output` live pages instead of an empty answer.
+   */
+  get currentPath(): string {
+    return this.filePath;
+  }
+
   append(chunk: string): void {
     if (chunk.length === 0) return;
     this.totalChars += chunk.length;

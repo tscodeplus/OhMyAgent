@@ -59,7 +59,7 @@ export function createWorkerOutputToolDefinition(deps: WorkerToolDeps): ToolDefi
       if (!page) return errorResult(`No worker job "${args.job_id}" for this bot.`);
 
       const header =
-        `job ${page.jobId} — bytes ${page.offset}–${page.nextOffset} of ${page.totalBytes}` +
+        `job ${page.jobId}${page.live ? ' (live)' : ''} — bytes ${page.offset}–${page.nextOffset} of ${page.totalBytes}` +
         (page.eof ? ' (end)' : ` — next offset ${page.nextOffset}`);
       if (page.text.length === 0) {
         return textResult(`${header}\n\n(no output in this range)`, {
@@ -68,6 +68,7 @@ export function createWorkerOutputToolDefinition(deps: WorkerToolDeps): ToolDefi
           nextOffset: page.nextOffset,
           totalBytes: page.totalBytes,
           eof: page.eof,
+          ...(page.live ? { live: true } : {}),
         });
       }
       return textResult(`${header}\n\n${page.text}`, {
@@ -76,6 +77,7 @@ export function createWorkerOutputToolDefinition(deps: WorkerToolDeps): ToolDefi
         nextOffset: page.nextOffset,
         totalBytes: page.totalBytes,
         eof: page.eof,
+        ...(page.live ? { live: true } : {}),
       });
     },
   };

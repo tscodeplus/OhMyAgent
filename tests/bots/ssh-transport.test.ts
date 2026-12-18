@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  buildProbeCommand,
+  buildJobProbeCommand,
   buildRemoteCommand,
   buildSshArgs,
   quoteRemoteArg,
@@ -172,6 +172,21 @@ describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
     expect(command).toContain('--state-dir "E:/Tools/oma runner/state"');
   });
 
+  it('repeats every workspace root so the runner can re-check the real path', () => {
+    // The gateway's own allowlist check is textual (the remote path does not
+    // exist here); only the runner can resolve a junction, so it needs the list.
+    const command = buildRemoteCommand({
+      shell: 'node',
+      runner: 'E:/Tools/oma-runner/runner.js',
+      harness: 'codex',
+      cwd: 'E:/Code/shop',
+      os: 'windows',
+      workspaceRoots: ['E:/Code', 'D:/work space'],
+    });
+    expect(command).toContain('--workspace-root E:/Code');
+    expect(command).toContain('--workspace-root "D:/work space"');
+  });
+
   it('passes --elevated as the bridge root, never as a bare flag', () => {
     const command = buildRemoteCommand({
       shell: 'node',
@@ -209,7 +224,7 @@ describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
   });
 
   it('builds the probe line with the job id and state dir', () => {
-    const command = buildProbeCommand({
+    const command = buildJobProbeCommand({
       shell: 'node',
       runner: 'E:/Tools/oma-runner/runner.js',
       os: 'windows',
@@ -224,7 +239,7 @@ describe('buildRemoteCommand — exec, state and elevation (§7.6)', () => {
   it('adds the bridge root so an elevated job can be probed too', () => {
     // An elevated job has no state file: the bridge task owns the process. Without
     // this flag recovery would call a job that is provably running "lost".
-    const command = buildProbeCommand({
+    const command = buildJobProbeCommand({
       shell: 'node',
       runner: 'E:/Tools/oma-runner/runner.js',
       os: 'windows',

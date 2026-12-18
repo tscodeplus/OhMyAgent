@@ -132,10 +132,6 @@ export interface BotOverview {
   bindings: BotBindingView[];
   running: number;
   queued: number;
-  /** `needs_approval` rows: the board's "needs you" zone (§16.3). */
-  needsYou: number;
-  /** How many dispatch rules need a click — 0 in the 0-approval design (§15). */
-  requireApprovalCount: number;
   lastJob: BotJobSummary | null;
 }
 
@@ -313,17 +309,6 @@ function toBindingView(row: BotBindingRow): BotBindingView {
 }
 
 /** `policy_json` is the layer's own blob; a malformed one must not break a list. */
-function requireApprovalCount(row: BotRow): number {
-  try {
-    const parsed: unknown = JSON.parse(row.policy_json);
-    if (typeof parsed !== 'object' || parsed === null) return 0;
-    const rules = (parsed as Record<string, unknown>).require_approval;
-    return Array.isArray(rules) ? rules.length : 0;
-  } catch {
-    return 0;
-  }
-}
-
 function botWorkers(config: AppConfig, botId: string): string[] {
   const bot = (config.bots?.items ?? []).find((item) => item.id === botId);
   return [...(bot?.workers ?? [])];
@@ -341,8 +326,6 @@ function toOverview(config: AppConfig, runtime: BotRuntime, row: BotRow): BotOve
     bindings: runtime.botRepository.listBindings(row.id).map(toBindingView),
     running: live.filter((job) => job.status === 'running').length,
     queued: live.filter((job) => job.status === 'queued').length,
-    needsYou: live.filter((job) => job.needs_approval).length,
-    requireApprovalCount: requireApprovalCount(row),
     lastJob: recent[0] ? toJobSummary(recent[0]) : null,
   };
 }
@@ -608,6 +591,13 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
     const { jobId } = request.params as { jobId: string };
     const row = runtime.workerJobRepository.findById(jobId);
     if (!row) return reply.status(404).send({ error: 'Not Found', message: `no job '${jobId}'` });
+    // The wake needs a session to run in. The caller may name the one it is in
+    // (the WebUI knows it); otherwise the job's own session is the conversation
+    // the result belongs to. Neither exists for a route-created row: say so
+    // instead of dispatching a job nothing will report back.
+    const body = (request.body ?? {}) as { sessionId?: unknown };
+    const sessionId =
+      (typeof body.sessionId === 'string' && body.sessionId.trim()) || row.session_id || null;
     // Same prompt, same target, a fresh harness session: a rerun is "do that
     // again", so carrying `session_ref` over would continue it instead.
     const result = await runtime.plane.run({
@@ -619,6 +609,7 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       channel: row.channel,
       chatId: row.chat_id,
       requestedBy: row.requested_by,
+      sessionId,
       triggerMsg: null,
       // A rerun is the next round of the same task: same root, round + 1.
       parentJobId: row.id,
@@ -630,7 +621,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
         row.title ??
         row.id,
     });
-    return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
+    return reply.send({
+      enabled: true,
+      ok: result.status !== 'rejected',
+      notify: sessionId !== null,
+      ...result,
+    });
   });
 
   app.post('/api/bots/jobs/:jobId/continue', async (request, reply) => {
@@ -646,7 +642,9 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
         code: 'no_session',
       });
     }
-    const body = (request.body ?? {}) as { prompt?: unknown };
+    const body = (request.body ?? {}) as { prompt?: unknown; sessionId?: unknown };
+    const sessionId =
+      (typeof body.sessionId === 'string' && body.sessionId.trim()) || row.session_id || null;
     const prompt =
       typeof body.prompt === 'string' && body.prompt.trim().length > 0
         ? body.prompt.trim()
@@ -663,6 +661,7 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       chatId: row.chat_id,
       requestedBy: row.requested_by,
       sessionRef: row.session_ref,
+      sessionId,
       triggerMsg: null,
       // A continue is one more round of the same task: same root, round + 1.
       parentJobId: row.id,
@@ -674,7 +673,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
         row.title ??
         row.id,
     });
-    return reply.send({ enabled: true, ok: result.status !== 'rejected', ...result });
+    return reply.send({
+      enabled: true,
+      ok: result.status !== 'rejected',
+      notify: sessionId !== null,
+      ...result,
+    });
   });
 
   // ── The chat beside the board (§16.3) ──

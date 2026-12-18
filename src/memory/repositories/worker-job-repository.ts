@@ -248,6 +248,27 @@ export class WorkerJobRepository {
     return row ? toWorkerJobRow(row) : undefined;
   }
 
+  /**
+   * The newest job on `workerId` that ended badly, for the prompt's health line.
+   *
+   * `cancelled` is excluded: stopping a job is the user's decision, not a
+   * worker fault, and telling the model otherwise would teach it to distrust a
+   * worker nobody blamed. Rejections are excluded too - they say what the
+   * *policy* refused, not whether the host works.
+   */
+  latestFailure(workerId: string): WorkerJobRow | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM worker_jobs
+          WHERE worker_id = ? AND status IN ('error', 'timeout', 'orphaned')
+            AND ended_at IS NOT NULL
+          ORDER BY ended_at DESC, rowid DESC
+          LIMIT 1`,
+      )
+      .get(workerId) as Record<string, unknown> | undefined;
+    return row ? toWorkerJobRow(row) : undefined;
+  }
+
   /** Apply the given fields only; an empty patch is a no-op, not an error. */
   update(id: string, patch: WorkerJobPatch): void {
     const assignments: string[] = [];

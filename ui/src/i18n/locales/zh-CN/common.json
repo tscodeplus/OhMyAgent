@@ -1354,7 +1354,6 @@
         "maxWallClock": "最长运行时间 (ms)",
         "firstOutputTimeout": "首次输出超时 (ms)",
         "denyTools": "禁用工具（逗号分隔）",
-        "requireApproval": "需审批工具（逗号分隔）",
         "allowElevated": "允许管理员权限执行（elevated）",
         "noAgents": "没有可用的 Agent",
         "idRequired": "请填写 ID",
@@ -2123,7 +2122,6 @@
     "title": "Bot",
     "running": "在跑",
     "done": "最近完成",
-    "needsYou": "需要你",
     "empty": {
       "title": "Bot 层未启用",
       "hint": "Bot 层是实验功能，缺省不存在。在 config.yaml 里加一段 bots: 即可开启（需要同时配好 workers: 与 agents:）。"
@@ -2131,7 +2129,6 @@
     "board": {
       "bindings": "{{count}} 个入口（{{channels}}）",
       "noWorker": "未绑定 worker",
-      "approvals": "{{count}} 审批",
       "allBots": "全部 Bot",
       "idle": "没有在跑的活",
       "noDone": "还没有完成的任务",
@@ -2142,7 +2139,6 @@
     },
     "overview": {
       "runningCount": "{{count}} 在跑",
-      "needsYouCount": "{{count}} 需要你",
       "queuedCount": "{{count}} 排队",
       "idle": "空闲",
       "channels": "{{count}} 入口：{{channels}}"

@@ -80,10 +80,7 @@ function bot(overrides: Partial<BotConfig> = {}): BotConfig {
     memory_scope: 'bot:dev',
     workers: ['win-main'],
     policy: {
-      require_approval: [],
       deny_tools: [],
-      undo_window_ms: 30_000,
-      confirm_irreversible: ['git_push_force'],
       max_concurrency: 2,
       max_jobs_per_hour: 10,
       max_wall_clock_ms: 1_800_000,
@@ -93,7 +90,6 @@ function bot(overrides: Partial<BotConfig> = {}): BotConfig {
       wake_on_completion: true,
       allow_elevated: false,
       max_output_bytes: 8_388_608,
-      allow_chat_commands: ['run', 'status', 'kill'],
     },
     ...overrides,
   };

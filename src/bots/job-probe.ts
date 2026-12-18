@@ -50,7 +50,7 @@ function asNumber(value: unknown): number | null {
  * print more than this build understands — the fields it does not know must be
  * ignored, never fatal.
  */
-export function parseProbeOutput(lines: readonly string[]): WorkerJobProbe | undefined {
+export function parseJobProbeOutput(lines: readonly string[]): WorkerJobProbe | undefined {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const text = lines[index]?.trim();
     if (!text || !text.startsWith('{') || !text.endsWith('}')) continue;

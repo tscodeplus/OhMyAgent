@@ -27,7 +27,7 @@ import type {
 } from '../../src/app/types';
 import { openDatabase } from '../../src/memory/db';
 import { WorkerRepository } from '../../src/memory/repositories/worker-repository';
-import { buildProbeCommand, parseProbeOutput, WorkerHealthProbe } from '../../src/bots/health';
+import { buildHealthProbeCommand, parseHealthProbeOutput, WorkerHealthProbe } from '../../src/bots/health';
 import type {
   WorkerTransport,
   WorkerTransportRequest,
@@ -59,10 +59,7 @@ afterEach(async () => {
 
 function policy(): BotPolicyConfig {
   return {
-    require_approval: [],
     deny_tools: [],
-    undo_window_ms: 30_000,
-    confirm_irreversible: [],
     max_concurrency: 2,
     max_jobs_per_hour: 10,
     max_wall_clock_ms: 60_000,
@@ -72,7 +69,6 @@ function policy(): BotPolicyConfig {
     wake_on_completion: true,
     allow_elevated: false,
     max_output_bytes: 65_536,
-    allow_chat_commands: [],
   };
 }
 
@@ -160,7 +156,7 @@ function setup(
 
 describe('the probe command (§13 step 0 in one round trip)', () => {
   it('asks node and every configured harness, with a marker each', () => {
-    const command = buildProbeCommand(WORKER);
+    const command = buildHealthProbeCommand(WORKER);
 
     expect(command).toBe(
       'node -v && echo OMA-HEALTH-ok-node || echo OMA-HEALTH-missing-node' +
@@ -170,8 +166,8 @@ describe('the probe command (§13 step 0 in one round trip)', () => {
   });
 
   it('names no runner for agent harnesses: a health check runs no agent', () => {
-    expect(buildProbeCommand(WORKER)).not.toContain('runner.js');
-    expect(buildProbeCommand(WORKER)).not.toContain('--prompt-file');
+    expect(buildHealthProbeCommand(WORKER)).not.toContain('runner.js');
+    expect(buildHealthProbeCommand(WORKER)).not.toContain('--prompt-file');
   });
 
   it('checks exec through the runner instead of `exec --version`', () => {
@@ -183,7 +179,7 @@ describe('the probe command (§13 step 0 in one round trip)', () => {
       harnesses: ['exec'],
       elevated_root: 'E:/Tools/oma-elevated',
     };
-    const command = buildProbeCommand(worker);
+    const command = buildHealthProbeCommand(worker);
 
     expect(command).toContain(
       'node E:/Tools/oma-runner/runner.js --check --exec-shell powershell --elevated E:/Tools/oma-elevated',
@@ -200,14 +196,14 @@ describe('the probe command (§13 step 0 in one round trip)', () => {
       exec_shell: 'bash',
       os: 'linux',
     };
-    const command = buildProbeCommand(worker);
+    const command = buildHealthProbeCommand(worker);
 
     expect(command).toContain("'E:/Tools/oma runner/runner.js' --check --exec-shell bash");
     expect(command).not.toContain('--elevated');
   });
 
   it('parses presence, absence and the version line that precedes a marker', () => {
-    const parsed = parseProbeOutput(WORKER, HEALTHY_LINES);
+    const parsed = parseHealthProbeOutput(WORKER, HEALTHY_LINES);
 
     expect(parsed.nodePresent).toBe(true);
     expect(parsed.nodeVersion).toBe('v22.4.0');
@@ -219,7 +215,7 @@ describe('the probe command (§13 step 0 in one round trip)', () => {
   });
 
   it('reports nothing answered when the far side printed no marker', () => {
-    const parsed = parseProbeOutput(WORKER, ['bash: node: command not found']);
+    const parsed = parseHealthProbeOutput(WORKER, ['bash: node: command not found']);
 
     expect(parsed.answered).toBe(false);
     expect(parsed.nodePresent).toBe(false);

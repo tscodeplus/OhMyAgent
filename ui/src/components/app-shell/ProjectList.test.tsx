@@ -32,8 +32,6 @@ const bots: BotOverview[] = [
     bindings: [{ botId: 'dev', channel: 'webui', chatId: 'webui:p1', fromConfig: false }],
     running: 0,
     queued: 0,
-    needsYou: 0,
-    requireApprovalCount: 0,
     lastJob: null,
   },
 ];

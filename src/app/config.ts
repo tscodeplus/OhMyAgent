@@ -442,16 +442,14 @@ export const botChannelSchema = z
   });
 
 /**
- * The bot's circuit-breaker budget (§15.4). Every default is the plan's: zero
- * approvals, a 30 s undo window on the three irreversible actions, and four
- * limits whose purpose is to stop and report rather than to prompt.
+ * The bot's circuit-breaker budget (§15.4). Every default is the plan's: four
+ * limits whose purpose is to stop and report rather than to prompt. Approval
+ * is the global `policy.mode` gate's job, not a per-bot setting.
  *
  * `z.coerce` on the numbers keeps `${ENV}` interpolation working.
  */
 export const botPolicySchema = z
   .object({
-    /** Tool names that must be approved first. Deliberately empty (§15.5). */
-    require_approval: z.array(z.string()).default([]),
     /**
      * Tool names this bot may never call, checked before every other policy
      * rule and removed from the turn's tool list.
@@ -463,10 +461,6 @@ export const botPolicySchema = z
      * deleting its bindings.
      */
     deny_tools: z.array(z.string()).default([]),
-    undo_window_ms: z.coerce.number().int().nonnegative().default(30_000),
-    confirm_irreversible: z
-      .array(z.string())
-      .default(['git_push_force', 'push_to_main', 'drop_database']),
     max_concurrency: z.coerce.number().int().positive().default(2),
     max_jobs_per_hour: z.coerce.number().int().positive().default(10),
     max_wall_clock_ms: z.coerce.number().int().positive().default(1_800_000),
@@ -530,7 +524,6 @@ export const botPolicySchema = z
      */
     allow_elevated: z.boolean().default(false),
     max_output_bytes: z.coerce.number().int().positive().default(8_388_608),
-    allow_chat_commands: z.array(z.string()).default(['run', 'status', 'cancel', 'kill', 'output']),
   })
   .strict()
   .default({});

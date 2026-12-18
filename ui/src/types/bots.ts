@@ -100,8 +100,6 @@ export interface BotOverview {
   bindings: BotBinding[];
   running: number;
   queued: number;
-  needsYou: number;
-  requireApprovalCount: number;
   lastJob: BotJobSummary | null;
 }
 
@@ -248,10 +246,7 @@ export interface BotJobPayload {
 
 /** `bots.items[].policy`, exactly as config.yaml spells it. */
 export interface BotPolicyConfig {
-  require_approval: string[];
   deny_tools: string[];
-  undo_window_ms: number;
-  confirm_irreversible: string[];
   max_concurrency: number;
   max_jobs_per_hour: number;
   max_wall_clock_ms: number;
@@ -261,7 +256,6 @@ export interface BotPolicyConfig {
   final_grace_ms: number;
   allow_elevated: boolean;
   max_output_bytes: number;
-  allow_chat_commands: string[];
 }
 
 /** One `bots.items[]` entry as the settings form edits it. */

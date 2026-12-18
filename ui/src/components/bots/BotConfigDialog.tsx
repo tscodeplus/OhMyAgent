@@ -80,7 +80,6 @@ export default function BotConfigDialog({
   const firstAgent = agents[0]?.id ?? '';
   const [form, setForm] = useState<FormState>(() => toForm(bot, policyDefaults, firstAgent));
   const [denyTools, setDenyTools] = useState('');
-  const [requireApproval, setRequireApproval] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -89,7 +88,6 @@ export default function BotConfigDialog({
     const next = toForm(bot, policyDefaults, firstAgent);
     setForm(next);
     setDenyTools(listText(next.policy.deny_tools));
-    setRequireApproval(listText(next.policy.require_approval));
     setError('');
     setSaving(false);
     // `firstAgent` is derived from a list that changes with the config; the
@@ -130,7 +128,6 @@ export default function BotConfigDialog({
       policy: {
         ...form.policy,
         deny_tools: parseList(denyTools),
-        require_approval: parseList(requireApproval),
       },
     });
     setSaving(false);
@@ -341,12 +338,6 @@ export default function BotConfigDialog({
               value={denyTools}
               placeholder="shell, file_write"
               onChange={(event) => setDenyTools(event.target.value)}
-            />
-            <Input
-              label={t('settings.bots.form.requireApproval')}
-              value={requireApproval}
-              placeholder="git_push"
-              onChange={(event) => setRequireApproval(event.target.value)}
             />
           </div>
           <div className="flex items-center justify-between rounded-lg border border-neutral-200 px-3 py-2 dark:border-neutral-800">

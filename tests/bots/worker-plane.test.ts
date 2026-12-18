@@ -48,10 +48,7 @@ afterEach(async () => {
 
 function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
   return {
-    require_approval: [],
     deny_tools: [],
-    undo_window_ms: 30_000,
-    confirm_irreversible: ['git_push_force', 'push_to_main', 'drop_database'],
     max_concurrency: 2,
     max_jobs_per_hour: 10,
     max_wall_clock_ms: 1_800_000,
@@ -61,7 +58,6 @@ function policy(overrides: Partial<BotPolicyConfig> = {}): BotPolicyConfig {
     wake_on_completion: true,
     allow_elevated: false,
     max_output_bytes: 8_388_608,
-    allow_chat_commands: ['run', 'status', 'cancel', 'kill', 'output'],
     ...overrides,
   };
 }
@@ -120,6 +116,7 @@ function setup(
     script?: FakeScriptSource;
     transport?: WorkerTransport;
     progressIntervalMs?: number;
+    killGraceMs?: number;
     now?: () => number;
     logger?: pino.Logger;
     jobUpdates?: WorkerJobUpdateSinkFactory;
@@ -138,6 +135,7 @@ function setup(
     ...(options.progressIntervalMs !== undefined
       ? { progressIntervalMs: options.progressIntervalMs }
       : {}),
+    ...(options.killGraceMs !== undefined ? { killGraceMs: options.killGraceMs } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(options.jobUpdates ? { jobUpdates: options.jobUpdates } : {}),
   });
@@ -295,6 +293,42 @@ describe('worker plane admission', () => {
 
     await plane.cancel('dev', second.jobId);
     await plane.cancel('dev', first.jobId);
+  });
+
+  it('queues behind a job another process is running on the same directory', async () => {
+    // Two gateways can share one database (Termux + the desktop sidecar). Each
+    // has its own in-memory lock, so only the ledger's unique running slot can
+    // stop two agents from editing the same worktree.
+    const db = openDatabase(':memory:');
+    const repo = new WorkerJobRepository(db);
+    const spillDir = mkdtempSync(path.join(tmpdir(), 'oma-plane-spill-'));
+    const makePlane = (): WorkerPlane =>
+      new WorkerPlane({
+        config: config(),
+        logger: silentLogger,
+        workerJobRepository: repo,
+        transport: new FakeTransport({ hang: true }),
+        spillDir,
+      });
+    const first = makePlane();
+    const second = makePlane();
+    cleanups.push(async () => {
+      await first.shutdown();
+      await second.shutdown();
+      db.close();
+      rmSync(spillDir, { recursive: true, force: true });
+    });
+
+    const a = await first.run(dispatch({ cwd: 'E:/Code/shared' }));
+    expect(a.status).toBe('running');
+    const b = await second.run(dispatch({ cwd: 'E:/Code/shared' }));
+    expect(b.status).toBe('queued');
+    expect(repo.findById(b.jobId)?.status).toBe('queued');
+
+    // Settle both before the shared cleanup: the queued one is waiting on the
+    // other plane's running slot, not on a process this plane can terminate.
+    await second.cancel('dev', b.jobId);
+    await first.cancel('dev', a.jobId);
   });
 
   it('reclaims a leaked directory lock instead of queuing behind a dead holder', async () => {
@@ -495,6 +529,23 @@ describe('worker plane execution', () => {
     expect(page?.eof).toBe(true);
   });
 
+  it('serves a running job from its spill file instead of an empty page', async () => {
+    // The row only learns head/tail when the job settles; before that the spill
+    // file is the whole log, and answering from the row made a busy job look mute.
+    const { plane } = setup({
+      script: { lines: ['WORKING-LINE'], hangAfterLines: true },
+    });
+    const result = await plane.run(dispatch());
+
+    let page = await plane.readOutput('dev', result.jobId);
+    for (let attempt = 0; attempt < 100 && !page?.text.includes('WORKING-LINE'); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      page = await plane.readOutput('dev', result.jobId);
+    }
+    expect(page?.live).toBe(true);
+    expect(page?.text).toContain('WORKING-LINE');
+  });
+
   it('ends a job whose harness reported completion but kept the channel open', async () => {
     // job_113ea4d096a5: codex printed its whole answer, then a grandchild holding
     // the inherited stdout pipe kept `close` from firing — 305 s of "running,
@@ -536,6 +587,54 @@ describe('worker plane execution', () => {
     const result = await plane.run(dispatch({ wait: true, timeoutMs: 5_000 }));
     expect(result.status).toBe('success');
     expect(transport.terminated[0]).toBe(false);
+  });
+
+  it('stops a waiting dispatch at its own ceiling, not the lock’s 30-minute one', async () => {
+    // The sync ceiling is the caller's whole promise: a job queued behind
+    // another on the same directory must not hold a tool call for the wall
+    // clock the queued job itself is allowed.
+    const { plane } = setup({ script: { hang: true }, killGraceMs: 10 });
+    const holder = await plane.run(dispatch());
+    const started = Date.now();
+    const waiting = await plane.run(dispatch({ wait: true, timeoutMs: 50 }));
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // It did not run: the lock is still held, so the row is queued and the call
+    // says so instead of pretending success or killing the queued job.
+    expect(waiting.status).toBe('queued');
+    expect(waiting.summary).toContain('still running');
+    expect(holder.status).toBe('running');
+  });
+
+  it('answers cancel even when the transport never confirms the kill', async () => {
+    // A dead SSH link can keep `close` from ever firing. The stop button (and
+    // shutdown) must still answer; the row says cancelled with the uncertainty
+    // recorded, rather than hanging until the process is restarted.
+    let finish!: (result: { exitCode: null; stderr: string; cancelled: boolean }) => void;
+    const stuck: WorkerTransport = {
+      run: () => ({
+        pid: 11,
+        done: new Promise((resolve) => {
+          finish = resolve;
+        }),
+        terminate: () => {
+          /* the link is gone: nothing ever confirms */
+        },
+      }),
+    };
+    const { plane, repo } = setup({ transport: stuck, killGraceMs: 10 });
+    const result = await plane.run(dispatch());
+
+    const started = Date.now();
+    const cancelled = await plane.cancel('dev', result.jobId);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(cancelled).toMatchObject({ cancelled: true, killUnconfirmed: true });
+    // The row stays `running`: the process may still be alive, and releasing the
+    // cross-process directory slot would let a second agent into the worktree.
+    expect(repo.findById(result.jobId)?.status).toBe('running');
+
+    // Let the background execution finish so the harness cleanup is not a hang.
+    finish({ exitCode: null, stderr: '', cancelled: true });
   });
 
   it('times a job out at the request ceiling', async () => {

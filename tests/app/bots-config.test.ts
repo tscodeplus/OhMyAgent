@@ -95,23 +95,13 @@ describe('bots: section', () => {
     ]);
     expect(bot.memory_scope).toBe('bot:dev');
     expect(bot.workers).toEqual(['win-main']);
-    // Zero approvals by default (§15.5) — the empty array is the design, not an
-    // omission.
-    expect(bot.policy.require_approval).toEqual([]);
     // No tool is denied until an operator says so: the schema default keeps the
     // single-agent surface of every bot unchanged.
     expect(bot.policy.deny_tools).toEqual([]);
-    expect(bot.policy.undo_window_ms).toBe(30_000);
-    expect(bot.policy.confirm_irreversible).toEqual([
-      'git_push_force',
-      'push_to_main',
-      'drop_database',
-    ]);
     expect(bot.policy.max_concurrency).toBe(2);
     expect(bot.policy.max_jobs_per_hour).toBe(10);
     expect(bot.policy.max_wall_clock_ms).toBe(1_800_000);
     expect(bot.policy.max_output_bytes).toBe(8_388_608);
-    expect(bot.policy.allow_chat_commands).toEqual(['run', 'status', 'cancel', 'kill', 'output']);
     // Elevation is opt-in per bot: a config that never mentions it cannot cause a
     // command to run as the worker's administrator.
     expect(bot.policy.allow_elevated).toBe(false);
@@ -149,10 +139,10 @@ describe('bots: section', () => {
       workers: []
       policy:
         max_concurrency: "3"
-        undo_window_ms: "5000"
+        max_jobs_per_hour: "7"
 `);
     expect(config.bots!.items[0].policy.max_concurrency).toBe(3);
-    expect(config.bots!.items[0].policy.undo_window_ms).toBe(5000);
+    expect(config.bots!.items[0].policy.max_jobs_per_hour).toBe(7);
   });
 
   it('fails startup on a duplicate bot id, naming the value', () => {

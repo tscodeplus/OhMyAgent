@@ -173,6 +173,12 @@ export interface RemoteCommandInput {
   stateDir?: string;
   /** `workers[].elevated_root` — submit through the elevation bridge. */
   elevatedRoot?: string;
+  /**
+   * `workers[].workspace_roots` — repeated on the runner line so the far side
+   * can repeat the boundary check on the *real* path (a junction can escape a
+   * textual prefix check that cannot resolve it).
+   */
+  workspaceRoots?: readonly string[];
 }
 
 /**
@@ -203,6 +209,7 @@ export function buildRemoteCommand(input: RemoteCommandInput): string {
   if (input.resume) parts.push('--resume', input.resume);
   if (input.jobId) parts.push('--job-id', input.jobId);
   if (input.stateDir) parts.push('--state-dir', input.stateDir);
+  for (const root of input.workspaceRoots ?? []) parts.push('--workspace-root', root);
   if (input.elevatedRoot) parts.push('--elevated', input.elevatedRoot);
   return parts.map((part) => quoteRemoteArg(part, input.os)).join(' ');
 }
@@ -213,7 +220,7 @@ export function buildRemoteCommand(input: RemoteCommandInput): string {
  * One short command, no stdin, machine-readable stdout (`oma-runner --probe`
  * prints a single JSON object). Used by the boot recovery, never by a dispatch.
  */
-export function buildProbeCommand(input: {
+export function buildJobProbeCommand(input: {
   shell: string;
   runner: string;
   os: WorkerConfig['os'];

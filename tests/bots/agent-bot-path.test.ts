@@ -199,16 +199,12 @@ function configWithWorkers(
         memory_scope: 'bot:dev',
         workers,
         policy: {
-          require_approval: [],
           deny_tools: [],
-          undo_window_ms: 30_000,
-          confirm_irreversible: [],
           max_concurrency: 2,
           max_jobs_per_hour: 10,
           max_wall_clock_ms: 1_800_000,
           allow_elevated: false,
           max_output_bytes: 8_388_608,
-          allow_chat_commands: [],
         },
       },
     ],
@@ -225,7 +221,8 @@ function configWithWorkers(
  */
 const WORKER_RULES = [
   'Use `worker_run` for harness tasks.',
-  'Use `worker_health` first when a worker’s availability is unknown.',
+  'Use `worker_health` before dispatching when a worker’s health above is not `ok` (or is absent), or when the last failure is recent: a stale token or an unreachable host is cheaper to find out this way than with a failed job.',
+  'After an authentication failure on a harness, do not retry the same harness on that worker: switch harness once, or report that the worker needs a login.',
   'Do NOT ssh to a worker from `shell` — that bypasses audit, budget and `/bot kill`, and the private key must not be used directly.',
   'One job, one thing: keep a dispatch to what a harness finishes in about two minutes. A sweep that would take ten steps is several jobs, not one bigger prompt.',
   'Do not pass `timeout_ms` — the bot policy already sets the wall-clock ceiling, and a shorter one you pick yourself kills the job mid-run.',
@@ -588,6 +585,65 @@ describe('worker capability block', () => {
     ).create({ channel: 'feishu', chatId: 'oc_123' });
 
     expect(agent.state.systemPrompt).toContain('harnesses: exec (exec: bash)');
+  });
+
+  it('surfaces an unhealthy worker and its last failure, and stays quiet when healthy', () => {
+    const manager = agentManager(resolvedAgent({ id: 'coder', system_prompt: 'CODER PROMPT' }));
+    const promptFor = (health: {
+      status?: string;
+      seen?: number | null;
+      failure?: Record<string, unknown>;
+    }): string =>
+      createAgentFactory(
+        {
+          config: configWithWorkers(),
+          toolRegistry: toolRegistry([makeTool('shell')]),
+          agentManager: manager,
+        },
+        {
+          getServices: () =>
+            ({
+              bots: {
+                router: { resolve: () => BOT },
+                workerToolsFor: () => [],
+                workerRepository: {
+                  findById: () =>
+                    health.status === undefined
+                      ? undefined
+                      : {
+                          id: 'win-main',
+                          status: health.status,
+                          last_seen_at: health.seen ?? null,
+                        },
+                },
+                workerJobRepository: { latestFailure: () => health.failure },
+              },
+            }) as unknown as AppServices,
+        },
+      ).create({ channel: 'feishu', chatId: 'oc_123' }).state.systemPrompt;
+
+    const unhealthy = promptFor({
+      status: 'unreachable',
+      seen: Date.now() - 3_600_000,
+      failure: {
+        harness: 'codex',
+        status: 'timeout',
+        started_at: Date.now() - 60_000,
+        ended_at: Date.now() - 60_000,
+        output_head: null,
+        output_tail: '[plane] wall clock limit 1800000ms reached',
+      },
+    });
+    expect(unhealthy).toContain('health: unreachable');
+    expect(unhealthy).toContain('last seen 1h ago');
+    expect(unhealthy).toContain('last failure: codex · timeout');
+    expect(unhealthy).toContain('wall clock limit');
+
+    // A healthy worker adds nothing: the line would change with every probe and
+    // re-bill the whole prompt cache for no decision.
+    const healthy = promptFor({ status: 'ok', seen: Date.now() });
+    expect(healthy).not.toContain('health:');
+    expect(healthy).not.toContain('last failure:');
   });
 
   it('adds no block when the bot lists no workers', () => {

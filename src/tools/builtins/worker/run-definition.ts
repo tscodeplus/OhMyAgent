@@ -8,7 +8,12 @@ import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
 import { textResult, errorResult } from '../../platform/tool-result.js';
 import { DEFAULT_DISPATCH_GRACE_MS } from './deps.js';
-import { describeRunResult, WORKER_SYNC_TIMEOUT_CEILING_MS, type WorkerToolDeps } from './deps.js';
+import {
+  describeRunResult,
+  waitExceedsSyncCeiling,
+  WORKER_SYNC_TIMEOUT_CEILING_MS,
+  type WorkerToolDeps,
+} from './deps.js';
 
 /**
  * Dispatching a job runs an agent on another machine, so it is not read-only —
@@ -97,7 +102,7 @@ export function createWorkerRunToolDefinition(deps: WorkerToolDeps): ToolDefinit
       // the session — so an unset timeout is refused too, not defaulted.
       if (args.wait) {
         const timeoutMs = args.timeout_ms;
-        if (timeoutMs === undefined || timeoutMs > WORKER_SYNC_TIMEOUT_CEILING_MS) {
+        if (waitExceedsSyncCeiling(args.wait, timeoutMs)) {
           return errorResult(
             `wait: true requires timeout_ms <= ${WORKER_SYNC_TIMEOUT_CEILING_MS}. ` +
               'Dispatches run asynchronously by default — drop wait and poll with worker_status.',

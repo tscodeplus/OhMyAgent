@@ -45,6 +45,20 @@ export type WorkerHealthToolDeps = Pick<WorkerToolDeps, 'health' | 'botId'>;
 export const WORKER_SYNC_TIMEOUT_CEILING_MS = 60_000;
 
 /**
+ * Is this synchronous call past the ceiling (or missing the timeout it needs)?
+ *
+ * Shared by `worker_run` and `worker_exec`: the ceiling is the same rule for
+ * both, and the two definitions drifting apart was exactly how `worker_exec`
+ * ended up without the check.
+ */
+export function waitExceedsSyncCeiling(
+  wait: boolean | undefined,
+  timeoutMs: number | undefined,
+): boolean {
+  return wait === true && (timeoutMs === undefined || timeoutMs > WORKER_SYNC_TIMEOUT_CEILING_MS);
+}
+
+/**
  * Human-readable refusal reason. Rejections are already machine-readable in the
  * row (`output_head`'s first line, `parseRejectionHead`); this is the sentence
  * the model reads, so it names what to change rather than only what failed.

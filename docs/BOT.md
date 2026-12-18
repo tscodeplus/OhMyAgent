@@ -168,7 +168,6 @@ bots:
         abort_on_auth_failure: true
         wake_on_completion: true # the job reports back; do not poll for it
         max_output_bytes: 8388608
-        require_approval: [] # the bot path is 0-click by design
 ```
 
 Both new ceilings exist because one 15-minute turn was spent on them:
@@ -202,8 +201,10 @@ Notes that save an afternoon:
 
 - `channels[].chat` is the exact chat id. `chat: "*"` is accepted **only** for `webui` — the
   operator's own browser; a Feishu/QQ wildcard would route every chat in the workspace to one bot.
-- `workers[].workspace_roots` is enforced after resolving `..`: a `cwd` outside it is a recorded
-  refusal (`rejected`), never a silent run.
+- `workers[].workspace_roots` is enforced twice: the gateway checks it textually after
+  resolving `..` (a `cwd` outside it is a recorded refusal, `rejected`, never a silent run), and
+  the runner re-checks the **real path** on the worker with the same list, so a junction or
+  symlink under a root cannot escape it.
 - `bots[].agent` is cross-checked at boot. A bot pointing at a missing agent fails startup naming
   both ids.
 - **Editing `bots:` or `workers:` is hot-reloaded** (`[bots] runtime reloaded` in the log). Jobs

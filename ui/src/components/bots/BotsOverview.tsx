@@ -13,7 +13,7 @@
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Clock, Loader2, TriangleAlert } from 'lucide-react';
+import { Clock, Loader2 } from 'lucide-react';
 import { BotLayerIcon } from '../../lib/bot-icon';
 import Spinner from '../ui/Spinner';
 import BotsEmptyState from './BotsEmptyState';
@@ -30,14 +30,6 @@ function ActivityBadge({ bot }: { bot: BotOverview }) {
       <span className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-blue-400">
         <Loader2 size={11} className="animate-spin" />
         {t('bots.overview.runningCount', { count: bot.running })}
-      </span>
-    );
-  }
-  if (bot.needsYou > 0) {
-    return (
-      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">
-        <TriangleAlert size={11} />
-        {t('bots.overview.needsYouCount', { count: bot.needsYou })}
       </span>
     );
   }
@@ -138,7 +130,6 @@ export default function BotsOverview() {
                 })}
               </span>
               <span>{bot.workers.join(', ') || t('bots.board.noWorker')}</span>
-              <span>{t('bots.board.approvals', { count: bot.requireApprovalCount })}</span>
             </div>
 
             {bot.lastJob && (

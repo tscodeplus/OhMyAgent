@@ -140,9 +140,11 @@ function usage(message) {
     'oma-runner — run one harness in one directory and pass the stream through\n\n' +
     '  node runner.js --harness <codex|claude|pi|dsh> --cwd <dir> [--json]\n' +
     '                [--resume <session-id>] [--prompt-file <path|->] [--timeout-ms <n>]\n' +
+    '                [--workspace-root <dir>]...  # repeat the gateway allowlist\n' +
     '  node runner.js --exec <json-argv> [--cwd <dir>]        # plumbing self-test\n' +
     '  node runner.js --exec-file <path|-> [--cwd <dir>] [--elevated <root>]\n' +
     '                [--exec-shell powershell|bash] [--job-id <id>] [--state-dir <dir>] [--timeout-ms <n>]\n' +
+    '                [--workspace-root <dir>]...\n' +
     '  node runner.js --check [--exec-shell powershell|bash] [--elevated <root>]\n' +
     '                                    # pre-flight: is the exec interpreter (and bridge) usable?\n' +
     '  node runner.js --probe --job-id <id> [--state-dir <dir>] [--elevated <root>]\n' +
@@ -169,6 +171,9 @@ function parseArgv(argv) {
     elevatedRoot: null,
     jobId: null,
     stateDir: null,
+    // Repeated `--workspace-root`: the same allowlist the gateway checked
+    // textually, so the realpath check below can compare against it.
+    workspaceRoots: [],
     probe: false,
     pruneState: null,
     kill: null,
@@ -221,6 +226,9 @@ function parseArgv(argv) {
         break;
       case '--state-dir':
         out.stateDir = next();
+        break;
+      case '--workspace-root':
+        out.workspaceRoots.push(next());
         break;
       case '--probe':
         out.probe = true;
@@ -292,15 +300,50 @@ function readPrompt(spec) {
 }
 
 /** Bad cwd must fail here, before anything is spawned (design §5.4 rejection path). */
-function resolveCwd(dir) {
+function withinRoot(real, root) {
+  const relative = path.relative(root, real);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/**
+ * Resolve the job's cwd, and - when the gateway sent its allowlist - repeat the
+ * boundary check against the *real* path.
+ *
+ * The gateway's own check is textual (the remote path does not exist on the
+ * phone), so a junction or symlink under a workspace root can point anywhere.
+ * This side resolves it for real, which is the only place that can catch that.
+ * No `--workspace-root` means an older gateway: keep the historical behaviour.
+ */
+function resolveCwd(dir, roots = []) {
+  let real;
   try {
-    const real = realpathSync(path.resolve(dir));
+    real = realpathSync(path.resolve(dir));
     if (!existsSync(real)) throw new Error('does not exist');
-    return real;
   } catch (err) {
     process.stderr.write(`oma-runner: bad cwd ${dir}: ${err && err.message}\n`);
     process.exit(EXIT_BAD_CWD);
   }
+  if (roots.length > 0) {
+    const caseInsensitive = process.platform === 'win32';
+    const candidate = caseInsensitive ? real.toLowerCase() : real;
+    const allowed = roots.some((root) => {
+      let realRoot;
+      try {
+        realRoot = realpathSync(path.resolve(root));
+      } catch {
+        // A root that does not exist on this worker cannot authorise anything.
+        return false;
+      }
+      return withinRoot(candidate, caseInsensitive ? realRoot.toLowerCase() : realRoot);
+    });
+    if (!allowed) {
+      process.stderr.write(
+        `oma-runner: cwd ${real} is outside every --workspace-root (${roots.join(', ')})\n`,
+      );
+      process.exit(EXIT_BAD_CWD);
+    }
+  }
+  return real;
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,7 +1051,7 @@ async function run(opts) {
 
   if (opts.execFile) {
     const script = await readPrompt(opts.execFile);
-    const cwd = resolveCwd(opts.cwd);
+    const cwd = resolveCwd(opts.cwd, opts.workspaceRoots);
     // Elevated jobs do not spawn anything here: the runner becomes a client of
     // the administrator bridge and streams what that bridge ran (§7.6).
     if (opts.elevatedRoot) return runElevated({ ...opts, cwd }, script, recorder);
@@ -1016,7 +1059,7 @@ async function run(opts) {
   }
 
   const prompt = await readPrompt(opts.promptFile);
-  const cwd = resolveCwd(opts.cwd);
+  const cwd = resolveCwd(opts.cwd, opts.workspaceRoots);
 
   let bin;
   let argv;
