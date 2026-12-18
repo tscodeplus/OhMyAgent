@@ -1213,6 +1213,22 @@ function buildConversationSearchSection(csCfg: YamlNode): Record<string, unknown
 }
 
 /**
+ * Policy fields this build no longer implements, accepted once more and dropped.
+ *
+ * They were removed because nothing ever read them (approval is the global
+ * `policy.mode` gate's job), but a deployed `config.yaml` still carries them -
+ * failing startup on an upgrade would be worse than ignoring a setting that was
+ * already ignored. The warning is the console's (no pino logger exists yet at
+ * load time, like the MCP branch above).
+ */
+const RETIRED_BOT_POLICY_KEYS = [
+  'require_approval',
+  'confirm_irreversible',
+  'undo_window_ms',
+  'allow_chat_commands',
+] as const;
+
+/**
  * Map the `bots:` section (MyDocs/BOT_FEATURE_PLAN.md §5.1).
  *
  * Passed through as written: AppConfig keeps this section's keys snake_case (the
@@ -1221,11 +1237,32 @@ function buildConversationSearchSection(csCfg: YamlNode): Record<string, unknown
  * fall out of date. The absence distinction §17.1 depends on is preserved:
  * `undefined` = no section = the layer does not exist, while an empty `bots:`
  * (YAML null) becomes `{}` = present but disabled.
+ *
+ * The one exception is the retired policy fields above: strictly validating
+ * them would make an otherwise healthy install unable to boot after an upgrade.
  */
 function buildBotsSection(botsCfg: unknown): unknown {
   if (botsCfg === undefined) return undefined;
   if (botsCfg === null) return {};
-  return botsCfg;
+  if (typeof botsCfg !== 'object') return botsCfg;
+  const section = botsCfg as { items?: unknown };
+  if (!Array.isArray(section.items)) return botsCfg;
+
+  // Copy rather than mutate: the parsed YAML root is still the caller's object.
+  const items = section.items.map((item) => {
+    if (typeof item !== 'object' || item === null) return item;
+    const policy = (item as { policy?: unknown }).policy;
+    if (typeof policy !== 'object' || policy === null) return item;
+    const dropped = RETIRED_BOT_POLICY_KEYS.filter((key) => key in policy);
+    if (dropped.length === 0) return item;
+    const nextPolicy: Record<string, unknown> = { ...(policy as Record<string, unknown>) };
+    for (const key of dropped) delete nextPolicy[key];
+    console.warn(
+      `[bots] ignoring retired policy field(s) ${dropped.join(', ')} on bot '${(item as { id?: string }).id ?? '?'}' - approval is governed by the global policy.mode gate`,
+    );
+    return { ...item, policy: nextPolicy };
+  });
+  return { ...section, items };
 }
 
 /**

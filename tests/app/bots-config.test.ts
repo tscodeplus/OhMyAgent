@@ -12,7 +12,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configSchema, loadConfig, resetConfig } from '../../src/app/config.js';
 import type { AppConfig } from '../../src/app/types.js';
 import { jsConfigToYaml, yamlToAppConfigRaw } from '../../src/app/config-loader.js';
@@ -79,6 +79,34 @@ describe('bots: section', () => {
     const config = loadFromYaml(`${MINIMAL}bots: {}\n`);
 
     expect(config.bots).toEqual({ enabled: false, items: [] });
+  });
+
+  it('ignores the retired approval fields instead of refusing to boot', () => {
+    // A deployed config.yaml keeps them after the fields were removed; a strict
+    // schema would turn a healthy install into a crash-loop on upgrade.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const config = loadFromYaml(`${BOTS_EXAMPLE}      policy:
+        require_approval: [worker_exec]
+        undo_window_ms: 5000
+        confirm_irreversible: [git_push_force]
+        allow_chat_commands: [run]
+`);
+      const policy = config.bots!.items[0].policy as unknown as Record<string, unknown>;
+      for (const key of [
+        'require_approval',
+        'undo_window_ms',
+        'confirm_irreversible',
+        'allow_chat_commands',
+      ]) {
+        expect(policy).not.toHaveProperty(key);
+      }
+      // The rest of the policy (defaults included) is untouched.
+      expect(policy.max_concurrency).toBe(2);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('parses the §5.1 example and applies the policy defaults', () => {
