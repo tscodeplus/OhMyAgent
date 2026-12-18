@@ -81,8 +81,8 @@ uses `a && echo … || echo …` chains, which work in:
 - **PowerShell 7+** (`pwsh.exe`) — the reference box, `7.6.11`.
 - **cmd.exe** — the OpenSSH default when `DefaultShell` is unset.
 
-**PowerShell 5.1 does not support `&&`/`||`.** If that is your `DefaultShell`, `/bot health` answers
-`unreachable` with the parser error in the reason line. Either upgrade to PowerShell 7 and point
+**PowerShell 5.1 does not support `&&`/`||`.** If that is your `DefaultShell`, the worker health
+probe answers `unreachable` with the parser error in the reason line. Either upgrade to PowerShell 7 and point
 `DefaultShell` at it, or leave `DefaultShell` at cmd.exe:
 
 ```powershell
@@ -212,6 +212,38 @@ Notes that save an afternoon:
   already running keep the policy they were admitted with; only the next dispatch sees the new
   values. A process that is not running yet (the phone rebooted) is covered by recovery, below.
 
+### Bindings: where a chat's bot comes from
+
+A chat is routed to a bot by one `bot_bindings` row, and the row records who wrote it
+(`source`, migration v42):
+
+| `source` | Written by                                                                           | Shows in the WebUI as |
+| -------- | ------------------------------------------------------------------------------------ | --------------------- |
+| `config` | the config sync, from that bot's `channels:` list                                    | `config.yaml`         |
+| `user`   | a person, by claiming the chat in the WebUI inbox (`POST /api/bots/:botId/bindings`) | 手动认领 (`claimed`)  |
+
+That column is what makes an unbind stick: on every boot and reload the sync upserts the
+`channels:` entries as `config`, then deletes only the bot's `config` rows that `channels:` no
+longer lists. A chat a human claimed is `user`, so the config sync never removes it.
+
+**To unbind by editing `config.yaml`**, drop the entry from that bot's `channels:` list (or set
+`channels: []`), then let the hot reload (or a restart) run:
+
+```yaml
+bots:
+  items:
+    - id: ops
+      channels:
+        - { channel: webui, chat: 'webui:D3It4MSg5cMni-6bix7Ij' } # delete this line
+```
+
+Two caveats: if the row says `user` (it was re-bound from the WebUI), editing the file will not
+remove it - unbind it in the WebUI; and `chat: "*"` is only valid for `webui`. Deleting the whole
+bot from `config.yaml` also removes its bindings through the schema's cascade.
+
+Group chats are deliberately unsupported for now: a group message gets one polite refusal per
+group per hour and nothing else is answered there.
+
 ## Step 4 — pre-flight, from the gateway machine
 
 Before blaming the bot, run exactly what it runs. This is the whole probe, one round trip:
@@ -246,11 +278,14 @@ echo 'print the git status of this repo' | ssh -p 8022 -i ~/.ssh/id_ed25519_work
 
 JSONL lines and exit code 0 mean the two halves are wired. Anything else is a Windows-side problem.
 
-## Step 5 — `/bot health`
+## Step 5 — the worker health probe
+
+From the WebUI: **Settings → Bot → Workers → Test SSH** on a worker row. From a bot conversation
+the model runs the same probe with the `worker_health` tool:
 
 ```
-/bot health                 # every worker this bot may dispatch to
-/bot health win-main        # one worker
+worker_health                 # every worker this bot may dispatch to
+worker_health(worker="win-main")  # one worker
 ```
 
 It runs the probe above once per worker and answers one line each:
@@ -272,7 +307,9 @@ and, when a host is down:
   the session's PATH, or a `DefaultShell` the probe cannot speak. The reason line carries ssh's own
   message, and `last seen …` says how long it has been that way.
 - The verdict is written to `workers.status` / `workers.last_seen_at`, so it survives a restart and
-  `unreachable` keeps the **last successful** sighting.
+  `unreachable` keeps the **last successful** sighting. The bot's prompt carries that status (and
+  the last failed job's harness/reason) whenever it is not `ok`, so the model checks health before
+  dispatching instead of rediscovering a dead worker by trial and error.
 
 The same check is available to the model as the `worker_health` tool (read-only, no approval
 prompt), which is what lets the agent answer "is the worker up?" without dispatching a job.
@@ -295,8 +332,8 @@ Read the answer like this:
 
 | Row                                 | Meaning                                            | Next move                                                                               |
 | ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `running`                           | the ssh channel is open and the harness is working | wait, or `/bot job <id>` for the last lines                                             |
-| `running` but the gateway restarted | should have become `orphaned` at boot              | if it did not, the process is gone — `/bot kill <id>` clears the row                    |
+| `running`                           | the ssh channel is open and the harness is working | wait, or `worker_status` for the last lines                                             |
+| `running` but the gateway restarted | should have become `orphaned` at boot              | if it did not, the process is gone — `worker_cancel` clears the row                     |
 | `queued`                            | another job holds the same `(worker, cwd)`         | that is the serialisation guard, not a bug; the queue is bounded by `max_wall_clock_ms` |
 | `orphaned`                          | the gateway stopped while the job was live         | the harness may still be running on Windows — see below                                 |
 | `timeout` / `cancelled`             | the wall clock or a user ended it                  | nothing to do                                                                           |
@@ -397,16 +434,16 @@ the worker`, `interrupted job settled from the worker state file`.
 
 ## Stopping a job
 
-From the chat:
+From a bot conversation the model has `worker_status` and `worker_cancel`:
 
 ```
-/bot job job_xxxxxxxx        # status + last lines
-/bot kill job_xxxxxxxx       # SIGTERM to the ssh channel, SIGKILL after 5 s
-/bot kill --all              # every live job this chat started
+worker_status(job_id="job_xxxxxxxx")   # status + last lines
+worker_cancel(job_id="job_xxxxxxxx")   # SIGTERM to the ssh channel, SIGKILL after 5 s
 ```
 
-A kill closes the channel, which is not the same as killing the harness. If the process is still
-there on Windows (the `orphaned` case), stop it there:
+On the WebUI board the task card's stop control does the same (a long press, or a right click on
+desktop). A kill closes the channel, which is not the same as killing the harness. If the process
+is still there on Windows (the `orphaned` case), stop it there:
 
 ```powershell
 node E:/Tools/oma-runner/runner.js --kill <pid>     # taskkill /pid <pid> /T /F
@@ -419,17 +456,17 @@ leaves them holding the directory.
 
 ## Failure modes at a glance
 
-| Symptom                                                         | Likely cause                                                | Fix                                                                        |
-| --------------------------------------------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `/bot health` says `unreachable`, reason `Connection refused`   | sshd stopped, or `port` wrong                               | `Get-Service sshd`, check `Port` in `sshd_config`                          |
-| `unreachable`, reason `Permission denied (publickey)`           | wrong `authorized_keys` file, or no `BatchMode`-usable key  | admin account → `C:\ProgramData\ssh\administrators_authorized_keys` + ACL  |
-| `unreachable`, reason mentions `&&` / parser error              | `DefaultShell` is PowerShell 5.1                            | use PowerShell 7 or cmd.exe                                                |
-| `ok` on the worker, `node ✗` in `/bot health`                   | `node` missing from the session's PATH                      | machine-wide Node install                                                  |
-| harness row `✗`                                                 | CLI not installed, or not on PATH                           | install it, or drop it from `workers[].harnesses`                          |
-| job `rejected` with `cwd_outside_workspace_roots`               | `cwd` outside `workspace_roots`                             | widen the allowlist, not the job                                           |
-| job `rejected` with `concurrency_limit` / `hourly_limit`        | `bot.policy` circuit breaker                                | wait, or raise the limit deliberately                                      |
-| chat answers as the plain agent                                 | this chat is not bound to the bot                           | `/bot switch <id>`; configuration files are the source of truth on restart |
-| `unreachable`, reason `Failed to connect to new control master` | the **gateway** runs on Windows; its `ssh` cannot multiplex | run the gateway on the phone/Linux — see below                             |
+| Symptom                                                         | Likely cause                                                | Fix                                                                                  |
+| --------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| health probe says `unreachable`, reason `Connection refused`    | sshd stopped, or `port` wrong                               | `Get-Service sshd`, check `Port` in `sshd_config`                                    |
+| `unreachable`, reason `Permission denied (publickey)`           | wrong `authorized_keys` file, or no `BatchMode`-usable key  | admin account → `C:\ProgramData\ssh\administrators_authorized_keys` + ACL            |
+| `unreachable`, reason mentions `&&` / parser error              | `DefaultShell` is PowerShell 5.1                            | use PowerShell 7 or cmd.exe                                                          |
+| `ok` on the worker, `node ✗` in the health probe                | `node` missing from the session's PATH                      | machine-wide Node install                                                            |
+| harness row `✗`                                                 | CLI not installed, or not on PATH                           | install it, or drop it from `workers[].harnesses`                                    |
+| job `rejected` with `cwd_outside_workspace_roots`               | `cwd` outside `workspace_roots`                             | widen the allowlist, not the job                                                     |
+| job `rejected` with `concurrency_limit` / `hourly_limit`        | `bot.policy` circuit breaker                                | wait, or raise the limit deliberately                                                |
+| chat answers as the plain agent                                 | this chat is not bound to the bot                           | claim it in the WebUI inbox, or add it under that bot's `channels:` in `config.yaml` |
+| `unreachable`, reason `Failed to connect to new control master` | the **gateway** runs on Windows; its `ssh` cannot multiplex | run the gateway on the phone/Linux — see below                                       |
 
 Log lines worth grepping: `[bots] worker health probe`, `[bots] worker job starting`,
 `[bots] worker job finished`, `[bots] worker dispatch rejected`.
@@ -450,4 +487,4 @@ Failed to connect to new control master
 while the same command with `-o ControlMaster=no` works. That is an environment limit, not a
 configuration mistake — the reference topology runs the gateway on the phone, where OpenSSH
 multiplexes normally. Until `workers:` grows a switch for it, a Windows-hosted gateway reports every
-worker `unreachable` with that reason line (and `/bot health` says exactly why).
+worker `unreachable` with that reason line (and the health probe says exactly why).
