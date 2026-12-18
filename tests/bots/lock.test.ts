@@ -72,6 +72,25 @@ describe('KeyedLock', () => {
     again();
   });
 
+  it('reset drops a leaked key and hands it to the queued waiter', async () => {
+    const lock = new KeyedLock();
+    lock.tryAcquire(KEY); // leaked: the release was never called and is gone
+    const waiting = lock.acquire(KEY);
+
+    lock.reset(KEY);
+    const release = await waiting;
+    expect(lock.isBusy(KEY)).toBe(true);
+    release();
+    expect(lock.isBusy(KEY)).toBe(false);
+  });
+
+  it('reset frees the key when nobody is waiting', () => {
+    const lock = new KeyedLock();
+    lock.tryAcquire(KEY);
+    lock.reset(KEY);
+    expect(lock.isBusy(KEY)).toBe(false);
+  });
+
   it('times out a wait and leaves the queue clean', async () => {
     const lock = new KeyedLock();
     const holder = lock.tryAcquire(KEY)!;

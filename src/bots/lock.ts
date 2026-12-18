@@ -115,6 +115,15 @@ export class KeyedLock {
     });
   }
 
+  /**
+   * Drop a key whose holder leaked (the release was never called and can
+   * never be): the next waiter takes over, or the key becomes free. Only for
+   * a holder known to be gone - a live holder would lose its exclusivity.
+   */
+  reset(key: string): void {
+    this.handOver(key);
+  }
+
   isBusy(key: string): boolean {
     return this.holders.has(key);
   }

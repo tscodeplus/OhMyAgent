@@ -30,6 +30,7 @@ import path from 'node:path';
 import type { AppConfig, BotConfig, WorkerConfig } from '../app/types.js';
 import {
   type WorkerJobRepository,
+  type WorkerJobRow,
   type WorkerJobStatus,
 } from '../memory/repositories/worker-job-repository.js';
 import { getHarnessAdapter } from './adapter-registry.js';
@@ -538,9 +539,29 @@ export class WorkerPlane {
     const slot = this.locks.tryAcquire(lockKey);
     if (slot) this.lockHolders.set(lockKey, { jobId, at: this.now() });
     const startedAt = this.now();
-    const { title, rootJobId, roundNo } = this.taskIdentity(input, jobId);
+    const deferred = createDeferred();
+    const state: LiveJob = {
+      abort: new AbortController(),
+      finished: deferred.promise,
+      markFinished: deferred.resolve,
+      stages: [],
+      stageStartedAt: startedAt,
+    };
 
+    // Everything from the identity lookup to the hand-over runs under one
+    // catch: `executeJob`'s finally is the only thing that releases the slot,
+    // and it does not exist yet here. A throw in between (a database error, the
+    // insert itself, the sink factory) would otherwise leak the directory lock
+    // and every later dispatch on this cwd would queue behind a job that
+    // cannot finish.
+    let execution: Promise<void>;
+    let title: string;
+    let inserted: WorkerJobRow | undefined;
     try {
+      const identity = this.taskIdentity(input, jobId);
+      title = identity.title;
+      const { rootJobId, roundNo } = identity;
+
       this.jobs.insert({
         id: jobId,
         botId: input.botId,
@@ -560,92 +581,84 @@ export class WorkerPlane {
         roundNo,
         timeoutMs,
       });
+
+      if (!slot) {
+        // A queued job waits on an in-process lock, so "who holds it" is the only
+        // question that separates a slow job from a stuck one. Without this line
+        // the wait is invisible until it is cancelled at the next restart.
+        const holder = this.lockHolders.get(lockKey);
+        this.logger.info(
+          {
+            jobId,
+            worker: plan.workerId,
+            cwd: plan.cwd,
+            holder: holder
+              ? { jobId: holder.jobId, heldMs: Math.max(0, this.now() - holder.at) }
+              : null,
+          },
+          '[bots] worker job queued behind another job on the same directory',
+        );
+      }
+
+      this.live.set(jobId, state);
+
+      // One sink per job, built from the dispatch itself: the chat it came from,
+      // the message that opened the passive window, and the moment the window
+      // opened. A refusal above never reaches here — a rejected dispatch is
+      // reported to the model, not pushed to the chat (§15.4).
+      // Read back from the inserted row: the sink reports the job as the ledger
+      // recorded it (round and root computed above, title possibly derived).
+      inserted = this.jobs.findById(jobId);
+      const sink = this.jobUpdates?.({
+        jobId,
+        botId: input.botId,
+        sessionId: input.sessionId ?? null,
+        workerId: plan.workerId,
+        harness: plan.adapter.id,
+        channel: input.channel,
+        chatId: input.chatId,
+        triggerMsg: input.triggerMsg ?? null,
+        startedAt,
+        title: inserted?.title ?? title,
+        rootJobId: inserted?.root_job_id ?? rootJobId,
+        round: inserted?.round_no ?? roundNo,
+      });
+
+      // The task exists from here, not from its first output line. Tell the
+      // caller now: `wait` below may hold this promise until the job is over.
+      try {
+        input.onStarted?.({
+          jobId,
+          ...((inserted?.title ?? title) ? { title: inserted?.title ?? title } : {}),
+        });
+      } catch {
+        /* a caller's card must never fail the dispatch */
+      }
+
+      // The task exists from here, not from its first output line: a queued job can
+      // wait minutes and a harness can stay silent, and until now nothing reached
+      // the chat in that window. Text-only channels skip this tick; the WebUI shows
+      // it, so the task is on screen from the dispatch.
+      this.publishState(sink, jobId, slot ? 'running' : 'queued', state);
+
+      execution = this.executeJob({
+        jobId,
+        plan,
+        input,
+        state,
+        slot,
+        startedAt,
+        timeoutMs,
+        sink,
+      });
     } catch (err) {
-      // The lock was taken before the row existed, and nothing else would ever
-      // release it: every later dispatch on this directory would queue behind
-      // a job that cannot be found (and the boot sweep cannot see either).
+      // Only the slot this dispatch holds - a queued job was never given one,
+      // and deleting the holder entry would then erase the real holder's.
+      if (this.lockHolders.get(lockKey)?.jobId === jobId) this.lockHolders.delete(lockKey);
       slot?.();
-      this.lockHolders.delete(lockKey);
+      this.live.delete(jobId);
       throw err;
     }
-
-    if (!slot) {
-      // A queued job waits on an in-process lock, so "who holds it" is the only
-      // question that separates a slow job from a stuck one. Without this line
-      // the wait is invisible until it is cancelled at the next restart.
-      const holder = this.lockHolders.get(lockKey);
-      this.logger.info(
-        {
-          jobId,
-          worker: plan.workerId,
-          cwd: plan.cwd,
-          holder: holder
-            ? { jobId: holder.jobId, heldMs: Math.max(0, this.now() - holder.at) }
-            : null,
-        },
-        '[bots] worker job queued behind another job on the same directory',
-      );
-    }
-
-    const deferred = createDeferred();
-    const state: LiveJob = {
-      abort: new AbortController(),
-      finished: deferred.promise,
-      markFinished: deferred.resolve,
-      stages: [],
-      stageStartedAt: startedAt,
-    };
-    this.live.set(jobId, state);
-
-    // One sink per job, built from the dispatch itself: the chat it came from,
-    // the message that opened the passive window, and the moment the window
-    // opened. A refusal above never reaches here — a rejected dispatch is
-    // reported to the model, not pushed to the chat (§15.4).
-    // Read back from the inserted row: the sink reports the job as the ledger
-    // recorded it (round and root computed above, title possibly derived).
-    const inserted = this.jobs.findById(jobId);
-    const sink = this.jobUpdates?.({
-      jobId,
-      botId: input.botId,
-      sessionId: input.sessionId ?? null,
-      workerId: plan.workerId,
-      harness: plan.adapter.id,
-      channel: input.channel,
-      chatId: input.chatId,
-      triggerMsg: input.triggerMsg ?? null,
-      startedAt,
-      title: inserted?.title ?? title,
-      rootJobId: inserted?.root_job_id ?? rootJobId,
-      round: inserted?.round_no ?? roundNo,
-    });
-
-    // The task exists from here, not from its first output line. Tell the
-    // caller now: `wait` below may hold this promise until the job is over.
-    try {
-      input.onStarted?.({
-        jobId,
-        ...((inserted?.title ?? title) ? { title: inserted?.title ?? title } : {}),
-      });
-    } catch {
-      /* a caller's card must never fail the dispatch */
-    }
-
-    // The task exists from here, not from its first output line: a queued job can
-    // wait minutes and a harness can stay silent, and until now nothing reached
-    // the chat in that window. Text-only channels skip this tick; the WebUI shows
-    // it, so the task is on screen from the dispatch.
-    this.publishState(sink, jobId, slot ? 'running' : 'queued', state);
-
-    const execution = this.executeJob({
-      jobId,
-      plan,
-      input,
-      state,
-      slot,
-      startedAt,
-      timeoutMs,
-      sink,
-    });
 
     if (input.wait) {
       await execution;
@@ -1111,10 +1124,23 @@ export class WorkerPlane {
     let slot = context.slot;
     try {
       if (!slot) {
-        // Queued: another job holds this (worker, cwd). The wait is bounded by
-        // the job's own wall clock so a stuck holder cannot queue forever.
+        // Queued: another job holds this (worker, cwd). A holder that is no
+        // longer live leaked its key (a dispatch that threw between taking the
+        // lock and handing it over): reclaiming it here keeps one bad dispatch
+        // from freezing the directory. The wait itself is bounded by the
+        // job's own wall clock so a stuck holder cannot queue forever.
+        const waitKey = lockKeyFor(plan.workerId, plan.cwd);
+        const holder = this.lockHolders.get(waitKey);
+        if (holder && !this.live.has(holder.jobId)) {
+          this.logger.warn(
+            { jobId, worker: plan.workerId, cwd: plan.cwd, holder },
+            '[bots] reclaiming a leaked directory lock',
+          );
+          this.lockHolders.delete(waitKey);
+          this.locks.reset(waitKey);
+        }
         try {
-          slot = await this.locks.acquire(lockKeyFor(plan.workerId, plan.cwd), {
+          slot = await this.locks.acquire(waitKey, {
             timeoutMs: plan.bot.policy.max_wall_clock_ms,
             signal: state.abort.signal,
           });

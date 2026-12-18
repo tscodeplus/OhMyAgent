@@ -284,6 +284,22 @@ describe('worker plane admission', () => {
     expect(queued?.holder?.jobId).toBe(first.jobId);
   });
 
+  it('reclaims a leaked directory lock instead of queuing behind a dead holder', async () => {
+    const { plane, repo, transport } = setup({ script: { lines: CODEX_LINES } });
+    // A dispatch that threw between taking the slot and registering its job:
+    // the key is held, no live job owns it, and nothing can ever release it.
+    const key = 'win-main\u0000E:\\Code\\leak';
+    (plane as any).locks.tryAcquire(key);
+    (plane as any).lockHolders.set(key, { jobId: 'job_phantom', at: Date.now() });
+
+    const result = await plane.run(dispatch({ cwd: 'E:/Code/leak' }));
+    expect(result.status).toBe('queued');
+
+    // The waiter reclaims the key and runs instead of waiting out its wall clock.
+    await waitFor(() => transport.requests.length === 1);
+    await waitFor(() => repo.findById(result.jobId)?.status === 'success');
+  });
+
   it('enforces max_concurrency on live jobs', async () => {
     const { plane } = setup({
       config: config({
