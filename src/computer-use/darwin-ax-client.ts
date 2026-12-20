@@ -33,6 +33,9 @@ export interface DarwinAxPaths {
   request: string;
   response: string;
   pid: string;
+  /** Precompiled helper shipped inside the app bundle; preferred over
+   *  compiling at runtime when it exists. */
+  bundled?: string;
 }
 
 export interface DarwinAxRequestOptions {
@@ -73,7 +76,11 @@ const STOP_TIMEOUT_MS = 5_000;
  * cached under the user's app-support dir (not /tmp: world-writable and
  * cleared on reboot, which twice silently regressed the AX layer).
  */
-export function darwinAxPaths(source: string, discriminator?: string): DarwinAxPaths {
+export function darwinAxPaths(
+  source: string,
+  discriminator?: string,
+  bundledDir?: string,
+): DarwinAxPaths {
   const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
   const dir = '$HOME/Library/Application Support/OhMyAgent';
   const stem = `${dir}/oma-ax-${hash}`;
@@ -91,6 +98,7 @@ export function darwinAxPaths(source: string, discriminator?: string): DarwinAxP
     request: `${session}.req`,
     response: `${session}.out`,
     pid: `${session}.pid`,
+    ...(bundledDir ? { bundled: `${bundledDir.replace(/[\\/]+$/, '')}/oma-ax-${hash}` } : {}),
   };
 }
 
@@ -102,12 +110,20 @@ export function darwinAxPaths(source: string, discriminator?: string): DarwinAxP
 export function buildDarwinAxStartCommand(paths: DarwinAxPaths, source: string): string {
   const srcB64 = Buffer.from(source, 'utf8').toString('base64');
   const bin = `"${paths.binary}"`;
-  return (
-    `mkdir -p "${paths.dir}" && ` +
+  // Prefer the helper shipped inside the app bundle (signed with the app, so
+  // TCC attributes it correctly); fall back to compiling the embedded source.
+  const compile =
     `( [ -x ${bin} ] || ` +
     `  { echo ${srcB64} | base64 -d > "${paths.source}" && ` +
-    `    swiftc -O "${paths.source}" -o "${paths.binary}.$$" && mv "${paths.binary}.$$" "${paths.binary}" || ` +
-    `    { echo '{"ok":false,"error":"COMPILE_FAILED"}'; exit 1; }; } ) && ` +
+    `    swiftc -O "${paths.source}" -o "${paths.binary}.$" && mv "${paths.binary}.$" "${paths.binary}" || ` +
+    `    { echo '{"ok":false,"error":"COMPILE_FAILED"}'; exit 1; }; } )`;
+  const selectBin = paths.bundled
+    ? `BIN="${paths.bundled}"; if [ ! -x "$BIN" ]; then ${compile} || exit 1; BIN=${bin}; fi`
+    : `${compile} || exit 1; BIN=${bin}`;
+  return (
+    `mkdir -p "${paths.dir}" && ` +
+    selectBin +
+    ` && ` +
     // Kill the previous helper before wiping its protocol files: an orphan
     // that reopens the request file by path could re-execute actions into a
     // response file nobody reads. Wait for it to actually exit first, and
@@ -116,7 +132,7 @@ export function buildDarwinAxStartCommand(paths: DarwinAxPaths, source: string):
     `kill "$old" 2>/dev/null; for i in $(seq 1 50); do kill -0 "$old" 2>/dev/null || break; sleep 0.05; done; ` +
     `if kill -0 "$old" 2>/dev/null; then kill -9 "$old" 2>/dev/null; sleep 0.1; fi; fi; ` +
     `rm -f "${paths.request}" "${paths.response}" "${paths.pid}" && ` +
-    `{ nohup ${bin} --server "${paths.request}" > "${paths.response}" 2>/dev/null & ` +
+    `{ nohup "$BIN" --server "${paths.request}" > "${paths.response}" 2>/dev/null & ` +
     `  echo $! > "${paths.pid}"; } && ` +
     `for i in $(seq 1 150); do grep -q '"ready":true' "${paths.response}" 2>/dev/null && break; sleep 0.1; done; ` +
     `cat "${paths.response}" 2>/dev/null`
@@ -207,6 +223,8 @@ export interface DarwinAxClientOptions {
   initialRestartDelayMs?: number;
   maxRestartDelayMs?: number;
   paths?: DarwinAxPaths;
+  /** Directory shipped inside the app bundle holding a precompiled helper. */
+  bundledDir?: string;
 }
 
 export class DarwinAxClient implements DarwinAxRequester {
@@ -230,7 +248,8 @@ export class DarwinAxClient implements DarwinAxRequester {
 
   constructor(options: DarwinAxClientOptions) {
     this.source = options.source;
-    this.paths = options.paths ?? darwinAxPaths(options.source, options.discriminator);
+    this.paths =
+      options.paths ?? darwinAxPaths(options.source, options.discriminator, options.bundledDir);
     this.logger = options.logger;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.initialRestartDelayMs = options.initialRestartDelayMs ?? INITIAL_RESTART_DELAY_MS;

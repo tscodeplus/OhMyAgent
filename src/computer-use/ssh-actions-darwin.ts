@@ -154,8 +154,15 @@ func fail(_ error: String) -> Never {
     exit(1)
 }
 
-func parsePath(_ s: String) -> [Int] {
-    s.split(separator: "/").compactMap { Int($0) }
+// Strict: a malformed or negative segment would otherwise shrink the path
+// and silently retarget press/setvalue/scroll at a different element.
+func parsePath(_ s: String) -> [Int]? {
+    var out: [Int] = []
+    for part in s.split(separator: "/") {
+        guard let v = Int(part), v >= 0 else { return nil }
+        out.append(v)
+    }
+    return out
 }
 
 func apiDisabled(_ app: AXUIElement) -> Bool {
@@ -176,7 +183,7 @@ func elByPath(_ app: AXUIElement, _ path: [Int]) -> AXUIElement? {
     var el = app
     for (i, idx) in path.enumerated() {
         let kids = i == 0 ? rootChildren(el) : ((ax(el, "AXChildren" as CFString) as? [AXUIElement]) ?? [])
-        guard idx < kids.count else { return nil }
+        guard idx >= 0 && idx < kids.count else { return nil }
         el = kids[idx]
     }
     return el
@@ -534,15 +541,23 @@ func dispatch(_ args: [String]) {
         let sysProbe = AXUIElementCreateSystemWide()
         let errProbe = axErr(sysProbe, "AXRole" as CFString)
         print(json(["ok": errProbe == AXError.success]))
+    case "trusted":
+        // AXIsProcessTrusted only reads; the prompt option makes macOS show
+        // the "X would like to control this computer" dialog, which names the
+        // identity TCC attributes the call to (the reason this tool exists
+        // for diagnosing empty trees).
+        let wantPrompt = args.count >= 3 && args[2] == "prompt"
+        let trustOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: wantPrompt] as CFDictionary
+        print(json(["ok": true, "trusted": AXIsProcessTrustedWithOptions(trustOpts)]))
     case "tree":
         guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
         cmdTree(pid)
     case "press":
-        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
-        cmdPress(pid, parsePath(args[3]))
+        guard args.count >= 4, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        cmdPress(pid, path)
     case "setvalue":
-        guard args.count >= 5, let pid = pid_t(args[2]) else { fail("ARGS") }
-        cmdSetValue(pid, parsePath(args[3]), args[4])
+        guard args.count >= 5, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        cmdSetValue(pid, path, args[4])
     case "postkey":
         guard args.count >= 6, let pid = pid_t(args[2]), let code = CGKeyCode(args[3]),
               let flags = UInt64(args[4]), let rep = Int(args[5]) else { fail("ARGS") }
@@ -554,14 +569,14 @@ func dispatch(_ args: [String]) {
         guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
         cmdConfirmFocused(pid)
     case "confirmpath":
-        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
-        cmdConfirmPath(pid, parsePath(args[3]))
+        guard args.count >= 4, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        cmdConfirmPath(pid, path)
     case "hitpress":
         guard args.count >= 5, let pid = pid_t(args[2]), let x = Float(args[3]), let y = Float(args[4]) else { fail("ARGS") }
         cmdHitPress(pid, x, y)
     case "scroll":
-        guard args.count >= 6, let pid = pid_t(args[2]), let rep = Int(args[5]) else { fail("ARGS") }
-        cmdScroll(pid, parsePath(args[3]), args[4], rep)
+        guard args.count >= 6, let pid = pid_t(args[2]), let path = parsePath(args[3]), let rep = Int(args[5]) else { fail("ARGS") }
+        cmdScroll(pid, path, args[4], rep)
     case "windowid":
         guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
         cmdWindowId(pid)
@@ -746,7 +761,11 @@ function darwinAxTransportId(key: object): number {
   return id;
 }
 
-export function getDarwinAxClient(runner: ExecRunner, logger?: Logger): DarwinAxClient {
+export function getDarwinAxClient(
+  runner: ExecRunner,
+  logger?: Logger,
+  bundledDir?: string,
+): DarwinAxClient {
   const key = darwinAxClientKey(runner);
   let client = darwinAxClients.get(key);
   if (!client || client.isStopped) {
@@ -754,6 +773,7 @@ export function getDarwinAxClient(runner: ExecRunner, logger?: Logger): DarwinAx
       source: SWIFT_AX_TOOL_SOURCE,
       discriminator: `t${darwinAxTransportId(key)}`,
       ...(logger ? { logger } : {}),
+      ...(bundledDir ? { bundledDir } : {}),
     });
     darwinAxClients.set(key, client);
   } else if (logger) {
@@ -1114,13 +1134,25 @@ interface FrontmostSwap {
  * must fail rather than post keys into the user's app. Mirrors the Windows
  * USER_ACTIVE guard + foreground hand-back pattern.
  */
-async function requireFrontmostForInput(runner: ExecRunner, pid?: number): Promise<FrontmostSwap> {
+async function requireFrontmostForInput(
+  runner: ExecRunner,
+  pid?: number,
+  userActiveMs?: number,
+): Promise<FrontmostSwap> {
   if (pid === undefined || pid <= 0) return { ok: true };
   // One helper round trip answers "is the leased app frontmost?" and "is the
   // user active?" together.
   const probe = await probeForeground(runner);
   if (probe.frontmostPid === pid) return { ok: true };
-  if (probe.idleSeconds !== undefined && probe.idleSeconds < 3) {
+  // Same threshold semantics as the Windows/Linux guards: the configured
+  // userActiveMs wins (0 disables), 3s is the default. An unknown idle time
+  // never blocks.
+  const thresholdMs = userActiveMs ?? 3000;
+  if (
+    thresholdMs > 0 &&
+    probe.idleSeconds !== undefined &&
+    probe.idleSeconds * 1000 < thresholdMs
+  ) {
     return { ok: false, error: 'User is actively using the computer; retry later' };
   }
   const prevFgPid = probe.frontmostPid;
@@ -1267,12 +1299,37 @@ export async function readDarwinWindowState(
     axError = AX_API_DISABLED_MESSAGE;
   }
 
+  // AX was refused: ask macOS to show the accessibility dialog once per
+  // process. It names the identity TCC attributes the call to, which is the
+  // only reliable way to see why a grant did not apply.
+  if (axError) {
+    await promptDarwinAxTrust(runner);
+  }
+
   return { screenshotBase64, windowTitle, elements, locked, axError };
 }
 
 // ---------------------------------------------------------------------------
 // AX (JXA) helpers
 // ---------------------------------------------------------------------------
+
+let axTrustPrompted = false;
+
+/**
+ * Trigger macOS's accessibility permission dialog at most once per process.
+ * The dialog names the process TCC attributes the AX call to; an empty tree
+ * with a valid grant usually means that identity is not the granted one.
+ * Best effort: a helper that cannot run must not change the reported error.
+ */
+async function promptDarwinAxTrust(runner: ExecRunner): Promise<void> {
+  if (axTrustPrompted) return;
+  axTrustPrompted = true;
+  try {
+    await runSwiftAx(runner, ['trusted', 'prompt'], 10_000);
+  } catch {
+    /* best effort */
+  }
+}
 
 const AX_API_DISABLED_MESSAGE =
   'macOS accessibility API is disabled (kAXErrorAPIDisabled). Grant ' +
@@ -1547,7 +1604,7 @@ export async function performDarwinAction(
       // the AX path already failed, so this is an explicit foreground swap,
       // and it must land in the leased app, never the user's front app. The
       // swap refuses while the user is active and is handed back afterwards.
-      const swap = await requireFrontmostForInput(runner, pid);
+      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
       if (!swap.ok) {
         return {
           ok: false,
@@ -1648,7 +1705,7 @@ export async function performDarwinAction(
       // verify), else the key would land in whatever the user has on top.
       // The swap refuses while the user is active and is handed back once
       // the key has been delivered.
-      const swap = await requireFrontmostForInput(runner, pid);
+      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
       if (!swap.ok) {
         return {
           ok: false,
@@ -1720,7 +1777,7 @@ export async function performDarwinAction(
       // System Events key code targets the frontmost app — same ensure as
       // press_key so the scroll keys reach the leased app, not the user's.
       // Same active-user refusal and foreground hand-back.
-      const swap = await requireFrontmostForInput(runner, pid);
+      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
       if (!swap.ok) {
         return {
           ok: false,

@@ -59,6 +59,11 @@ describe('darwinAxPaths', () => {
     expect(a.pid).toBe(a.request.replace(/\.req$/, '.pid'));
   });
 
+  it('exposes a bundled helper path when a bundle dir is provided', () => {
+    const paths = darwinAxPaths(SOURCE, undefined, '/App/Contents/Resources/ax/');
+    expect(paths.bundled).toBe('/App/Contents/Resources/ax/' + paths.binary.split('/').pop());
+  });
+
   it('separates protocol files per transport discriminator (no cross-client collision)', () => {
     const first = darwinAxPaths(SOURCE, 't1');
     const second = darwinAxPaths(SOURCE, 't2');
@@ -91,6 +96,15 @@ describe('command construction', () => {
     const rmIdx = cmd.indexOf('rm -f');
     expect(killIdx).toBeGreaterThan(-1);
     expect(rmIdx).toBeGreaterThan(killIdx);
+  });
+
+  it('start command prefers the bundled helper and falls back to compiling', () => {
+    const paths = darwinAxPaths(SOURCE, undefined, '/App/Contents/Resources/ax');
+    const cmd = buildDarwinAxStartCommand(paths, SOURCE);
+    expect(cmd).toContain('BIN="/App/Contents/Resources/ax/');
+    expect(cmd).toContain('if [ ! -x "$BIN" ]');
+    expect(cmd).toContain('swiftc -O'); // fallback compile stays available
+    expect(cmd).toContain('nohup "$BIN" --server');
   });
 
   it('request command appends one JSON line and reads the next response line', () => {

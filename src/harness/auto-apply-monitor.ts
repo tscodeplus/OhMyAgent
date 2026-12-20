@@ -11,9 +11,10 @@
 // ---------------------------------------------------------------------------
 
 import type { AutoRollbackConfig } from './types.js';
+import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import pino from 'pino';
 
 const logger = pino();
@@ -46,7 +47,10 @@ interface PersistedMonitor {
   rollbackFailed?: boolean;
 }
 
-const DEFAULT_STATE_PATH = 'data/harness-monitors.json';
+// Keep runtime state out of the process cwd: the desktop sidecar runs from
+// inside the .app bundle, and writing there breaks the code signature seal
+// (TCC then rejects the app's permission grants).
+const DEFAULT_STATE_PATH = join(homedir(), '.ohmyagent', 'data', 'harness-monitors.json');
 /** Absolute error-rate floor used when no real baseline is available. */
 const ERROR_RATE_FLOOR = 0.15;
 /** Number of failed revert attempts before a monitor is marked rollbackFailed. */

@@ -966,6 +966,14 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     // Swift 6/SDK 15 removed the C call and marked fork() unavailable.
     expect(SWIFT_AX_TOOL_SOURCE).toContain('keyboardSetUnicodeString(stringLength:');
     expect(SWIFT_AX_TOOL_SOURCE).toContain('@_silgen_name("fork")');
+    // Diagnostics: the trusted op can trigger macOS's permission dialog.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "trusted":');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('AXIsProcessTrustedWithOptions');
+    // A malformed element path must fail instead of silently retargeting.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('func parsePath(_ s: String) -> [Int]?');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('guard idx >= 0 && idx < kids.count');
+    // The darwin focus guard honors the configured activity threshold.
+    expect(SWIFT_AX_TOOL_SOURCE).not.toContain('probe.idleSeconds < 3');
   });
 
   it('Swift tool walks AXWindows when AXChildren is empty (Safari-style apps)', () => {
