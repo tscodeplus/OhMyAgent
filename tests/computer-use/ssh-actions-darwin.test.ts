@@ -219,6 +219,7 @@ describe('SSHComputerUseProvider macOS support', () => {
           stdout: axBatch([
             { ok: true, pid: 12345, name: 'Finder' },
             { ok: true, elements: [] },
+            { ok: true, width: 1440, height: 900, scale: 1 },
             { ok: true, name: 'Safari' },
             { ok: true, id: 42 },
           ]),
@@ -236,6 +237,33 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(winCapture).toBeDefined();
     expect(winCapture![0]).toContain('screencapture -x -l 42');
     expect(state.screenshot).toBeDefined();
+  });
+
+  it('getAppState reports the real screen size and rescales Retina captures to points', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 12345, name: 'Finder' },
+            { ok: true, elements: [] },
+            // Points, not pixels: screencapture on this display returns 2x.
+            { ok: true, width: 1440, height: 900, scale: 2 },
+            { ok: true, name: 'TextEdit' },
+            { ok: true, id: 0 },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+        screencapture: { stdout: 'iVBOR', stderr: '', exitCode: 0 },
+      },
+    });
+    const lease = makeLease({ leaseId: 'test-lease-1' });
+    const state = await provider.getAppState(DEFAULT_CTX, lease);
+    expect(state.display).toMatchObject({ width: 1440, height: 900 });
+    const capture = mockPool.exec.mock.calls.find((call) => call[0].includes('screencapture'));
+    // sips -z takes height then width.
+    expect(capture![0]).toContain('sips -z 900 1440');
   });
 
   it('getAppState flags the locked screen (frontmost = loginwindow) via notice', async () => {
@@ -974,6 +1002,12 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     expect(SWIFT_AX_TOOL_SOURCE).toContain('guard idx >= 0 && idx < kids.count');
     // The darwin focus guard honors the configured activity threshold.
     expect(SWIFT_AX_TOOL_SOURCE).not.toContain('probe.idleSeconds < 3');
+    // Screen geometry for Retina capture scaling and lock detection that
+    // survives an AX-less frontmost query (SSH).
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "screen":');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('backingScaleFactor');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('kCGWindowOwnerPID');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('func lockScreenUp()');
   });
 
   it('Swift tool walks AXWindows when AXChildren is empty (Safari-style apps)', () => {

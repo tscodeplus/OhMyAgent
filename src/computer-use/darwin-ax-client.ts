@@ -152,12 +152,21 @@ export function buildDarwinAxRequestCommand(
 ): string {
   return (
     // Fail fast when the helper is gone (idle exit / crash): without this the
-    // tail below would wait for a response file that will never grow, for the
+    // poll below would wait for a response file that will never grow, for the
     // whole request timeout.
     `if [ ! -f "${paths.pid}" ] || ! kill -0 "$(cat "${paths.pid}")" 2>/dev/null; then ` +
     `echo '{"ok":false,"error":"SERVER_CRASHED"}'; exit 0; fi; ` +
     `printf '%s\\n' ${quoteShellArg(payload)} >> "${paths.request}" && ` +
-    `tail -n +${responseOffset + 1} -f "${paths.response}" | head -n 1`
+    // BSD tail does not exit when head closes the pipe: `tail -f | head -1`
+    // leaves an orphan tail behind and the exec hangs until its timeout even
+    // though the response already arrived. Poll the response line instead;
+    // a line is accepted only once it is complete JSON (the server writes it
+    // in one go, so a trailing brace means the write finished).
+    `while :; do ` +
+    `line=$(sed -n "${responseOffset + 1}p" "${paths.response}" 2>/dev/null); ` +
+    `case "$line" in *\}) printf '%s\\n' "$line"; exit 0;; esac; ` +
+    `sleep 0.05; ` +
+    `done`
   );
 }
 

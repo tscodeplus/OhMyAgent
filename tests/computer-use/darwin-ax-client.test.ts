@@ -107,7 +107,7 @@ describe('command construction', () => {
     expect(cmd).toContain('nohup "$BIN" --server');
   });
 
-  it('request command appends one JSON line and reads the next response line', () => {
+  it('request command appends one JSON line and polls the next response line', () => {
     const paths = darwinAxPaths(SOURCE);
     const payload = JSON.stringify({
       id: 7,
@@ -115,12 +115,17 @@ describe('command construction', () => {
     });
     const cmd = buildDarwinAxRequestCommand(paths, payload, 3);
     expect(cmd).toContain(`>> "${paths.request}"`);
-    expect(cmd).toContain(`tail -n +4 -f "${paths.response}"`);
-    expect(cmd).toContain('head -n 1');
+    // BSD tail does not exit when head closes the pipe, so a tail -f | head
+    // pipeline hangs the exec until its timeout even after the response
+    // arrived. The response line is polled instead.
+    expect(cmd).not.toContain('tail');
+    expect(cmd).toContain(`sed -n "4p" "${paths.response}"`);
+    // Only a complete JSON line is accepted (the server writes it in one go).
+    expect(cmd).toContain(`case "$line" in *\})`);
     // A dead helper (idle exit / crash) must fail fast instead of blocking
     // the whole request timeout on a response file that will never grow.
     expect(cmd).toContain(`kill -0 "$(cat "${paths.pid}")"`);
-    expect(cmd.indexOf('kill -0')).toBeLessThan(cmd.indexOf('tail -n'));
+    expect(cmd.indexOf('kill -0')).toBeLessThan(cmd.indexOf('sed -n'));
     // Embedded single quotes cannot break out of the shell quoting.
     const quoted = buildDarwinAxRequestCommand(
       paths,
@@ -172,8 +177,8 @@ describe('DarwinAxClient', () => {
     expect(calls.filter((c) => c.includes('--server'))).toHaveLength(1);
     // The ready marker consumed line 1; offsets advance per request.
     const requestCalls = calls.filter((c) => c.includes('printf'));
-    expect(requestCalls[0]).toContain('tail -n +2 -f');
-    expect(requestCalls[1]).toContain('tail -n +3 -f');
+    expect(requestCalls[0]).toContain('sed -n "2p"');
+    expect(requestCalls[1]).toContain('sed -n "3p"');
     expect(requestPayload(requestCalls[0]).ops[0].line).toBe('probe');
   });
 
@@ -317,8 +322,9 @@ describe('DarwinAxClient', () => {
     const requestCalls = calls.filter((c) => c.includes('printf'));
     // Generation 1 consumed the ready line; generation 2 starts from the top
     // again (ready is line 1).
-    expect(requestCalls[0]).toContain('tail -n +2 -f');
-    expect(requestCalls[1]).toContain('tail -n +2 -f');
+    expect(requestCalls[0]).toContain('sed -n "2p"');
+    // A restart wipes the response file, so the offset starts over.
+    expect(requestCalls[1]).toContain('sed -n "2p"');
   });
 
   it('stop waits for an in-flight request instead of killing the shared helper under it', async () => {

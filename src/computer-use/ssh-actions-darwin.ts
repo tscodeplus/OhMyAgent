@@ -436,8 +436,18 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
     guard let scrollEl = sc else { fail("NO_SCROLLABLE") }
     let role = (ax(scrollEl, "AXRole" as CFString) as? String) ?? ""
     if role == "AXScrollArea" {
+        // Most apps expose only the *ByPage variants on their scroll area
+        // (Finder, text views); performing the exact *ByLine action blindly
+        // failed with PERFORM_FAILED. Prefer the requested action, then the
+        // page variant, then whatever scroll action the element supports.
+        let supported = actionsOf(scrollEl)
+        let byPage = actionName.replacingOccurrences(of: "ByLine", with: "ByPage")
+        let chosen = supported.contains(actionName)
+            ? actionName
+            : (supported.contains(byPage) ? byPage : supported.first { $0.hasPrefix("AXScroll") })
+        guard let act = chosen else { fail("NO_ACTION") }
         for _ in 0..<amount {
-            let r = AXUIElementPerformAction(scrollEl, actionName as CFString)
+            let r = AXUIElementPerformAction(scrollEl, act as CFString)
             if r.rawValue == -25211 { fail("API_DISABLED") }
             if r != AXError.success { fail("PERFORM_FAILED") }
         }
@@ -471,10 +481,32 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
 // spawning an osascript process. nil when the AX API is unavailable.
 func frontmostPid() -> pid_t? {
     let sys = AXUIElementCreateSystemWide()
-    guard let appRef = ax(sys, "AXFocusedApplication" as CFString) else { return nil }
-    var fgPid: pid_t = 0
-    if AXUIElementGetPid(appRef as! AXUIElement, &fgPid) == AXError.success { return fgPid }
+    if let appRef = ax(sys, "AXFocusedApplication" as CFString) {
+        var fgPid: pid_t = 0
+        if AXUIElementGetPid(appRef as! AXUIElement, &fgPid) == AXError.success && fgPid > 0 {
+            return fgPid
+        }
+    }
+    // SSH sessions (and some macOS builds) reject AXFocusedApplication with
+    // kAXErrorCannotComplete (-25204) even with Accessibility granted. The
+    // frontmost normal window's owner is the next best answer and needs no AX.
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+    for w in list {
+        if let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+           let owner = w[kCGWindowOwnerPID as String] as? pid_t, owner > 0 {
+            return owner
+        }
+    }
     return nil
+}
+
+// True when the lock screen / login UI owns the topmost window. Checked
+// independently of AX: over SSH AXFocusedApplication may not answer, and the
+// lock window sits above every app window in z-order.
+func lockScreenUp() -> Bool {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+          let first = list.first else { return false }
+    return (first[kCGWindowOwnerName as String] as? String) == "loginwindow"
 }
 
 func appName(_ pid: pid_t) -> String {
@@ -582,10 +614,19 @@ func dispatch(_ args: [String]) {
         cmdWindowId(pid)
     case "frontmost":
         let fg = frontmostPid() ?? 0
-        let out: [String: Any] = ["ok": fg > 0, "pid": Int(fg), "name": fg > 0 ? appName(fg) : ""]
+        let out: [String: Any] = ["ok": fg > 0, "pid": Int(fg), "name": fg > 0 ? appName(fg) : "", "lockScreen": lockScreenUp()]
         print(json(out))
     case "idle":
         print(json(["ok": true, "idleSeconds": userIdleSeconds()]))
+    case "screen":
+        // Screen geometry in points (what AX bounds and CGEvent coordinates
+        // use) plus the backing scale: screencapture on a Retina display
+        // produces scale*x pixels, so callers resize the capture to points.
+        if let scr = NSScreen.main {
+            print(json(["ok": true, "width": Int(scr.frame.width), "height": Int(scr.frame.height), "scale": Double(scr.backingScaleFactor)]))
+        } else {
+            print(json(["ok": false]))
+        }
     case "name":
         guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
         print(json(["ok": true, "name": appName(pid)]))
@@ -716,6 +757,12 @@ interface SwiftAxResult {
   pid?: number;
   name?: string;
   idleSeconds?: number;
+  /** True when the lock screen owns the topmost window (frontmost op). */
+  lockScreen?: boolean;
+  /** Screen size in points and backing scale (the `screen` op). */
+  width?: number;
+  height?: number;
+  scale?: number;
   verified?: boolean;
   observedChanges?: Record<string, unknown>;
 }
@@ -1217,6 +1264,8 @@ export interface DarwinWindowState {
   elements: UIElement[];
   /** True when the frontmost process is loginwindow (screen locked / at the login screen). */
   locked?: boolean;
+  /** Screen size in points (the coordinate space of AX bounds and clicks). */
+  display?: { width: number; height: number };
   /** Human-readable note when the AX tree could not be read (e.g. TCC). */
   axError?: string;
 }
@@ -1254,33 +1303,58 @@ export async function readDarwinWindowState(
   // `front process` said loginwindow). The AX frontmost query reflects the
   // actual focused app (loginwindow only when the lock/login UI really covers
   // the screen), so lock detection keys on it.
-  const ops: string[][] = [['frontmost'], ['tree', String(targetPid)]];
+  const ops: string[][] = [['frontmost'], ['tree', String(targetPid)], ['screen']];
   if (targetPid > 0) ops.push(['name', String(targetPid)], ['windowid', String(targetPid)]);
-  const [frontmost, treeResult, nameResult, windowResult] = await runSwiftAxBatch(runner, ops);
+  const [frontmost, treeResult, screenResult, nameResult, windowResult] = await runSwiftAxBatch(
+    runner,
+    ops,
+  );
+
+  const frontmostName = typeof frontmost?.name === 'string' ? frontmost.name.trim() : '';
+  let windowTitle = truncateStdout(frontmostName);
+  const locked = frontmostName.toLowerCase() === 'loginwindow' || frontmost?.lockScreen === true;
+  if (targetPid > 0 && typeof nameResult?.name === 'string' && nameResult.name.trim()) {
+    windowTitle = truncateStdout(nameResult.name.trim());
+  }
+
+  // Screen geometry in points and the backing scale: on a Retina display
+  // screencapture returns scale*x pixels while AX bounds and click
+  // coordinates are points, so the capture is resized to points below.
+  const display =
+    typeof screenResult?.width === 'number' && typeof screenResult?.height === 'number'
+      ? { width: screenResult.width, height: screenResult.height }
+      : undefined;
+  const scale =
+    typeof screenResult?.scale === 'number' && screenResult.scale > 0 ? screenResult.scale : 1;
 
   // Capture + base64 + cleanup ride in one exec: one round trip (the shell
   // runs screencapture, base64 and rm). The C2 win is the merged helper
   // request above plus this single capture round trip, not a process count.
+  // While the screen is locked the capture is refused (same rule as Windows):
+  // the lock screen would be mistaken for the app's UI.
   let screenshotBase64 = '';
-  if (options?.screenshot !== false) {
+  if (options?.screenshot !== false && !locked) {
     const windowId =
       typeof windowResult?.id === 'number' && windowResult.id > 0 ? windowResult.id : undefined;
-    const capture =
-      windowId !== undefined ? `screencapture -x -l ${windowId}` : 'screencapture -x -T0';
     const tmp = `/tmp/cua_${leaseId}.png`;
+    const capture =
+      windowId !== undefined
+        ? // A per-window capture can fail (occluded/odd windows, missing
+          // Screen Recording for that path): fall back to the full screen
+          // instead of returning an empty screenshot.
+          `(screencapture -x -l ${windowId} ${tmp} && [ -s ${tmp} ] || screencapture -x -T0 ${tmp})`
+        : `screencapture -x -T0 ${tmp}`;
+    // sips -z takes height then width; only needed when the capture is scaled.
+    const resize =
+      scale > 1 && display
+        ? ` && sips -z ${display.height} ${display.width} ${tmp} >/dev/null`
+        : '';
     try {
-      const b64Result = await runner.exec(`${capture} ${tmp} && base64 -i ${tmp}; rm -f ${tmp}`);
+      const b64Result = await runner.exec(`${capture}${resize} && base64 -i ${tmp}; rm -f ${tmp}`);
       screenshotBase64 = b64Result.stdout.trim();
     } catch {
       /* screencapture failed */
     }
-  }
-
-  const frontmostName = typeof frontmost?.name === 'string' ? frontmost.name.trim() : '';
-  let windowTitle = truncateStdout(frontmostName);
-  const locked = frontmostName.toLowerCase() === 'loginwindow';
-  if (targetPid > 0 && typeof nameResult?.name === 'string' && nameResult.name.trim()) {
-    windowTitle = truncateStdout(nameResult.name.trim());
   }
 
   // AX tree. The helper returns null when the tool fails / output is not
@@ -1306,7 +1380,7 @@ export async function readDarwinWindowState(
     await promptDarwinAxTrust(runner);
   }
 
-  return { screenshotBase64, windowTitle, elements, locked, axError };
+  return { screenshotBase64, windowTitle, elements, locked, display, axError };
 }
 
 // ---------------------------------------------------------------------------

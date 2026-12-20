@@ -203,7 +203,7 @@ export class LocalDarwinProvider implements ComputerUseProvider {
       screenshot: st.screenshotBase64
         ? { type: 'image', mimeType: 'image/png', data: st.screenshotBase64 }
         : undefined,
-      display: { width: 1920, height: 1080 },
+      display: st.display ?? { width: 1920, height: 1080 },
       elements: st.elements,
       windowTitle: st.windowTitle || undefined,
       notice: st.locked ? DARWIN_LOCKED_NOTICE : undefined,

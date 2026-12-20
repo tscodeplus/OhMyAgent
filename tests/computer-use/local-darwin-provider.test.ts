@@ -74,6 +74,7 @@ function stateBatch(overrides?: {
   return axBatch([
     { ok: true, pid: 4242, name: overrides?.frontmostName ?? 'Finder' },
     (overrides?.tree ?? JSON.parse(TREE_STDOUT)) as Record<string, unknown>,
+    { ok: true, width: 1440, height: 900, scale: 2 },
     { ok: true, name: 'TextEdit' },
     { ok: true, id: overrides?.windowId ?? 0 },
   ]);
@@ -250,7 +251,11 @@ describe('LocalDarwinProvider', () => {
     // The background-launched app is not frontmost — the capture must target
     // the leased app's window, not the full screen (which shows the desktop).
     expect(commands.some((c) => c.includes('screencapture -x -l 777'))).toBe(true);
-    expect(commands.some((c) => c.includes('screencapture -x -T0'))).toBe(false);
+    // Full-screen capture only survives as the fallback of the window one.
+    expect(commands.some((c) => c.startsWith('screencapture -x -T0'))).toBe(false);
+    expect(
+      commands.some((c) => c.includes('-l 777') && c.includes('|| screencapture -x -T0')),
+    ).toBe(true);
   });
 
   it('getAppState falls back to a full-screen capture when no window id resolves', async () => {

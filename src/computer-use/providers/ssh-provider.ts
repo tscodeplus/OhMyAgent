@@ -312,6 +312,14 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       screenshotBase64 = st.screenshotBase64;
       windowTitle = st.windowTitle;
       elements = st.elements;
+      // Darwin reports one screen size in points (the coordinate space of AX
+      // bounds and clicks); there is no separate window/screen pair.
+      if (st.display) {
+        windowWidth = st.display.width;
+        windowHeight = st.display.height;
+        screenWidth = st.display.width;
+        screenHeight = st.display.height;
+      }
       if (st.axError) {
         this.logger?.warn({ axError: st.axError }, 'macOS accessibility tree unavailable');
       } else if (st.elements.length === 0) {
