@@ -37,7 +37,6 @@ import GatewaySettings from './tabs/GatewaySettings';
 import NotesSettings from './tabs/NotesSettings';
 import HarnessSettings from './tabs/HarnessSettings';
 import BotsSettings from './tabs/BotsSettings';
-import { useBotsOverview } from '../../state/bots-store';
 import { BotLayerIcon } from '../../lib/bot-icon';
 import { isElectron } from '../../utils/env';
 import { getToken } from '../../utils/api';
@@ -111,7 +110,8 @@ export const SETTINGS_GROUPS: readonly SettingsTabDef[] = [
   { id: 'models', labelKey: 'settings.groups.models', group: 'agent', icon: Cpu },
   { id: 'agents', labelKey: 'settings.groups.agents', group: 'agent', icon: Bot },
   { id: 'harness', labelKey: 'settings.groups.harness', group: 'agent', icon: Workflow },
-  // Experimental, so it is filtered out while the layer is off (see `visibleGroups`).
+  // Always listed: the tab is also the only place to turn the layer on, so it
+  // cannot be gated on the layer already being configured.
   { id: 'bots', labelKey: 'settings.groups.bots', group: 'agent', icon: BotLayerIcon },
   // ── 🔌 集成 ──
   { id: 'channels', labelKey: 'settings.groups.channels', group: 'integration', icon: Share2 },
@@ -173,14 +173,9 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
     });
   }, [activeGroup]);
 
-  // The bot tab exists whenever `bots:` does (§17.1): a section that is configured
-  // but switched off keeps its diagnostics page, which renders the "how to
-  // enable" state; an absent section has no page at all. The read is the same
-  // shared `GET /api/bots` the sidebar uses, so this costs no extra request.
-  const { configured: botsConfigured } = useBotsOverview();
-  const visibleGroups = SETTINGS_GROUPS.filter(
-    (g) => (g.id !== 'gateway' || isElectron()) && (g.id !== 'bots' || botsConfigured === true),
-  );
+  // The bot tab is always visible: with no `bots:` section it renders the
+  // disabled state and the layer switch, whose first write creates the section.
+  const visibleGroups = SETTINGS_GROUPS.filter((g) => g.id !== 'gateway' || isElectron());
 
   // If currently on a gateway tab and not in Electron, fall back to general
   if (!isElectron() && activeGroup === 'gateway') {
