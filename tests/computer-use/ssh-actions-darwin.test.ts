@@ -304,24 +304,72 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(base64Call![0]).toContain('base64 -i');
   });
 
-  it('drag on macOS returns a clear unsupported result (AX has no generic drag)', async () => {
-    const { provider } = createProvider({
+  it('drag on macOS moves the real pointer through the helper after the foreground guard', async () => {
+    const { provider, mockPool } = createProvider({
       responses: {
         'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        // The leased app is already frontmost and the user is idle.
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 12345, name: 'TextEdit' },
+            { ok: true, idleSeconds: 120 },
+            { ok: true, elements: [] },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+        '"drag"': { stdout: JSON.stringify({ ok: true }), stderr: '', exitCode: 0 },
       },
     });
     const lease = makeLease({ allowedActions: ['drag', 'stop'] });
     const result = await provider.performAction(DEFAULT_CTX, lease, {
       type: 'drag',
-      fromX: 1,
-      fromY: 2,
-      x: 3,
-      y: 4,
+      fromX: 10,
+      fromY: 20,
+      x: 30,
+      y: 40,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.mechanism).toBe('cgevent:drag');
+    const dragCall = mockPool.exec.mock.calls.find((c) => String(c[0]).includes('"drag"'));
+    expect(String(dragCall![0])).toContain('drag 10 20 30 40');
+  });
+
+  it('drag on macOS refuses while the user is actively using the computer', async () => {
+    const { provider } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 9999, name: 'Safari' },
+            { ok: true, idleSeconds: 0.5 },
+            { ok: true, elements: [] },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    const lease = makeLease({ allowedActions: ['drag', 'stop'] });
+    const result = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'drag',
+      fromX: 10,
+      fromY: 20,
+      x: 30,
+      y: 40,
     });
     expect(result.ok).toBe(false);
-    expect(result.error).toContain('DRAG_UNSUPPORTED');
-    expect(result.mechanism).toBe('ax:unsupported');
-    expect(result.suggestion).toContain('Windows and Linux');
+    expect(result.error).toContain('actively using');
+  });
+
+  it('drag on macOS requires both endpoints', async () => {
+    const { provider } = createProvider({
+      responses: { 'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 } },
+    });
+    const lease = makeLease({ allowedActions: ['drag', 'stop'] });
+    const result = await provider.performAction(DEFAULT_CTX, lease, { type: 'drag', fromX: 1 });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('from_x/from_y');
   });
 
   it('performAction click_point on macOS generates osascript click at command', async () => {
@@ -1008,6 +1056,14 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     expect(SWIFT_AX_TOOL_SOURCE).toContain('backingScaleFactor');
     expect(SWIFT_AX_TOOL_SOURCE).toContain('kCGWindowOwnerPID');
     expect(SWIFT_AX_TOOL_SOURCE).toContain('func lockScreenUp()');
+    // Drag is a real-pointer CGEvent sequence (AX has no generic drag action).
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "drag":');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('leftMouseDragged');
+    // Lock detection reads the session dictionary, not just the window list.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('CGSSessionScreenIsLocked');
+    // Scroll falls back to a wheel event when the AX action is refused.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('func wheelScroll(');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('scrollWheelEvent2Source');
   });
 
   it('Swift tool walks AXWindows when AXChildren is empty (Safari-style apps)', () => {

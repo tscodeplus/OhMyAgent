@@ -176,7 +176,13 @@ func apiDisabled(_ app: AXUIElement) -> Bool {
 func rootChildren(_ app: AXUIElement) -> [AXUIElement] {
     let kids = (ax(app, "AXChildren" as CFString) as? [AXUIElement]) ?? []
     let windows = (ax(app, "AXWindows" as CFString) as? [AXUIElement]) ?? []
-    return kids.isEmpty && !windows.isEmpty ? windows : kids
+    // Windows first: a deep menu-bar subtree can exhaust the walk's element
+    // budget before the window is ever reached, leaving an empty-looking tree.
+    // AXChildren often repeats the windows, so only its non-window entries
+    // are appended after them.
+    var out = windows
+    out.append(contentsOf: kids.filter { k in !windows.contains { CFEqual($0, k) } })
+    return out.isEmpty ? kids : out
 }
 
 func elByPath(_ app: AXUIElement, _ path: [Int]) -> AXUIElement? {
@@ -409,7 +415,86 @@ func cmdHitPress(_ pid: pid_t, _ x: Float, _ y: Float) {
     print(json(["ok": true]))
 }
 
+// ================= drag =================
+
+// Real-pointer drag (down, interpolated dragged events, up) at screen
+// coordinates in points. AX has no generic drag action, so this is the same
+// synthesized-input route Windows/Linux use; the caller owns the foreground
+// and user-active guards.
+func cmdDrag(_ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, _ steps: Int) {
+    let start = CGPoint(x: Double(x1), y: Double(y1))
+    let end = CGPoint(x: Double(x2), y: Double(y2))
+    let src = CGEventSource(stateID: .hidSystemState)
+    func post(_ type: CGEventType, _ p: CGPoint) {
+        if let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: p, mouseButton: .left) {
+            e.post(tap: .cghidEventTap)
+        }
+    }
+    post(.mouseMoved, start)
+    usleep(80_000)
+    post(.leftMouseDown, start)
+    usleep(80_000)
+    let n = max(steps, 2)
+    var last = start
+    for i in 1...n {
+        let t = Double(i) / Double(n)
+        let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+        // Dragged events need the per-step delta, or apps treat the sequence
+        // as a click at the release point (no selection).
+        if let e = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+            e.setIntegerValueField(.mouseEventDeltaX, value: Int64(p.x - last.x))
+            e.setIntegerValueField(.mouseEventDeltaY, value: Int64(p.y - last.y))
+            e.post(tap: .cghidEventTap)
+        }
+        last = p
+        usleep(30_000)
+    }
+    usleep(80_000)
+    post(.leftMouseUp, end)
+    print(json(["ok": true]))
+}
+
 // ================= scroll =================
+
+// Wheel-event fallback: move the pointer over the element (no click) and post
+// a line-unit scroll wheel event, which the window server routes to the window
+// under the pointer. Returns false when the element has no usable bounds.
+func wheelScroll(_ target: AXUIElement, _ direction: String, _ amount: Int) -> CGPoint? {
+    guard let p = pointAttr(target, "AXPosition" as CFString),
+          let s = sizeAttr(target, "AXSize" as CFString), s.width > 0, s.height > 0 else { return nil }
+    // The element can extend far beyond what is actually visible (a long
+    // document text area reports its full content height): aim at the part
+    // inside the surrounding window and the screen.
+    let screenSize = NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
+    var limit = CGRect(x: 0, y: 0, width: screenSize.width, height: screenSize.height)
+    var cur: AXUIElement? = target
+    var d = 0
+    while let c = cur, d < 10 {
+        if (ax(c, "AXRole" as CFString) as? String) == "AXWindow",
+           let wp = pointAttr(c, "AXPosition" as CFString),
+           let ws = sizeAttr(c, "AXSize" as CFString) {
+            limit = CGRect(x: wp.x, y: wp.y, width: ws.width, height: ws.height).intersection(limit)
+            break
+        }
+        cur = ax(c, "AXParent" as CFString) as! AXUIElement?
+        d += 1
+    }
+    let frame = CGRect(x: p.x, y: p.y, width: s.width, height: s.height).intersection(limit)
+    let center = frame.isNull || frame.isEmpty
+        ? CGPoint(x: p.x + 20, y: p.y + 20)
+        : CGPoint(x: frame.midX, y: frame.midY)
+    if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: center, mouseButton: .left) {
+        mv.post(tap: .cghidEventTap)
+    }
+    usleep(30_000)
+    let horizontal = direction == "left" || direction == "right"
+    let sign: Int32 = (direction == "up" || direction == "left") ? 1 : -1
+    let steps = Int32(max(amount, 1)) * 3
+    let src = CGEventSource(stateID: .hidSystemState)
+    guard let e = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: horizontal ? 2 : 1, wheel1: horizontal ? 0 : sign * steps, wheel2: horizontal ? sign * steps : 0, wheel3: 0) else { return nil }
+    e.post(tap: .cghidEventTap)
+    return center
+}
 
 func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) {
     let app = appElement(pid)
@@ -445,14 +530,23 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
         let chosen = supported.contains(actionName)
             ? actionName
             : (supported.contains(byPage) ? byPage : supported.first { $0.hasPrefix("AXScroll") })
-        guard let act = chosen else { fail("NO_ACTION") }
-        for _ in 0..<amount {
-            let r = AXUIElementPerformAction(scrollEl, act as CFString)
-            if r.rawValue == -25211 { fail("API_DISABLED") }
-            if r != AXError.success { fail("PERFORM_FAILED") }
+        if let act = chosen {
+            var performed = true
+            for _ in 0..<amount {
+                let r = AXUIElementPerformAction(scrollEl, act as CFString)
+                if r.rawValue == -25211 { fail("API_DISABLED") }
+                if r != AXError.success { performed = false; break }
+            }
+            if performed { print(json(["ok": true, "mechanism": "ax:scroll"])); return }
         }
-        print(json(["ok": true]))
-        return
+        // The AX action is advertised but refused (TextEdit answers
+        // kAXErrorActionUnsupported for every scroll action): synthesize a
+        // wheel event over the element instead.
+        if wheelScroll(target, direction, amount) != nil {
+            print(json(["ok": true, "mechanism": "cgevent:wheel"]))
+            return
+        }
+        fail("PERFORM_FAILED")
     }
     let val = (ax(scrollEl, "AXValue" as CFString) as? NSNumber)?.doubleValue ?? Double.nan
     let mn = (ax(scrollEl, "AXMinValue" as CFString) as? NSNumber)?.doubleValue ?? Double.nan
@@ -500,10 +594,16 @@ func frontmostPid() -> pid_t? {
     return nil
 }
 
-// True when the lock screen / login UI owns the topmost window. Checked
-// independently of AX: over SSH AXFocusedApplication may not answer, and the
-// lock window sits above every app window in z-order.
+// True when the screen is locked or the login UI covers it.
 func lockScreenUp() -> Bool {
+    // Canonical answer from the session dictionary (what IOConsoleLocked
+    // mirrors). frontmost is NOT reliable for this: while locked it keeps
+    // answering with the last active app, and the lock window is not always
+    // the first window in z-order.
+    if let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+       let locked = session["CGSSessionScreenIsLocked"] as? Bool {
+        return locked
+    }
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
           let first = list.first else { return false }
     return (first[kCGWindowOwnerName as String] as? String) == "loginwindow"
@@ -609,6 +709,10 @@ func dispatch(_ args: [String]) {
     case "scroll":
         guard args.count >= 6, let pid = pid_t(args[2]), let path = parsePath(args[3]), let rep = Int(args[5]) else { fail("ARGS") }
         cmdScroll(pid, path, args[4], rep)
+    case "drag":
+        guard args.count >= 6, let x1 = Float(args[2]), let y1 = Float(args[3]),
+              let x2 = Float(args[4]), let y2 = Float(args[5]) else { fail("ARGS") }
+        cmdDrag(x1, y1, x2, y2, args.count >= 7 ? (Int(args[6]) ?? 10) : 10)
     case "windowid":
         guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
         cmdWindowId(pid)
@@ -1892,18 +1996,49 @@ export async function performDarwinAction(
     }
 
     case 'drag': {
-      // macOS AX has no generic drag action. A synthesized CGEvent drag would
-      // move the real pointer and could drop into whatever app is in front,
-      // so it is not offered as a silent fallback.
+      if (
+        action.fromX === undefined ||
+        action.fromY === undefined ||
+        action.x === undefined ||
+        action.y === undefined
+      ) {
+        return {
+          ok: false,
+          action: action.type,
+          error: 'drag requires from_x/from_y (start) and x/y or to_x/to_y (end) coordinates',
+          retryable: false,
+          suggestion:
+            'Pass both the drag start (from_x, from_y) and end (to_x, to_y or x, y) points.',
+        };
+      }
+      // A drag moves the real pointer (AX has no generic drag action), so it
+      // must land in the leased app: same foreground guard as the other
+      // synthesized-input fallbacks (refuse while the user is active,
+      // activate + verify, hand the foreground back afterwards).
+      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
+      if (!swap.ok) {
+        return {
+          ok: false,
+          action: action.type,
+          error: swap.error ?? 'Could not foreground target app for drag',
+        };
+      }
+      const result = await runSwiftAx(runner, [
+        'drag',
+        String(action.fromX),
+        String(action.fromY),
+        String(action.x),
+        String(action.y),
+      ]);
+      const swapped = swap.prevFgPid !== undefined;
+      const restored = swapped ? await restoreFrontmost(runner, pid, swap.prevFgPid) : false;
+      const ok = result?.ok === true;
       return {
-        ok: false,
+        ok,
         action: action.type,
-        error:
-          'DRAG_UNSUPPORTED: macOS accessibility has no generic drag action, and no honest pointer-free drag route exists.',
-        mechanism: 'ax:unsupported',
-        retryable: false,
-        suggestion:
-          'Use click_point to select the item and press_key to move it, or target an app that exposes a drag-like AX action. Drag is supported on Windows and Linux/X11.',
+        mechanism: 'cgevent:drag',
+        ...(ok ? {} : { error: result?.error ?? 'DRAG_FAILED' }),
+        ...(swapped ? { focusStolen: true, foregroundRestored: restored } : {}),
       };
     }
 
