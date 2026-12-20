@@ -364,8 +364,8 @@ func cmdPostUnicode(_ pid: pid_t, _ b64: String) {
               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
             fail("EVENT_CREATE_FAILED")
         }
-        CGEventKeyboardSetUnicodeString(down, chunk.count, &chunk)
-        CGEventKeyboardSetUnicodeString(up, chunk.count, &chunk)
+        down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+        up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
         down.postToPid(pid)
         up.postToPid(pid)
         start = end
@@ -586,10 +586,15 @@ func dispatch(_ args: [String]) {
 // exit on failure) without ever killing the resident server. The parent
 // forwards the child's stdout as the response line tagged with the request
 // id. No exec, no swiftc, no process startup — the expensive part is gone.
+// Swift 6 marks fork() unavailable on Darwin, but the resident server still
+// needs one forked child per request so a crashing command cannot kill it.
+// Declare the libc symbol under another Swift name to bypass availability.
+@_silgen_name("fork") private func c_fork() -> pid_t
+
 func runChild(_ argv: [String]) -> String {
     var fds: [Int32] = [0, 0]
     guard pipe(&fds) == 0 else { return "" }
-    let pid = fork()
+    let pid = c_fork()
     if pid < 0 {
         close(fds[0])
         close(fds[1])
@@ -669,7 +674,7 @@ func runServer(_ requestPath: String) {
         }
         lastActivity = Date()
         pending += String(data: data, encoding: .utf8) ?? ""
-        while let nl = pending.firstIndex(of: "\n") {
+        while let nl = pending.firstIndex(of: "\\n") {
             let line = String(pending[..<nl])
             pending = String(pending[pending.index(after: nl)...])
             handleRequest(line)

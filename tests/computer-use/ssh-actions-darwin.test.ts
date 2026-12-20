@@ -957,6 +957,17 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     expect(SWIFT_AX_TOOL_SOURCE).not.toContain('"AXActions" as CFString');
   });
 
+  it('Swift tool source survives the TS template into a compilable Swift file', () => {
+    // A raw newline inside a Swift string literal (TS \n instead of \\n)
+    // made swiftc fail with "unterminated string literal" and the AX helper
+    // never started (empty tree, agent saw a bogus signing story).
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('firstIndex(of: "\\n")');
+    expect(SWIFT_AX_TOOL_SOURCE).not.toMatch(/firstIndex\(of: "\n"\)/);
+    // Swift 6/SDK 15 removed the C call and marked fork() unavailable.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('keyboardSetUnicodeString(stringLength:');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('@_silgen_name("fork")');
+  });
+
   it('Swift tool walks AXWindows when AXChildren is empty (Safari-style apps)', () => {
     // Safari keeps AXChildren empty at the app level and exposes windows
     // only via AXWindows — without the fallback its tree comes back empty.
