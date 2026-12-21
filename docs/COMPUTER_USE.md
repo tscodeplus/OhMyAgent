@@ -95,8 +95,8 @@ Device fields:
 | `label`, `aliases`                | Human names the model matches user wording against                                               |
 | `allowed_apps`                    | Per-device app allowlist; when set it **replaces** the global `allowed_apps`                     |
 | `enabled: false`                  | Skips the device without deleting its config                                                     |
-| `user_active_wait_ms`             | Windows only: bounded wait (ms) for the user to go idle before a foreground input                |
-| `user_active_ms`                  | Windows only: user-activity threshold (ms); 0 disables the guard                                 |
+| `user_active_wait_ms`             | Bounded wait (ms) for the user to go idle before a foreground input (all platforms)              |
+| `user_active_ms`                  | User-activity threshold (ms); 0 disables the guard (all platforms)                               |
 | `ssh` / `node` / `windows_helper` | Provider connection block (or write the same fields flat on the device)                          |
 
 `computer_use.devices` is the only configuration shape. `platform` is required
@@ -159,7 +159,8 @@ mouse. Instead of failing immediately it waits, bounded by
 and only then returns `USER_ACTIVE`.
 
 The Windows guard is configured per device, because one gateway can drive
-several Windows machines through the same resident helper:
+several Windows machines through the same resident helper; macOS and Linux
+honor the same wait (`user_active_wait_ms`) instead of refusing at once:
 
 1. `computer_use.devices.<id>.user_active_wait_ms` (device)
 2. `computer_use.user_active_wait_ms` (global fallback)
