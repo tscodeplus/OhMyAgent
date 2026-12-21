@@ -29,7 +29,7 @@ import {
   waitForUserIdle,
   DEFAULT_USER_ACTIVE_MS,
 } from './ssh-actions-common.js';
-import type { SectionOutput, UserActivityOptions } from './ssh-actions-common.js';
+import type { InjectionClock, SectionOutput, UserActivityOptions } from './ssh-actions-common.js';
 import {
   LinuxAtspiHelper,
   buildAtspiOnceRequestCommand,
@@ -854,7 +854,13 @@ function guardOptions(context: LinuxActionContext): UserActivityOptions {
     userActiveMs: context.userActiveMs,
     userActiveWaitMs: context.userActiveWaitMs,
     force: context.force,
+    injectionClock: context.injectionClock,
   };
+}
+
+/** Record that the command about to run injects input the idle counter sees. */
+function markInjection(context: LinuxActionContext): void {
+  context.injectionClock?.mark();
 }
 
 /**
@@ -944,6 +950,8 @@ export interface LinuxActionContext {
   userActiveWaitMs?: number;
   /** Approved force: skips the user-active wait/refusal. */
   force?: boolean;
+  /** Provider-owned record of our own injections (self-activity exclusion). */
+  injectionClock?: InjectionClock;
 }
 
 interface CommandOutcome {
@@ -1068,6 +1076,7 @@ async function runForegroundCommand(
     };
   }
 
+  markInjection(context);
   const outcome = await runCommand(runner, command);
   const restored = swap.alreadyActive
     ? false
@@ -1123,6 +1132,7 @@ async function performPressKey(
       const gate = await guardPhysicalInput(runner, guardOptions(context));
       if (!gate.ok) return userActiveResult(action, 'xdotool:key');
     }
+    markInjection(context);
     const outcome = await runCommand(runner, `xdotool key "${key}"`);
     if (!outcome.ok) {
       return {
@@ -1249,6 +1259,7 @@ async function performPressKey(
 
   const baseline = await readWitness();
   const baselineUsable = baseline !== undefined && hasWitnessBaseline(baseline);
+  markInjection(context);
   const outcome = await runCommand(runner, `xdotool key "${key}"`);
   // Read the witness while the target still holds the focus: after the
   // hand-back the target app loses its focused descendant, which would look
@@ -1366,6 +1377,7 @@ async function performScroll(
   const buttonMap: Record<string, number> = { up: 4, down: 5, left: 6, right: 7 };
   const button = buttonMap[direction] ?? 5;
   logDegraded('scroll: no AT-SPI scrollable; using xdotool wheel clicks');
+  markInjection(context);
   const outcome = await runCommand(runner, `xdotool click ${button} --repeat ${amount}`);
   if (!outcome.ok) {
     return {
@@ -1407,6 +1419,7 @@ async function performClickPoint(
   if (!gate.ok) return userActiveResult(action, 'xdotool:coordinate');
   const x = Math.round(Number(action.x) || 0);
   const y = Math.round(Number(action.y) || 0);
+  markInjection(context);
   const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click 1`);
   if (!outcome.ok) {
     return {
@@ -1469,6 +1482,7 @@ async function performDoubleClick(
   if (!gate.ok) return userActiveResult(action, 'xdotool:coordinate');
   const x = Math.round(Number(action.x) || 0);
   const y = Math.round(Number(action.y) || 0);
+  markInjection(context);
   const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click --repeat 2 1`);
   if (!outcome.ok) {
     return {
@@ -1528,6 +1542,7 @@ async function performDrag(
     parts.push(`sleep 0.01 mousemove ${mx} ${my}`);
   }
   parts.push('mouseup 1');
+  markInjection(context);
   const outcome = await runCommand(runner, parts.join(' '));
   if (!outcome.ok) {
     return {

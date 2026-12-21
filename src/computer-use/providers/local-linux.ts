@@ -26,6 +26,7 @@ import {
   createCountingExecRunner,
   createLocalExecRunner,
   quoteShellArg,
+  InjectionClock,
   type ExecRunner,
 } from '../ssh-actions-common.js';
 import {
@@ -51,6 +52,8 @@ export class LocalLinuxProvider implements ComputerUseProvider {
   private readonly helper: LinuxAtspiHelper;
   /** Probed X11/Wayland capabilities; undefined until the first probe. */
   private session?: LinuxSessionCapabilities;
+  /** Our own injections, so a physical-action chain does not block itself. */
+  private readonly _injectionClock = new InjectionClock();
 
   constructor(options?: {
     logger?: Logger;
@@ -202,6 +205,7 @@ export class LocalLinuxProvider implements ComputerUseProvider {
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
+    this._injectionClock.reset();
     // The resident AT-SPI helper outlives a single lease; it is closed in stop().
   }
 
@@ -266,6 +270,7 @@ export class LocalLinuxProvider implements ComputerUseProvider {
       userActiveMs: action.userActiveMs,
       userActiveWaitMs: action.userActiveWaitMs,
       force: action.force,
+      injectionClock: this._injectionClock,
     });
     const helperCalls = this.helper.requests - helperCallsBefore;
     return {

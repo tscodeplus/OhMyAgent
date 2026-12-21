@@ -167,6 +167,17 @@ target already holds the foreground the keyboard path skips the gate: the
 injected key itself refreshes the idle counter, so gating it would make a key
 chain block on its own previous key.
 
+The agent's own injection is not user activity. Each provider instance records
+when it last injected input, and the guard discounts an idle sample whose age
+matches the time since that injection (within 500 ms of skew). A chain of
+physical actions therefore does not block on its own previous event, while real
+user input after the injection (a much fresher idle sample) or before it (an
+older one) is still counted. The nut.js provider, which injects through native
+calls instead of exec commands, takes the same gate using the platform's idle
+counter (GetLastInputInfo / HIDIdleTime / xprintidle). On Windows the exclusion
+lives in the helper script, which knows the tick count of its own SendKeys /
+keybd_event calls.
+
 The Windows guard is configured per device, because one gateway can drive
 several Windows machines through the same resident helper; macOS and Linux
 honor the same wait (`user_active_wait_ms`) instead of refusing at once:

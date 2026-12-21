@@ -209,8 +209,9 @@ vi.mock('child_process', () => {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function createProvider() {
-  return new NutJSProvider();
+function createProvider(userIdleSampler?: () => Promise<number | undefined>) {
+  // No display server in unit tests: the platform idle probe is replaced.
+  return new NutJSProvider({ userIdleSampler: userIdleSampler ?? (async () => undefined) });
 }
 
 function makeCtx(overrides?: Partial<Ctx>): Ctx {
@@ -1222,6 +1223,81 @@ describe('NutJSProvider', () => {
         nativeCursor: true,
         isolated: false,
       });
+    });
+  });
+  // ─── performAction – user-activity guard ─────────────────────────────────
+
+  describe('performAction – user-activity guard', () => {
+    it('refuses to inject while the user is active', async () => {
+      provider = createProvider(async () => 500);
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'click_point' as ActionType,
+        x: 10,
+        y: 20,
+        userActiveWaitMs: 0,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('USER_ACTIVE');
+      expect(mockMouse.leftClick).not.toHaveBeenCalled();
+    });
+
+    it('force bypasses the guard', async () => {
+      provider = createProvider(async () => 500);
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'click_point' as ActionType,
+        x: 10,
+        y: 20,
+        force: true,
+      });
+      expect(result.ok).toBe(true);
+      expect(mockMouse.leftClick).toHaveBeenCalled();
+    });
+
+    it('waits for the user to go idle and then injects', async () => {
+      let idleMs = 500;
+      provider = createProvider(async () => {
+        const sample = idleMs;
+        idleMs = 5000;
+        return sample;
+      });
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'click_point' as ActionType,
+        x: 10,
+        y: 20,
+        userActiveWaitMs: 2000,
+      });
+      expect(result.ok).toBe(true);
+      expect(mockMouse.leftClick).toHaveBeenCalled();
+    });
+
+    it('ignores the idle time refreshed by its own previous injection', async () => {
+      let idleSample: number | undefined;
+      provider = createProvider(async () => idleSample);
+      await provider.performAction(makeCtx(), makeLease(), {
+        type: 'click_point' as ActionType,
+        x: 10,
+        y: 20,
+      });
+      // The OS now reports fresh idle: it is our own click, just injected.
+      idleSample = 50;
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'click_point' as ActionType,
+        x: 30,
+        y: 40,
+        userActiveWaitMs: 0,
+      });
+      expect(result.ok).toBe(true);
+      expect(mockMouse.leftClick).toHaveBeenCalledTimes(2);
+    });
+
+    it('userActiveMs 0 disables the guard', async () => {
+      provider = createProvider(async () => 0);
+      const result = await provider.performAction(makeCtx(), makeLease(), {
+        type: 'type_text' as ActionType,
+        text: 'hi',
+        userActiveMs: 0,
+      });
+      expect(result.ok).toBe(true);
     });
   });
 });

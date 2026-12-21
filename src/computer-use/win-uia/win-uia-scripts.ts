@@ -677,9 +677,16 @@ function UipiBlocked($h) {
   $m=[CuaNative]::GetIntegrityLevel([int]$PID); $t=[CuaNative]::GetIntegrityLevel([int]$pt)
   return ($m -gt 0 -and $t -gt $m)
 }
+# Tick count of the last input this script injected. Injected key events
+# refresh GetLastInputInfo exactly like the user's input, so the activity
+# guard excludes that window instead of making a chain block on itself.
+$script:LastInjectTick=0
+function MarkInject { $script:LastInjectTick=[Environment]::TickCount }
 # Count input events over $ms - a wireless idle poke (~1 per 2s) resets
 # recency with no human at the keys; frequency, not recency, decides.
-function InputEventsIn($ms) {
+# An event whose age matches the time since our own injection (within 500ms)
+# is not user activity.
+function InputEventsIn($ms,$injectTick) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
   $N::GetLastInputInfo([ref]$li) > $null; $last=$li.dwTime; $inputCount=0
@@ -687,7 +694,16 @@ function InputEventsIn($ms) {
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
     $N::GetLastInputInfo([ref]$li) > $null
-    if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
+    if ($li.dwTime -ne $last) {
+      $last=$li.dwTime
+      if ($injectTick -le 0) { $inputCount++ }
+      else {
+        $now=[Environment]::TickCount
+        $age=($now - $last) -band 0xFFFFFFFF
+        $since=($now - $injectTick) -band 0xFFFFFFFF
+        if ([Math]::Abs([int64]$age - [int64]$since) -gt 500) { $inputCount++ }
+      }
+    }
   }
   return $inputCount
 }
@@ -695,11 +711,11 @@ function InputEventsIn($ms) {
 # transient activity (a key just pressed) should not fail an otherwise valid
 # action, but a busy user must still be respected. Returns $true when idle.
 function WaitUserIdle($maxWaitMs) {
-  if ((InputEventsIn 1000) -le 2) { return $true }
+  if ((InputEventsIn 1000 $script:LastInjectTick) -le 2) { return $true }
   $waited=0
   while ($waited -lt $maxWaitMs) {
     Start-Sleep -m 200; $waited+=200
-    if ((InputEventsIn 1000) -le 2) { return $true }
+    if ((InputEventsIn 1000 $script:LastInjectTick) -le 2) { return $true }
   }
   return $false
 }
@@ -729,7 +745,7 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) {
     # Foreground lock: a synthetic ALT tap makes the system treat this process
     # as the last input source, which allows the next SetForegroundWindow.
-    $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
+    MarkInject; $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
     Start-Sleep -m 50
     $N::SetForegroundWindow($hwnd) > $null
   }
@@ -1172,8 +1188,8 @@ if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'
 else {
 $sent=$false
 try {
-if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
-else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+if ($altTap) { MarkInject; $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+else { MarkInject; $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
 }
 finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
@@ -1251,8 +1267,8 @@ if ($fg -ne $hwnd) { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'
 else {
 $sent=$false
 try {
-if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
-else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+if ($altTap) { MarkInject; $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+else { MarkInject; $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
 }
 finally {
 # SendKeys is async (SendInput enqueues and returns): let the key reach
@@ -1940,9 +1956,16 @@ function UipiBlocked($h) {
   $m=[CuaNative]::GetIntegrityLevel([int]$PID); $t=[CuaNative]::GetIntegrityLevel([int]$pt)
   return ($m -gt 0 -and $t -gt $m)
 }
+# Tick count of the last input this script injected. Injected key events
+# refresh GetLastInputInfo exactly like the user's input, so the activity
+# guard excludes that window instead of making a chain block on itself.
+$script:LastInjectTick=0
+function MarkInject { $script:LastInjectTick=[Environment]::TickCount }
 # Count input events over $ms - a wireless idle poke (~1 per 2s) resets
 # recency with no human at the keys; frequency, not recency, decides.
-function InputEventsIn($ms) {
+# An event whose age matches the time since our own injection (within 500ms)
+# is not user activity.
+function InputEventsIn($ms,$injectTick) {
   # LASTINPUTINFO nests in the Add-Type class; PS 5.1 needs the 'CuaNative+...' string form and cbSize fixed at 8 (two uint).
   $li=New-Object 'CuaNative+LASTINPUTINFO'; $li.cbSize=8
   $N::GetLastInputInfo([ref]$li) > $null; $last=$li.dwTime; $inputCount=0
@@ -1950,7 +1973,16 @@ function InputEventsIn($ms) {
   while ($sw.ElapsedMilliseconds -lt $ms) {
     Start-Sleep -m 50
     $N::GetLastInputInfo([ref]$li) > $null
-    if ($li.dwTime -ne $last) { $inputCount++; $last=$li.dwTime }
+    if ($li.dwTime -ne $last) {
+      $last=$li.dwTime
+      if ($injectTick -le 0) { $inputCount++ }
+      else {
+        $now=[Environment]::TickCount
+        $age=($now - $last) -band 0xFFFFFFFF
+        $since=($now - $injectTick) -band 0xFFFFFFFF
+        if ([Math]::Abs([int64]$age - [int64]$since) -gt 500) { $inputCount++ }
+      }
+    }
   }
   return $inputCount
 }
@@ -1958,11 +1990,11 @@ function InputEventsIn($ms) {
 # transient activity (a key just pressed) should not fail an otherwise valid
 # action, but a busy user must still be respected. Returns $true when idle.
 function WaitUserIdle($maxWaitMs) {
-  if ((InputEventsIn 1000) -le 2) { return $true }
+  if ((InputEventsIn 1000 $script:LastInjectTick) -le 2) { return $true }
   $waited=0
   while ($waited -lt $maxWaitMs) {
     Start-Sleep -m 200; $waited+=200
-    if ((InputEventsIn 1000) -le 2) { return $true }
+    if ((InputEventsIn 1000 $script:LastInjectTick) -le 2) { return $true }
   }
   return $false
 }
@@ -1992,7 +2024,7 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) {
     # Foreground lock: a synthetic ALT tap makes the system treat this process
     # as the last input source, which allows the next SetForegroundWindow.
-    $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
+    MarkInject; $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); $N::keybd_event(0x12,0,2,[UIntPtr]::Zero)
     Start-Sleep -m 50
     $N::SetForegroundWindow($hwnd) > $null
   }
@@ -2432,8 +2464,8 @@ Walk (FH $HWND) 0 ([ref]0) @()
       if ($fg -ne $hwnd) { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
       $sent=$false
       try {
-        if ($altTap) { $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
-        else { $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
+        if ($altTap) { MarkInject; $N::keybd_event(0x12,0,0,[UIntPtr]::Zero); Start-Sleep -m 60; $N::keybd_event(0x12,0,2,[UIntPtr]::Zero); $sent=$true }
+        else { MarkInject; $wshell=New-Object -ComObject WScript.Shell; $wshell.SendKeys($sk); $sent=$true }
       }
       finally {
         # SendKeys is async (SendInput enqueues and returns): let the key reach

@@ -367,6 +367,61 @@ export const DEFAULT_USER_ACTIVE_WAIT_MS = 2000;
 /** Default poll interval of the bounded wait. */
 export const USER_ACTIVE_POLL_MS = 500;
 
+/**
+ * Tolerance (ms) when matching an OS idle sample against the time since the
+ * agent's own injection. Covers event latency (the OS timestamps the event
+ * after we mark the call) and coarse idle probes (whole-second counters).
+ */
+export const SELF_INJECTION_SKEW_MS = 500;
+
+/**
+ * Per-provider record of the last input the agent injected. The OS idle probe
+ * cannot distinguish our synthesized event from the user's, so without this a
+ * chain of physical actions blocks itself on its own previous injection.
+ *
+ * One instance per provider (never module-global): two devices or sessions
+ * must not hide each other's user activity. `reset()` on lease release/stop
+ * keeps a reused provider from carrying a stale mark into a new session.
+ */
+export class InjectionClock {
+  private lastAt?: number;
+
+  /** Record an injection that the OS idle counter is about to see. */
+  mark(at: number = Date.now()): void {
+    this.lastAt = at;
+  }
+
+  reset(): void {
+    this.lastAt = undefined;
+  }
+
+  get lastInjectionAt(): number | undefined {
+    return this.lastAt;
+  }
+
+  /**
+   * Idle time with the agent's own injections excluded. The last input event
+   * belongs to us when its age matches the time since our injection (within
+   * SELF_INJECTION_SKEW_MS); it is then reported as unknown so the guard never
+   * blocks on it. A much fresher event is real user input after our injection
+   * and is kept, and an older one predates the injection (the user's) and is
+   * kept too.
+   */
+  effectiveIdleMs(idleMs: number | undefined, now: number = Date.now()): number | undefined {
+    if (idleMs === undefined || this.lastAt === undefined) return idleMs;
+    const sinceInjection = now - this.lastAt;
+    // A mark in the future (clock step) is not evidence: keep the raw sample.
+    if (sinceInjection < 0) return idleMs;
+    if (
+      idleMs >= sinceInjection - SELF_INJECTION_SKEW_MS &&
+      idleMs <= sinceInjection + SELF_INJECTION_SKEW_MS
+    ) {
+      return undefined;
+    }
+    return idleMs;
+  }
+}
+
 /** Per-action guard values resolved by the host (see Action in types.ts). */
 export interface UserActivityOptions {
   userActiveMs?: number;
@@ -374,6 +429,8 @@ export interface UserActivityOptions {
   force?: boolean;
   /** Poll interval for the bounded wait (tests use a short one). */
   pollMs?: number;
+  /** Provider-owned record of our own injections (self-activity exclusion). */
+  injectionClock?: InjectionClock;
 }
 
 export interface UserActivityResult {
@@ -401,12 +458,17 @@ export async function waitForUserIdle(
   if (options.force) return { ok: true };
   const thresholdMs = options.userActiveMs ?? DEFAULT_USER_ACTIVE_MS;
   if (thresholdMs <= 0) return { ok: true };
-  let idleMs = initial ? initial.idleMs : await sampleIdleMs();
+  const clock = options.injectionClock;
+  // A sample attributed to our own injection becomes "unknown", which the
+  // guard never treats as activity.
+  const effective = (raw: number | undefined): number | undefined =>
+    clock ? clock.effectiveIdleMs(raw) : raw;
+  let idleMs = effective(initial ? initial.idleMs : await sampleIdleMs());
   const userIsActive = (): boolean => idleMs !== undefined && idleMs < thresholdMs;
   const deadline = Date.now() + (options.userActiveWaitMs ?? DEFAULT_USER_ACTIVE_WAIT_MS);
   while (userIsActive() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, options.pollMs ?? USER_ACTIVE_POLL_MS));
-    idleMs = await sampleIdleMs();
+    idleMs = effective(await sampleIdleMs());
   }
   if (userIsActive()) {
     return { ok: false, error: 'User is actively using the computer; retry later' };

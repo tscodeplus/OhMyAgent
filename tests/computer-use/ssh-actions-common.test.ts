@@ -6,6 +6,7 @@ import {
   SECTION_MARKERS,
   errorRecoveryForCode,
   waitForUserIdle,
+  InjectionClock,
 } from '../../src/computer-use/ssh-actions-common.js';
 import type { ExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 
@@ -124,5 +125,73 @@ describe('waitForUserIdle (shared user-activity guard)', () => {
     const result = await waitForUserIdle(sample, {}, { idleMs: 60_000 });
     expect(result).toEqual({ ok: true });
     expect(sample).not.toHaveBeenCalled();
+  });
+});
+
+describe('InjectionClock (self-injection exclusion)', () => {
+  const now = 1_000_000;
+
+  it('ignores an idle sample that matches our own injection', () => {
+    const clock = new InjectionClock();
+    clock.mark(now - 100);
+    expect(clock.effectiveIdleMs(150, now)).toBeUndefined();
+  });
+
+  it('keeps a much fresher sample: real user input after our injection', () => {
+    const clock = new InjectionClock();
+    clock.mark(now - 5000);
+    expect(clock.effectiveIdleMs(1000, now)).toBe(1000);
+  });
+
+  it('keeps an older sample: user input before our injection', () => {
+    const clock = new InjectionClock();
+    clock.mark(now - 100);
+    expect(clock.effectiveIdleMs(2000, now)).toBe(2000);
+  });
+
+  it('keeps the raw sample when no injection was recorded', () => {
+    expect(new InjectionClock().effectiveIdleMs(150, now)).toBe(150);
+  });
+
+  it('reset forgets the mark', () => {
+    const clock = new InjectionClock();
+    clock.mark(now - 100);
+    clock.reset();
+    expect(clock.effectiveIdleMs(150, now)).toBe(150);
+  });
+});
+
+describe('waitForUserIdle with an InjectionClock', () => {
+  it('does not block on the idle time refreshed by our own injection', async () => {
+    const clock = new InjectionClock();
+    clock.mark(Date.now() - 100);
+    const result = await waitForUserIdle(vi.fn().mockResolvedValue(150), {
+      userActiveWaitMs: 20,
+      pollMs: 5,
+      injectionClock: clock,
+    });
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('still refuses on real user input after our injection', async () => {
+    const clock = new InjectionClock();
+    clock.mark(Date.now() - 5000);
+    const result = await waitForUserIdle(vi.fn().mockResolvedValue(1000), {
+      userActiveWaitMs: 20,
+      pollMs: 5,
+      injectionClock: clock,
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it('still refuses on user input that predates our injection', async () => {
+    const clock = new InjectionClock();
+    clock.mark(Date.now() - 100);
+    const result = await waitForUserIdle(vi.fn().mockResolvedValue(2000), {
+      userActiveWaitMs: 20,
+      pollMs: 5,
+      injectionClock: clock,
+    });
+    expect(result.ok).toBe(false);
   });
 });

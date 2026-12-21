@@ -212,7 +212,7 @@ describe('win-uia server script (PowerShell template)', () => {
     // the `$N` type alias are the SAME variable, so `$n=0` made every later
     // `$N::GetLastInputInfo` fail with "[System.Int32] does not contain a
     // method named GetLastInputInfo" and disabled real key injection.
-    const start = script.indexOf('function InputEventsIn($ms)');
+    const start = script.indexOf('function InputEventsIn($ms,$injectTick)');
     const end = script.indexOf('# Return the foreground');
     expect(start).toBeGreaterThan(-1);
     const fn = script.slice(start, end);
@@ -368,7 +368,7 @@ describe('win-uia server script (PowerShell template)', () => {
     expect(script).toContain('function MakeLParam(');
     expect(script).not.toMatch(/function LP\(/);
     expect(script).toContain('function WaitUserIdle($maxWaitMs)');
-    expect(script).toContain('(InputEventsIn 1000) -le 2');
+    expect(script).toContain('(InputEventsIn 1000 $script:LastInjectTick) -le 2');
     expect(script).toContain('-not (WaitUserIdle $waitMs)');
     expect(script).toContain('function RestoreFg($prev,$tgt)');
     expect(script).toContain('$N::GetForegroundWindow() -ne $tgt');
@@ -493,9 +493,10 @@ describe('win-uia server script (PowerShell template)', () => {
   // keep_foreground activation/restore branches and the drag burst grew it
   // further, so the budget was raised from 68KB to 72KB, and to 76KB for
   // modifier keys, menu expansion and element double-click. DPI awareness and
-  // the locked-session capture guards raised it to 78KB.
-  it('stays under the 78KB length budget', () => {
-    expect(script.length).toBeLessThan(78_000);
+  // the locked-session capture guards raised it to 78KB; the self-injection
+  // exclusion in the activity guard raised it to 79KB.
+  it('stays under the 79KB length budget', () => {
+    expect(script.length).toBeLessThan(79_000);
   });
 
   it('guards invalid/empty raw bounding rectangles before conversion', () => {

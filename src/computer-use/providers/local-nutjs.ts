@@ -26,6 +26,8 @@ import type {
 import type { Logger } from 'pino';
 import { Key, Button, Point } from '@nut-tree-fork/shared';
 import { declareActionEffects } from '../effects.js';
+import { InjectionClock, waitForUserIdle } from '../ssh-actions-common.js';
+import { sampleLocalUserIdleMs } from '../user-idle.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
@@ -57,9 +59,18 @@ export class NutJSProvider implements ComputerUseProvider {
   private _logger?: Logger;
   private _nutjs: typeof import('@nut-tree-fork/nut-js') | null = null;
   private _nutjsLoadError: Error | null = null;
+  /** Our own injections, so an action chain does not block itself. */
+  private readonly _injectionClock = new InjectionClock();
+  /** Platform idle probe; injectable so tests need no display server. */
+  private readonly _userIdleSampler: () => Promise<number | undefined>;
 
-  constructor(options?: { logger?: Logger }) {
+  constructor(options?: {
+    logger?: Logger;
+    /** Override the platform idle probe (tests pass a deterministic one). */
+    userIdleSampler?: () => Promise<number | undefined>;
+  }) {
     this._logger = options?.logger;
+    this._userIdleSampler = options?.userIdleSampler ?? (() => sampleLocalUserIdleMs());
   }
 
   /**
@@ -234,11 +245,11 @@ export class NutJSProvider implements ComputerUseProvider {
   // ─── releaseLease / stop ─────────────────────────────────────────────────
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // No cleanup needed for local nut.js provider
+    this._injectionClock.reset();
   }
 
   async stop(_ctx: Ctx, _lease: Lease): Promise<void> {
-    // No persistent process to stop
+    this._injectionClock.reset();
   }
 
   // ─── getAppState ─────────────────────────────────────────────────────────
@@ -411,7 +422,10 @@ export class NutJSProvider implements ComputerUseProvider {
         if (action.x === undefined || action.y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           await nut.mouse.setPosition(new Point(Math.round(action.x), Math.round(action.y)));
           await nut.mouse.leftClick();
           return { ok: true, action: action.type };
@@ -434,7 +448,10 @@ export class NutJSProvider implements ComputerUseProvider {
         if (x === undefined || y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           await nut.mouse.setPosition(new Point(Math.round(x), Math.round(y)));
           await nut.mouse.doubleClick(Button.LEFT);
           return { ok: true, action: action.type };
@@ -451,7 +468,10 @@ export class NutJSProvider implements ComputerUseProvider {
         if (!action.text) {
           return { ok: false, action: action.type, error: 'text is required' };
         }
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           await nut.keyboard.type(action.text);
           return { ok: true, action: action.type };
         } catch (err: unknown) {
@@ -467,7 +487,10 @@ export class NutJSProvider implements ComputerUseProvider {
         if (!action.key) {
           return { ok: false, action: action.type, error: 'key is required' };
         }
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           const mapped = this._mapKeyToNut(action.key);
           if (mapped) {
             await nut.keyboard.pressKey(mapped);
@@ -492,7 +515,10 @@ export class NutJSProvider implements ComputerUseProvider {
       }
 
       case 'scroll': {
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           const amount = Math.min(action.amount || 3, 20);
           const direction = action.direction || 'down';
           for (let i = 0; i < amount; i++) {
@@ -525,7 +551,10 @@ export class NutJSProvider implements ComputerUseProvider {
         if (action.x === undefined || action.y === undefined) {
           return { ok: false, action: action.type, error: 'x and y coordinates required' };
         }
+        const blocked = await this._guardInput(action);
+        if (blocked) return blocked;
         try {
+          this._markInjection();
           const end = new Point(Math.round(action.x), Math.round(action.y));
           if (action.fromX !== undefined && action.fromY !== undefined) {
             // Explicit start: place the pointer there before pressing.
@@ -568,6 +597,34 @@ export class NutJSProvider implements ComputerUseProvider {
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────────────
+
+  /**
+   * User-activity gate shared by every input-injecting nut.js path: the same
+   * threshold / bounded wait / force semantics as the accessibility
+   * providers (see waitForUserIdle), with our own injections excluded so a
+   * chain of actions does not block itself.
+   */
+  private async _guardInput(action: Action): Promise<ActionResult | undefined> {
+    const gate = await waitForUserIdle(this._userIdleSampler, {
+      userActiveMs: action.userActiveMs,
+      userActiveWaitMs: action.userActiveWaitMs,
+      force: action.force,
+      injectionClock: this._injectionClock,
+    });
+    if (gate.ok) return undefined;
+    return {
+      ok: false,
+      action: action.type,
+      error: `USER_ACTIVE: ${gate.error ?? 'the user is actively using the computer'}`,
+      retryable: true,
+      suggestion: 'The user is actively using the computer; wait for input to settle and retry.',
+    };
+  }
+
+  /** Record an injection the OS idle counter is about to see. */
+  private _markInjection(): void {
+    this._injectionClock.mark();
+  }
 
   /**
    * Launch an application by name.

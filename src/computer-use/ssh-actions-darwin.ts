@@ -37,7 +37,7 @@ import {
   errorRecoveryForCode,
   waitForUserIdle,
 } from './ssh-actions-common.js';
-import type { UserActivityOptions } from './ssh-actions-common.js';
+import type { InjectionClock, UserActivityOptions } from './ssh-actions-common.js';
 
 /** macOS key name -> key code mapping for osascript(1) key code commands. */
 export const MAC_KEY_CODES: Record<string, number> = {
@@ -1332,12 +1332,18 @@ interface FrontmostSwap {
 }
 
 /** Guard values shared by every input-injecting darwin path. */
-function inputGuardOptions(action: Action): UserActivityOptions {
+function inputGuardOptions(action: Action, injectionClock?: InjectionClock): UserActivityOptions {
   return {
     userActiveMs: action.userActiveMs,
     userActiveWaitMs: action.userActiveWaitMs,
     force: action.force,
+    injectionClock,
   };
+}
+
+/** Record that the call about to run injects input the idle counter sees. */
+function markInjection(injectionClock?: InjectionClock): void {
+  injectionClock?.mark();
 }
 
 /** Idle time of the foreground user in ms (undefined when the probe fails). */
@@ -1701,8 +1707,10 @@ async function execCommand(
   runner: ExecRunner,
   command: string,
   action: ActionType,
+  injectionClock?: InjectionClock,
 ): Promise<ActionResult> {
   try {
+    markInjection(injectionClock);
     await runner.exec(command);
     return { ok: true, action };
   } catch (err) {
@@ -1724,8 +1732,9 @@ async function runForegroundFallback(
   swap: FrontmostSwap,
   command: string,
   action: ActionType,
+  injectionClock?: InjectionClock,
 ): Promise<ActionResult> {
-  const result = await execCommand(runner, command, action);
+  const result = await execCommand(runner, command, action, injectionClock);
   const swapped = swap.prevFgPid !== undefined;
   const restored = swapped ? await restoreFrontmost(runner, pid, swap.prevFgPid) : false;
   return {
@@ -1760,6 +1769,7 @@ export async function performDarwinAction(
   action: Action,
   pid?: number,
   textTargetPath?: string,
+  injectionClock?: InjectionClock,
 ): Promise<ActionResult> {
   switch (action.type) {
     // Primary path: AXPress on the snapshot element — never a synthesized
@@ -1833,7 +1843,7 @@ export async function performDarwinAction(
       // Synthesized coordinate click: it is addressed by screen point, so no
       // foreground swap is needed, but it injects real input and still honors
       // the user-activity guard (threshold/wait/force, see guardPhysicalInput).
-      const gate = await guardPhysicalInput(runner, inputGuardOptions(action));
+      const gate = await guardPhysicalInput(runner, inputGuardOptions(action, injectionClock));
       if (!gate.ok) {
         return {
           ok: false,
@@ -1846,6 +1856,7 @@ export async function performDarwinAction(
           runner,
           `osascript -e 'tell application "System Events" to click at {${cx}, ${cy}}'`,
           action.type,
+          injectionClock,
         ),
       );
     }
@@ -1897,7 +1908,11 @@ export async function performDarwinAction(
       // the AX path already failed, so this is an explicit foreground swap,
       // and it must land in the leased app, never the user's front app. The
       // swap refuses while the user is active and is handed back afterwards.
-      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        inputGuardOptions(action, injectionClock),
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -1905,7 +1920,14 @@ export async function performDarwinAction(
           error: swap.error ?? 'Could not foreground target app for text entry',
         };
       }
-      return runForegroundFallback(runner, pid, swap, macKeystrokeCommand(text), action.type);
+      return runForegroundFallback(
+        runner,
+        pid,
+        swap,
+        macKeystrokeCommand(text),
+        action.type,
+        injectionClock,
+      );
     }
 
     case 'press_key': {
@@ -1974,6 +1996,7 @@ export async function performDarwinAction(
           '1',
         ]);
         if (result?.ok === true) {
+          markInjection(injectionClock);
           return { ok: true, action: action.type, ...extractActionMeta(result) };
         }
         if (result?.error === 'API_DISABLED') {
@@ -1988,6 +2011,7 @@ export async function performDarwinAction(
         const b64 = Buffer.from(action.key, 'utf8').toString('base64');
         const result = await runSwiftAx(runner, ['postunicode', String(pid ?? 0), b64]);
         if (result?.ok === true) {
+          markInjection(injectionClock);
           return { ok: true, action: action.type, mechanism: 'cgevent:pid' };
         }
         if (result?.error === 'API_DISABLED') {
@@ -2000,7 +2024,11 @@ export async function performDarwinAction(
       // verify), else the key would land in whatever the user has on top.
       // The swap refuses while the user is active and is handed back once
       // the key has been delivered.
-      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        inputGuardOptions(action, injectionClock),
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -2018,7 +2046,7 @@ export async function performDarwinAction(
         // failed; the unsupported-key case returned above.
         command = macKeystrokeCommand(action.key);
       }
-      return runForegroundFallback(runner, pid, swap, command, action.type);
+      return runForegroundFallback(runner, pid, swap, command, action.type, injectionClock);
     }
 
     case 'scroll': {
@@ -2063,6 +2091,7 @@ export async function performDarwinAction(
           String(repeat),
         ]);
         if (result?.ok === true) {
+          markInjection(injectionClock);
           return { ok: true, action: action.type, ...extractActionMeta(result) };
         }
         if (result?.error === 'API_DISABLED') {
@@ -2072,7 +2101,11 @@ export async function performDarwinAction(
       // System Events key code targets the frontmost app — same ensure as
       // press_key so the scroll keys reach the leased app, not the user's.
       // Same active-user refusal and foreground hand-back.
-      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        inputGuardOptions(action, injectionClock),
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -2084,14 +2117,14 @@ export async function performDarwinAction(
         { length: repeat },
         () => `osascript -e 'tell application "System Events" to key code ${keyCode}'`,
       ).join(' && ');
-      return runForegroundFallback(runner, pid, swap, command, action.type);
+      return runForegroundFallback(runner, pid, swap, command, action.type, injectionClock);
     }
 
     // Explicit coordinate action — degraded, kept as-is.
     case 'double_click': {
       // Two synthesized coordinate clicks move the real pointer; same
       // activity gate as the click_point fallback (no foreground swap).
-      const gate = await guardPhysicalInput(runner, inputGuardOptions(action));
+      const gate = await guardPhysicalInput(runner, inputGuardOptions(action, injectionClock));
       if (!gate.ok) {
         return {
           ok: false,
@@ -2108,6 +2141,7 @@ export async function performDarwinAction(
             runner,
             `osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblCx}, ${dblCy}}'`,
             action.type,
+            injectionClock,
           ),
         );
       }
@@ -2118,6 +2152,7 @@ export async function performDarwinAction(
           runner,
           `osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}' && sleep 0.1 && osascript -e 'tell application "System Events" to click at {${dblX}, ${dblY}}'`,
           action.type,
+          injectionClock,
         ),
       );
     }
@@ -2142,7 +2177,11 @@ export async function performDarwinAction(
       // must land in the leased app: same foreground guard as the other
       // synthesized-input fallbacks (refuse while the user is active,
       // activate + verify, hand the foreground back afterwards).
-      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        inputGuardOptions(action, injectionClock),
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -2150,6 +2189,7 @@ export async function performDarwinAction(
           error: swap.error ?? 'Could not foreground target app for drag',
         };
       }
+      markInjection(injectionClock);
       const result = await runSwiftAx(runner, [
         'drag',
         String(action.fromX),

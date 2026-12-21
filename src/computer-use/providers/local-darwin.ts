@@ -27,6 +27,7 @@ import {
   createCountingExecRunner,
   createLocalExecRunner,
   quoteShellArg,
+  InjectionClock,
   type ExecRunner,
 } from '../ssh-actions-common.js';
 import {
@@ -91,6 +92,8 @@ export class LocalDarwinProvider implements ComputerUseProvider {
 
   private readonly runner: ExecRunner;
   private readonly logger?: Logger;
+  /** Our own injections, so a physical-action chain does not block itself. */
+  private readonly _injectionClock = new InjectionClock();
 
   constructor(options?: { logger?: Logger; runner?: ExecRunner }) {
     this.logger = options?.logger;
@@ -193,6 +196,7 @@ export class LocalDarwinProvider implements ComputerUseProvider {
   }
 
   async releaseLease(_ctx: Ctx, _lease: Lease): Promise<void> {
+    this._injectionClock.reset();
     // The AX helper is shared by every lease on this transport, and a takeover
     // releases one lease while the next may already be using it. Leave it
     // alone: its idle exit (or an explicit stop) owns shutdown. Same as SSH.
@@ -247,6 +251,7 @@ export class LocalDarwinProvider implements ComputerUseProvider {
       action,
       providerState?.pid,
       providerState?.lastTextTargetPath,
+      this._injectionClock,
     );
     // Remember where text was last set so a following Enter can AXConfirm
     // that element — background-launched apps never move focus into the

@@ -40,7 +40,7 @@ import {
   getDarwinAxClient,
 } from '../ssh-actions-darwin.js';
 import { readWin32WindowState, performWin32Action } from '../ssh-actions-win32.js';
-import { createCountingExecRunner, quoteShellArg } from '../ssh-actions-common.js';
+import { createCountingExecRunner, InjectionClock, quoteShellArg } from '../ssh-actions-common.js';
 import { declareActionEffects } from '../effects.js';
 
 function assertSafeAppName(appName: string): void {
@@ -90,6 +90,8 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   private readonly logger?: Logger;
   /** Bounded wait (ms) for the user to go idle before a Windows foreground input. */
   private readonly _userActiveWaitMs?: number;
+  /** Our own injections, so a physical-action chain does not block itself. */
+  private readonly _injectionClock = new InjectionClock();
 
   /** Cache for remote OS detection (null = not yet detected). */
   private _remotePlatform: string | null = null;
@@ -464,6 +466,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
         action,
         providerState?.pid,
         textTargetPath,
+        this._injectionClock,
       );
       // Track where text was last set so a following Enter can AXConfirm
       // that element (background apps keep the window focused; see
@@ -501,6 +504,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       userActiveMs: action.userActiveMs,
       userActiveWaitMs: action.userActiveWaitMs,
       force: action.force,
+      injectionClock: this._injectionClock,
     });
     return result.platformCalls !== undefined
       ? result
@@ -525,6 +529,7 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
   // -----------------------------------------------------------------------
 
   async releaseLease(_ctx: Ctx, lease: Lease): Promise<void> {
+    this._injectionClock.reset();
     // Remove the remote screenshot file (best-effort).
     try {
       await this.sshPool.exec(`rm -f /tmp/cua_${lease.leaseId}.png`);
