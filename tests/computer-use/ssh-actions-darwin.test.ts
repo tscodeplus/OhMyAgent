@@ -1064,6 +1064,11 @@ describe('SSHComputerUseProvider macOS AX (Swift tool, accessibility-first)', ()
     // Scroll falls back to a wheel event when the AX action is refused.
     expect(SWIFT_AX_TOOL_SOURCE).toContain('func wheelScroll(');
     expect(SWIFT_AX_TOOL_SOURCE).toContain('scrollWheelEvent2Source');
+    // pid 0 means "the focused app" everywhere in the ops.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('func resolvedPid(');
+    // Focused-element text entry that bypasses the input method.
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('case "setfocused":');
+    expect(SWIFT_AX_TOOL_SOURCE).toContain('AXFocusedUIElement');
   });
 
   it('Swift tool walks AXWindows when AXChildren is empty (Safari-style apps)', () => {

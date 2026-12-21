@@ -573,6 +573,14 @@ func cmdScroll(_ pid: pid_t, _ path: [Int], _ direction: String, _ amount: Int) 
 
 // The frontmost app's pid, read through the AX system-wide element instead of
 // spawning an osascript process. nil when the AX API is unavailable.
+// Callers may pass 0 for "the focused app" (readDarwinWindowState documents
+// that default): resolve it to the frontmost pid instead of operating on pid 0,
+// whose AX element exposes nothing and silently yields an empty tree.
+func resolvedPid(_ s: String) -> pid_t? {
+    guard let raw = pid_t(s) else { return nil }
+    return raw > 0 ? raw : frontmostPid()
+}
+
 func frontmostPid() -> pid_t? {
     let sys = AXUIElementCreateSystemWide()
     if let appRef = ax(sys, "AXFocusedApplication" as CFString) {
@@ -682,39 +690,55 @@ func dispatch(_ args: [String]) {
         let trustOpts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: wantPrompt] as CFDictionary
         print(json(["ok": true, "trusted": AXIsProcessTrustedWithOptions(trustOpts)]))
     case "tree":
-        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        guard args.count >= 3, let pid = resolvedPid(args[2]) else { fail("ARGS") }
         cmdTree(pid)
     case "press":
-        guard args.count >= 4, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        guard args.count >= 4, let pid = resolvedPid(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
         cmdPress(pid, path)
     case "setvalue":
-        guard args.count >= 5, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        guard args.count >= 5, let pid = resolvedPid(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
         cmdSetValue(pid, path, args[4])
     case "postkey":
-        guard args.count >= 6, let pid = pid_t(args[2]), let code = CGKeyCode(args[3]),
+        guard args.count >= 6, let pid = resolvedPid(args[2]), let code = CGKeyCode(args[3]),
               let flags = UInt64(args[4]), let rep = Int(args[5]) else { fail("ARGS") }
         cmdPostKey(pid, code, flags, rep)
     case "postunicode":
-        guard args.count >= 4, let pid = pid_t(args[2]) else { fail("ARGS") }
+        guard args.count >= 4, let pid = resolvedPid(args[2]) else { fail("ARGS") }
         cmdPostUnicode(pid, args[3])
     case "confirmfocused":
-        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        guard args.count >= 3, let pid = resolvedPid(args[2]) else { fail("ARGS") }
         cmdConfirmFocused(pid)
     case "confirmpath":
-        guard args.count >= 4, let pid = pid_t(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
+        guard args.count >= 4, let pid = resolvedPid(args[2]), let path = parsePath(args[3]) else { fail("ARGS") }
         cmdConfirmPath(pid, path)
     case "hitpress":
-        guard args.count >= 5, let pid = pid_t(args[2]), let x = Float(args[3]), let y = Float(args[4]) else { fail("ARGS") }
+        guard args.count >= 5, let pid = resolvedPid(args[2]), let x = Float(args[3]), let y = Float(args[4]) else { fail("ARGS") }
         cmdHitPress(pid, x, y)
     case "scroll":
-        guard args.count >= 6, let pid = pid_t(args[2]), let path = parsePath(args[3]), let rep = Int(args[5]) else { fail("ARGS") }
+        guard args.count >= 6, let pid = resolvedPid(args[2]), let path = parsePath(args[3]), let rep = Int(args[5]) else { fail("ARGS") }
         cmdScroll(pid, path, args[4], rep)
     case "drag":
         guard args.count >= 6, let x1 = Float(args[2]), let y1 = Float(args[3]),
               let x2 = Float(args[4]), let y2 = Float(args[5]) else { fail("ARGS") }
         cmdDrag(x1, y1, x2, y2, args.count >= 7 ? (Int(args[6]) ?? 10) : 10)
+    case "setfocused":
+        // Text entry into whatever element the target app has focused, without
+        // an input method: osascript keystroke goes through the IME and mangles
+        // CJK text, and CGEvent unicode injection is silently dropped by
+        // NSTextInputClient apps.
+        guard args.count >= 4, let pid = resolvedPid(args[2]),
+              let data = Data(base64Encoded: args[3]),
+              let text = String(data: data, encoding: .utf8) else { fail("ARGS") }
+        let app = appElement(pid)
+        if apiDisabled(app) { fail("API_DISABLED") }
+        guard let focused = ax(app, "AXFocusedUIElement" as CFString) as! AXUIElement? else { fail("NO_FOCUSED") }
+        let err = AXUIElementSetAttributeValue(focused, "AXValue" as CFString, text as CFString)
+        if err.rawValue == -25211 { fail("API_DISABLED") }
+        if err == AXError.attributeUnsupported || err == AXError.notImplemented { fail("NO_VALUE_ATTRIBUTE") }
+        if err != AXError.success { fail("SET_VALUE_FAILED") }
+        print(json(["ok": true]))
     case "windowid":
-        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        guard args.count >= 3, let pid = resolvedPid(args[2]) else { fail("ARGS") }
         cmdWindowId(pid)
     case "frontmost":
         let fg = frontmostPid() ?? 0
@@ -732,7 +756,7 @@ func dispatch(_ args: [String]) {
             print(json(["ok": false]))
         }
     case "name":
-        guard args.count >= 3, let pid = pid_t(args[2]) else { fail("ARGS") }
+        guard args.count >= 3, let pid = resolvedPid(args[2]) else { fail("ARGS") }
         print(json(["ok": true, "name": appName(pid)]))
     default:
         fail("UNKNOWN_CMD")
@@ -1777,7 +1801,18 @@ export async function performDarwinAction(
           // Fall through to activate + keystroke degradation on AX failure.
         }
       }
-      // Degradation: keystroke synthesizes input into the *frontmost* app,
+      // Second AX attempt: write into the app's focused element. Covers the
+      // no-element case and bypasses the input method (osascript keystroke
+      // mangles CJK text through the IME).
+      const focusedSet = await runSwiftAx(runner, [
+        'setfocused',
+        String(pid ?? 0),
+        Buffer.from(text, 'utf8').toString('base64'),
+      ]);
+      if (focusedSet?.ok === true) {
+        return { ok: true, action: action.type, ...extractActionMeta(focusedSet) };
+      }
+      // Last resort: keystroke synthesizes input into the *frontmost* app,
       // so ensure the leased app is frontmost first (activate + verify) —
       // the AX path already failed, so this is an explicit foreground swap,
       // and it must land in the leased app, never the user's front app. The
