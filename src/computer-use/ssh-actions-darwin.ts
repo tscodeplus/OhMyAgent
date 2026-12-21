@@ -35,7 +35,9 @@ import {
   truncateStdout,
   extractActionMeta,
   errorRecoveryForCode,
+  waitForUserIdle,
 } from './ssh-actions-common.js';
+import type { UserActivityOptions } from './ssh-actions-common.js';
 
 /** macOS key name -> key code mapping for osascript(1) key code commands. */
 export const MAC_KEY_CODES: Record<string, number> = {
@@ -1329,44 +1331,74 @@ interface FrontmostSwap {
   prevFgPid?: number;
 }
 
+/** Guard values shared by every input-injecting darwin path. */
+function inputGuardOptions(action: Action): UserActivityOptions {
+  return {
+    userActiveMs: action.userActiveMs,
+    userActiveWaitMs: action.userActiveWaitMs,
+    force: action.force,
+  };
+}
+
+/** Idle time of the foreground user in ms (undefined when the probe fails). */
+async function sampleIdleMs(runner: ExecRunner): Promise<number | undefined> {
+  const probe = await probeForeground(runner);
+  return probe.idleSeconds === undefined ? undefined : probe.idleSeconds * 1000;
+}
+
+/**
+ * Activity gate for physical injection that is NOT bound to a foreground
+ * window (`click at` coordinate clicks, double clicks): the synthesized event
+ * is addressed by screen point, so there is no app to activate and no
+ * foreground to hand back. It still refuses or waits while the user is
+ * actively using the computer, with the same threshold/wait/force semantics
+ * as every other platform (see waitForUserIdle).
+ */
+async function guardPhysicalInput(
+  runner: ExecRunner,
+  options: UserActivityOptions,
+): Promise<FrontmostSwap> {
+  const gate = await waitForUserIdle(() => sampleIdleMs(runner), options);
+  return gate.ok ? { ok: true } : { ok: false, error: gate.error };
+}
+
 /**
  * Ensure synthesized (frontmost-bound) input would reach the leased app:
- * no-op when already frontmost or no pid is known; otherwise refuse while
- * the user is actively using the computer, then activate and verify.
- * Returns false when the app cannot be brought to the front — the caller
- * must fail rather than post keys into the user's app. Mirrors the Windows
- * USER_ACTIVE guard + foreground hand-back pattern.
+ * refuse while the user is actively using the computer, then activate and
+ * verify. Returns false when the app cannot be brought to the front — the
+ * caller must fail rather than post keys into the user's app. Mirrors the
+ * Windows USER_ACTIVE guard + foreground hand-back pattern.
+ *
+ * The activity gate only runs when a foreground swap is actually needed
+ * (the target is not frontmost): on macOS the injected keystroke itself
+ * refreshes HIDIdleTime, so gating the already-frontmost case would make a
+ * key chain block on its own previous injection. A coordinate injection that
+ * does not swap the foreground is gated unconditionally by
+ * guardPhysicalInput instead.
  */
 async function requireFrontmostForInput(
   runner: ExecRunner,
-  pid?: number,
-  userActiveMs?: number,
-  userActiveWaitMs?: number,
-  force?: boolean,
+  pid: number | undefined,
+  options: UserActivityOptions,
 ): Promise<FrontmostSwap> {
-  if (pid === undefined || pid <= 0) return { ok: true };
+  if (pid === undefined || pid <= 0) {
+    // No app to bind to: the keys still land in the frontmost app, so only
+    // the user-activity gate applies.
+    return guardPhysicalInput(runner, options);
+  }
   // One helper round trip answers "is the leased app frontmost?" and "is the
   // user active?" together.
   let probe = await probeForeground(runner);
   if (probe.frontmostPid === pid) return { ok: true };
-  // Same threshold semantics as the Windows/Linux guards: the configured
-  // userActiveMs wins (0 disables), 3s is the default. An unknown idle time
-  // never blocks.
-  const thresholdMs = userActiveMs ?? 3000;
-  const userIsActive = () =>
-    thresholdMs > 0 && probe.idleSeconds !== undefined && probe.idleSeconds * 1000 < thresholdMs;
-  // Bounded wait for the user to go idle, like the Windows guard
-  // (userActiveWaitMs, 2000ms default; force skips it). Every poll is one
-  // helper round trip, so it is only paid while the user is actually active.
-  const deadline = Date.now() + (force ? 0 : (userActiveWaitMs ?? 2000));
-  while (!force && userIsActive() && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    probe = await probeForeground(runner);
-    if (probe.frontmostPid === pid) return { ok: true };
-  }
-  if (!force && userIsActive()) {
-    return { ok: false, error: 'User is actively using the computer; retry later' };
-  }
+  const gate = await waitForUserIdle(
+    async () => {
+      probe = await probeForeground(runner);
+      return probe.idleSeconds === undefined ? undefined : probe.idleSeconds * 1000;
+    },
+    options,
+    { idleMs: probe.idleSeconds === undefined ? undefined : probe.idleSeconds * 1000 },
+  );
+  if (!gate.ok) return { ok: false, error: gate.error };
   const prevFgPid = probe.frontmostPid;
   if (!(await ensureAppFrontmost(runner, pid))) {
     return { ok: false, error: 'Could not foreground target app' };
@@ -1798,6 +1830,17 @@ export async function performDarwinAction(
           };
         }
       }
+      // Synthesized coordinate click: it is addressed by screen point, so no
+      // foreground swap is needed, but it injects real input and still honors
+      // the user-activity guard (threshold/wait/force, see guardPhysicalInput).
+      const gate = await guardPhysicalInput(runner, inputGuardOptions(action));
+      if (!gate.ok) {
+        return {
+          ok: false,
+          action: action.type,
+          error: gate.error ?? 'User is actively using the computer; retry later',
+        };
+      }
       return physicalCoordinateFallback(
         await execCommand(
           runner,
@@ -1854,13 +1897,7 @@ export async function performDarwinAction(
       // the AX path already failed, so this is an explicit foreground swap,
       // and it must land in the leased app, never the user's front app. The
       // swap refuses while the user is active and is handed back afterwards.
-      const swap = await requireFrontmostForInput(
-        runner,
-        pid,
-        action.userActiveMs,
-        action.userActiveWaitMs,
-        action.force,
-      );
+      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
       if (!swap.ok) {
         return {
           ok: false,
@@ -1963,13 +2000,7 @@ export async function performDarwinAction(
       // verify), else the key would land in whatever the user has on top.
       // The swap refuses while the user is active and is handed back once
       // the key has been delivered.
-      const swap = await requireFrontmostForInput(
-        runner,
-        pid,
-        action.userActiveMs,
-        action.userActiveWaitMs,
-        action.force,
-      );
+      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
       if (!swap.ok) {
         return {
           ok: false,
@@ -2041,13 +2072,7 @@ export async function performDarwinAction(
       // System Events key code targets the frontmost app — same ensure as
       // press_key so the scroll keys reach the leased app, not the user's.
       // Same active-user refusal and foreground hand-back.
-      const swap = await requireFrontmostForInput(
-        runner,
-        pid,
-        action.userActiveMs,
-        action.userActiveWaitMs,
-        action.force,
-      );
+      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
       if (!swap.ok) {
         return {
           ok: false,
@@ -2064,6 +2089,16 @@ export async function performDarwinAction(
 
     // Explicit coordinate action — degraded, kept as-is.
     case 'double_click': {
+      // Two synthesized coordinate clicks move the real pointer; same
+      // activity gate as the click_point fallback (no foreground swap).
+      const gate = await guardPhysicalInput(runner, inputGuardOptions(action));
+      if (!gate.ok) {
+        return {
+          ok: false,
+          action: action.type,
+          error: gate.error ?? 'User is actively using the computer; retry later',
+        };
+      }
       if (action.snapshotElement) {
         const b = action.snapshotElement.bounds;
         const dblCx = Math.round(b.x + b.width / 2);
@@ -2107,13 +2142,7 @@ export async function performDarwinAction(
       // must land in the leased app: same foreground guard as the other
       // synthesized-input fallbacks (refuse while the user is active,
       // activate + verify, hand the foreground back afterwards).
-      const swap = await requireFrontmostForInput(
-        runner,
-        pid,
-        action.userActiveMs,
-        action.userActiveWaitMs,
-        action.force,
-      );
+      const swap = await requireFrontmostForInput(runner, pid, inputGuardOptions(action));
       if (!swap.ok) {
         return {
           ok: false,

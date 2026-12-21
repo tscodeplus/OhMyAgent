@@ -674,6 +674,38 @@ describe('Computer Use hardening (user-active wait, force, semantic keys, retryA
       "'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}",
     );
   });
+
+  it('ITEM 5: coordinate injection takes the activity gate without keep_foreground', () => {
+    // PostMessage bursts cannot refresh GetLastInputInfo, so the gate can run
+    // unconditionally (unlike the SendKeys fallback, which skips it when the
+    // target is already foreground).
+    expect(script.match(/\(GuardInput \$th \$req\.force \$req\.userActiveWaitMs\)/g)).toHaveLength(
+      3,
+    );
+    expect(
+      buildWinUiaOnceScript('click-point', { x: 1, y: 2 }).match(/\(GuardInput \$th /g),
+    ).toHaveLength(1);
+    expect(
+      buildWinUiaOnceScript('double-click', { x: 1, y: 2 }).match(/\(GuardInput \$th /g),
+    ).toHaveLength(1);
+    expect(
+      buildWinUiaOnceScript('drag', { fromX: 1, fromY: 2, toX: 3, toY: 4 }).match(
+        /\(GuardInput \$th /g,
+      ),
+    ).toHaveLength(1);
+    // force and userActiveMs ride the same payload as the foreground path.
+    expect(buildWinUiaOnceScript('click-point', { x: 1, y: 2, force: true })).toContain(
+      'force=$true',
+    );
+    expect(buildWinUiaOnceScript('click-point', { x: 1, y: 2, userActiveMs: 0 })).toContain(
+      'userActiveMs=0',
+    );
+    // Semantic branches (and ScrollPattern) never call the gate.
+    for (const cmd of ['get-app-state', 'click-element', 'type-text', 'scroll'] as const) {
+      const s = buildWinUiaOnceScript(cmd, { elementId: 'win-1:1:0', text: 'x' });
+      expect(s, cmd).not.toContain('(GuardInput $th');
+    }
+  });
 });
 
 describe('writeUiaServerScript', () => {

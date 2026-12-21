@@ -666,6 +666,91 @@ describe('performLinuxAction', () => {
     expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 50 60 click 1');
   });
 
+  it('coordinate click refuses while the user is active', async () => {
+    const { runner, execMock } = createMockRunner({
+      'xdotool getactivewindow': {
+        stdout: [section('active', '0x111'), section('idle', '10')].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'click_point', x: 5, y: 6 },
+      { userActiveWaitMs: 0 },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('USER_ACTIVE');
+    expect(result.retryable).toBe(true);
+    expect(execMock.mock.calls.some((c) => String(c[0]).includes('mousemove 5 6'))).toBe(false);
+  });
+
+  it('coordinate click waits for the user to go idle and then injects', async () => {
+    let probes = 0;
+    const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('xprintidle')) {
+        probes++;
+        return {
+          stdout: [section('active', '0x111'), section('idle', probes === 1 ? '10' : '60000')].join(
+            '\n',
+          ),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+
+    const result = await performLinuxAction(
+      { exec: execFn },
+      { type: 'click_point', x: 5, y: 6 },
+      { userActiveWaitMs: 600 },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(probes).toBe(2);
+    expect(execFn.mock.calls.some((c) => String(c[0]).includes('mousemove 5 6 click 1'))).toBe(
+      true,
+    );
+  });
+
+  it('force bypasses the coordinate click activity gate without probing idle', async () => {
+    const { runner, execMock } = createMockRunner({
+      'xdotool getactivewindow': {
+        stdout: [section('active', '0x111'), section('idle', '10')].join('\n'),
+        stderr: '',
+        exitCode: 0,
+      },
+    });
+
+    const result = await performLinuxAction(
+      runner,
+      { type: 'click_point', x: 5, y: 6 },
+      { userActiveMs: 3000, force: true },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(execMock.mock.lastCall?.[0]).toBe('xdotool mousemove 5 6 click 1');
+    expect(execMock.mock.calls.some((c) => String(c[0]).includes('xprintidle'))).toBe(false);
+  });
+
+  it('semantic click_element never probes user activity', async () => {
+    const { runner, execMock } = createMockRunner({
+      python3: { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
+    });
+
+    const result = await performLinuxAction(runner, {
+      type: 'click_element',
+      elementId: '/0/2/5',
+      snapshotElement: snapshotElement(),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(execMock.mock.calls.some((c) => String(c[0]).includes('xprintidle'))).toBe(false);
+  });
+
   it('drag runs one xdotool chain: move to start, press, steps, release', async () => {
     const { runner, execMock } = createMockRunner();
 
@@ -1269,7 +1354,8 @@ describe('performLinuxAction', () => {
     expect(calls[0][0] as string).toContain('python3');
     expect(calls[0][0] as string).toContain('"path":"/0/9"');
     expect(calls[0][0] as string).toContain('"direction":"up"');
-    expect(calls[1][0] as string).toBe('xdotool click 4 --repeat 3');
+    // The wheel injection is preceded by the activity gate's active+idle probe.
+    expect(calls.some((c) => c[0] === 'xdotool click 4 --repeat 3')).toBe(true);
   });
 
   it('double_click on an AT-SPI element performs two semantic activations', async () => {

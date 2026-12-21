@@ -356,6 +356,64 @@ export async function runSectionedCommand(
   return parseSectionOutput(result.stdout);
 }
 
+// ---------------------------------------------------------------------------
+// User-activity guard
+// ---------------------------------------------------------------------------
+
+/** Default user-activity threshold (ms) when the device config sets none. */
+export const DEFAULT_USER_ACTIVE_MS = 3000;
+/** Default bounded wait (ms) for the user to go idle before input injection. */
+export const DEFAULT_USER_ACTIVE_WAIT_MS = 2000;
+/** Default poll interval of the bounded wait. */
+export const USER_ACTIVE_POLL_MS = 500;
+
+/** Per-action guard values resolved by the host (see Action in types.ts). */
+export interface UserActivityOptions {
+  userActiveMs?: number;
+  userActiveWaitMs?: number;
+  force?: boolean;
+  /** Poll interval for the bounded wait (tests use a short one). */
+  pollMs?: number;
+}
+
+export interface UserActivityResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Bounded wait for the user to go idle before injecting input. One
+ * implementation shared by the macOS and Linux guards so their semantics
+ * cannot drift:
+ * - threshold = userActiveMs ?? 3000; 0 disables the gate entirely;
+ * - an unknown idle time never blocks (a failed probe is not evidence);
+ * - force skips both the wait and the refusal (policy already approved it);
+ * - otherwise wait up to userActiveWaitMs (default 2000) and only then refuse.
+ *
+ * `initial` reuses an idle sample the caller already read (one probe less);
+ * passing `{ idleMs: undefined }` means "already sampled, unknown".
+ */
+export async function waitForUserIdle(
+  sampleIdleMs: () => Promise<number | undefined>,
+  options: UserActivityOptions = {},
+  initial?: { idleMs?: number },
+): Promise<UserActivityResult> {
+  if (options.force) return { ok: true };
+  const thresholdMs = options.userActiveMs ?? DEFAULT_USER_ACTIVE_MS;
+  if (thresholdMs <= 0) return { ok: true };
+  let idleMs = initial ? initial.idleMs : await sampleIdleMs();
+  const userIsActive = (): boolean => idleMs !== undefined && idleMs < thresholdMs;
+  const deadline = Date.now() + (options.userActiveWaitMs ?? DEFAULT_USER_ACTIVE_WAIT_MS);
+  while (userIsActive() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, options.pollMs ?? USER_ACTIVE_POLL_MS));
+    idleMs = await sampleIdleMs();
+  }
+  if (userIsActive()) {
+    return { ok: false, error: 'User is actively using the computer; retry later' };
+  }
+  return { ok: true };
+}
+
 /**
  * Truncate stdout that exceeds 12000 characters, appending a note about the
  * original length.  This is intentionally *not* applied to screenshot base64

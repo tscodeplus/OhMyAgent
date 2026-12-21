@@ -158,6 +158,15 @@ mouse. Instead of failing immediately it waits, bounded by
 `user_active_wait_ms` (default 2000 ms, 0 = check once and refuse when active),
 and only then returns `USER_ACTIVE`.
 
+The same gate covers every route that injects real pointer or keyboard input:
+foreground-bound key fallbacks, coordinate clicks/double-clicks and drags on
+macOS, Linux and Windows. Background, target-addressed message injection
+(`CGEventPostToPid`, `PostMessage` to the focused child, `XSendEvent`) and
+semantic accessibility actions stay unguarded, so they never wait. When the
+target already holds the foreground the keyboard path skips the gate: the
+injected key itself refreshes the idle counter, so gating it would make a key
+chain block on its own previous key.
+
 The Windows guard is configured per device, because one gateway can drive
 several Windows machines through the same resident helper; macOS and Linux
 honor the same wait (`user_active_wait_ms`) instead of refusing at once:

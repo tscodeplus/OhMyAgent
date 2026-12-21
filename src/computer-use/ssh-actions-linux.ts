@@ -22,8 +22,14 @@ import type {
   UIElement,
   WindowInfo,
 } from './types.js';
-import { truncateStdout, errorRecoveryForCode, runSectionedCommand } from './ssh-actions-common.js';
-import type { SectionOutput } from './ssh-actions-common.js';
+import {
+  truncateStdout,
+  errorRecoveryForCode,
+  runSectionedCommand,
+  waitForUserIdle,
+  DEFAULT_USER_ACTIVE_MS,
+} from './ssh-actions-common.js';
+import type { SectionOutput, UserActivityOptions } from './ssh-actions-common.js';
 import {
   LinuxAtspiHelper,
   buildAtspiOnceRequestCommand,
@@ -326,7 +332,7 @@ const ATSPI_PATH_RE = /^\/\d+(?:\/\d+)*$/;
 const MAX_TEXT_LENGTH = 64 * 1024;
 
 /** Default user-active threshold shared with the macOS/Windows guards. */
-const USER_ACTIVE_MS = 3000;
+const USER_ACTIVE_MS = DEFAULT_USER_ACTIVE_MS;
 
 /** Window ids come from wmctrl (hex) or xdotool (decimal); nothing else. */
 const WINDOW_ID_RE = /^(?:0x[0-9a-fA-F]+|\d+)$/;
@@ -799,27 +805,19 @@ async function activateWindow(runner: ExecRunner, windowId: string): Promise<boo
 async function focusForInput(
   runner: ExecRunner,
   windowId: string,
-  userActiveMs?: number,
-  userActiveWaitMs?: number,
-  force?: boolean,
+  options: UserActivityOptions,
 ): Promise<FocusSwap> {
-  let snapshot = await readFocusSnapshot(runner);
+  const snapshot = await readFocusSnapshot(runner);
   if (snapshot.activeWindowId === windowId) return { ok: true, alreadyActive: true };
-  const threshold = userActiveMs ?? USER_ACTIVE_MS;
-  const userIsActive = () =>
-    threshold > 0 && snapshot.idleMs !== undefined && snapshot.idleMs < threshold;
-  // Bounded wait for the user to go idle, like the Windows guard
-  // (userActiveWaitMs, 2000ms default; force skips it). Only paid while the
-  // user is actually active.
-  const deadline = Date.now() + (force ? 0 : (userActiveWaitMs ?? 2000));
-  while (!force && userIsActive() && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    snapshot = await readFocusSnapshot(runner);
-    if (snapshot.activeWindowId === windowId) return { ok: true, alreadyActive: true };
-  }
-  if (!force && userIsActive()) {
-    return { ok: false, error: 'USER_ACTIVE', alreadyActive: false };
-  }
+  // Same bounded user-activity gate as every other platform (threshold/wait/
+  // force, see waitForUserIdle); the active+idle probe is reused as the first
+  // sample so the swap still costs one round trip.
+  const gate = await waitForUserIdle(
+    () => readFocusSnapshot(runner).then((s) => s.idleMs),
+    options,
+    { idleMs: snapshot.idleMs },
+  );
+  if (!gate.ok) return { ok: false, error: 'USER_ACTIVE', alreadyActive: false };
   if (!(await activateWindow(runner, windowId))) {
     return {
       ok: false,
@@ -829,6 +827,34 @@ async function focusForInput(
     };
   }
   return { ok: true, alreadyActive: false, previousWindowId: snapshot.activeWindowId };
+}
+
+/**
+ * Bounded activity gate for a path that injects real input without needing a
+ * foreground swap (wheel scroll, coordinate clicks, drag). Coordinate input is
+ * addressed by screen point, so raising a window would only move the target
+ * under the pointer; the user-activity guard still applies.
+ */
+async function guardPhysicalInput(
+  runner: ExecRunner,
+  options: UserActivityOptions,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  // No pre-read snapshot: waitForUserIdle short-circuits force / disabled
+  // guards before it samples, so no round trip is paid for them.
+  const gate = await waitForUserIdle(
+    () => readFocusSnapshot(runner).then((s) => s.idleMs),
+    options,
+  );
+  return gate.ok ? { ok: true } : { ok: false, error: gate.error ?? 'USER_ACTIVE' };
+}
+
+/** Guard values shared by every input-injecting Linux path. */
+function guardOptions(context: LinuxActionContext): UserActivityOptions {
+  return {
+    userActiveMs: context.userActiveMs,
+    userActiveWaitMs: context.userActiveWaitMs,
+    force: context.force,
+  };
 }
 
 /**
@@ -990,6 +1016,18 @@ function semanticResult(action: Action, meta?: ActionResultMeta): ActionResult {
   };
 }
 
+/** Refusal shared by every activity-gated path (retryable, back off). */
+function userActiveResult(action: Action, mechanism: string): ActionResult {
+  return {
+    ok: false,
+    action: action.type,
+    error: 'USER_ACTIVE: the user is actively using the computer; retry later',
+    retryable: true,
+    suggestion: 'The user is actively using the computer; wait for input to settle and retry.',
+    mechanism,
+  };
+}
+
 /**
  * Focus the leased window, run a foreground-bound command, then hand the
  * foreground back. Reports focusStolen/foregroundRestored only when an
@@ -1003,13 +1041,7 @@ async function runForegroundCommand(
   context: LinuxActionContext,
   extra: Partial<ActionResult> = {},
 ): Promise<ActionResult> {
-  const swap = await focusForInput(
-    runner,
-    windowId,
-    context.userActiveMs,
-    context.userActiveWaitMs,
-    context.force,
-  );
+  const swap = await focusForInput(runner, windowId, guardOptions(context));
   if (!swap.ok) {
     const userActive = swap.error === 'USER_ACTIVE';
     // Activation can partially succeed even when verification failed: if the
@@ -1082,6 +1114,15 @@ async function performPressKey(
   // No leased window, or it already holds the focus: plain injection is
   // already non-stealing (the key goes where the user expects).
   if (!windowId || active === windowId) {
+    // Without a leased window the key lands in whatever the user has focused:
+    // the injection is unbound, so it still takes the activity gate. With the
+    // target focused the injection is bound and the gate is skipped (the key
+    // injection itself refreshes the X idle counter, so gating it would make a
+    // key chain block on its own previous keystroke).
+    if (!windowId) {
+      const gate = await guardPhysicalInput(runner, guardOptions(context));
+      if (!gate.ok) return userActiveResult(action, 'xdotool:key');
+    }
     const outcome = await runCommand(runner, `xdotool key "${key}"`);
     if (!outcome.ok) {
       return {
@@ -1181,13 +1222,7 @@ async function performPressKey(
   // 2. Focus the target, re-baseline the witness after the swap (activation
   //    alone can change the focused descendant), then inject and restore.
   logDegraded('press_key: XSendEvent unavailable or not witnessed; focusing the target window');
-  const swap = await focusForInput(
-    runner,
-    windowId,
-    context.userActiveMs,
-    context.userActiveWaitMs,
-    context.force,
-  );
+  const swap = await focusForInput(runner, windowId, guardOptions(context));
   if (!swap.ok) {
     const userActive = swap.error === 'USER_ACTIVE';
     const becameActive =
@@ -1324,6 +1359,10 @@ async function performScroll(
 
   const blocked = inputBlockedReason(context.session);
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  // Wheel events are injected at the pointer: unbound to the leased window, so
+  // the activity gate applies (no foreground swap).
+  const gate = await guardPhysicalInput(runner, guardOptions(context));
+  if (!gate.ok) return userActiveResult(action, 'xdotool:wheel');
   const buttonMap: Record<string, number> = { up: 4, down: 5, left: 6, right: 7 };
   const button = buttonMap[direction] ?? 5;
   logDegraded('scroll: no AT-SPI scrollable; using xdotool wheel clicks');
@@ -1362,6 +1401,10 @@ async function performClickPoint(
   }
   const blocked = inputBlockedReason(context.session);
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  // Real pointer move + click: unbound to a window (the point decides), so the
+  // activity gate applies without a foreground swap.
+  const gate = await guardPhysicalInput(runner, guardOptions(context));
+  if (!gate.ok) return userActiveResult(action, 'xdotool:coordinate');
   const x = Math.round(Number(action.x) || 0);
   const y = Math.round(Number(action.y) || 0);
   const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click 1`);
@@ -1422,6 +1465,8 @@ async function performDoubleClick(
   }
   const blocked = inputBlockedReason(context.session);
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  const gate = await guardPhysicalInput(runner, guardOptions(context));
+  if (!gate.ok) return userActiveResult(action, 'xdotool:coordinate');
   const x = Math.round(Number(action.x) || 0);
   const y = Math.round(Number(action.y) || 0);
   const outcome = await runCommand(runner, `xdotool mousemove ${x} ${y} click --repeat 2 1`);
@@ -1467,6 +1512,10 @@ async function performDrag(
   }
   const blocked = inputBlockedReason(context.session);
   if (blocked) return blockedResult(action, 'INPUT_UNAVAILABLE', blocked);
+  // Real pointer press/move/release: unbound to a window, so the activity gate
+  // applies (the drag never raises a window).
+  const gate = await guardPhysicalInput(runner, guardOptions(context));
+  if (!gate.ok) return userActiveResult(action, 'xdotool:drag');
   const fx = Math.round(Number(action.fromX) || 0);
   const fy = Math.round(Number(action.fromY) || 0);
   const tx = Math.round(Number(action.x) || 0);

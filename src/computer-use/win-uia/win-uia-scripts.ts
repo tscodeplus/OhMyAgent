@@ -736,6 +736,20 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
 }
+# User-activity gate for an injecting path that needs no foreground swap
+# (PostMessage coordinate bursts): same threshold/wait/force semantics as
+# Activate's guard, but it never touches the foreground. userActiveMs 0
+# disables it and force skips the wait. PostMessage does not refresh
+# GetLastInputInfo (measured: only real or queued-input injection does), so
+# gating a PostMessage burst can never trip over that burst itself.
+function GuardInput($th,$force,$waitMs) {
+  if ($force -eq $true) { return 'OK' }
+  if ($null -eq $th -or $th -lt 0) { $th=3000 }
+  if ($th -le 0) { return 'OK' }
+  if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+  if (WaitUserIdle $waitMs) { return 'OK' }
+  return 'USER_ACTIVE'
+}
 # Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
 function MakeLParam($h,$x,$y) {
   $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -1138,7 +1152,9 @@ else {
 if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
 if ([CuaNative]::SessionLocked()) { OE $id 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
 # Real key injection needs the foreground - but only when the target is not
-# already there. Refuse at >2 input events/s (userActiveMs 0 disables).
+# already there: SendKeys/keybd_event refresh GetLastInputInfo (measured), so
+# guarding the already-foreground case would block a key chain on its own
+# previous key. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
@@ -1215,7 +1231,9 @@ else {
 if ($req.focusSteal -ne $true) { OE $id 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
 if ([CuaNative]::SessionLocked()) { OE $id 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
 # Real key injection needs the foreground - but only when the target is not
-# already there. Refuse at >2 input events/s (userActiveMs 0 disables).
+# already there: SendKeys/keybd_event refresh GetLastInputInfo (measured), so
+# guarding the already-foreground case would block a key chain on its own
+# previous key. Refuse at >2 input events/s (userActiveMs 0 disables).
 $prevFg=$N::GetForegroundWindow()
 if ($prevFg -ne $hwnd) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
@@ -1438,12 +1456,13 @@ else {
 $pcPrev=$N::GetForegroundWindow()
 $keepFg=($req.keepForeground -eq $true)
 $restoreTo=[int64]$req.restoreTo
-if ($keepFg) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+if ($keepFg) {
 $act=Activate $hwnd $th $req.force $req.userActiveWaitMs
 if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
+elseif ((GuardInput $th $req.force $req.userActiveWaitMs) -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 PostClick $hwnd $req.x $req.y 1 ($keepFg -or $restoreTo -ne 0) > $null
 $pcRes=@{clicked=$true;mechanism='postmessage:click';focusStolen=$true}
 if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
@@ -1468,12 +1487,13 @@ else {
 $pcPrev=$N::GetForegroundWindow()
 $keepFg=($req.keepForeground -eq $true)
 $restoreTo=[int64]$req.restoreTo
-if ($keepFg) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+if ($keepFg) {
 $act=Activate $hwnd $th $req.force $req.userActiveWaitMs
 if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
+elseif ((GuardInput $th $req.force $req.userActiveWaitMs) -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 PostClick $hwnd $req.x $req.y 2 ($keepFg -or $restoreTo -ne 0) > $null
 $pcRes=@{clicked=$true;mechanism='postmessage:click';focusStolen=$true}
 if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
@@ -1500,12 +1520,13 @@ else {
 $pcPrev=$N::GetForegroundWindow()
 $keepFg=($req.keepForeground -eq $true)
 $restoreTo=[int64]$req.restoreTo
-if ($keepFg) {
 $th=$req.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
+if ($keepFg) {
 $act=Activate $hwnd $th $req.force $req.userActiveWaitMs
 if ($act -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 if ($act -ne 'OK') { OE $id 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
 }
+elseif ((GuardInput $th $req.force $req.userActiveWaitMs) -eq 'USER_ACTIVE') { OE $id 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
 PostDrag $hwnd $req.fromX $req.fromY $req.toX $req.toY ($keepFg -or $restoreTo -ne 0) > $null
 $drRes=@{dragged=$true;mechanism='postmessage:drag';focusStolen=$false}
 if ($keepFg) { $drRes.foregroundRetained=$true; $drRes.foregroundBefore=[int64]$pcPrev }
@@ -1978,6 +1999,20 @@ function Activate($hwnd,$th,$force,$waitMs) {
   if ($N::GetForegroundWindow() -ne $hwnd) { return 'BLOCKED' }
   return 'OK'
 }
+# User-activity gate for an injecting path that needs no foreground swap
+# (PostMessage coordinate bursts): same threshold/wait/force semantics as
+# Activate's guard, but it never touches the foreground. userActiveMs 0
+# disables it and force skips the wait. PostMessage does not refresh
+# GetLastInputInfo (measured: only real or queued-input injection does), so
+# gating a PostMessage burst can never trip over that burst itself.
+function GuardInput($th,$force,$waitMs) {
+  if ($force -eq $true) { return 'OK' }
+  if ($null -eq $th -or $th -lt 0) { $th=3000 }
+  if ($th -le 0) { return 'OK' }
+  if ($null -eq $waitMs -or $waitMs -lt 0) { $waitMs=2000 }
+  if (WaitUserIdle $waitMs) { return 'OK' }
+  return 'USER_ACTIVE'
+}
 # Screen point -> lParam (client coordinates of $h) for WM_MOUSE messages.
 function MakeLParam($h,$x,$y) {
   $p=New-Object CuaPoint; $p.X=[int]$x; $p.Y=[int]$y
@@ -2377,8 +2412,10 @@ Walk (FH $HWND) 0 ([ref]0) @()
       if ($R.focusSteal -ne $true) { OE 'FOCUS_REQUIRED' 'No background key route for this target; retry only with an approved focus fallback'; break }
   if ([CuaNative]::SessionLocked()) { OE 'FOCUS_BLOCKED' 'Screen is locked; foreground input is not possible'; break }
       # Real key injection needs the foreground - but only when the target is
-      # not already there. Refuse at >2 input events/s (human at the keys; an
-      # idle wireless poke is filtered; userActiveMs 0 disables the guard).
+      # not already there: SendKeys/keybd_event refresh GetLastInputInfo
+      # (measured), so guarding the already-foreground case would block a key
+      # chain on its own previous key. Refuse at >2 input events/s (human at
+      # the keys; an idle wireless poke is filtered; userActiveMs 0 disables).
       $prevFg=$N::GetForegroundWindow()
       if ($prevFg -ne $hwnd) {
         $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
@@ -2445,12 +2482,13 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $pcPrev=$N::GetForegroundWindow()
   $keepFg=($R.keepForeground -eq $true)
   $restoreTo=[int64]$R.restoreTo
+  $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
   if ($keepFg) {
-    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
     $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
     if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
     if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
   }
+  elseif ((GuardInput $th $R.force $R.userActiveWaitMs) -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
   PostClick $hwnd $R.x $R.y 1 ($keepFg -or $restoreTo -ne 0) > $null
   $pcRes=@{clicked=$true}
   if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
@@ -2466,12 +2504,13 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $pcPrev=$N::GetForegroundWindow()
   $keepFg=($R.keepForeground -eq $true)
   $restoreTo=[int64]$R.restoreTo
+  $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
   if ($keepFg) {
-    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
     $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
     if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
     if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
   }
+  elseif ((GuardInput $th $R.force $R.userActiveWaitMs) -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
   PostClick $hwnd $R.x $R.y 2 ($keepFg -or $restoreTo -ne 0) > $null
   $pcRes=@{clicked=$true}
   if ($keepFg) { $pcRes.foregroundRetained=$true; $pcRes.foregroundBefore=[int64]$pcPrev }
@@ -2487,12 +2526,13 @@ Walk (FH $HWND) 0 ([ref]0) @()
   $pcPrev=$N::GetForegroundWindow()
   $keepFg=($R.keepForeground -eq $true)
   $restoreTo=[int64]$R.restoreTo
+  $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
   if ($keepFg) {
-    $th=$R.userActiveMs; if ($null -eq $th -or $th -lt 0) { $th=3000 }
     $act=Activate $hwnd $th $R.force $R.userActiveWaitMs
     if ($act -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
     if ($act -ne 'OK') { OE 'FOCUS_BLOCKED' 'Could not foreground target window'; break }
   }
+  elseif ((GuardInput $th $R.force $R.userActiveWaitMs) -eq 'USER_ACTIVE') { OE 'USER_ACTIVE' 'User is actively using the computer; retry later' @{retryAfterMs=1000}; break }
   PostDrag $hwnd $R.fromX $R.fromY $R.toX $R.toY ($keepFg -or $restoreTo -ne 0) > $null
   $drRes=@{dragged=$true;mechanism='postmessage:drag';focusStolen=$false}
   if ($keepFg) { $drRes.foregroundRetained=$true; $drRes.foregroundBefore=[int64]$pcPrev }

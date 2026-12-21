@@ -5,6 +5,7 @@ import {
   runSectionedCommand,
   SECTION_MARKERS,
   errorRecoveryForCode,
+  waitForUserIdle,
 } from '../../src/computer-use/ssh-actions-common.js';
 import type { ExecRunner } from '../../src/computer-use/ssh-actions-common.js';
 
@@ -75,5 +76,53 @@ describe('error recovery hints', () => {
 
   it('keeps an unknown code hint-free', () => {
     expect(errorRecoveryForCode('SOMETHING_ELSE')).toEqual({});
+  });
+});
+
+describe('waitForUserIdle (shared user-activity guard)', () => {
+  it('refuses when the user stays active through the bounded wait', async () => {
+    const sample = vi.fn().mockResolvedValue(1000);
+    const result = await waitForUserIdle(sample, { userActiveWaitMs: 20, pollMs: 5 });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('actively using');
+    // It polled instead of refusing on the first sample.
+    expect(sample.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it('waits for the user to go idle and then allows the input', async () => {
+    let idleMs = 500;
+    const sample = vi.fn().mockImplementation(async () => {
+      idleMs = 5000;
+      return idleMs;
+    });
+    const result = await waitForUserIdle(sample, { userActiveWaitMs: 500, pollMs: 5 });
+    expect(result).toEqual({ ok: true });
+    expect(sample).toHaveBeenCalledTimes(1);
+  });
+
+  it('force bypasses the gate without sampling', async () => {
+    const sample = vi.fn().mockResolvedValue(0);
+    const result = await waitForUserIdle(sample, { force: true });
+    expect(result).toEqual({ ok: true });
+    expect(sample).not.toHaveBeenCalled();
+  });
+
+  it('userActiveMs 0 disables the gate without sampling', async () => {
+    const sample = vi.fn().mockResolvedValue(0);
+    const result = await waitForUserIdle(sample, { userActiveMs: 0 });
+    expect(result).toEqual({ ok: true });
+    expect(sample).not.toHaveBeenCalled();
+  });
+
+  it('an unknown idle time never blocks (a failed probe is not evidence)', async () => {
+    const result = await waitForUserIdle(vi.fn().mockResolvedValue(undefined));
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('reuses an idle sample the caller already read', async () => {
+    const sample = vi.fn();
+    const result = await waitForUserIdle(sample, {}, { idleMs: 60_000 });
+    expect(result).toEqual({ ok: true });
+    expect(sample).not.toHaveBeenCalled();
   });
 });

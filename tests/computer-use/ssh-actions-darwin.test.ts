@@ -458,6 +458,146 @@ describe('SSHComputerUseProvider macOS support', () => {
     expect(mockPool.exec.mock.lastCall?.[0]).toContain('click at {80, 90}');
   });
 
+  it('click_point coordinate fallback refuses while the user is active', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        'hitpress ': {
+          stdout: '{"ok":false,"error":"FOREIGN_ELEMENT"}',
+          stderr: '',
+          exitCode: 0,
+        },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 7777, name: 'Safari' },
+            { ok: true, idleSeconds: 0.5 },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const lease = makeLease();
+    const result = await provider.performAction(DEFAULT_CTX, lease, {
+      type: 'click_point',
+      x: 80,
+      y: 90,
+      // Check once and refuse instead of waiting the default 2s out.
+      userActiveWaitMs: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('actively using');
+    expect(mockPool.exec.mock.calls.some((c) => String(c[0]).includes('click at'))).toBe(false);
+  });
+
+  it('click_point waits for the user to go idle and then clicks', async () => {
+    let idleProbes = 0;
+    const execFn = vi.fn().mockImplementation(async (cmd: string) => {
+      if (cmd.includes('--server')) return { stdout: '{"ready":true}', stderr: '', exitCode: 0 };
+      if (cmd.includes('uname -s')) return { stdout: 'Darwin', stderr: '', exitCode: 0 };
+      if (cmd.includes('hitpress ')) {
+        return { stdout: '{"ok":false,"error":"FOREIGN_ELEMENT"}', stderr: '', exitCode: 0 };
+      }
+      if (cmd.includes('"frontmost"')) {
+        idleProbes++;
+        // First probe: user active; after the bounded wait: idle.
+        return {
+          stdout: JSON.stringify({
+            results: [{ pid: 7777 }, { idleSeconds: idleProbes === 1 ? 0.5 : 120 }],
+          }),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
+      return { stdout: '', stderr: '', exitCode: 0 };
+    });
+    const provider = new SSHComputerUseProvider({
+      sshPool: {
+        exec: execFn,
+        healthCheck: vi.fn().mockResolvedValue({
+          reachable: true,
+          deps: { xdotool: true, scrot: true },
+        }),
+        destroy: vi.fn(),
+      } as any,
+      ssh: BASE_SSH,
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_point',
+      x: 80,
+      y: 90,
+      userActiveWaitMs: 600,
+    });
+    expect(result.ok).toBe(true);
+    expect(idleProbes).toBe(2);
+    expect(execFn.mock.calls.some((c) => String(c[0]).includes('click at {80, 90}'))).toBe(true);
+  });
+
+  it('force bypasses the click_point activity gate without probing idle', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        'hitpress ': {
+          stdout: '{"ok":false,"error":"FOREIGN_ELEMENT"}',
+          stderr: '',
+          exitCode: 0,
+        },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 7777 },
+            { ok: true, idleSeconds: 0.5 },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_point',
+      x: 80,
+      y: 90,
+      force: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(mockPool.exec.mock.calls.some((c) => String(c[0]).includes('click at {80, 90}'))).toBe(
+      true,
+    );
+    // force skips the wait, so the idle probe never runs.
+    expect(mockPool.exec.mock.calls.some((c) => String(c[0]).includes('"frontmost"'))).toBe(false);
+  });
+
+  it('semantic click_element never probes user activity', async () => {
+    const { provider, mockPool } = createProvider({
+      responses: {
+        'uname -s': { stdout: 'Darwin', stderr: '', exitCode: 0 },
+        'press ': { stdout: '{"ok":true}', stderr: '', exitCode: 0 },
+        '"frontmost"': {
+          stdout: axBatch([
+            { ok: true, pid: 7777 },
+            { ok: true, idleSeconds: 0.5 },
+          ]),
+          stderr: '',
+          exitCode: 0,
+        },
+      },
+    });
+    await provider.listApps(DEFAULT_CTX);
+    const result = await provider.performAction(DEFAULT_CTX, makeLease(), {
+      type: 'click_element',
+      snapshotElement: {
+        elementId: '/0/2',
+        role: 'button',
+        bounds: { x: 0, y: 0, width: 10, height: 10 },
+        enabled: true,
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(mockPool.exec.mock.calls.some((c) => String(c[0]).includes('"frontmost"'))).toBe(false);
+  });
+
   it('performAction type_text on macOS generates osascript keystroke command', async () => {
     const { provider, mockPool } = createProvider({
       responses: {
