@@ -1332,21 +1332,30 @@ async function requireFrontmostForInput(
   runner: ExecRunner,
   pid?: number,
   userActiveMs?: number,
+  userActiveWaitMs?: number,
+  force?: boolean,
 ): Promise<FrontmostSwap> {
   if (pid === undefined || pid <= 0) return { ok: true };
   // One helper round trip answers "is the leased app frontmost?" and "is the
   // user active?" together.
-  const probe = await probeForeground(runner);
+  let probe = await probeForeground(runner);
   if (probe.frontmostPid === pid) return { ok: true };
   // Same threshold semantics as the Windows/Linux guards: the configured
   // userActiveMs wins (0 disables), 3s is the default. An unknown idle time
   // never blocks.
   const thresholdMs = userActiveMs ?? 3000;
-  if (
-    thresholdMs > 0 &&
-    probe.idleSeconds !== undefined &&
-    probe.idleSeconds * 1000 < thresholdMs
-  ) {
+  const userIsActive = () =>
+    thresholdMs > 0 && probe.idleSeconds !== undefined && probe.idleSeconds * 1000 < thresholdMs;
+  // Bounded wait for the user to go idle, like the Windows guard
+  // (userActiveWaitMs, 2000ms default; force skips it). Every poll is one
+  // helper round trip, so it is only paid while the user is actually active.
+  const deadline = Date.now() + (force ? 0 : (userActiveWaitMs ?? 2000));
+  while (!force && userIsActive() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    probe = await probeForeground(runner);
+    if (probe.frontmostPid === pid) return { ok: true };
+  }
+  if (!force && userIsActive()) {
     return { ok: false, error: 'User is actively using the computer; retry later' };
   }
   const prevFgPid = probe.frontmostPid;
@@ -1836,7 +1845,13 @@ export async function performDarwinAction(
       // the AX path already failed, so this is an explicit foreground swap,
       // and it must land in the leased app, never the user's front app. The
       // swap refuses while the user is active and is handed back afterwards.
-      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        action.userActiveMs,
+        action.userActiveWaitMs,
+        action.force,
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -1939,7 +1954,13 @@ export async function performDarwinAction(
       // verify), else the key would land in whatever the user has on top.
       // The swap refuses while the user is active and is handed back once
       // the key has been delivered.
-      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        action.userActiveMs,
+        action.userActiveWaitMs,
+        action.force,
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -2011,7 +2032,13 @@ export async function performDarwinAction(
       // System Events key code targets the frontmost app — same ensure as
       // press_key so the scroll keys reach the leased app, not the user's.
       // Same active-user refusal and foreground hand-back.
-      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        action.userActiveMs,
+        action.userActiveWaitMs,
+        action.force,
+      );
       if (!swap.ok) {
         return {
           ok: false,
@@ -2071,7 +2098,13 @@ export async function performDarwinAction(
       // must land in the leased app: same foreground guard as the other
       // synthesized-input fallbacks (refuse while the user is active,
       // activate + verify, hand the foreground back afterwards).
-      const swap = await requireFrontmostForInput(runner, pid, action.userActiveMs);
+      const swap = await requireFrontmostForInput(
+        runner,
+        pid,
+        action.userActiveMs,
+        action.userActiveWaitMs,
+        action.force,
+      );
       if (!swap.ok) {
         return {
           ok: false,

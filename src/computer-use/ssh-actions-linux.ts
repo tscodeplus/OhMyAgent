@@ -800,11 +800,24 @@ async function focusForInput(
   runner: ExecRunner,
   windowId: string,
   userActiveMs?: number,
+  userActiveWaitMs?: number,
+  force?: boolean,
 ): Promise<FocusSwap> {
-  const snapshot = await readFocusSnapshot(runner);
+  let snapshot = await readFocusSnapshot(runner);
   if (snapshot.activeWindowId === windowId) return { ok: true, alreadyActive: true };
   const threshold = userActiveMs ?? USER_ACTIVE_MS;
-  if (threshold > 0 && snapshot.idleMs !== undefined && snapshot.idleMs < threshold) {
+  const userIsActive = () =>
+    threshold > 0 && snapshot.idleMs !== undefined && snapshot.idleMs < threshold;
+  // Bounded wait for the user to go idle, like the Windows guard
+  // (userActiveWaitMs, 2000ms default; force skips it). Only paid while the
+  // user is actually active.
+  const deadline = Date.now() + (force ? 0 : (userActiveWaitMs ?? 2000));
+  while (!force && userIsActive() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    snapshot = await readFocusSnapshot(runner);
+    if (snapshot.activeWindowId === windowId) return { ok: true, alreadyActive: true };
+  }
+  if (!force && userIsActive()) {
     return { ok: false, error: 'USER_ACTIVE', alreadyActive: false };
   }
   if (!(await activateWindow(runner, windowId))) {
@@ -901,6 +914,10 @@ export interface LinuxActionContext {
   helper?: LinuxAtspiHelper;
   /** User-active guard threshold (ms); 0 disables the guard. */
   userActiveMs?: number;
+  /** Bounded wait (ms) for the user to go idle before a foreground input. */
+  userActiveWaitMs?: number;
+  /** Approved force: skips the user-active wait/refusal. */
+  force?: boolean;
 }
 
 interface CommandOutcome {
@@ -986,7 +1003,13 @@ async function runForegroundCommand(
   context: LinuxActionContext,
   extra: Partial<ActionResult> = {},
 ): Promise<ActionResult> {
-  const swap = await focusForInput(runner, windowId, context.userActiveMs);
+  const swap = await focusForInput(
+    runner,
+    windowId,
+    context.userActiveMs,
+    context.userActiveWaitMs,
+    context.force,
+  );
   if (!swap.ok) {
     const userActive = swap.error === 'USER_ACTIVE';
     // Activation can partially succeed even when verification failed: if the
@@ -1158,7 +1181,13 @@ async function performPressKey(
   // 2. Focus the target, re-baseline the witness after the swap (activation
   //    alone can change the focused descendant), then inject and restore.
   logDegraded('press_key: XSendEvent unavailable or not witnessed; focusing the target window');
-  const swap = await focusForInput(runner, windowId, context.userActiveMs);
+  const swap = await focusForInput(
+    runner,
+    windowId,
+    context.userActiveMs,
+    context.userActiveWaitMs,
+    context.force,
+  );
   if (!swap.ok) {
     const userActive = swap.error === 'USER_ACTIVE';
     const becameActive =
