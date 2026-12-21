@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { LocalDarwinProvider } from '../../src/computer-use/providers/local-darwin.js';
+import { resolve } from 'node:path';
+import {
+  LocalDarwinProvider,
+  resolveBundledAxHelperDir,
+} from '../../src/computer-use/providers/local-darwin.js';
 import type { ExecRunner, ExecResult } from '../../src/computer-use/ssh-actions-common.js';
 import type { Ctx, Lease, UIElement } from '../../src/computer-use/types.js';
 
@@ -360,5 +364,37 @@ describe('LocalDarwinProvider', () => {
     const confirmCmd = commands.find((c) => c.includes('confirmpath 4242 /1'))!;
     expect(confirmCmd).toContain('confirmpath 4242 /1'); // commits the typed-into element
     expect(commands.some((c) => c.includes('postkey'))).toBe(false);
+  });
+});
+
+describe('resolveBundledAxHelperDir', () => {
+  // The desktop bundle puts the precompiled AX helper next to the bundled node
+  // binary (Contents/Resources/sidecar/ax); Contents/Resources/ax is the
+  // location the manual prepare-mac-ax-helper.sh writes to. Expectations are
+  // built with path.resolve so the test holds on a Windows checkout too.
+  const execPath = resolve('/Applications/OhMyAgent.app/Contents/Resources/sidecar/node');
+  const sidecarAx = resolve('/Applications/OhMyAgent.app/Contents/Resources/sidecar/ax');
+  const resourcesAx = resolve('/Applications/OhMyAgent.app/Contents/Resources/ax');
+
+  it('prefers the directory next to the bundled node binary', () => {
+    const seen: string[] = [];
+    const dir = resolveBundledAxHelperDir(execPath, (candidate) => {
+      seen.push(candidate);
+      return true;
+    });
+    expect(dir).toBe(sidecarAx);
+    expect(seen).toEqual([sidecarAx]);
+  });
+
+  it('falls back to Contents/Resources/ax when the sidecar dir has none', () => {
+    const dir = resolveBundledAxHelperDir(execPath, (candidate) => candidate === resourcesAx);
+    expect(dir).toBe(resourcesAx);
+  });
+
+  it('returns the sidecar path when neither directory exists (dev runs)', () => {
+    // A dev gateway has no bundle: the client then compiles the embedded
+    // Swift source, so the path only has to be well-formed.
+    const dir = resolveBundledAxHelperDir(execPath, () => false);
+    expect(dir).toBe(sidecarAx);
   });
 });

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev:sidecar && node scripts/copy-pages.cjs",
     "devUrl": "http://127.0.0.1:9191/webui/?electron=1",
-    "beforeBuildCommand": "pnpm bundle-deps && pnpm build:sidecar && node scripts/copy-pages.cjs",
+    "beforeBuildCommand": "pnpm bundle-deps && pnpm build:sidecar && node scripts/copy-pages.cjs && node scripts/build-mac-ax-helper.mjs",
     "frontendDist": "../../ui/dist"
   },
   "app": {

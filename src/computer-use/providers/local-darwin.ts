@@ -38,18 +38,30 @@ import {
   getDarwinAxClient,
   macActivateAppCommand,
 } from '../ssh-actions-darwin.js';
+import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { declareActionEffects } from '../effects.js';
 
 /**
  * Directory shipped inside the desktop app bundle with a precompiled AX
- * helper (Contents/Resources/ax next to the sidecar). TCC attributes a
- * bundled, app-signed helper correctly, while a binary compiled into
- * Application Support is its own TCC client and gets kAXErrorAPIDisabled.
- * Dev runs have no such directory and fall back to runtime compilation.
+ * helper. TCC attributes a bundled, app-signed helper correctly, while a
+ * binary compiled into Application Support is its own TCC client and gets
+ * kAXErrorAPIDisabled. Dev runs have no such directory and fall back to
+ * runtime compilation.
+ *
+ * Tauri copies desktop/.sidecar-deps/runtime to Contents/Resources/sidecar, so
+ * a helper compiled by desktop/scripts/build-mac-ax-helper.cjs sits next to the
+ * bundled node binary (Contents/Resources/sidecar/ax). Contents/Resources/ax,
+ * one level up, is the location the manual prepare-mac-ax-helper.sh writes to
+ * and is still honoured.
  */
-function bundledAxHelperDir(): string {
-  return resolve(dirname(process.execPath), '..', 'ax');
+export function resolveBundledAxHelperDir(
+  execPath: string = process.execPath,
+  exists: (candidate: string) => boolean = existsSync,
+): string {
+  const exeDir = dirname(execPath);
+  const candidates = [resolve(exeDir, 'ax'), resolve(exeDir, '..', 'ax')];
+  return candidates.find((dir) => exists(dir)) ?? candidates[0];
 }
 
 export class LocalDarwinProvider implements ComputerUseProvider {
@@ -84,7 +96,7 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     this.runner = options?.runner ?? createLocalExecRunner();
     // Attach the provider logger to the resident AX helper so compile
     // failures and restarts are visible.
-    getDarwinAxClient(this.runner, this.logger, bundledAxHelperDir());
+    getDarwinAxClient(this.runner, this.logger, resolveBundledAxHelperDir());
   }
 
   async getStatus(_ctx: Ctx): Promise<ProviderStatus> {

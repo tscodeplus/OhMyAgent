@@ -2,6 +2,13 @@
 # Precompile the macOS AX helper into the desktop app bundle and re-seal the
 # signature. Run on macOS after the Tauri build, before installing the app.
 #
+# NOTE: builds produced by `tauri build` (desktop/scripts/build.ps1 and the CI
+# release workflow) already bundle the helper — tauri's beforeBuildCommand runs
+# desktop/scripts/build-mac-ax-helper.mjs, so the helper is signed together
+# with the app and notarization stays valid. This script is for an .app that
+# was built without it; it re-seals the whole app afterwards (--deep), which
+# invalidates an existing notarization ticket.
+#
 # The sidecar prefers Contents/Resources/ax/oma-ax-<hash> over compiling the
 # embedded Swift source at runtime. A helper that ships inside the bundle and
 # is signed together with the app is attributed to the app by TCC; a binary

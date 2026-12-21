@@ -283,6 +283,18 @@ Tool calls from that agent use the pinned device as their default. An explicit
 | `ssh`            | Windows          | **Not usable with stock Windows OpenSSH**: the session is in Session 0, so UIA sees no windows and screenshots are black. Use `windows-helper`                                                     |
 | `local`          | gateway's own OS | Windows/WSL, macOS, Linux; not registered on Termux                                                                                                                                                |
 
+### macOS Accessibility (TCC) and the bundled helper
+
+macOS refuses Accessibility calls from a helper compiled into Application
+Support (`kAXErrorAPIDisabled`): that binary is its own TCC client. The desktop
+app therefore ships the helper precompiled inside the bundle —
+`Contents/Resources/sidecar/ax/oma-ax-<source hash>`, produced by
+`desktop/scripts/build-mac-ax-helper.mjs` from tauri's `beforeBuildCommand` so
+it is signed together with the app. The sidecar prefers it and only compiles
+the embedded Swift source on first use when it is absent (dev runs, SSH
+devices). Regrant Accessibility after an update: the permission is tied to the
+signature.
+
 ## Operations
 
 - The device registry is built at startup. Adding/removing devices or changing a
