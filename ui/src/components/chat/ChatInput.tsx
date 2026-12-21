@@ -464,6 +464,17 @@ export default function ChatInput({
       model: selectedModel,
       reasoningLevel: selectedReasoningLevel,
     });
+    // A new conversation restores the PROJECT-level draft, so mirror the
+    // latest pick into it too: otherwise a model chosen inside a session is
+    // never seen by the next new chat (which kept showing a stale choice).
+    // The merge keeps any unsent text/uploads of the project draft intact.
+    if (sessionId) {
+      writeComposerSettings(composerKey(projectId), {
+        agentId: selectedAgentId,
+        model: selectedModel,
+        reasoningLevel: selectedReasoningLevel,
+      });
+    }
     if (!sessionId) return;
     apiRequest(`/api/projects/${projectId}/chat/session-overrides`, {
       method: 'POST',

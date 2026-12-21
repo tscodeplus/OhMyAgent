@@ -91,6 +91,25 @@ describe('chat composer state — survives a reload', () => {
     });
   });
 
+  it('mirroring settings into the project draft keeps its unsent text', () => {
+    // ChatInput mirrors a pick made inside a session into the project-level
+    // draft so the next new conversation shows it; the merge must not clobber
+    // text or uploads already waiting there.
+    const projectKey = composerKey('project-1');
+    writeComposerText(projectKey, 'half-written idea');
+    writeComposerUploads(projectKey, [{ name: 'a.png', path: '/tmp/a.png', size: 10 }]);
+    writeComposerSettings(projectKey, {
+      agentId: null,
+      model: 'Subq/subq-savant-latest',
+      reasoningLevel: null,
+    });
+
+    const restored = readComposer(projectKey);
+    expect(restored.settings.model).toBe('Subq/subq-savant-latest');
+    expect(restored.text).toBe('half-written idea');
+    expect(restored.uploads).toEqual([{ name: 'a.png', path: '/tmp/a.png', size: 10 }]);
+  });
+
   it('restores uploaded attachments, and keeps them when the text changes', () => {
     const key = composerKey('project-1', 'session-1');
     writeComposerUploads(key, [{ name: 'report.pdf', path: '/tmp/report.pdf', size: 2048 }]);
