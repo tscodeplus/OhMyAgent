@@ -589,7 +589,9 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
   // A device form is long: the header stays usable while the body is collapsed.
   const [open, setOpen] = useState(false);
   const bodyId = `computer-use-device-${device.id}`;
-  const isWindows = device.platform === 'windows';
+  // Windows, macOS and Linux providers all honor the user-activity guard
+  const supportsUserActivity =
+    device.platform === 'windows' || device.platform === 'darwin' || device.platform === 'linux';
 
   return (
     <div
@@ -777,7 +779,7 @@ function DeviceCard({ device, requiredError, onChange, onRename, onRemove }: Dev
             </p>
           )}
 
-          {isWindows && (
+          {supportsUserActivity && (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <Input

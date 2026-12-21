@@ -263,6 +263,9 @@ export class LocalLinuxProvider implements ComputerUseProvider {
       pid: providerState?.pid,
       session,
       helper: this.helper,
+      userActiveMs: action.userActiveMs,
+      userActiveWaitMs: action.userActiveWaitMs,
+      force: action.force,
     });
     const helperCalls = this.helper.requests - helperCallsBefore;
     return {

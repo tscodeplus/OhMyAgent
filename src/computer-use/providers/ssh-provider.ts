@@ -498,6 +498,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
       windowId: providerState?.windowId || lease.windowId,
       pid: providerState?.pid,
       session: await this._linuxSessionCaps(),
+      userActiveMs: action.userActiveMs,
+      userActiveWaitMs: action.userActiveWaitMs,
+      force: action.force,
     });
     return result.platformCalls !== undefined
       ? result

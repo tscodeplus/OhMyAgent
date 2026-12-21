@@ -1293,14 +1293,23 @@ async function probeForeground(runner: ExecRunner): Promise<ForegroundProbe> {
  * pattern. The background AX/CGEvent routes never call this (C4).
  */
 async function ensureAppFrontmost(runner: ExecRunner, pid: number): Promise<boolean> {
-  try {
-    // Activation and its verification share one SSH round trip: the helper
-    // request runs right after osascript in the same invocation.
-    const [probe] = await runSwiftAxWithPrefix(runner, macActivateAppCommand(pid), [['frontmost']]);
-    return probe?.pid === pid;
-  } catch {
-    return false;
+  // Activation is asynchronous on the app side: one probe right after the
+  // osascript activate can race the window server. Retry a few times before
+  // declaring failure (each attempt is one merged SSH round trip).
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      // Activation and its verification share one SSH round trip: the helper
+      // request runs right after osascript in the same invocation.
+      const [probe] = await runSwiftAxWithPrefix(runner, macActivateAppCommand(pid), [
+        ['frontmost'],
+      ]);
+      if (probe?.pid === pid) return true;
+    } catch {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
+  return false;
 }
 
 /**
