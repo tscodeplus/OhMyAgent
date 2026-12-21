@@ -79,7 +79,9 @@ export class LocalDarwinProvider implements ComputerUseProvider {
     elementDoubleClick: true,
     backgroundControl: 'partial',
     pointClick: 'allowed',
-    drag: 'unsupported',
+    // The real-pointer drag is implemented and handles the foreground swap
+    // itself (activate + verify, hand the foreground back).
+    drag: 'allowed',
     textInput: 'semantic',
     keyboardInput: 'pidScoped',
     requiresForegroundForInput: false,

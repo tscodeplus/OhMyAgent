@@ -732,10 +732,29 @@ func dispatch(_ args: [String]) {
         let app = appElement(pid)
         if apiDisabled(app) { fail("API_DISABLED") }
         guard let focused = ax(app, "AXFocusedUIElement" as CFString) as! AXUIElement? else { fail("NO_FOCUSED") }
-        let err = AXUIElementSetAttributeValue(focused, "AXValue" as CFString, text as CFString)
+        // Insert at the caret/selection like typing, instead of replacing the
+        // whole value: the range is in UTF-16 units, same as NSString.
+        let current = (ax(focused, "AXValue" as CFString) as? String) ?? ""
+        let ns = current as NSString
+        var loc = ns.length
+        var len = 0
+        if let raw = ax(focused, "AXSelectedTextRange" as CFString), CFGetTypeID(raw as CFTypeRef) == AXValueGetTypeID() {
+            var r = CFRange()
+            if AXValueGetValue(raw as! AXValue, .cfRange, &r), r.location >= 0, r.location <= ns.length {
+                loc = r.location
+                len = max(0, min(r.length, ns.length - loc))
+            }
+        }
+        let next = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: text)
+        let err = AXUIElementSetAttributeValue(focused, "AXValue" as CFString, next as CFString)
         if err.rawValue == -25211 { fail("API_DISABLED") }
         if err == AXError.attributeUnsupported || err == AXError.notImplemented { fail("NO_VALUE_ATTRIBUTE") }
         if err != AXError.success { fail("SET_VALUE_FAILED") }
+        // Keep the caret after the inserted text so a following type_text appends.
+        var caret = CFRange(location: loc + (text as NSString).length, length: 0)
+        if let cv = AXValueCreate(.cfRange, &caret) {
+            _ = AXUIElementSetAttributeValue(focused, "AXSelectedTextRange" as CFString, cv)
+        }
         print(json(["ok": true]))
     case "windowid":
         guard args.count >= 3, let pid = resolvedPid(args[2]) else { fail("ARGS") }
@@ -1883,10 +1902,12 @@ export async function performDarwinAction(
       // Primary path: background delivery via CGEventPostToPid straight into
       // the leased app's event queue — no foreground requirement, no global
       // keyboard stream. Only possible with a target pid.
-      if (keyEvent && pid !== undefined && pid > 0) {
+      // pid 0 = the frontmost app, resolved inside the helper: without a
+      // lease pid the keys still go to the app the user expects.
+      if (keyEvent) {
         const result = await runSwiftAx(runner, [
           'postkey',
-          String(pid),
+          String(pid ?? 0),
           String(keyEvent.code),
           String(keyEvent.flags),
           '1',
@@ -1902,9 +1923,9 @@ export async function performDarwinAction(
       // Keys without a US-layout keycode (a single CJK/emoji grapheme) are
       // still delivered in the background: the text rides on the event itself
       // (CGEventKeyboardSetUnicodeString) and is posted to the leased pid.
-      if (unicodeKey && pid !== undefined && pid > 0) {
+      if (unicodeKey) {
         const b64 = Buffer.from(action.key, 'utf8').toString('base64');
-        const result = await runSwiftAx(runner, ['postunicode', String(pid), b64]);
+        const result = await runSwiftAx(runner, ['postunicode', String(pid ?? 0), b64]);
         if (result?.ok === true) {
           return { ok: true, action: action.type, mechanism: 'cgevent:pid' };
         }

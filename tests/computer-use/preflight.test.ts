@@ -112,6 +112,17 @@ describe('preflightAction', () => {
     expect(result).toMatchObject({ ok: false, code: 'ELEMENT_NO_ACTION', retryable: false });
   });
 
+  it('allows text entry on a text role whose action list has no value action', () => {
+    // macOS text areas expose only AXShowMenu, but AXValue is settable.
+    expect(
+      preflightAction({
+        action: { type: 'type_text', elementId: 'e', text: 'hi' },
+        element: element({ role: 'AXTextArea', actions: ['AXShowMenu'] }),
+        display: DISPLAY,
+      }),
+    ).toEqual({ ok: true });
+  });
+
   it('does not enforce the action list when the provider exposes none', () => {
     expect(
       preflightAction({

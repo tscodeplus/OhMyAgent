@@ -74,8 +74,9 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
     elementDoubleClick: true,
     backgroundControl: 'partial',
     pointClick: 'allowed',
-    // Shared across the three SSH platforms: the Windows and Linux action
-    // layers implement drag; macOS returns a clear unsupported result.
+    // Shared across the three SSH platforms: Windows, Linux and macOS all
+    // implement drag (macOS drives the real pointer behind the foreground
+    // guard).
     drag: 'allowed',
     textInput: 'semantic',
     keyboardInput: 'pidScoped',

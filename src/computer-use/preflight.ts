@@ -130,7 +130,11 @@ export function preflightAction(input: PreflightInput): PreflightResult {
 
   const support = ACTION_SUPPORT_TOKENS[action.type];
   const actions = element.actions ?? [];
-  if (support && actions.length > 0 && !actions.some((token) => support.test(token))) {
+  // A text role is a valid text-entry target even without an advertised
+  // action: macOS text areas expose only AXShowMenu, yet AXValue is settable.
+  const textRole =
+    action.type === 'type_text' && /text|editor|search|combo/i.test(element.role ?? '');
+  if (support && actions.length > 0 && !textRole && !actions.some((token) => support.test(token))) {
     return {
       ok: false,
       code: 'ELEMENT_NO_ACTION',
