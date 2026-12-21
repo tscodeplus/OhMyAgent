@@ -165,8 +165,11 @@ describe('SSHComputerUseProvider', () => {
 
     // Verify the commands were issued in the expected order
     const calls = mockPool.exec.mock.calls;
-    expect(calls[0][0]).toContain("command -v -- 'firefox'");
-    expect(calls[1][0]).toContain("nohup 'firefox'");
+    // The OS is detected once up front so the launch/verify steps can be
+    // platform-specific (open -g -a on macOS, command -v + nohup elsewhere).
+    expect(calls[0][0]).toContain('uname -s');
+    expect(calls[1][0]).toContain("command -v -- 'firefox'");
+    expect(calls[2][0]).toContain("nohup 'firefox'");
   });
 
   it('createLease rejects unsafe appName values before executing SSH commands', async () => {

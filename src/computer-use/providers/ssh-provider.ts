@@ -183,23 +183,29 @@ export class SSHComputerUseProvider implements ComputerUseProvider {
     let pid: number | undefined;
     let windowId: string | undefined;
     const appName = target.appName;
+    // Validate before any SSH command runs (injection guard).
+    if (appName) assertSafeAppName(appName);
 
+    const remoteOS = await this._detectRemoteOS();
     if (appName) {
-      assertSafeAppName(appName);
+      if (remoteOS === 'darwin') {
+        // macOS has no app command in PATH: LaunchServices launches by
+        // name, and -g keeps the launch in the background (no focus steal).
+        await this.sshPool.exec(`open -g -a ${quoteShellArg(appName)}`).catch(() => {});
+      } else {
+        // 1. Verify the application exists on the remote system.
+        try {
+          await this.sshPool.exec(`command -v -- ${quoteShellArg(appName)}`);
+        } catch {
+          throw new Error(`Application '${appName}' not found on remote system`);
+        }
 
-      // 1. Verify the application exists on the remote system.
-      try {
-        await this.sshPool.exec(`command -v -- ${quoteShellArg(appName)}`);
-      } catch {
-        throw new Error(`Application '${appName}' not found on remote system`);
+        // 2. Launch the application in the background.
+        await this.sshPool.exec(`nohup ${quoteShellArg(appName)} >/dev/null 2>&1 &`);
       }
-
-      // 2. Launch the application in the background.
-      await this.sshPool.exec(`nohup ${quoteShellArg(appName)} >/dev/null 2>&1 &`);
 
       // 3. Resolve the running process — platform-specific (wmctrl/xdotool
       // do not exist on macOS; pgrep exists on both).
-      const remoteOS = await this._detectRemoteOS();
       if (remoteOS === 'darwin') {
         // macOS: the AX tree is addressed by pid, so the pid is what
         // matters. pgrep -f matches the just-launched process (the remote

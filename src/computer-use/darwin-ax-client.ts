@@ -367,9 +367,14 @@ export class DarwinAxClient implements DarwinAxRequester {
         );
         this.consumedLines += 1;
         const parsed = parseDarwinAxResponse(res.stdout, ops.length);
-        const helperGone = parsed[0]?.error === 'SERVER_CRASHED';
-        if (helperGone && attempt === 0 && !this.stopped) {
-          this.logger?.debug('macOS AX helper is gone; restarting');
+        // A resident helper started before Accessibility was granted keeps
+        // answering kAXErrorAPIDisabled (the TCC decision is cached per
+        // process); a fresh process picks up the current state. Restart on
+        // both conditions once.
+        const needsRestart =
+          parsed[0]?.error === 'SERVER_CRASHED' || parsed.some((r) => r?.error === 'API_DISABLED');
+        if (needsRestart && attempt === 0 && !this.stopped) {
+          this.logger?.debug('macOS AX helper needs a restart (crashed or AX disabled)');
           this._markCrashed();
           continue;
         }
