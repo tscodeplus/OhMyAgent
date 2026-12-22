@@ -377,11 +377,12 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
   const groups = useMemo(() => groupInboxItems(items), [items]);
   const loadedIds = useMemo(() => items.map((item) => item.id), [items]);
 
-  // channel -> bot display name, straight from the API's per-channel counts.
+  // raw channel key -> bot display name, straight from the API's per-channel
+  // counts (keys keep the account suffix so each bot gets its own group label).
   const botNames = useMemo(() => {
-    const map = new Map<InboxChannel, string>();
+    const map = new Map<string, string>();
     for (const entry of channels) {
-      if (entry.bot_name) map.set(normalizeInboxChannel(entry.channel), entry.bot_name);
+      if (entry.bot_name) map.set(entry.channel, entry.bot_name);
     }
     return map;
   }, [channels]);
@@ -537,7 +538,11 @@ export default function InboxSidebar({ refreshKey, onChanged }: InboxSidebarProp
                           : toggleChannel(group.channel)
                       }
                       aria-expanded={!collapsed}
-                      title={group.channel === 'unknown' ? t('inbox.channels.unknownHint') : label}
+                      title={
+                        normalizeInboxChannel(group.channel) === 'unknown'
+                          ? t('inbox.channels.unknownHint')
+                          : label
+                      }
                       className="flex h-6 w-full items-center gap-1 rounded-md px-2 text-[11px] font-medium text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100"
                     >
                       {selection.selecting ? (

@@ -46,7 +46,7 @@ export function loadYamlFile(path: string, env?: EnvMap): Record<string, any> | 
   if (!existsSync(path)) return null;
   const raw = readFileSync(path, 'utf-8');
   const parsed = parseYaml(raw);
-  return interpolateEnv(parsed, env) as Record<string, any>;
+  return interpolateEnv(parsed, env) as Record<string, unknown>;
 }
 
 // ─── Helpers ───
@@ -1276,6 +1276,126 @@ function buildWorkersSection(workersCfg: unknown): unknown {
 }
 
 /**
+ * Map `channels.<type>.accounts` from YAML into the raw camelCase account list.
+ *
+ * Returns undefined when the key is absent so the legacy single-account fields
+ * stay the effective configuration (and the loader's raw shape stays identical
+ * for existing single-account files).
+ */
+function mapFeishuAccounts(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((entry, i) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    const label = `feishu?.accounts[${i}]`;
+    return {
+      id: str(a.id, '', `${label}?.id`),
+      name: str(a.name, '', `${label}?.name`),
+      enabled: yamlBool(a.enabled, true, `${label}?.enabled`),
+      appId: str(a.appId ?? a.app_id, '', `${label}?.appId??a.app_id`),
+      appSecret: str(a.appSecret ?? a.app_secret, '', `${label}?.appSecret??a.app_secret`),
+      botName: str(a.botName ?? a.bot_name, '', `${label}?.botName??a.bot_name`),
+      verificationToken: str(
+        a.verificationToken ?? a.verification_token,
+        '',
+        `${label}?.verificationToken??a.verification_token`,
+      ),
+      encryptKey: str(a.encryptKey ?? a.encrypt_key, '', `${label}?.encryptKey??a.encrypt_key`),
+      wsEnabled:
+        a.wsEnabled !== undefined || a.ws_enabled !== undefined
+          ? yamlBool(a.wsEnabled ?? a.ws_enabled, true, `${label}?.wsEnabled`)
+          : str(a.connection_mode ?? 'websocket', 'websocket') !== 'webhook',
+      region: str(a.region, 'feishu', `${label}?.region`),
+      allowedUsers: strList(a.allowedUsers ?? a.allowed_users, '', `${label}?.allowedUsers`),
+    };
+  });
+}
+
+function mapTelegramAccounts(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((entry, i) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    const label = `telegram?.accounts[${i}]`;
+    return {
+      id: str(a.id, '', `${label}?.id`),
+      name: str(a.name, '', `${label}?.name`),
+      enabled: yamlBool(a.enabled, true, `${label}?.enabled`),
+      botToken: str(a.botToken ?? a.bot_token, '', `${label}?.botToken`),
+      botName: str(a.botName ?? a.bot_name, '', `${label}?.botName`),
+      mode: str(a.mode, 'polling', `${label}?.mode`),
+      webhookUrl:
+        (a.webhookUrl ?? a.webhook_url)
+          ? str(a.webhookUrl ?? a.webhook_url, '', `${label}?.webhookUrl`)
+          : undefined,
+      webhookPort: num(a.webhookPort ?? a.webhook_port, 8443, `${label}?.webhookPort`),
+      webhookSecret:
+        (a.webhookSecret ?? a.webhook_secret)
+          ? str(a.webhookSecret ?? a.webhook_secret, '', `${label}?.webhookSecret`)
+          : undefined,
+      allowedUsers: strList(a.allowedUsers ?? a.allowed_users, '', `${label}?.allowedUsers`),
+      allowedGroups: strList(a.allowedGroups ?? a.allowed_groups, '', `${label}?.allowedGroups`),
+      proxyUrl:
+        (a.proxyUrl ?? a.proxy_url)
+          ? str(a.proxyUrl ?? a.proxy_url, '', `${label}?.proxyUrl`)
+          : undefined,
+      streamMode: str(a.streamMode ?? a.stream_mode, 'edit', `${label}?.streamMode`),
+      textLimit: num(a.textLimit ?? a.text_limit, 4096, `${label}?.textLimit`),
+      streamIntervalMs: num(
+        a.streamIntervalMs ?? a.stream_interval,
+        500,
+        `${label}?.streamIntervalMs`,
+      ),
+    };
+  });
+}
+
+function mapWechatAccounts(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((entry, i) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    const label = `wechat?.accounts[${i}]`;
+    return {
+      id: str(a.id, '', `${label}?.id`),
+      name: str(a.name, '', `${label}?.name`),
+      enabled: yamlBool(a.enabled, true, `${label}?.enabled`),
+      botToken:
+        (a.botToken ?? a.bot_token)
+          ? str(a.botToken ?? a.bot_token, '', `${label}?.botToken`)
+          : undefined,
+      apiBase:
+        str(a.apiBase ?? a.api_base, 'https://ilinkai.weixin.qq.com', `${label}?.apiBase`).trim() ||
+        'https://ilinkai.weixin.qq.com',
+      cursorDir:
+        (a.cursorDir ?? a.cursor_dir)
+          ? str(a.cursorDir ?? a.cursor_dir, '', `${label}?.cursorDir`)
+          : undefined,
+      textLimit: num(a.textLimit ?? a.text_limit, 2048, `${label}?.textLimit`),
+      aesKey:
+        (a.aesKey ?? a.aes_key) ? str(a.aesKey ?? a.aes_key, '', `${label}?.aesKey`) : undefined,
+      allowedUsers: strList(a.allowedUsers ?? a.allowed_users, '', `${label}?.allowedUsers`),
+    };
+  });
+}
+
+function mapQQAccounts(raw: unknown): unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.map((entry, i) => {
+    const a = (entry ?? {}) as Record<string, unknown>;
+    const label = `qq?.accounts[${i}]`;
+    return {
+      id: str(a.id, '', `${label}?.id`),
+      name: str(a.name, '', `${label}?.name`),
+      enabled: yamlBool(a.enabled, true, `${label}?.enabled`),
+      appId: str(a.appId ?? a.app_id, '', `${label}?.appId`),
+      clientSecret: str(a.clientSecret ?? a.client_secret, '', `${label}?.clientSecret`),
+      sandbox: yamlBool(a.sandbox, false, `${label}?.sandbox`),
+      allowedUsers: strList(a.allowedUsers ?? a.allowed_users, '', `${label}?.allowedUsers`),
+      allowedGroups: strList(a.allowedGroups ?? a.allowed_groups, '', `${label}?.allowedGroups`),
+      textLimit: num(a.textLimit ?? a.text_limit, 1500, `${label}?.textLimit`),
+    };
+  });
+}
+
+/**
  * Convert a parsed config.yaml object into the raw shape expected by configSchema.
  * Defaults are handled by the Zod schema — this function only maps keys.
  */
@@ -1297,6 +1417,10 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
   const telegram = channels?.telegram as YamlNode;
   const wechat = channels?.wechat as YamlNode;
   const qq = channels?.qq as YamlNode;
+  const feishuAccounts = mapFeishuAccounts(feishu?.accounts);
+  const telegramAccounts = mapTelegramAccounts(telegram?.accounts);
+  const wechatAccounts = mapWechatAccounts(wechat?.accounts);
+  const qqAccounts = mapQQAccounts(qq?.accounts);
 
   // Memory (section builder extracted to buildMemorySection)
   const memCfg = root.memory as YamlNode;
@@ -1347,6 +1471,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
       ),
       wsEnabled:
         str(feishu?.wsEnabled ?? feishu?.connection_mode ?? 'websocket', 'websocket') !== 'webhook',
+      ...(feishuAccounts !== undefined ? { accounts: feishuAccounts } : {}),
     },
 
     piAi: {
@@ -1392,10 +1517,11 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
     memory: buildMemorySection(memCfg),
 
     telegram:
-      yamlBool(telegram?.enabled, false, 'telegram?.enabled') &&
-      (telegram?.botToken || telegram?.bot_token)
+      telegramAccounts !== undefined ||
+      (yamlBool(telegram?.enabled, false, 'telegram?.enabled') &&
+        (telegram?.botToken || telegram?.bot_token))
         ? {
-            enabled: true,
+            enabled: yamlBool(telegram?.enabled, false, 'telegram?.enabled'),
             showToolCalls: yamlBool(
               telegram?.showToolCalls ?? telegram?.show_tool_calls,
               true,
@@ -1472,65 +1598,69 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
               500,
               'telegram?.streamIntervalMs??telegram?.stream_interval',
             ),
+            ...(telegramAccounts !== undefined ? { accounts: telegramAccounts } : {}),
           }
         : undefined,
 
-    wechat: yamlBool(wechat?.enabled, false, 'wechat?.enabled')
-      ? {
-          enabled: true,
-          showToolCalls: yamlBool(
-            wechat?.showToolCalls ?? wechat?.show_tool_calls,
-            true,
-            'wechat?.showToolCalls??wechat?.show_tool_calls',
-          ),
-          showSkillCalls: yamlBool(
-            wechat?.showSkillCalls ?? wechat?.show_skill_calls,
-            true,
-            'wechat?.showSkillCalls??wechat?.show_skill_calls',
-          ),
-          // Accept both camelCase (from WebUI) and snake_case (manual YAML)
-          botToken:
-            (wechat?.botToken ?? wechat?.bot_token)
-              ? str(
-                  wechat?.botToken ?? wechat?.bot_token,
-                  '',
-                  'wechat?.botToken??wechat?.bot_token',
-                )
-              : undefined,
-          apiBase:
-            str(
-              wechat?.apiBase ?? wechat?.api_base,
-              'https://ilinkai.weixin.qq.com',
-              'wechat?.apiBase??wechat?.api_base',
-            ).trim() || 'https://ilinkai.weixin.qq.com',
-          cursorDir: str(
-            wechat?.cursorDir ?? wechat?.cursor_dir,
-            './data/wechat',
-            'wechat?.cursorDir??wechat?.cursor_dir',
-          ),
-          textLimit: num(
-            wechat?.textLimit ?? wechat?.text_limit,
-            2048,
-            'wechat?.textLimit??wechat?.text_limit',
-          ),
-          aesKey:
-            (wechat?.aesKey ?? wechat?.aes_key)
-              ? str(wechat?.aesKey ?? wechat?.aes_key, '', 'wechat?.aesKey??wechat?.aes_key')
-              : undefined,
-          allowedUsers: strList(
-            wechat?.allowedUsers ?? wechat?.allowed_users,
-            '',
-            'wechat?.allowedUsers??wechat?.allowed_users',
-          ),
-        }
-      : undefined,
+    wechat:
+      wechatAccounts !== undefined || yamlBool(wechat?.enabled, false, 'wechat?.enabled')
+        ? {
+            enabled: yamlBool(wechat?.enabled, false, 'wechat?.enabled'),
+            showToolCalls: yamlBool(
+              wechat?.showToolCalls ?? wechat?.show_tool_calls,
+              true,
+              'wechat?.showToolCalls??wechat?.show_tool_calls',
+            ),
+            showSkillCalls: yamlBool(
+              wechat?.showSkillCalls ?? wechat?.show_skill_calls,
+              true,
+              'wechat?.showSkillCalls??wechat?.show_skill_calls',
+            ),
+            // Accept both camelCase (from WebUI) and snake_case (manual YAML)
+            botToken:
+              (wechat?.botToken ?? wechat?.bot_token)
+                ? str(
+                    wechat?.botToken ?? wechat?.bot_token,
+                    '',
+                    'wechat?.botToken??wechat?.bot_token',
+                  )
+                : undefined,
+            apiBase:
+              str(
+                wechat?.apiBase ?? wechat?.api_base,
+                'https://ilinkai.weixin.qq.com',
+                'wechat?.apiBase??wechat?.api_base',
+              ).trim() || 'https://ilinkai.weixin.qq.com',
+            cursorDir: str(
+              wechat?.cursorDir ?? wechat?.cursor_dir,
+              './data/wechat',
+              'wechat?.cursorDir??wechat?.cursor_dir',
+            ),
+            textLimit: num(
+              wechat?.textLimit ?? wechat?.text_limit,
+              2048,
+              'wechat?.textLimit??wechat?.text_limit',
+            ),
+            aesKey:
+              (wechat?.aesKey ?? wechat?.aes_key)
+                ? str(wechat?.aesKey ?? wechat?.aes_key, '', 'wechat?.aesKey??wechat?.aes_key')
+                : undefined,
+            allowedUsers: strList(
+              wechat?.allowedUsers ?? wechat?.allowed_users,
+              '',
+              'wechat?.allowedUsers??wechat?.allowed_users',
+            ),
+            ...(wechatAccounts !== undefined ? { accounts: wechatAccounts } : {}),
+          }
+        : undefined,
 
     qq:
-      yamlBool(qq?.enabled, false, 'qq?.enabled') &&
-      (qq?.appId || qq?.app_id) &&
-      (qq?.clientSecret || qq?.client_secret)
+      qqAccounts !== undefined ||
+      (yamlBool(qq?.enabled, false, 'qq?.enabled') &&
+        (qq?.appId || qq?.app_id) &&
+        (qq?.clientSecret || qq?.client_secret))
         ? {
-            enabled: true,
+            enabled: yamlBool(qq?.enabled, false, 'qq?.enabled'),
             showToolCalls: yamlBool(
               qq?.showToolCalls ?? qq?.show_tool_calls,
               true,
@@ -1560,6 +1690,7 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
               'qq?.allowedGroups??qq?.allowed_groups',
             ),
             textLimit: num(qq?.textLimit ?? qq?.text_limit, 1500, 'qq?.textLimit??qq?.text_limit'),
+            ...(qqAccounts !== undefined ? { accounts: qqAccounts } : {}),
           }
         : undefined,
 
@@ -1763,8 +1894,8 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
 function mapCustomProviders(yamlVal: unknown): CustomProviderConfig[] | undefined {
   if (!yamlVal || typeof yamlVal !== 'object') return undefined;
   const providers: CustomProviderConfig[] = [];
-  for (const [name, cfg] of Object.entries(yamlVal as Record<string, any>)) {
-    const p = cfg as Record<string, any>;
+  for (const [name, cfg] of Object.entries(yamlVal as Record<string, unknown>)) {
+    const p = cfg as Record<string, unknown>;
     if (!p.api_key || !p.base_url || !Array.isArray(p.models)) continue;
     const models: CustomModelConfig[] = p.models.map((m: any) => ({
       id: str(m.id, '', 'm.id'),
@@ -1799,8 +1930,8 @@ function mapProviderKeys(
 ): Record<string, { apiKey?: string; baseUrl?: string; accountId?: string }> {
   const result: Record<string, { apiKey?: string; baseUrl?: string; accountId?: string }> = {};
   if (!yamlVal || typeof yamlVal !== 'object') return result;
-  for (const [name, cfg] of Object.entries(yamlVal as Record<string, any>)) {
-    const c = cfg as Record<string, any>;
+  for (const [name, cfg] of Object.entries(yamlVal as Record<string, unknown>)) {
+    const c = cfg as Record<string, unknown>;
     result[name] = {
       apiKey: c.api_key ? str(c.api_key, '', 'c.api_key') : undefined,
       baseUrl: c.base_url ? str(c.base_url, '', 'c.base_url') : undefined,
@@ -2083,12 +2214,12 @@ function toYamlComputerUseDevices(raw: unknown): Record<string, unknown> | undef
 function mapAgents(yamlVal: unknown): AgentConfig[] | undefined {
   if (!yamlVal || typeof yamlVal !== 'object') return undefined;
   const agents: AgentConfig[] = [];
-  for (const [id, a] of Object.entries(yamlVal as Record<string, any>)) {
-    const o = a as Record<string, any>;
-    const modelCfg = o.model as Record<string, any> | undefined;
-    const toolsCfg = o.tools as Record<string, any> | undefined;
-    const spawnCfg = o.spawn as Record<string, any> | undefined;
-    const extCfg = o.extensions as Record<string, any> | undefined;
+  for (const [id, a] of Object.entries(yamlVal as Record<string, unknown>)) {
+    const o = a as Record<string, unknown>;
+    const modelCfg = o.model as Record<string, unknown> | undefined;
+    const toolsCfg = o.tools as Record<string, unknown> | undefined;
+    const spawnCfg = o.spawn as Record<string, unknown> | undefined;
+    const extCfg = o.extensions as Record<string, unknown> | undefined;
     agents.push({
       id,
       name: str(o.name, id, 'o.name'),

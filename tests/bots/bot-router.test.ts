@@ -129,6 +129,43 @@ describe('BotRouter.resolve', () => {
     expect(router.resolve('feishu', 'oc_random')).toBeUndefined();
   });
 
+  it('prefers an account-scoped binding over a base-channel binding', () => {
+    const repo = new BotRepository(openMemoryDb());
+    seedBot(repo, 'base');
+    seedBot(repo, 'sales');
+    repo.bind({ channel: 'telegram', chatId: '123', botId: 'base' });
+    repo.bind({ channel: 'telegram:sales', chatId: '123', botId: 'sales' });
+    const router = new BotRouter({ botRepository: repo, logger: asLogger(makeLogger()) });
+
+    expect(router.resolve('telegram:sales', '123')?.id).toBe('sales');
+    // Another account (or the legacy bare channel) still uses the base binding.
+    expect(router.resolve('telegram', '123')?.id).toBe('base');
+    expect(router.resolve('telegram:support', '123')?.id).toBe('base');
+  });
+
+  it('does not let one account inherit another account-scoped binding', () => {
+    const repo = new BotRepository(openMemoryDb());
+    seedBot(repo, 'sales');
+    repo.bind({ channel: 'telegram:sales', chatId: '*', botId: 'sales' });
+    const router = new BotRouter({ botRepository: repo, logger: asLogger(makeLogger()) });
+
+    expect(router.resolve('telegram:sales', '999')?.id).toBe('sales');
+    expect(router.resolve('telegram:support', '999')).toBeUndefined();
+    expect(router.resolve('telegram', '999')).toBeUndefined();
+  });
+
+  it('allows an account-scoped wildcard to override a base exact binding', () => {
+    const repo = new BotRepository(openMemoryDb());
+    seedBot(repo, 'base');
+    seedBot(repo, 'sales');
+    repo.bind({ channel: 'telegram', chatId: '123', botId: 'base' });
+    repo.bind({ channel: 'telegram:sales', chatId: ANY_CHAT, botId: 'sales' });
+    const router = new BotRouter({ botRepository: repo, logger: asLogger(makeLogger()) });
+
+    expect(router.resolve('telegram:sales', '123')?.id).toBe('sales');
+    expect(router.resolve('telegram', '123')?.id).toBe('base');
+  });
+
   it('lets an exact IM chat binding override the channel wildcard', () => {
     const repo = new BotRepository(openMemoryDb());
     seedBot(repo, 'dev');

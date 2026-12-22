@@ -203,6 +203,30 @@ describe('channel capabilities', () => {
     expect(channelCapability('wechat').canProactive).toBe(false);
   });
 
+  it('resolves account-scoped channel keys through the base channel capability', () => {
+    expect(channelCapability('qq:ops').passiveWindowMs).toBe(PASSIVE_WINDOW_MS);
+    expect(channelCapability('wechat:ops').canProactive).toBe(false);
+    expect(channelCapability('feishu:sales').rendersMarkdown).toBe(true);
+    expect(
+      decideJobUpdateMode({
+        channel: 'qq:ops',
+        phase: 'progress',
+        triggerMsgId: 'om_1',
+        startedAt: STARTED_AT,
+        now: STARTED_AT + 1_000,
+      }),
+    ).toBe('passive');
+    expect(
+      decideJobUpdateMode({
+        channel: 'qq:ops',
+        phase: 'progress',
+        triggerMsgId: 'om_1',
+        startedAt: STARTED_AT,
+        now: STARTED_AT + PASSIVE_WINDOW_MS + 1,
+      }),
+    ).toBe('skip');
+  });
+
   it('describes editable channels as editable', () => {
     for (const channel of ['telegram', 'feishu', 'webui']) {
       expect(CHANNEL_CAPABILITIES[channel]?.canEdit).toBe(true);

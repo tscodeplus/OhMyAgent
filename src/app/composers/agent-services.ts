@@ -17,6 +17,8 @@ import {
   renderApprovalResultCard,
 } from '../../../extensions/channel-feishu/render/approval-card-renderer.js';
 import { createFeishuApprovalUiPort } from '../../../extensions/channel-feishu/render/approval-ui-port-feishu.js';
+import { baseChannel } from '../../channel/channel-accounts.js';
+import type { ApprovalUiPort } from '../../agent/approval-ui-port.js';
 import { OrchestratorImpl } from '../../orchestrator/orchestrator.js';
 import { InMemoryAgentRunStore } from '../../orchestrator/agent-run-store.js';
 import { InMemoryTaskRunStore } from '../../orchestrator/task-run-store.js';
@@ -56,6 +58,11 @@ export interface AgentServicesInput {
   policyCenter?: import('../../policy/policy-center.js').PolicyCenter;
   /** Undefined when the Feishu channel is disabled or has no credentials. */
   feishuClient?: import('../../../extensions/channel-feishu/feishu-client.js').FeishuClient;
+  /** All Feishu account clients keyed by channel key (`feishu` / `feishu:<id>`). */
+  feishuClients?: Map<
+    string,
+    import('../../../extensions/channel-feishu/feishu-client.js').FeishuClient
+  >;
   replyApprovalRegistry: any;
   approvalRequestRepo: any;
   approvalDecisionRepository: any;
@@ -96,6 +103,7 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
     approvalGate,
     policyCenter,
     feishuClient,
+    feishuClients,
     replyApprovalRegistry,
     approvalRequestRepo,
     approvalResolution,
@@ -123,9 +131,37 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
 
   // The port is only useful with a client; without one there is nothing to
   // render approvals into and the agent layer falls back to its own path.
-  const approvalPort = feishuClient
-    ? createFeishuApprovalUiPort({ feishuClient, registry: replyApprovalRegistry })
-    : undefined;
+  // With multiple Feishu accounts the port picks the client that owns the
+  // turn's channel key (legacy key `feishu` / named `feishu:<id>`).
+  const approvalPorts = new Map<string, ApprovalUiPort>();
+  if (feishuClients && feishuClients.size > 0) {
+    for (const [key, client] of feishuClients) {
+      approvalPorts.set(
+        key,
+        createFeishuApprovalUiPort({ feishuClient: client, registry: replyApprovalRegistry }),
+      );
+    }
+  } else if (feishuClient) {
+    approvalPorts.set(
+      'feishu',
+      createFeishuApprovalUiPort({ feishuClient, registry: replyApprovalRegistry }),
+    );
+  }
+  const defaultApprovalKey = approvalPorts.has('feishu')
+    ? 'feishu'
+    : approvalPorts.keys().next().value;
+  const approvalPort: ApprovalUiPort | undefined =
+    approvalPorts.size > 0
+      ? {
+          getSession(ctx, cache) {
+            const key =
+              ctx.channel && approvalPorts.has(ctx.channel)
+                ? ctx.channel
+                : (defaultApprovalKey as string);
+            return approvalPorts.get(key)!.getSession(ctx, cache);
+          },
+        }
+      : undefined;
 
   // ── User Question Store (shared across all channels for ask_user_question tool) ──
   // Questions wait indefinitely — no auto-timeout. Escape hatches: any new
@@ -396,12 +432,26 @@ export function createAgentServices(input: AgentServicesInput): AgentServicesRes
     logger.info('Harness LLM caller wired');
   }
 
+  const pickFeishuClient = (channelKey?: string) => {
+    if (channelKey) {
+      const direct = feishuClients?.get(channelKey);
+      if (direct) return direct;
+      if (baseChannel(channelKey) === 'feishu') {
+        const legacy = feishuClients?.get('feishu');
+        if (legacy) return legacy;
+        const first = feishuClients?.values().next().value;
+        if (first) return first;
+      }
+    }
+    return feishuClient;
+  };
+
   const agentService = new AgentService(
     agentFactory,
-    (chatId: string, messageId?: string, agentId?: string) => {
+    (chatId: string, messageId?: string, agentId?: string, channelKey?: string) => {
       const agentName = agentId ? agentManager.get(agentId)?.name : undefined;
       return new ReplyDispatcher({
-        feishuClient,
+        feishuClient: pickFeishuClient(channelKey),
         chatId,
         messageId,
         model: modelName,

@@ -1,18 +1,26 @@
 import type { InboxChannel, InboxSessionSummary } from '../../types/inbox';
 
-/** Channels this build knows how to label, in sidebar display order. */
-const KNOWN_CHANNELS: InboxChannel[] = ['feishu', 'telegram', 'wechat', 'qq', 'webui', 'cron'];
+/** Base channel types this build knows how to label, in sidebar display order. */
+const KNOWN_CHANNELS = ['feishu', 'telegram', 'wechat', 'qq', 'webui', 'cron'] as const;
+type KnownChannel = (typeof KNOWN_CHANNELS)[number] | 'unknown';
 
 /** Fixed order for the sidebar groups (`unknown` last) — stable across refreshes. */
-const INBOX_CHANNEL_ORDER: InboxChannel[] = [...KNOWN_CHANNELS, 'unknown'];
+const INBOX_CHANNEL_ORDER: KnownChannel[] = [...KNOWN_CHANNELS, 'unknown'];
 
-/** Narrow the raw `channel` string from the API to a label-able channel. */
-export function normalizeInboxChannel(channel: string): InboxChannel {
-  return (KNOWN_CHANNELS as string[]).includes(channel) ? (channel as InboxChannel) : 'unknown';
+/** Base channel type of a raw channel key (`telegram:<id>` → `telegram`). */
+export function inboxChannelBase(channel: string): string {
+  const idx = channel.indexOf(':');
+  return idx === -1 ? channel : channel.slice(0, idx);
+}
+
+/** Narrow the raw `channel` string from the API to a label-able base channel. */
+export function normalizeInboxChannel(channel: string): KnownChannel {
+  const base = inboxChannelBase(channel);
+  return (KNOWN_CHANNELS as readonly string[]).includes(base) ? (base as KnownChannel) : 'unknown';
 }
 
 /** i18n key of the channel's display name. */
-export const INBOX_CHANNEL_LABEL_KEY: Record<InboxChannel, string> = {
+export const INBOX_CHANNEL_LABEL_KEY: Record<KnownChannel, string> = {
   feishu: 'inbox.channels.feishu',
   telegram: 'inbox.channels.telegram',
   wechat: 'inbox.channels.wechat',
@@ -26,21 +34,21 @@ export const INBOX_CHANNEL_LABEL_KEY: Record<InboxChannel, string> = {
  * Label for a channel group or badge.
  *
  * "小书 · 飞书" once the channel has a configured bot name, the plain channel
- * name otherwise. Separator is the middle dot, not a hyphen: the sidebar already
- * uses "-" for "agent - message" labels, and two different separators in one
- * list read as the same thing.
+ * name otherwise. `channel` may be an account-scoped raw key; the label always
+ * names the base channel type.
  */
 export function channelLabel(
   t: (key: string) => string,
-  channel: InboxChannel,
+  channel: string,
   botName?: string,
 ): string {
-  const plain = t(INBOX_CHANNEL_LABEL_KEY[channel]);
+  const base = normalizeInboxChannel(channel);
+  const plain = t(INBOX_CHANNEL_LABEL_KEY[base]);
   return botName ? `${botName} · ${plain}` : plain;
 }
 
 /** Badge palette for the read-only transcript header. */
-export const INBOX_CHANNEL_BADGE_CLASS: Record<InboxChannel, string> = {
+export const INBOX_CHANNEL_BADGE_CLASS: Record<KnownChannel, string> = {
   feishu: 'bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300',
   telegram: 'bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300',
   wechat: 'bg-green-50 text-green-700 dark:bg-green-950/50 dark:text-green-300',
@@ -51,28 +59,36 @@ export const INBOX_CHANNEL_BADGE_CLASS: Record<InboxChannel, string> = {
 };
 
 export interface InboxGroup {
+  /** Raw channel key — account-scoped keys stay separate groups. */
   channel: InboxChannel;
   items: InboxSessionSummary[];
 }
 
 /**
- * Groups inbox rows per channel. A group only exists when it has items, rows
- * inside a group are newest first, and groups keep a fixed channel order so the
- * sidebar does not reshuffle when the server re-sorts or a channel goes empty.
+ * Groups inbox rows per raw channel key. A group only exists when it has
+ * items, rows inside a group are newest first, and groups keep a fixed channel
+ * order (then account key) so the sidebar does not reshuffle when the server
+ * re-sorts or a channel goes empty.
  */
 export function groupInboxItems(items: InboxSessionSummary[]): InboxGroup[] {
-  const byChannel = new Map<InboxChannel, InboxSessionSummary[]>();
+  const byChannel = new Map<string, InboxSessionSummary[]>();
   for (const item of items) {
-    const channel = normalizeInboxChannel(item.channel);
+    const channel = item.channel || 'unknown';
     const bucket = byChannel.get(channel);
     if (bucket) bucket.push(item);
     else byChannel.set(channel, [item]);
   }
 
+  const orderOf = (channel: string): number => {
+    const base = normalizeInboxChannel(channel);
+    const idx = INBOX_CHANNEL_ORDER.indexOf(base);
+    return idx === -1 ? INBOX_CHANNEL_ORDER.length : idx;
+  };
+
   const groups: InboxGroup[] = [];
-  for (const channel of INBOX_CHANNEL_ORDER) {
-    const bucket = byChannel.get(channel);
-    if (!bucket || bucket.length === 0) continue;
+  const keys = [...byChannel.keys()].sort((a, b) => orderOf(a) - orderOf(b) || a.localeCompare(b));
+  for (const channel of keys) {
+    const bucket = byChannel.get(channel)!;
     bucket.sort((a, b) => b.updated_at - a.updated_at);
     groups.push({ channel, items: bucket });
   }
@@ -81,8 +97,6 @@ export function groupInboxItems(items: InboxSessionSummary[]): InboxGroup[] {
 
 /** Row label: title, falling back to the last message preview, then the chat id. */
 export function inboxItemLabel(item: InboxSessionSummary, emptyLabel?: string): string {
-  // A conversation opened with /new but not written to yet has neither title nor
-  // preview; falling through to the transport handle would show a raw `oc_…` id.
   return (
     item.title ||
     item.preview ||

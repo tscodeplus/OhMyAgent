@@ -747,7 +747,10 @@ function titleFromText(text: string): string {
 
 /** Session channels we recognise; `unknown` is dropped rather than stored. */
 function asChannel(channel: string): Note['channel'] {
-  return ['feishu', 'telegram', 'wechat', 'qq', 'webui', 'cron'].includes(channel)
-    ? (channel as Note['channel'])
+  // Account-scoped channel keys (`telegram:<id>`) store the base channel type;
+  // the account is still recoverable from the session/channel scope key.
+  const base = channel.includes(':') ? channel.slice(0, channel.indexOf(':')) : channel;
+  return ['feishu', 'telegram', 'wechat', 'qq', 'webui', 'cron'].includes(base)
+    ? (base as Note['channel'])
     : null;
 }

@@ -1,15 +1,16 @@
 /**
  * channel-wechat extension entry point.
  *
- * Registers a ChannelAdapter that bridges Tencent iLink protocol messages
- * into OhMyAgent's unified channel/agent pipeline.
+ * Registers one ChannelAdapter per configured WeChat account. Legacy configs
+ * (`channels.wechat.botToken` etc.) are treated as the implicit `default`
+ * account (channel key `wechat`); `channels.wechat.accounts[]` entries get
+ * `<id>` keys (`wechat:<id>`) with isolated pollers, cursor dirs, token caches
+ * and sessions.
  *
- * Supports two modes:
- * 1. **Auto-start** — a `botToken` is present in config; the poller starts
- *    immediately on `adapter.start()`.
- * 2. **QR login** — no `botToken` yet; REST endpoints are registered on the
- *    Fastify server for QR code generation, scan-status polling, and bot
- *    activation (POST /wechat/login, /wechat/login/poll, /wechat/login/start).
+ * Supports two modes per account:
+ * 1. **Auto-start** — a `botToken` is present; the poller starts on `start()`.
+ * 2. **QR login** — REST endpoints on the Fastify server generate a QR, poll it
+ *    and activate the token into the selected account.
  */
 
 import type { ExtensionAPI } from '../../src/extensions/types.js';
@@ -28,15 +29,37 @@ import { sendReply as sendWechatReply } from './send-message.js';
 import { sendChunkedText } from './wechat-sender.js';
 import { notifyStop } from './wechat-api.js';
 import { i18n } from '../../src/i18n/index.js';
+import { DEFAULT_ACCOUNT_ID, resolveWechatAccounts } from '../../src/channel/channel-accounts.js';
+import {
+  applyConfigObject,
+  mutateConfigYaml,
+  readConfigObject,
+} from '../../src/app/webui/yaml-mutation.js';
+import { resetConfig } from '../../src/app/config.js';
+
+interface WechatAccountState {
+  id: string;
+  key: string;
+  name: string;
+  enabled: boolean;
+  /** True when this account came from the legacy flat section. */
+  legacy: boolean;
+  config: WechatConfig;
+  poller: WechatPoller | null;
+  started: boolean;
+  pendingStart: Promise<void> | null;
+  /** Serialises activations for this account (concurrent QR confirms). */
+  activationChain: Promise<void>;
+}
 
 export default function (api: ExtensionAPI) {
   const config = api.getConfig();
   const logger = api.getLogger();
 
-  // WeChat uses a two-phase startup:
-  // 1. Always register QR login routes (even without botToken / enabled=false)
-  // 2. The channel adapter starts only after a token is obtained
-  const wechatConfig = resolveWechatConfig(config.wechat ?? {});
+  const resolvedAccounts = resolveWechatAccounts(config.wechat);
+  const hasAccountsArray = Array.isArray(
+    (config.wechat as { accounts?: unknown } | undefined)?.accounts,
+  );
 
   // Get shared services
   const agentService = api.getService<AgentService>('agentService');
@@ -49,8 +72,6 @@ export default function (api: ExtensionAPI) {
   const commandDeps = api.getService<CommandDeps>('commandDeps');
 
   // Build a safe CommandDeps fallback when the real one is unavailable.
-  // SAFETY: agentService is the same concrete AgentService instance; CommandDeps
-  // narrows it opaquely so the tool layer cannot depend on its concrete type here.
   const deps: CommandDeps | undefined = commandDeps ?? {
     agentService: agentService as unknown as CommandDeps['agentService'],
     skillRegistry: undefined,
@@ -60,19 +81,166 @@ export default function (api: ExtensionAPI) {
     extensionManager: undefined,
   };
 
-  // Register WeChat cron delivery client
+  const states: WechatAccountState[] = resolvedAccounts.map((account) => ({
+    id: account.id,
+    key: account.key,
+    name: account.name,
+    enabled: account.enabled,
+    legacy: !hasAccountsArray,
+    config: resolveWechatConfig(account.config),
+    poller: null,
+    started: false,
+    pendingStart: null,
+    activationChain: Promise.resolve(),
+  }));
+
+  // Legacy path: ensure there is always at least one state so the QR routes
+  // stay usable before any account is configured.
+  if (states.length === 0 && !hasAccountsArray) {
+    states.push({
+      id: DEFAULT_ACCOUNT_ID,
+      key: 'wechat',
+      name: DEFAULT_ACCOUNT_ID,
+      enabled: true,
+      legacy: true,
+      config: resolveWechatConfig({}),
+      poller: null,
+      started: false,
+      pendingStart: null,
+      activationChain: Promise.resolve(),
+    });
+  }
+
+  async function persistActivation(state: WechatAccountState, botToken: string): Promise<void> {
+    if (state.legacy) {
+      try {
+        const fs = await import('node:fs/promises');
+        const envPath = '.env';
+        let envContent = '';
+        try {
+          envContent = await fs.readFile(envPath, 'utf-8');
+        } catch {
+          logger.warn('No existing .env file to read for WeChat token update');
+        }
+        const newLine = `WECHAT_BOT_TOKEN=${botToken}`;
+        if (envContent.includes('WECHAT_BOT_TOKEN=')) {
+          envContent = envContent.replace(/WECHAT_BOT_TOKEN=.*/g, () => newLine);
+        } else {
+          envContent += '\n' + newLine + '\n';
+        }
+        await fs.writeFile(envPath, envContent, 'utf-8');
+        // Keep the live process env in step so loadConfig() sees the token
+        // immediately (the env watcher is asynchronous).
+        process.env.WECHAT_BOT_TOKEN = botToken;
+        resetConfig();
+        logger.info('WeChat bot token persisted to .env');
+      } catch (e) {
+        logger.warn({ err: e }, 'Failed to persist WeChat token to .env');
+      }
+      return;
+    }
+
+    // Named account: write the token into config.yaml's accounts entry so a
+    // restart keeps the QR login result without a separate WebUI save.
+    try {
+      await mutateConfigYaml((doc) => {
+        const root = readConfigObject(doc);
+        const channels = (root.channels ?? {}) as Record<string, unknown>;
+        const wechat = (channels.wechat ?? {}) as Record<string, unknown>;
+        const accounts = Array.isArray(wechat.accounts)
+          ? (wechat.accounts as Array<Record<string, unknown>>)
+          : [];
+        const entry = accounts.find((a) => a.id === state.id);
+        if (entry) entry.botToken = botToken;
+        applyConfigObject(doc, root);
+      });
+      logger.info({ accountId: state.id }, 'WeChat bot token persisted to config.yaml');
+    } catch (e) {
+      logger.warn({ err: e, accountId: state.id }, 'Failed to persist WeChat token to config.yaml');
+    }
+  }
+
+  async function restartPoller(
+    state: WechatAccountState,
+    botToken: string,
+    source: string,
+    persist: boolean,
+  ): Promise<void> {
+    state.config.botToken = botToken;
+    if (persist) await persistActivation(state, botToken);
+
+    if (!state.enabled) {
+      logger.info(
+        { accountKey: state.key, source },
+        'WeChat account is disabled — token saved, poller not started',
+      );
+      return;
+    }
+
+    await state.pendingStart?.catch(() => {
+      /* the failed start logged itself */
+    });
+    const old = state.poller;
+    if (old) {
+      try {
+        old.stop();
+      } catch {
+        logger.warn({ accountId: state.id }, 'Failed to stop old WeChat poller during restart');
+      }
+      state.poller = null;
+    }
+    const p = await startWechatBot(
+      state.config,
+      agentService!,
+      deps,
+      logger,
+      api,
+      state.key,
+      (info) => {
+        logger.warn(
+          { ...info, accountId: state.id },
+          'WeChat session expired — poller stopped, re-authenticate via QR login (/wechat/login)',
+        );
+        state.poller = null;
+        state.started = false;
+      },
+    );
+    state.poller = p;
+    state.started = true;
+    logger.info({ accountId: state.id, source }, 'WeChat bot started');
+  }
+
+  function activateState(
+    state: WechatAccountState,
+    botToken: string,
+    source: string,
+  ): Promise<void> {
+    const run = state.activationChain.then(
+      () => restartPoller(state, botToken, source, true),
+      () => restartPoller(state, botToken, source, true),
+    );
+    state.activationChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  // Register WeChat cron delivery client per account
   const cronRegistry = api.getService<CronDeliveryRegistry>('cronDeliveryRegistry');
-  if (cronRegistry) {
-    cronRegistry.register('wechat', {
+  for (const state of states) {
+    if (!cronRegistry) break;
+    if (!state.enabled) continue;
+    cronRegistry.register(state.key, {
       async deliver({ chatId, text, modelLabel, agentName, footer: footerConfig }) {
-        if (!wechatConfig.botToken) {
+        if (!state.config.botToken) {
           logger.warn('Cannot deliver cron result - WeChat bot token not available');
           return;
         }
-        const tokenEntry = getTokenForCron(chatId);
+        const tokenEntry = getTokenForCron(chatId, state.key);
         if (!tokenEntry) {
           logger.warn(
-            { chatId },
+            { chatId, accountKey: state.key },
             'Cannot deliver cron result - no valid WeChat context token (expired or never received)',
           );
           return;
@@ -83,69 +251,59 @@ export default function (api: ExtensionAPI) {
         parts.push(new Date().toLocaleString('zh-CN'));
         const footer = `\n\n${parts.join(' · ')}`;
         const sent = await sendChunkedText(
-          wechatConfig.apiBase,
-          wechatConfig.botToken,
+          state.config.apiBase,
+          state.config.botToken,
           tokenEntry.toUserId,
           tokenEntry.token,
           text + footer,
-          wechatConfig.textLimit,
+          state.config.textLimit,
           logger,
         );
         if (sent.length === 0) {
           throw new Error('WeChat cron delivery: all chunks failed to send');
         }
       },
-      /**
-       * Job progress/completion (MyDocs/BOT_TASK_DISPLAY_REDESIGN.md §18).
-       *
-       * WeChat can only answer the user's last message, so there is no
-       * proactive push: the update goes out with the stored context token for
-       * this chat. When there is no valid token the send fails loudly instead of
-       * returning quietly, so the bot runtime queues the result and delivers it
-       * on the chat's next inbound message rather than losing it.
-       */
       async deliverJobUpdate({ chatId, text }) {
-        if (!wechatConfig.botToken) {
+        if (!state.config.botToken) {
           throw new Error('WeChat job update: bot token not available');
         }
-        const tokenEntry = getTokenForCron(chatId);
+        const tokenEntry = getTokenForCron(chatId, state.key);
         if (!tokenEntry) {
           throw new Error(`WeChat job update: no valid context token for chat '${chatId}'`);
         }
         const sent = await sendChunkedText(
-          wechatConfig.apiBase,
-          wechatConfig.botToken,
+          state.config.apiBase,
+          state.config.botToken,
           tokenEntry.toUserId,
           tokenEntry.token,
           text,
-          wechatConfig.textLimit,
+          state.config.textLimit,
           logger,
         );
         if (sent.length === 0) {
           throw new Error('WeChat job update: all chunks failed to send');
         }
       },
-      // Plain-text one-liner without the result/footer chrome (system notice).
       async deliverNotice({ chatId, text }) {
-        if (!wechatConfig.botToken) {
+        if (!state.config.botToken) {
           logger.warn('Cannot deliver notice - WeChat bot token not available');
           return;
         }
-        const tokenEntry = getTokenForCron(chatId);
+        const tokenEntry = getTokenForCron(chatId, state.key);
         if (!tokenEntry) {
           logger.warn(
-            { chatId },
+            { chatId, accountKey: state.key },
             'Cannot deliver notice - no valid WeChat context token (expired or never received)',
           );
           return;
         }
         const sent = await sendChunkedText(
-          wechatConfig.apiBase,
-          wechatConfig.botToken,
+          state.config.apiBase,
+          state.config.botToken,
           tokenEntry.toUserId,
           tokenEntry.token,
           text,
-          wechatConfig.textLimit,
+          state.config.textLimit,
           logger,
         );
         if (sent.length === 0) {
@@ -153,124 +311,101 @@ export default function (api: ExtensionAPI) {
         }
       },
     });
-    logger.info('WeChat cron delivery client registered');
   }
-
-  // ── Module-level state ──
-  let poller: WechatPoller | null = null;
-  let started = false;
-  /**
-   * In-flight startWechatBot() from adapter.start(). Until it resolves,
-   * `poller` is still null — an activation that reads `poller` in that window
-   * would conclude "no poller running" and start a SECOND long-poller sharing
-   * the same cursor file (each overwriting the other's cursor every poll).
-   */
-  let pendingStart: Promise<WechatPoller> | null = null;
+  if (cronRegistry) logger.info('WeChat cron delivery client(s) registered');
 
   // ── QR code login REST endpoints (always registered for initial auth / re-auth) ──
   if (server) {
-    registerQrRoutes(
-      server,
-      wechatConfig,
-      logger,
-      agentService,
-      deps,
-      api,
-      () => poller,
-      (p) => {
-        poller = p;
-      },
-      () => pendingStart,
-    );
+    registerQrRoutes(server, states, logger, agentService, deps, api, activateState);
   }
 
-  // ── ChannelAdapter ──
-  const adapter: ChannelAdapter = {
-    id: 'wechat',
+  // ── ChannelAdapters (one per account) ──
+  for (const state of states) {
+    const adapter: ChannelAdapter = {
+      id: state.key,
 
-    async start(): Promise<void> {
-      if (started) {
-        logger.warn('WeChat adapter already started');
-        return;
-      }
-
-      if (wechatConfig.botToken) {
-        const starting = startWechatBot(wechatConfig, agentService, deps, logger, api, () => {
-          // Session expired (errcode -14): the poller stopped itself. Clear the
-          // handle so adapter status reflects reality and re-auth goes through
-          // the QR login routes (report #11h — channel used to go silent).
-          poller = null;
-          started = false;
-        });
-        pendingStart = starting;
-        starting
-          .then((p) => {
-            poller = p;
-            started = true;
-          })
-          .catch((err: unknown) => {
-            logger.error({ err }, 'Failed to start WeChat bot');
-          })
-          .finally(() => {
-            pendingStart = null;
-          });
-      } else {
-        logger.info('WeChat bot token not set — waiting for QR login');
-      }
-    },
-
-    async stop(): Promise<void> {
-      // Notify iLink that bot is stopping
-      if (wechatConfig.botToken) {
-        try {
-          await notifyStop(wechatConfig.apiBase, wechatConfig.botToken);
-        } catch (err: unknown) {
-          logger.warn({ err }, 'Failed to notify stop');
+      async start(): Promise<void> {
+        if (!state.enabled) {
+          logger.info({ accountKey: state.key }, 'WeChat account disabled, not starting');
+          return;
         }
-      }
+        if (state.started) {
+          logger.warn({ accountKey: state.key }, 'WeChat adapter already started');
+          return;
+        }
 
-      if (poller) {
-        poller.stop();
-        poller = null;
-      }
-      started = false;
-    },
+        if (state.config.botToken) {
+          const starting = restartPoller(state, state.config.botToken, 'config startup', false);
+          state.pendingStart = starting;
+          starting
+            .catch((err: unknown) => {
+              logger.error({ err, accountKey: state.key }, 'Failed to start WeChat bot');
+            })
+            .finally(() => {
+              state.pendingStart = null;
+            });
+        } else {
+          logger.info({ accountKey: state.key }, 'WeChat bot token not set — waiting for QR login');
+        }
+      },
 
-    onReceive(_handler: (ctx: ChannelContext) => Promise<void>): void {
-      // Handlers are wired in startWechatBot() via setupMessageHandlers.
-    },
+      async stop(): Promise<void> {
+        // Wait for an in-flight start before stopping, or a poller could land
+        // after shutdown (the adapter used to leak one across a restart).
+        await state.pendingStart?.catch(() => {});
+        // Notify iLink that bot is stopping
+        if (state.config.botToken) {
+          try {
+            await notifyStop(state.config.apiBase, state.config.botToken);
+          } catch (err: unknown) {
+            logger.warn({ err, accountKey: state.key }, 'Failed to notify stop');
+          }
+        }
 
-    async sendReply(ctx: ChannelContext, reply: ReplyContent): Promise<void> {
-      const contextToken = ctx.message.replyMeta?.contextToken as string | undefined;
-      const toUserId = ctx.message.replyMeta?.fromUserId as string | undefined;
+        if (state.poller) {
+          state.poller.stop();
+          state.poller = null;
+        }
+        state.started = false;
+      },
 
-      if (!contextToken || !toUserId) {
-        logger.warn(
-          { replyMeta: ctx.message.replyMeta },
-          'Cannot determine context token or user ID for WeChat reply',
+      onReceive(_handler: (ctx: ChannelContext) => Promise<void>): void {
+        // Handlers are wired in startWechatBot() via setupMessageHandlers.
+      },
+
+      async sendReply(ctx: ChannelContext, reply: ReplyContent): Promise<void> {
+        const contextToken = ctx.message.replyMeta?.contextToken as string | undefined;
+        const toUserId = ctx.message.replyMeta?.fromUserId as string | undefined;
+
+        if (!contextToken || !toUserId) {
+          logger.warn(
+            { replyMeta: ctx.message.replyMeta },
+            'Cannot determine context token or user ID for WeChat reply',
+          );
+          return;
+        }
+
+        if (!state.config.botToken) {
+          logger.warn({ accountKey: state.key }, 'WeChat bot token not available for reply');
+          return;
+        }
+
+        await sendWechatReply(
+          state.config.apiBase,
+          state.config.botToken,
+          reply,
+          contextToken,
+          toUserId,
+          state.config,
+          logger,
         );
-        return;
-      }
+      },
+    };
 
-      if (!wechatConfig.botToken) {
-        logger.warn('WeChat bot token not available for reply');
-        return;
-      }
+    api.registerChannel(adapter);
+  }
 
-      await sendWechatReply(
-        wechatConfig.apiBase,
-        wechatConfig.botToken,
-        reply,
-        contextToken,
-        toUserId,
-        wechatConfig,
-        logger,
-      );
-    },
-  };
-
-  api.registerChannel(adapter);
-  logger.info('channel-wechat registered');
+  logger.info({ accounts: states.map((s) => s.key) }, 'channel-wechat registered');
 }
 
 // ---------------------------------------------------------------------------
@@ -287,24 +422,26 @@ function watchClientDisconnect(reply: FastifyReply, controller: AbortController)
   return () => response.off('close', onClose);
 }
 
+function findTargetState(
+  states: WechatAccountState[],
+  accountRef: unknown,
+): WechatAccountState | undefined {
+  if (typeof accountRef === 'string' && accountRef.trim()) {
+    const ref = accountRef.trim();
+    return states.find((s) => s.key === ref || s.id === ref);
+  }
+  return states.find((s) => s.enabled) ?? states[0];
+}
+
 function registerQrRoutes(
   server: FastifyInstance,
-  wechatConfig: WechatConfig,
+  states: WechatAccountState[],
   logger: Logger,
-  agentService: AgentService,
-  deps: CommandDeps | undefined,
-  api: ExtensionAPI,
-  getPoller: () => WechatPoller | null,
-  setPoller: (p: WechatPoller | null) => void,
-  getPendingStart: () => Promise<WechatPoller> | null,
+  _agentService: AgentService,
+  _deps: CommandDeps | undefined,
+  _api: ExtensionAPI,
+  activateState: (state: WechatAccountState, botToken: string, source: string) => Promise<void>,
 ): void {
-  /**
-   * Activations run strictly one after another. Concurrent QR confirmations
-   * (two browser tabs, or /wechat/login/poll racing POST /wechat/login/start)
-   * would otherwise both observe "no poller" and start a second long-poller
-   * over the same cursor file.
-   */
-  let activationChain: Promise<void> = Promise.resolve();
   const activeQrPollsByIp = new Map<string, number>();
   const maxConcurrentQrPolls = 64;
   const maxQrPollsPerIp = 4;
@@ -321,76 +458,14 @@ function registerQrRoutes(
     };
   }
 
-  function activateBot(botToken: string, source: string): Promise<void> {
-    const run = activationChain.then(
-      () => doActivateBot(botToken, source),
-      () => doActivateBot(botToken, source),
-    );
-    // Never let a failed activation poison the chain.
-    activationChain = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
-  }
-
-  // Persist the bot token to config + .env and (re)start the poller.
-  // Shared by /wechat/login/poll (server-side auto-activation on scan confirm),
-  // POST /wechat/login/start (token-authenticated) and the /api/channels/wechat/qr/start wrapper.
-  async function doActivateBot(botToken: string, source: string): Promise<void> {
-    wechatConfig.botToken = botToken;
-    try {
-      const fs = await import('node:fs/promises');
-      const envPath = '.env';
-      let envContent = '';
-      try {
-        envContent = await fs.readFile(envPath, 'utf-8');
-      } catch {
-        logger.warn('No existing .env file to read for WeChat token update');
-      }
-      const newLine = `WECHAT_BOT_TOKEN=${botToken}`;
-      if (envContent.includes('WECHAT_BOT_TOKEN=')) {
-        // Use function-form replacement so `$` sequences in the token are
-        // inserted literally instead of being interpreted as replacement patterns.
-        envContent = envContent.replace(/WECHAT_BOT_TOKEN=.*/g, () => newLine);
-      } else {
-        envContent += '\n' + newLine + '\n';
-      }
-      await fs.writeFile(envPath, envContent, 'utf-8');
-      logger.info({ source }, 'WeChat bot token persisted to .env');
-    } catch (e) {
-      logger.warn({ err: e }, 'Failed to persist WeChat token to .env');
-    }
-
-    // Stop old poller if running (token might have expired), then start fresh
-    await getPendingStart()?.catch(() => {
-      /* the failed start logged itself */
-    });
-    const old = getPoller();
-    if (old) {
-      try {
-        old.stop();
-      } catch {
-        logger.warn('Failed to stop old WeChat poller during restart');
-      }
-      setPoller(null);
-    }
-    const p = await startWechatBot(wechatConfig, agentService, deps, logger, api, (info) => {
-      logger.warn(
-        info,
-        'WeChat session expired — poller stopped, re-authenticate via QR login (/wechat/login)',
-      );
-      setPoller(null);
-    });
-    setPoller(p);
-  }
-
   // GET /wechat/login — show QR code page (browser-friendly)
-  // GET /wechat/login — show QR code page (browser-friendly)
-  server.get('/wechat/login', async (_req, reply) => {
+  server.get('/wechat/login', async (req, reply) => {
     try {
-      logger.info('QR login: requesting QR code from iLink');
-      const result = await getQrcode(wechatConfig.apiBase);
+      const query = (req.query ?? {}) as { accountId?: string };
+      const state = findTargetState(states, query.accountId);
+      if (!state) return reply.status(400).type('text/html').send('No WeChat account configured');
+      logger.info({ accountId: state.id }, 'QR login: requesting QR code from iLink');
+      const result = await getQrcode(state.config.apiBase);
       logger.info({ qrcodeId: result.qrcodeId }, 'QR login: got QR code');
       const html = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>WeChat Login</title>
@@ -416,12 +491,11 @@ var labels = ${JSON.stringify({
         error: i18n.t('wechat:qr.error'),
       })};
 function poll() {
-  fetch('/wechat/login/poll', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({qrcodeId:'${result.qrcodeId}'}) })
+  fetch('/wechat/login/poll', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({qrcodeId:'${result.qrcodeId}', accountId: ${JSON.stringify(state.id)}}) })
     .then(r => r.json())
     .then(data => {
       statusEl.className = data.status || 'waiting';
       statusEl.textContent = labels[data.status] || data.status;
-      // Bot activation happens server-side on confirm (poll response carries no token).
       if (data.status === 'confirmed') {
         statusEl.textContent = ${JSON.stringify(i18n.t('wechat:qr.started'))};
       } else if (data.status !== 'expired') {
@@ -441,9 +515,12 @@ setTimeout(poll, 1000);
   });
 
   // POST /wechat/login — request a new QR code (API)
-  server.post('/wechat/login', async (_req, reply) => {
+  server.post('/wechat/login', async (req, reply) => {
     try {
-      const result = await getQrcode(wechatConfig.apiBase);
+      const state = findTargetState(states, (req.body as { accountId?: string })?.accountId);
+      if (!state)
+        return reply.status(400).send({ ok: false, error: 'No WeChat account configured' });
+      const result = await getQrcode(state.config.apiBase);
       return reply.send({ ok: true, ...result });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -455,31 +532,31 @@ setTimeout(poll, 1000);
   // POST /wechat/login/poll — long-poll QR scan status
   server.post('/wechat/login/poll', async (req, reply) => {
     try {
-      const body = req.body as { qrcodeId?: string };
+      const body = req.body as { qrcodeId?: string; accountId?: string };
       if (!body.qrcodeId) {
         return reply.status(400).send({ ok: false, error: 'qrcodeId required' });
       }
+      const state = findTargetState(states, body.accountId);
+      if (!state) return reply.status(400).send({ ok: false, error: 'Unknown account' });
 
       const releasePoll = acquireQrPoll(req.ip || 'unknown');
       if (!releasePoll) {
         return reply.status(429).send({ ok: false, error: 'Too many QR status polls' });
       }
-      logger.info({ qrcodeId: body.qrcodeId }, 'QR poll: starting');
+      logger.info({ qrcodeId: body.qrcodeId, accountId: state.id }, 'QR poll: starting');
 
-      // IncomingMessage.close also fires when the POST body is consumed; watch
-      // the response instead and abort only if the client disconnects early.
       const controller = new AbortController();
       const removeDisconnectListener = watchClientDisconnect(reply, controller);
       try {
         const result = await pollQrcodeStatus(
-          wechatConfig.apiBase,
+          state.config.apiBase,
           body.qrcodeId,
           controller.signal,
         );
-        logger.info({ status: result.status }, 'QR poll: result');
+        logger.info({ status: result.status, accountId: state.id }, 'QR poll: result');
         if (result.status === 'confirmed' && result.botToken) {
           // Activate server-side; never return the bot token to poll callers.
-          await activateBot(result.botToken, 'QR login confirmed');
+          await activateState(state, result.botToken, 'QR login confirmed');
           return reply.send({ ok: true, status: 'confirmed' });
         }
         return reply.send(result);
@@ -494,16 +571,17 @@ setTimeout(poll, 1000);
     }
   });
 
-  // POST /wechat/login/start — store bot token and start the bot (token-authenticated;
-  // QR scan flow auto-activates server-side via /wechat/login/poll)
+  // POST /wechat/login/start — store bot token and start the bot
   server.post('/wechat/login/start', async (req, reply) => {
     try {
-      const body = req.body as { botToken?: string };
+      const body = req.body as { botToken?: string; accountId?: string };
       if (!body.botToken) {
         return reply.status(400).send({ ok: false, error: 'botToken required' });
       }
+      const state = findTargetState(states, body.accountId);
+      if (!state) return reply.status(400).send({ ok: false, error: 'Unknown account' });
 
-      await activateBot(body.botToken, 'login/start');
+      await activateState(state, body.botToken, 'login/start');
 
       return reply.send({ ok: true });
     } catch (err: unknown) {
@@ -514,9 +592,12 @@ setTimeout(poll, 1000);
   });
 
   // POST /api/channels/wechat/qr — API-friendly wrapper for QR code generation
-  server.post('/api/channels/wechat/qr', async (_req, reply) => {
+  server.post('/api/channels/wechat/qr', async (req, reply) => {
     try {
-      const result = await getQrcode(wechatConfig.apiBase);
+      const state = findTargetState(states, (req.body as { accountId?: string })?.accountId);
+      if (!state)
+        return reply.status(400).send({ ok: false, error: 'No WeChat account configured' });
+      const result = await getQrcode(state.config.apiBase);
       return reply.send({
         ok: true,
         sessionId: result.qrcodeId,
@@ -533,10 +614,12 @@ setTimeout(poll, 1000);
   // POST /api/channels/wechat/qr/poll — API-friendly wrapper for QR status polling
   server.post('/api/channels/wechat/qr/poll', async (req, reply) => {
     try {
-      const body = req.body as { sessionId?: string };
+      const body = req.body as { sessionId?: string; accountId?: string };
       if (!body.sessionId) {
-        return reply.status(400).send({ ok: false, error: 'sessionId required' });
+        return reply.status(400).send({ error: 'sessionId required' });
       }
+      const state = findTargetState(states, body.accountId);
+      if (!state) return reply.status(400).send({ error: 'Unknown account' });
       const releasePoll = acquireQrPoll(req.ip || 'unknown');
       if (!releasePoll) {
         return reply.status(429).send({ ok: false, error: 'Too many QR status polls' });
@@ -545,7 +628,7 @@ setTimeout(poll, 1000);
       const removeDisconnectListener = watchClientDisconnect(reply, controller);
       try {
         const result = await pollQrcodeStatus(
-          wechatConfig.apiBase,
+          state.config.apiBase,
           body.sessionId,
           controller.signal,
         );
@@ -557,19 +640,21 @@ setTimeout(poll, 1000);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       logger.error({ err }, 'Failed to poll WeChat QR status via API');
-      return reply.status(500).send({ ok: false, error: message });
+      return reply.status(500).send({ error: message });
     }
   });
 
   // POST /api/channels/wechat/qr/start — API-friendly wrapper for bot activation
   server.post('/api/channels/wechat/qr/start', async (req, reply) => {
     try {
-      const body = req.body as { botToken?: string };
+      const body = req.body as { botToken?: string; accountId?: string };
       if (!body.botToken) {
         return reply.status(400).send({ ok: false, error: 'botToken required' });
       }
+      const state = findTargetState(states, body.accountId);
+      if (!state) return reply.status(400).send({ ok: false, error: 'Unknown account' });
 
-      await activateBot(body.botToken, 'api/channels/wechat/qr/start');
+      await activateState(state, body.botToken, 'api/channels/wechat/qr/start');
 
       return reply.send({ ok: true });
     } catch (err: unknown) {
@@ -595,6 +680,7 @@ async function startWechatBot(
   deps: CommandDeps | undefined,
   logger: Logger,
   api: ExtensionAPI,
+  accountKey: string,
   onSessionExpired?: (info: { errcode: number; errmsg?: string }) => void,
 ): Promise<WechatPoller> {
   if (!config.botToken) {
@@ -646,8 +732,9 @@ async function startWechatBot(
     api,
     sttTranscriber,
     sttHandlerConfig,
+    accountKey,
   );
 
-  logger.info('WeChat bot started');
+  logger.info({ accountKey }, 'WeChat bot started');
   return poller;
 }

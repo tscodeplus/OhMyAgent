@@ -491,7 +491,9 @@ export class SessionRepository {
     }
 
     if (options.channel !== undefined) {
-      where.push('s.channel = @channel');
+      // A base channel filter (`telegram`) matches every account of that channel
+      // (`telegram`, `telegram:<id>`); an exact account key matches only itself.
+      where.push("(s.channel = @channel OR s.channel LIKE @channel || ':%')");
       params.channel = options.channel;
     }
     const cursor = sessionCursorWhere(options, params);

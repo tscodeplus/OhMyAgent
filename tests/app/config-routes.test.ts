@@ -791,3 +791,122 @@ describe('GET/PUT /api/config — computer_use.devices', () => {
     expect(saved.default_device).toBeUndefined();
   });
 });
+
+// ─── channel account credential placeholders ───
+
+describe('GET/PUT /api/config — channel account placeholders', () => {
+  let app: ReturnType<typeof Fastify>;
+  let dir: string;
+  let configPath: string;
+  let previousConfigFile: string | undefined;
+
+  const liveConfig = {
+    piAi: { provider: 'openai', model: 'gpt-4' },
+    feishu: {
+      enabled: true,
+      showToolCalls: true,
+      showSkillCalls: true,
+      botName: '',
+      region: 'feishu',
+      verificationToken: '',
+      encryptKey: '',
+      wsEnabled: true,
+      allowedUsers: [],
+      accounts: [
+        {
+          id: 'default',
+          name: '主助手',
+          enabled: true,
+          appId: 'cli_a1',
+          appSecret: 'expanded-secret',
+          botName: '',
+          verificationToken: '',
+          encryptKey: '',
+          wsEnabled: true,
+          region: 'feishu',
+          allowedUsers: [],
+        },
+        {
+          id: 'sales',
+          name: '销售',
+          enabled: true,
+          appId: 'cli_a2',
+          appSecret: 'expanded-sales-secret',
+          botName: '',
+          verificationToken: '',
+          encryptKey: '',
+          wsEnabled: true,
+          region: 'lark',
+          allowedUsers: [],
+        },
+      ],
+    },
+  };
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    dir = mkdtempSync(join(tmpdir(), 'oma-config-channels-'));
+    configPath = join(dir, 'config.yaml');
+    writeFileSync(
+      configPath,
+      [
+        'channels:',
+        '  feishu:',
+        '    enabled: true',
+        '    accounts:',
+        '      - id: default',
+        '        name: 主助手',
+        '        enabled: true',
+        '        app_id: cli_a1',
+        '        app_secret: ${FEISHU_APP_SECRET}',
+        '      - id: sales',
+        '        name: 销售',
+        '        enabled: true',
+        '        app_id: cli_a2',
+        '        app_secret: ${FEISHU_SALES_SECRET}',
+        '        region: lark',
+        '',
+      ].join('\n'),
+      'utf-8',
+    );
+    previousConfigFile = process.env.CONFIG_FILE;
+    process.env.CONFIG_FILE = configPath;
+    app = Fastify({ logger: false });
+    registerConfigRoutes(app, { getConfig: () => liveConfig as any, configPath });
+    await app.ready();
+  });
+
+  afterEach(async () => {
+    await app.close();
+    stopConfigWatcher();
+    if (previousConfigFile === undefined) delete process.env.CONFIG_FILE;
+    else process.env.CONFIG_FILE = previousConfigFile;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('serves ${ENV} placeholders for channel accounts instead of bakes', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/config' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.feishu.accounts[0].appSecret).toBe('${FEISHU_APP_SECRET}');
+    expect(body.feishu.accounts[1].appSecret).toBe('${FEISHU_SALES_SECRET}');
+    // Effective defaults survive the raw overlay.
+    expect(body.feishu.accounts[1].wsEnabled).toBe(true);
+    expect(res.body).not.toContain('expanded-secret');
+  });
+
+  it('round-trips the placeholders when the edited account is saved', async () => {
+    const current = (await app.inject({ method: 'GET', url: '/api/config' })).json();
+    current.feishu.accounts[0].name = '主助手（改）';
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/config',
+      payload: { feishu: { accounts: current.feishu.accounts } },
+    });
+    expect(res.statusCode).toBe(200);
+    const raw = readFileSync(configPath, 'utf-8');
+    expect(raw).toContain('${FEISHU_APP_SECRET}');
+    expect(raw).toContain('${FEISHU_SALES_SECRET}');
+    expect(raw).not.toContain('expanded-secret');
+  });
+});

@@ -20,6 +20,7 @@ import type {
   ChannelApprovalSender,
 } from './approval-ui-port.js';
 import { channelSenderToSession } from './approval-ui-port.js';
+import { baseChannel } from '../channel/channel-accounts.js';
 import type { ComputerUseHost } from '../computer-use/computer-host.js';
 import type { ResolvedAgentConfig } from './config-types.js';
 import type { PendingApprovalStore } from './approval-store.js';
@@ -79,8 +80,8 @@ export interface BeforeToolCallDeps {
   shellMode: 'full' | 'read-only';
   /** Non-Feishu channel approval message sender. */
   channelApprovalSender?: ChannelApprovalSender;
-  /** Channel identifier for routing approval UI. */
-  channel?: 'feishu' | 'telegram' | 'qq' | 'wechat';
+  /** Channel identifier for routing approval UI (`<type>` or `<type>:<accountId>`). */
+  channel?: string;
   /** v4 PolicyCenter for delegated tool gating. Required: it is the only
    *  pre-check path (the pre-v4 fallback orchestration was unreachable in
    *  production and has been removed). */
@@ -116,12 +117,15 @@ function resolveApprovalSession(
   activeChatId: string,
   activeDispatcher: ReplyDispatcher | undefined,
 ): ApprovalUiSession | undefined {
-  if (deps.channel !== 'feishu' && deps.channelApprovalSender) {
+  // An explicit channelApprovalSender is always account-scoped (it closes over
+  // the account's client), so it wins for every channel, including Feishu
+  // accounts that choose to pass one.
+  if (deps.channelApprovalSender) {
     return channelSenderToSession(deps.channelApprovalSender);
   }
   if (deps.approvalPort && activeChatId) {
     return deps.approvalPort.getSession(
-      { chatId: activeChatId, replyDispatcher: activeDispatcher },
+      { chatId: activeChatId, replyDispatcher: activeDispatcher, channel: deps.channel },
       (deps.turnContext ?? {}) as ApprovalUiSessionCache,
     );
   }
@@ -498,7 +502,7 @@ async function handleFileAccessApproval(
   // Fail closed: without an interactive approval channel we cannot obtain user
   // consent for out-of-root file access — deny instead of silently allowing.
   // (In-root access never reaches this handler; path-policy allows it directly.)
-  if (deps.channel !== 'feishu' && !deps.channelApprovalSender) {
+  if (baseChannel(deps.channel) !== 'feishu' && !deps.channelApprovalSender) {
     return {
       block: true,
       reason: `Tool "${toolName}" requires approval for ${pathArg}, but no interactive approval channel is available on this channel`,
@@ -698,7 +702,7 @@ async function handleViaPolicyCenter(
 
   // Eagerly create the approval UI session before any await so parallel tool
   // calls in the same batch share one session (no lazy-init race).
-  if (deps.channel === 'feishu' && activeChatId) {
+  if (baseChannel(deps.channel) === 'feishu' && activeChatId) {
     resolveApprovalSession(deps, activeChatId, activeDispatcher);
   }
 

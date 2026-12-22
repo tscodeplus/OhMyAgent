@@ -4,6 +4,12 @@
 
 import type { FastifyInstance } from 'fastify';
 import type { AppConfig } from '../types.js';
+import {
+  resolveFeishuAccounts,
+  resolveQQAccounts,
+  resolveTelegramAccounts,
+  resolveWechatAccounts,
+} from '../../channel/channel-accounts.js';
 
 interface ChannelRouteConfig {
   getConfig: () => AppConfig;
@@ -13,32 +19,54 @@ export function registerChannelRoutes(app: FastifyInstance, cfg: ChannelRouteCon
   app.get('/api/channels/status', async (_request, reply) => {
     const config = cfg.getConfig();
 
-    const channels = [
-      {
-        name: 'Feishu',
-        key: 'feishu',
-        status: config.feishu?.enabled ? ('running' as const) : ('stopped' as const),
-        mode: config.feishu?.wsEnabled ? 'WebSocket' : 'Webhook',
-      },
-      {
-        name: 'Telegram',
-        key: 'telegram',
-        status: config.telegram?.enabled ? ('running' as const) : ('stopped' as const),
-        mode: config.telegram?.mode || 'polling',
-      },
-      {
-        name: 'WeChat',
-        key: 'wechat',
-        status: config.wechat?.enabled ? ('running' as const) : ('stopped' as const),
+    const channels: Array<{
+      name: string;
+      key: string;
+      status: 'running' | 'stopped';
+      mode: string;
+    }> = [];
+
+    const labelFor = (base: string, key: string, name: string, defaultName: string): string =>
+      key === base || name === 'default' ? defaultName : `${defaultName} · ${name}`;
+
+    for (const account of resolveFeishuAccounts(config.feishu)) {
+      channels.push({
+        name: labelFor('feishu', account.key, account.name, 'Feishu'),
+        key: account.key,
+        status:
+          account.enabled && account.config.appId && account.config.appSecret
+            ? 'running'
+            : 'stopped',
+        mode: account.config.wsEnabled ? 'WebSocket' : 'Webhook',
+      });
+    }
+    for (const account of resolveTelegramAccounts(config.telegram)) {
+      channels.push({
+        name: labelFor('telegram', account.key, account.name, 'Telegram'),
+        key: account.key,
+        status: account.enabled && account.config.botToken ? 'running' : 'stopped',
+        mode: account.config.mode || 'polling',
+      });
+    }
+    for (const account of resolveWechatAccounts(config.wechat)) {
+      channels.push({
+        name: labelFor('wechat', account.key, account.name, 'WeChat'),
+        key: account.key,
+        status: account.enabled && account.config.botToken ? 'running' : 'stopped',
         mode: 'API',
-      },
-      {
-        name: 'QQ',
-        key: 'qq',
-        status: config.qq?.enabled ? ('running' as const) : ('stopped' as const),
+      });
+    }
+    for (const account of resolveQQAccounts(config.qq)) {
+      channels.push({
+        name: labelFor('qq', account.key, account.name, 'QQ'),
+        key: account.key,
+        status:
+          account.enabled && account.config.appId && account.config.clientSecret
+            ? 'running'
+            : 'stopped',
         mode: 'API',
-      },
-    ];
+      });
+    }
 
     return reply.send({ channels });
   });

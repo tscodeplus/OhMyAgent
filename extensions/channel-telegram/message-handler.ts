@@ -41,6 +41,8 @@ export function setupMessageHandlers(
   api: ExtensionAPI,
   sttTranscriber?: (audioPath: string, language?: string) => Promise<string>,
   sttConfig?: { autoTranscribe?: boolean; enabled?: boolean; language?: string },
+  /** Account channel key: `telegram` (legacy) or `telegram:<id>`. */
+  accountKey: string = 'telegram',
 ): void {
   const chatQueue = new ChatQueue();
   chatQueue.setLogger(logger);
@@ -60,7 +62,7 @@ export function setupMessageHandlers(
     const replyMeta = channelCtx?.message.replyMeta;
     const chatId = String(replyMeta?.chatId ?? ctx?.chat?.id ?? '');
     const refusal = groupGate.takeRefusal({
-      channel: 'telegram',
+      channel: accountKey,
       chatId,
       chatType: replyMeta?.chatType as string | undefined,
     });
@@ -114,7 +116,7 @@ export function setupMessageHandlers(
     if (!isAllowed(channelCtx, config)) return;
 
     const text = channelCtx.message.text;
-    const sessionKey = resolveSessionKey(`telegram:${(ctx as any).chat.id}`);
+    const sessionKey = resolveSessionKey(`${accountKey}:${(ctx as any).chat.id}`);
     const chatId = String((ctx as any).chat.id);
 
     // Group gate: groups are not supported (§18) — refuse, never reach the agent.
@@ -139,7 +141,7 @@ export function setupMessageHandlers(
           // the admin check uses the sender + chat type (+ our channel id).
           senderId: String((ctx as any).message?.from?.id ?? ''),
           chatType: String((ctx as any).chat?.type ?? ''),
-          channel: 'telegram',
+          channel: accountKey,
         },
       );
 
@@ -174,6 +176,7 @@ export function setupMessageHandlers(
                 live.footer,
                 live.tools.fileRead.allowedRoots,
                 live.tools.fileRead.deniedPatterns,
+                accountKey,
               ).catch((err) => logger.error({ err }, 'Telegram queued agent failed')),
             )
           ) {
@@ -220,6 +223,7 @@ export function setupMessageHandlers(
           live.footer,
           live.tools.fileRead.allowedRoots,
           live.tools.fileRead.deniedPatterns,
+          accountKey,
         ).catch((err) => logger.error({ err }, 'Telegram queued agent failed')),
       )
     ) {
@@ -298,7 +302,7 @@ export function setupMessageHandlers(
       }
 
       const live = api.getConfig();
-      const mediaSessionKey = resolveSessionKey(`telegram:${chatIdNum}`);
+      const mediaSessionKey = resolveSessionKey(`${accountKey}:${chatIdNum}`);
       const mediaChatId = String(chatIdNum);
       // P1 M6: bounded queue — reject with a busy reply at capacity
       if (
@@ -315,6 +319,7 @@ export function setupMessageHandlers(
             live.footer,
             live.tools.fileRead.allowedRoots,
             live.tools.fileRead.deniedPatterns,
+            accountKey,
           ).catch((err) => logger.error({ err }, 'Telegram queued agent failed')),
         )
       ) {
@@ -492,6 +497,7 @@ async function executeAgent(
   footerConfig?: FooterConfig,
   allowedRoots?: string[],
   deniedPatterns?: string[],
+  accountKey: string = 'telegram',
 ): Promise<void> {
   const chatIdNum = (ctx as any).chat?.id;
   if (!chatIdNum) return;
@@ -549,7 +555,7 @@ async function executeAgent(
         );
       },
       extraTools: [mediaTool],
-      channel: 'telegram',
+      channel: accountKey,
       computerUseImageSender: async (image) => {
         const ext = image.mimeType === 'image/jpeg' ? 'jpg' : 'png';
         const fileName = `computer-use-screenshot-${Date.now()}.${ext}`;

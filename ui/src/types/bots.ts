@@ -299,6 +299,8 @@ export interface BotConfigPayload {
   workers: WorkerConfigView[];
   /** New-bot defaults, served by the schema (never copied into the UI). */
   policyDefaults: BotPolicyConfig;
+  /** Channel keys the binding form offers (base types + account-scoped keys). */
+  channelOptions?: string[];
 }
 
 /** Body of a bot create/update. */

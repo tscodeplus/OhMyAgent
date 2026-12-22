@@ -22,7 +22,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { inferChannel, type SessionChannel } from './session-channel.js';
+import { inferChannel, sessionChannelBase, type SessionChannel } from './session-channel.js';
 import { SessionRepository, type Session } from './repositories/session-repository.js';
 import { deleteSessionCascade } from './session-delete.js';
 
@@ -68,7 +68,9 @@ export function conversationGeneration(sessionId: string): number {
 
 /** Whether `/new` may split this slot into a new transcript. */
 export function isConversationChannel(sessionId: string): boolean {
-  return CONVERSATION_CHANNELS.includes(inferChannel(conversationSlot(sessionId)));
+  return CONVERSATION_CHANNELS.includes(
+    sessionChannelBase(inferChannel(conversationSlot(sessionId))),
+  );
 }
 
 /**

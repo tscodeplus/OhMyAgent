@@ -44,6 +44,8 @@ export function setupMessageHandlers(
   api: ExtensionAPI,
   sttTranscriber?: (audioPath: string, language?: string) => Promise<string>,
   sttConfig?: { autoTranscribe?: boolean; enabled?: boolean; language?: string },
+  /** Account channel key: `qq` (legacy) or `qq:<id>`. */
+  accountKey: string = 'qq',
 ): void {
   // Create a per-user reply rate limiter (5 replies / 60 s)
   const replyTracker = createReplyTracker();
@@ -130,7 +132,7 @@ export function setupMessageHandlers(
         // (`g:<group_openid>`), so the throttle key matches the delivery target.
         const groupChatId = `g:${channelCtx.channelId}`;
         const refusal = groupGate.takeRefusal({
-          channel: 'qq',
+          channel: accountKey,
           chatId: groupChatId,
           chatType: 'group',
         });
@@ -152,7 +154,7 @@ export function setupMessageHandlers(
       }
 
       // ── Stage 5: Build session context ──
-      const slot = `qq:c2c:${event.d.author.user_openid}`;
+      const slot = `${accountKey}:c2c:${event.d.author.user_openid}`;
       // Resolved, not raw: /new opened a new transcript for this conversation.
       const sessionKey =
         api
@@ -250,7 +252,7 @@ export function setupMessageHandlers(
           // unless an allowedUsers whitelist is configured.
           senderId: target.openid ?? event.d.author.user_openid,
           chatType: target.groupOpenid ? 'group' : 'c2c',
-          channel: 'qq',
+          channel: accountKey,
         });
 
         if (result) {
@@ -280,6 +282,7 @@ export function setupMessageHandlers(
                   live.footer,
                   live.tools.fileRead.allowedRoots,
                   live.tools.fileRead.deniedPatterns,
+                  accountKey,
                 ).catch((err) => logger.error({ err, sessionKey }, 'QQ queued agent failed')),
               )
             ) {
@@ -325,6 +328,7 @@ export function setupMessageHandlers(
             liveConfig.footer,
             liveConfig.tools.fileRead.allowedRoots,
             liveConfig.tools.fileRead.deniedPatterns,
+            accountKey,
           ).catch((err) => logger.error({ err, sessionKey }, 'QQ queued agent failed')),
         )
       ) {
@@ -397,6 +401,7 @@ async function executeAgent(
   footerConfig?: FooterConfig,
   allowedRoots?: string[],
   deniedPatterns?: string[],
+  accountKey: string = 'qq',
 ): Promise<void> {
   // ── Rate-limit check: skip if user exceeds reply quota ──
   if (!replyTracker.checkMessageReplyLimit(openid)) {
@@ -464,7 +469,7 @@ async function executeAgent(
       return d;
     },
     extraTools: [mediaTool],
-    channel: 'qq',
+    channel: accountKey,
     computerUseImageSender: async (image) => {
       const ext = image.mimeType === 'image/jpeg' ? 'jpg' : 'png';
       const fileName = `computer-use-screenshot-${Date.now()}.${ext}`;

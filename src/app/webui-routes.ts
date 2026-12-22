@@ -46,6 +46,14 @@ import { registerDesktopBridge } from './webui/desktop-bridge-routes.js';
 import { registerSystemRoutes } from './webui/system-routes.js';
 import { registerQRExchangeRoutes } from './webui/qr-exchange-routes.js';
 import type { DesktopBridgeRegistry } from '../agent/desktop-bridge-registry.js';
+import {
+  baseChannel,
+  configuredAccountName,
+  resolveFeishuAccounts,
+  resolveQQAccounts,
+  resolveTelegramAccounts,
+  resolveWechatAccounts,
+} from '../channel/channel-accounts.js';
 import type { QrSessionStore } from '../channel/qr-session-store.js';
 
 export interface WebUIRouteConfig {
@@ -128,7 +136,11 @@ export async function registerWebUIRoutes(
    */
   const BOT_NAME_BUDGET_MS = 600;
   const resolveBotName = async (channel: string): Promise<string | undefined> => {
-    // Ask the platform first: the bot's name lives in its owner's console and
+    // An explicit per-account display name (settings → channels) wins: it is
+    // how the operator tells two accounts of the same channel apart.
+    const configured = configuredAccountName(cfg.getConfig(), channel);
+    if (configured) return configured;
+    // Ask the platform next: the bot's name lives in its owner's console and
     // is edited there, so a config copy is stale the moment someone renames it.
     const identity = cfg.services.botIdentity;
     if (identity) {
@@ -145,10 +157,30 @@ export async function registerWebUIRoutes(
 
     // Fallback for a channel that cannot answer (platform unreachable, or a
     // bridge with no bot identity at all) — better a configured label than a
-    // bare "QQ"/"飞书" in the sidebar.
+    // bare "QQ"/"飞书" in the sidebar. Resolves the account-scoped key too.
     const config = cfg.getConfig();
-    if (channel === 'feishu') return config.feishu.botName || undefined;
-    if (channel === 'telegram') return config.telegram?.botName || undefined;
+    const base = baseChannel(channel);
+    const pickName = <T extends { id: string; key: string; name: string }>(
+      account: T | undefined,
+    ) => (account && account.key !== base ? account.name || account.id : undefined);
+    if (base === 'feishu') {
+      const accounts = resolveFeishuAccounts(config.feishu);
+      const account = accounts.find((a) => a.key === channel) ?? accounts[0];
+      return pickName(account) || account?.config.botName || config.feishu.botName || undefined;
+    }
+    if (base === 'telegram') {
+      const accounts = resolveTelegramAccounts(config.telegram);
+      const account = accounts.find((a) => a.key === channel) ?? accounts[0];
+      return pickName(account) || account?.config.botName || config.telegram?.botName || undefined;
+    }
+    if (base === 'wechat') {
+      const accounts = resolveWechatAccounts(config.wechat);
+      return pickName(accounts.find((a) => a.key === channel));
+    }
+    if (base === 'qq') {
+      const accounts = resolveQQAccounts(config.qq);
+      return pickName(accounts.find((a) => a.key === channel));
+    }
     return undefined;
   };
 

@@ -36,6 +36,7 @@ import type { StageSegment } from '../bots/types.js';
 import type { WorkerJobStatus } from '../memory/repositories/worker-job-repository.js';
 import { i18n } from '../i18n/index.js';
 import { formatElapsed } from './reply-dispatcher-base.js';
+import { baseChannel } from './channel-accounts.js';
 
 /**
  * QQ's passive-reply window (§8): 5 minutes from the message that opened it.
@@ -102,7 +103,11 @@ const DEFAULT_CHANNEL_CAPABILITY: ChannelCapability = {
 
 /** Capabilities for one channel id, with the conservative default for unknowns. */
 export function channelCapability(channel: string): ChannelCapability {
-  return CHANNEL_CAPABILITIES[channel] ?? DEFAULT_CHANNEL_CAPABILITY;
+  return (
+    CHANNEL_CAPABILITIES[channel] ??
+    CHANNEL_CAPABILITIES[baseChannel(channel)] ??
+    DEFAULT_CHANNEL_CAPABILITY
+  );
 }
 
 /**

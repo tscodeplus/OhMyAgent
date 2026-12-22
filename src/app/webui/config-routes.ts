@@ -168,6 +168,191 @@ function rawComputerUseDevices(): Record<string, Record<string, unknown>> | unde
   }
 }
 
+/**
+ * CamelCase spellings accepted for channel YAML keys (manual snake_case and the
+ * WebUI's camelCase saves).
+ */
+const CHANNEL_RAW_KEY_ALIASES: Record<string, string> = {
+  app_id: 'appId',
+  app_secret: 'appSecret',
+  bot_token: 'botToken',
+  client_secret: 'clientSecret',
+  bot_name: 'botName',
+  verification_token: 'verificationToken',
+  encrypt_key: 'encryptKey',
+  ws_enabled: 'wsEnabled',
+  connection_mode: 'wsEnabled',
+  webhook_url: 'webhookUrl',
+  webhook_port: 'webhookPort',
+  webhook_secret: 'webhookSecret',
+  allowed_users: 'allowedUsers',
+  allowed_groups: 'allowedGroups',
+  proxy_url: 'proxyUrl',
+  stream_mode: 'streamMode',
+  text_limit: 'textLimit',
+  stream_interval_ms: 'streamIntervalMs',
+  stream_interval: 'streamIntervalMs',
+  api_base: 'apiBase',
+  cursor_dir: 'cursorDir',
+  aes_key: 'aesKey',
+  show_tool_calls: 'showToolCalls',
+  show_skill_calls: 'showSkillCalls',
+};
+
+const CHANNEL_COMMON_FIELDS = [
+  'enabled',
+  'showToolCalls',
+  'showSkillCalls',
+  'accounts',
+  'botName',
+  'region',
+  'verificationToken',
+  'encryptKey',
+  'wsEnabled',
+  'allowedUsers',
+  'allowedGroups',
+  'botToken',
+  'mode',
+  'webhookUrl',
+  'webhookPort',
+  'webhookSecret',
+  'proxyUrl',
+  'streamMode',
+  'textLimit',
+  'streamIntervalMs',
+  'apiBase',
+  'cursorDir',
+  'aesKey',
+  'appId',
+  'appSecret',
+  'clientSecret',
+  'sandbox',
+  'id',
+  'name',
+];
+
+const CHANNEL_ACCOUNT_FIELDS: Record<string, readonly string[]> = {
+  feishu: [
+    'id',
+    'name',
+    'enabled',
+    'appId',
+    'appSecret',
+    'botName',
+    'verificationToken',
+    'encryptKey',
+    'wsEnabled',
+    'region',
+    'allowedUsers',
+  ],
+  telegram: [
+    'id',
+    'name',
+    'enabled',
+    'botToken',
+    'botName',
+    'mode',
+    'webhookUrl',
+    'webhookPort',
+    'webhookSecret',
+    'allowedUsers',
+    'allowedGroups',
+    'proxyUrl',
+    'streamMode',
+    'textLimit',
+    'streamIntervalMs',
+  ],
+  wechat: [
+    'id',
+    'name',
+    'enabled',
+    'botToken',
+    'apiBase',
+    'cursorDir',
+    'textLimit',
+    'aesKey',
+    'allowedUsers',
+  ],
+  qq: [
+    'id',
+    'name',
+    'enabled',
+    'appId',
+    'clientSecret',
+    'sandbox',
+    'allowedUsers',
+    'allowedGroups',
+    'textLimit',
+  ],
+};
+
+function mapRawChannelFields(
+  raw: Record<string, unknown>,
+  allowed: readonly string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    if (rawKey === 'accounts') continue;
+    const canonical = CHANNEL_RAW_KEY_ALIASES[rawKey] ?? rawKey;
+    if (!allowed.includes(canonical)) continue;
+    if (rawKey === 'connection_mode') {
+      out.wsEnabled = rawValue !== 'webhook';
+    } else {
+      out[canonical] = rawValue;
+    }
+  }
+  return out;
+}
+
+/**
+ * Overlay the raw config.yaml channel sections onto the effective config so
+ * credentials written as ${ENV} placeholders stay placeholders in the
+ * settings form. The effective config has already interpolated them; serving
+ * that would bake the expanded secret into config.yaml on the next account
+ * edit/save (the same reason mcp.servers and computer_use are served raw).
+ */
+function overlayRawChannelSections(body: Record<string, unknown>): void {
+  let rawRoot: Record<string, unknown>;
+  try {
+    rawRoot = readRawConfigFile();
+  } catch {
+    return;
+  }
+  const rawChannels = rawRoot.channels;
+  if (!isMapping(rawChannels)) return;
+
+  for (const base of ['feishu', 'telegram', 'wechat', 'qq'] as const) {
+    const rawSection = rawChannels[base];
+    const effectiveSection = body[base];
+    if (!isMapping(rawSection) || !isMapping(effectiveSection)) continue;
+
+    const section: Record<string, unknown> = { ...effectiveSection };
+    const mapped = mapRawChannelFields(rawSection, CHANNEL_COMMON_FIELDS);
+    for (const [key, value] of Object.entries(mapped)) section[key] = value;
+
+    if (Array.isArray(rawSection.accounts) && Array.isArray(section.accounts)) {
+      const accountFields = CHANNEL_ACCOUNT_FIELDS[base];
+      const merged = (section.accounts as Array<Record<string, unknown>>).map((account) => ({
+        ...account,
+      }));
+      const indexById = new Map<string, number>();
+      merged.forEach((account, index) => {
+        if (typeof account.id === 'string') indexById.set(account.id, index);
+      });
+      for (const rawAccount of rawSection.accounts) {
+        if (!isMapping(rawAccount) || typeof rawAccount.id !== 'string') continue;
+        const index = indexById.get(rawAccount.id);
+        if (index === undefined) continue;
+        const mappedAccount = mapRawChannelFields(rawAccount, accountFields);
+        merged[index] = { ...merged[index], ...mappedAccount };
+      }
+      section.accounts = merged;
+    }
+
+    body[base] = section;
+  }
+}
+
 interface ConfigRouteConfig {
   getConfig: () => AppConfig;
   configPath: string;
@@ -233,6 +418,8 @@ export function registerConfigRoutes(app: FastifyInstance, cfg: ConfigRouteConfi
         },
       };
     }
+
+    overlayRawChannelSections(body);
 
     return reply.send(body);
   });

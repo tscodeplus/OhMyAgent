@@ -25,6 +25,7 @@ import type { AgentManager } from './agent-manager.js';
 import { PROFILE_TOOLS } from './agent-manager.js';
 import { STRICT_FORCED_CORE_TOOLS } from '../policy/tool-visibility.js';
 import { isMcpToolVisible, toMcpVisibilityScope } from '../policy/mcp-visibility.js';
+import { baseChannel } from '../channel/channel-accounts.js';
 import type { McpVisibilityConfig } from '../policy/mcp-visibility.js';
 import { matchesAnyToolPattern } from '../policy/tool-pattern.js';
 import { isToolVisibleForIntent, type IntentDomain } from './intent.js';
@@ -314,7 +315,7 @@ export function assembleAgentTools(opts: ToolPipelineOptions): ToolPipelineResul
 
     const sendComputerUseImage =
       opts.computerUseImageSender ??
-      (opts.channel === 'feishu' &&
+      (baseChannel(opts.channel) === 'feishu' &&
       opts.chatId &&
       opts.feishuClient?.uploadImage &&
       opts.feishuClient?.sendMessage

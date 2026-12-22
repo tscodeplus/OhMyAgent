@@ -218,6 +218,47 @@ describe('bots: section', () => {
     expect(() => loadFromYaml(yaml)).toThrow(/already bound to bot 'dev'/);
   });
 
+  it('accepts account-scoped channel keys and distinguishes accounts in uniqueness checks', () => {
+    const yaml = `${MINIMAL}bots:
+  enabled: true
+  items:
+    - id: dev
+      name: A
+      agent: coder
+      memory_scope: "bot:dev"
+      channels:
+        - { channel: "telegram:sales", chat: "123" }
+        - { channel: "telegram", chat: "123" }
+    - id: ops
+      name: B
+      agent: coder
+      memory_scope: "bot:ops"
+      channels:
+        - { channel: "telegram:support", chat: "123" }
+`;
+    const config = loadFromYaml(yaml);
+    expect(config.bots?.items[0].channels).toEqual([
+      { channel: 'telegram:sales', chat: '123' },
+      { channel: 'telegram', chat: '123' },
+    ]);
+    expect(config.bots?.items[1].channels).toEqual([{ channel: 'telegram:support', chat: '123' }]);
+  });
+
+  it('rejects an account-scoped channel key with an empty or malformed account id', () => {
+    for (const channel of ['telegram:', 'telegram:sales:extra', 'slack:sales', 'telegram:a b']) {
+      const yaml = `${MINIMAL}bots:
+  enabled: true
+  items:
+    - id: dev
+      name: A
+      agent: coder
+      memory_scope: "bot:dev"
+      channels: [{ channel: "${channel}", chat: "123" }]
+`;
+      expect(() => loadFromYaml(yaml), channel).toThrow(/bots\.items\.0\.channels\.0\.channel/);
+    }
+  });
+
   it('rejects a channel that is not one of the bot channels', () => {
     const yaml = `${MINIMAL}bots:
   enabled: true

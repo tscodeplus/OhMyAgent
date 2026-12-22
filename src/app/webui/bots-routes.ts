@@ -39,6 +39,7 @@ import type {
 import { parseRejectionHead, type StageSegment, type WorkerRejection } from '../../bots/types.js';
 import { buildRemoteCommand } from '../../bots/ssh-transport.js';
 import { parseEpochMs } from '../../shared/timestamp.js';
+import { isValidBotChannelKey } from '../../channel/channel-accounts.js';
 
 /** Rows per job list. The board shows a page, the detail page shows one job. */
 const DEFAULT_JOB_LIMIT = 20;
@@ -441,6 +442,12 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
         .status(400)
         .send({ error: 'Bad Request', message: 'channel and chatId are required' });
     }
+    if (!isValidBotChannelKey(channel)) {
+      return reply.status(400).send({
+        error: 'Bad Request',
+        message: `Invalid channel '${channel}': use a base channel or <channel>:<accountId>`,
+      });
+    }
     if (!runtime.botRepository.findById(botId)) {
       return reply.status(404).send({ error: 'Not Found', message: `no bot '${botId}'` });
     }
@@ -698,10 +705,20 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
       .filter((binding) => binding.channel !== 'webui');
     if (bindings.length === 0) return reply.send({ enabled: true, chat: null });
 
-    const findNewest = cfg.db.prepare(
+    const findNewestExact = cfg.db.prepare(
       `SELECT id, channel, external_chat_id, title, updated_at
          FROM sessions
         WHERE channel = ? AND external_chat_id = ?
+        ORDER BY updated_at DESC
+        LIMIT 1`,
+    );
+    // A base-channel binding (legacy config or the settings wildcard) matches
+    // both the legacy bare channel row and every account-scoped row
+    // (`telegram:<id>`); an account-scoped binding matches only that account.
+    const findNewestForBase = cfg.db.prepare(
+      `SELECT id, channel, external_chat_id, title, updated_at
+         FROM sessions
+        WHERE (channel = ? OR channel LIKE ? || ':%') AND external_chat_id = ?
         ORDER BY updated_at DESC
         LIMIT 1`,
     );
@@ -715,7 +732,11 @@ export function registerBotsRoutes(app: FastifyInstance, cfg: BotsRouteConfig): 
     let newest: ChatRow | null = null;
     let newestAt = 0;
     for (const binding of bindings) {
-      const row = findNewest.get(binding.channel, binding.chat_id) as ChatRow | undefined;
+      const row = (
+        binding.channel.includes(':')
+          ? findNewestExact.get(binding.channel, binding.chat_id)
+          : findNewestForBase.get(binding.channel, binding.channel, binding.chat_id)
+      ) as ChatRow | undefined;
       if (!row) continue;
       // `sessions.updated_at` is a TEXT column that app code writes as ISO-8601 as
       // well as SQLite's bare-millis default, so the ordering comparison goes

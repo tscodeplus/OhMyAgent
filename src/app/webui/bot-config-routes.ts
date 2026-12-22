@@ -25,6 +25,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { AppConfig, BotConfig, WorkerConfig } from '../types.js';
 import { botItemSchema, botPolicySchema, workerSectionSchema } from '../config.js';
+import { botChannelOptions } from '../../channel/channel-accounts.js';
 import {
   applyConfigObject,
   mutateConfigYaml,
@@ -77,6 +78,8 @@ export interface BotConfigPayload {
   workers: WorkerConfigView[];
   /** New-bot defaults, from the schema itself (the UI never copies them). */
   policyDefaults: BotConfig['policy'];
+  /** Channel keys the binding form offers: base types plus configured accounts. */
+  channelOptions: string[];
 }
 
 function isMapping(value: unknown): value is Record<string, unknown> {
@@ -261,6 +264,7 @@ export function registerBotConfigRoutes(app: FastifyInstance, cfg: BotConfigRout
         workerView(overlay(worker, rawById(raw.workers, worker.id))),
       ),
       policyDefaults: botPolicySchema.parse({}),
+      channelOptions: botChannelOptions(config),
     };
     return reply.send(payload);
   });

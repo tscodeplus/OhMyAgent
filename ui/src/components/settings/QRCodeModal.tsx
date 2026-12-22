@@ -19,6 +19,8 @@ interface QrStatusInfo {
 export interface QRCodeModalProps {
   channel: 'feishu' | 'wechat' | 'qq' | 'telegram';
   channelLabel: string;
+  /** Target account for channel-side QR flows (WeChat activation). */
+  accountId?: string;
   onClose: () => void;
   onComplete: (credentials: Record<string, string>) => void;
   /** For Feishu: the region to use ('feishu' or 'lark'). */
@@ -32,6 +34,7 @@ export interface QRCodeModalProps {
 export default function QRCodeModal({
   channel,
   channelLabel,
+  accountId,
   onClose,
   onComplete,
   feishuRegion,
@@ -80,7 +83,7 @@ export default function QRCodeModal({
     try {
       const data = await apiRequest<QrStatusInfo>(`/api/channels/${channel}/qr/poll`, {
         method: 'POST',
-        body: JSON.stringify({ sessionId: sid }),
+        body: JSON.stringify({ sessionId: sid, ...(accountId ? { accountId } : {}) }),
       });
 
       if (!mountedRef.current) return;
@@ -98,7 +101,10 @@ export default function QRCodeModal({
           try {
             await apiRequest(`/api/channels/wechat/qr/start`, {
               method: 'POST',
-              body: JSON.stringify({ botToken: data.botToken }),
+              body: JSON.stringify({
+                botToken: data.botToken,
+                ...(accountId ? { accountId } : {}),
+              }),
             });
           } catch {
             // Non-fatal
@@ -139,7 +145,7 @@ export default function QRCodeModal({
         }, 3000);
       }
     }
-  }, [channel]);
+  }, [channel, accountId]);
 
   // ── Generate QR code on mount ──
   const generateQr = useCallback(async () => {
@@ -162,6 +168,7 @@ export default function QRCodeModal({
         method: 'POST',
         body: JSON.stringify({
           region: feishuRegion || 'feishu',
+          ...(accountId ? { accountId } : {}),
           ...(channel === 'feishu' && botName ? { botName } : {}),
         }),
       });
@@ -203,7 +210,7 @@ export default function QRCodeModal({
       setErrMsg(msg);
       setPhase('error');
     }
-  }, [channel, feishuRegion, doPoll]);
+  }, [channel, feishuRegion, accountId, doPoll]);
 
   // Trigger generation on mount
   useEffect(() => {

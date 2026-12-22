@@ -16,10 +16,28 @@ import { ConversationSessions } from '../../memory/conversation-sessions.js';
 import { BotIdentityRegistry } from '../../channel/bot-identity.js';
 import type { MemoryServices } from './memory-services.js';
 import type { ToolServices } from './tool-services.js';
+import { resolveFeishuAccounts } from '../../channel/channel-accounts.js';
+
+export interface FeishuAccountClient {
+  id: string;
+  key: string;
+  name: string;
+  appId: string;
+  appSecret: string;
+  allowedUsers: string[];
+  wsEnabled: boolean;
+  verificationToken: string;
+  encryptKey: string;
+  client: FeishuClient;
+}
 
 export interface ChannelServices {
   /** Undefined when the Feishu channel is disabled or has no credentials. */
   feishuClient: FeishuClient | undefined;
+  /** Every runnable Feishu account (legacy account has key `feishu`). */
+  feishuAccountClients: FeishuAccountClient[];
+  /** Account channel key → client (also published in servicesMap as `feishuClients`). */
+  feishuClients: Map<string, FeishuClient>;
   commandRegistry: CommandRegistry;
   channelManager: ChannelManager;
   extensionManager: ExtensionManager;
@@ -184,21 +202,39 @@ export function createChannelServices(input: {
 }): ChannelServices {
   const { config, logger, db, memory, tools, agentManagerRef } = input;
 
-  // Only create FeishuClient when the channel is enabled AND has credentials.
-  // Creating it with empty appId/appSecret triggers lark SDK errors.
-  const feishuEnabled = config.feishu.enabled && config.feishu.appId && config.feishu.appSecret;
+  // Only create FeishuClient instances when the channel/account is enabled AND
+  // has credentials. Creating one with empty appId/appSecret triggers lark SDK
+  // errors. Legacy single-account config yields one account keyed `feishu`.
+  const feishuAccountClients: FeishuAccountClient[] = [];
+  for (const account of resolveFeishuAccounts(config.feishu)) {
+    if (!account.enabled || !account.config.appId || !account.config.appSecret) continue;
+    // Omit `region` for the default domestic endpoint: FeishuClient defaults to
+    // 'feishu', and older configs/mocks never carried the property.
+    const clientOptions: { appId: string; appSecret: string; region?: 'feishu' | 'lark' } = {
+      appId: account.config.appId,
+      appSecret: account.config.appSecret,
+      ...(account.config.region === 'lark' ? { region: 'lark' as const } : {}),
+    };
+    const client = new FeishuClient(clientOptions, logger);
+    feishuAccountClients.push({
+      id: account.id,
+      key: account.key,
+      name: account.name,
+      appId: account.config.appId,
+      appSecret: account.config.appSecret,
+      allowedUsers: account.config.allowedUsers,
+      wsEnabled: account.config.wsEnabled,
+      verificationToken: account.config.verificationToken,
+      encryptKey: account.config.encryptKey,
+      client,
+    });
+  }
+  const feishuClients = new Map<string, FeishuClient>();
+  for (const account of feishuAccountClients) feishuClients.set(account.key, account.client);
   // Genuinely undefined when the channel is off: the type says so, so the
   // compiler lists every consumer that has to handle it.
-  const feishuClient: FeishuClient | undefined = feishuEnabled
-    ? new FeishuClient(
-        {
-          appId: config.feishu.appId,
-          appSecret: config.feishu.appSecret,
-          region: config.feishu.region,
-        },
-        logger,
-      )
-    : undefined;
+  const feishuClient: FeishuClient | undefined =
+    feishuClients.get('feishu') ?? feishuAccountClients[0]?.client;
 
   const commandRegistry = new CommandRegistry();
   const channelManager = new ChannelManager();
@@ -211,6 +247,7 @@ export function createChannelServices(input: {
   if (feishuClient) {
     servicesMap.set('feishuClient', feishuClient);
   }
+  servicesMap.set('feishuClients', feishuClients);
   servicesMap.set('processedMessageRepository', memory.processedMessageRepository);
   // Channels resolve "/new rotated this chat's transcript id" through this map.
   const conversations = new ConversationSessions(db);
@@ -228,10 +265,10 @@ export function createChannelServices(input: {
 
   const cronDeliveryRegistry = new CronDeliveryRegistry();
   servicesMap.set('cronDeliveryRegistry', cronDeliveryRegistry);
-  if (feishuClient) {
+  for (const account of feishuAccountClients) {
     cronDeliveryRegistry.register(
-      'feishu',
-      createFeishuCronDelivery(feishuClient, config.footer, logger),
+      account.key,
+      createFeishuCronDelivery(account.client, config.footer, logger),
     );
   }
 
@@ -273,6 +310,8 @@ export function createChannelServices(input: {
 
   return {
     feishuClient,
+    feishuAccountClients,
+    feishuClients,
     commandRegistry,
     channelManager,
     extensionManager,

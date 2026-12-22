@@ -664,3 +664,36 @@ describe('worker capability block', () => {
     for (const rule of WORKER_RULES) expect(agent.state.systemPrompt).not.toContain(rule);
   });
 });
+
+describe('account-scoped bot binding resolution', () => {
+  it('passes the raw account-scoped channel key to the router', () => {
+    const resolve = vi.fn(() => BOT);
+    const factory = createAgentFactory(
+      {
+        config: makeConfig(),
+        toolRegistry: toolRegistry([makeTool('shell')]),
+        agentManager: agentManager(resolvedAgent({ id: 'coder' })),
+      },
+      {
+        getServices: () =>
+          ({
+            bots: {
+              router: { resolve },
+              workerToolsFor: () => [],
+              requesterIdentity: new RequesterIdentityStore(),
+            },
+          }) as unknown as AppServices,
+      },
+    );
+
+    factory.create({
+      channel: 'telegram:sales',
+      chatId: '123',
+      sessionId: 'telegram:sales:123',
+    });
+
+    // The router does the base-channel fallback itself, so an account-scoped
+    // binding must not be flattened to `telegram` before lookup.
+    expect(resolve).toHaveBeenCalledWith('telegram:sales', '123');
+  });
+});

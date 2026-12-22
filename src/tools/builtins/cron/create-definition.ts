@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import { Type } from 'typebox';
+import { splitSessionSlot } from '../../../channel/channel-accounts.js';
 import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
@@ -46,13 +47,8 @@ interface CronCreateArgs {
  */
 function deriveChannel(ctx: ToolExecutionContext): { channel: string; chatId: string } | null {
   if (ctx.sessionId) {
-    const colonIdx = ctx.sessionId.indexOf(':');
-    if (colonIdx > 0 && colonIdx < ctx.sessionId.length - 1) {
-      return {
-        channel: ctx.sessionId.slice(0, colonIdx),
-        chatId: ctx.sessionId.slice(colonIdx + 1),
-      };
-    }
+    const parsed = splitSessionSlot(ctx.sessionId);
+    if (parsed) return parsed;
   }
 
   if (ctx.channel) {

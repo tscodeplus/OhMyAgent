@@ -90,6 +90,7 @@ import { detectIntentDomain, type IntentDomain } from './intent.js';
 import { recordToolSurfaceTurn } from './tool-surface-stats.js';
 import type { BotResolver, ResolvedBot } from '../channel/bot-router.js';
 import { resolveBotMemoryScope } from '../channel/bot-router.js';
+import { baseChannel } from '../channel/channel-accounts.js';
 
 // ─── Types ───
 
@@ -877,6 +878,8 @@ export function createAgentFactory(
     const router: BotResolver | undefined = getServices?.()?.bots?.router;
     if (!router) return undefined;
     try {
+      // Pass the raw channel key: the router tries an account-scoped binding
+      // (`feishu:<id>`) first and falls back to the base channel type.
       return router.resolve(channel, chatId);
     } catch (err) {
       logger?.warn({ err, channel, chatId }, '[agent-factory] bot lookup failed — default path');
@@ -914,11 +917,12 @@ export function createAgentFactory(
 
       let agentConfig: ResolvedAgentConfig | undefined;
       if (agentManager) {
+        const baseChannelType = baseChannel(options?.channel) || undefined;
         agentConfig =
           botAgent ??
           (options?.agentId
-            ? (agentManager.get(options.agentId) ?? agentManager.getDefault(options?.channel))
-            : agentManager.getDefault(options?.channel));
+            ? (agentManager.get(options.agentId) ?? agentManager.getDefault(baseChannelType))
+            : agentManager.getDefault(baseChannelType));
       }
 
       // ── Model resolution (extracted to model-resolver.ts) ──
@@ -989,7 +993,7 @@ export function createAgentFactory(
           // into the LAST user message by context-transform.ts instead. Keeping
           // the system prompt byte-stable preserves provider prefix caching and
           // avoids UTC-vs-local timezone mismatches (toISOString is UTC).
-          channel: options?.channel ?? 'unknown',
+          channel: baseChannel(options?.channel) || 'unknown',
           ui_language: configRef.current.uiLanguage ?? 'zh-CN',
         });
         // Empty content → PromptManager.buildAgentLayer skips it (falsy check),
@@ -1251,7 +1255,7 @@ export function createAgentFactory(
           isChildAgent: options?.isChildAgent,
           childTaskDescription: options?.childTaskDescription,
           uiLanguage: configRef.current.uiLanguage,
-          channel: options?.channel,
+          channel: baseChannel(options?.channel) || undefined,
           isTeamMode,
           teamModeMaxChildren,
           includeCatalogs: catalogsEnabled,
@@ -2045,7 +2049,7 @@ NEVER refuse to access files. You can read and send files from BOTH sources.
               policyScope: runtimePolicyScope,
               policyAgentId: options?.policyAgentId,
               channelApprovalSender: options?.channelApprovalSender,
-              channel: options?.channel as BeforeToolCallDeps['channel'],
+              channel: options?.channel,
               senderId: options?.senderId,
               // Kernel M3 `tool.risk` — tighten-only approval judgment.
               judgeGet: () => getServices?.()?.judge,

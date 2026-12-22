@@ -103,6 +103,67 @@ export interface AutoCompressConfig {
   };
 }
 
+/** One Feishu/Lark bot account under `channels.feishu.accounts`. */
+export interface FeishuAccountConfig {
+  id: string;
+  /** Display label in the settings/inbox UI. */
+  name?: string;
+  enabled: boolean;
+  appId: string;
+  appSecret: string;
+  botName: string;
+  region: 'feishu' | 'lark';
+  verificationToken: string;
+  encryptKey: string;
+  wsEnabled: boolean;
+  allowedUsers: string[];
+}
+
+/** One Telegram bot account under `channels.telegram.accounts`. */
+export interface TelegramAccountConfig {
+  id: string;
+  name?: string;
+  enabled: boolean;
+  botToken: string;
+  botName: string;
+  mode: 'polling' | 'webhook';
+  webhookUrl?: string;
+  webhookPort: number;
+  webhookSecret?: string;
+  allowedUsers: string[];
+  allowedGroups: string[];
+  proxyUrl?: string;
+  streamMode: 'edit' | 'send';
+  textLimit: number;
+  streamIntervalMs: number;
+}
+
+/** One WeChat bot account under `channels.wechat.accounts`. */
+export interface WechatAccountConfig {
+  id: string;
+  name?: string;
+  enabled: boolean;
+  botToken?: string;
+  apiBase: string;
+  cursorDir?: string;
+  textLimit: number;
+  aesKey?: string;
+  allowedUsers: string[];
+}
+
+/** One QQ bot account under `channels.qq.accounts`. */
+export interface QQAccountConfig {
+  id: string;
+  name?: string;
+  enabled: boolean;
+  appId: string;
+  clientSecret: string;
+  sandbox: boolean;
+  allowedUsers: string[];
+  allowedGroups: string[];
+  textLimit: number;
+}
+
 export interface AppConfig {
   logging: {
     /** Pino log level: fatal | error | warn | info | debug | trace. Default: info. */
@@ -145,6 +206,8 @@ export interface AppConfig {
     showToolCalls: boolean;
     /** Show ⚡️ skill lines inside replies. Default: true. The WebUI ignores it. */
     showSkillCalls: boolean;
+    /** Multiple bot accounts; absent = legacy single-account fields above. */
+    accounts?: FeishuAccountConfig[];
   };
   piAi: {
     provider: string;
@@ -358,6 +421,10 @@ export interface AppConfig {
   telegram?: {
     /** When false, the Telegram channel is disabled even if a bot token is configured. Default: false. */
     enabled: boolean;
+    showToolCalls?: boolean;
+    showSkillCalls?: boolean;
+    /** Multiple bot accounts; absent = legacy single-account fields. */
+    accounts?: TelegramAccountConfig[];
     botToken: string;
     /** Custom bot display name. Applied via Telegram Bot API setMyName on config save. */
     botName: string;
@@ -374,6 +441,10 @@ export interface AppConfig {
   };
   wechat?: {
     enabled: boolean;
+    showToolCalls?: boolean;
+    showSkillCalls?: boolean;
+    /** Multiple bot accounts; absent = legacy single-account fields. */
+    accounts?: WechatAccountConfig[];
     botToken?: string;
     apiBase: string;
     cursorDir: string;
@@ -383,6 +454,10 @@ export interface AppConfig {
   };
   qq?: {
     enabled: boolean;
+    showToolCalls?: boolean;
+    showSkillCalls?: boolean;
+    /** Multiple bot accounts; absent = legacy single-account fields. */
+    accounts?: QQAccountConfig[];
     appId: string;
     clientSecret: string;
     sandbox: boolean;
@@ -747,7 +822,8 @@ export interface ArchiveSectionConfig {
  * deployment has not configured is a config error rather than a dead binding.
  */
 export interface BotChannelConfig {
-  channel: 'feishu' | 'telegram' | 'wechat' | 'qq' | 'webui';
+  /** Base channel type, or an account-scoped key (`telegram:<accountId>`). */
+  channel: string;
   /** Platform chat id (`oc_…`, `group_…`), or `*` on `webui`. */
   chat: string;
 }

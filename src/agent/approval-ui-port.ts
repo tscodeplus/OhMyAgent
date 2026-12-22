@@ -53,6 +53,8 @@ export interface ApprovalUiSession {
 export interface ApprovalUiSessionContext {
   chatId?: string;
   replyDispatcher?: ReplyDispatcher;
+  /** Channel key for this turn (`feishu`, `feishu:<accountId>`, …). */
+  channel?: string;
 }
 
 /**

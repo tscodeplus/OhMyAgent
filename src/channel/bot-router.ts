@@ -21,6 +21,7 @@
 
 import type { Logger } from 'pino';
 import type { BotRepository, BotRow } from '../memory/repositories/bot-repository.js';
+import { baseChannel } from './channel-accounts.js';
 
 /**
  * The chat id that matches every chat on a channel (§9.2).
@@ -104,30 +105,37 @@ export class BotRouter implements BotResolver {
    * The bot bound to this chat, or `undefined` when the normal path should run.
    *
    * An exact `(channel, chatId)` row wins; otherwise the channel's `*` row is
-   * consulted. A binding whose bot row is missing (a config edit removed the bot
-   * between boots) is a miss with a warning, not an exception.
+   * consulted. For an account-scoped key (`telegram:<id>`) the same lookup runs
+   * against the account key first, then against the base channel type. A binding
+   * whose bot row is missing (a config edit removed the bot between boots) is a
+   * miss with a warning, not an exception.
    */
   resolve(channel: string | undefined, chatId: string | undefined): ResolvedBot | undefined {
     if (!channel || !chatId) return undefined;
     try {
-      // The channel wildcard ("every chat on this channel") is a deliberate
-      // WebUI-settings action, never a config-file line: `config.yaml` still
-      // refuses `chat: "*"` for IM channels, where it would be a silent typo.
-      // An exact chat binding always wins over it.
-      const wildcard =
-        chatId !== ANY_CHAT ? this.botRepository.findBinding(channel, ANY_CHAT) : undefined;
-      const binding = this.botRepository.findBinding(channel, chatId) ?? wildcard;
-      if (!binding) return undefined;
+      // Account-scoped channels try the account key first, then the base channel
+      // (legacy bindings on `telegram` / `feishu` apply to every account of
+      // that type; an account-scoped binding overrides them). Within each level
+      // an exact chat binding wins over the channel wildcard.
+      const base = baseChannel(channel);
+      const candidates = channel.includes(':') && base !== channel ? [channel, base] : [channel];
+      for (const candidate of candidates) {
+        const wildcard =
+          chatId !== ANY_CHAT ? this.botRepository.findBinding(candidate, ANY_CHAT) : undefined;
+        const binding = this.botRepository.findBinding(candidate, chatId) ?? wildcard;
+        if (!binding) continue;
 
-      const bot = this.botRepository.findById(binding.bot_id);
-      if (!bot) {
-        this.logger.warn(
-          { channel, chatId, botId: binding.bot_id },
-          '[bots] binding points at a missing bot — using the default agent',
-        );
-        return undefined;
+        const bot = this.botRepository.findById(binding.bot_id);
+        if (!bot) {
+          this.logger.warn(
+            { channel: candidate, chatId, botId: binding.bot_id },
+            '[bots] binding points at a missing bot — using the default agent',
+          );
+          return undefined;
+        }
+        return toResolvedBot(bot);
       }
-      return toResolvedBot(bot);
+      return undefined;
     } catch (err) {
       this.logger.warn(
         { err, channel, chatId },

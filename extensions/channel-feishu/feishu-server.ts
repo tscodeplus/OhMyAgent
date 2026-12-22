@@ -108,11 +108,20 @@ class SlidingWindowRateLimiter {
 
 // ─── Types ───
 
+export interface FeishuWebhookAccount {
+  key: string;
+  appId?: string;
+  auth: FeishuAuthConfig;
+  router: FeishuRouter;
+}
+
 export interface FeishuServerOptions {
   port: number;
   host?: string;
   feishuAuth: FeishuAuthConfig;
   feishuRouter: FeishuRouter;
+  /** All accounts sharing this callback endpoint; falls back to feishuAuth/router. */
+  feishuAccounts?: FeishuWebhookAccount[];
   cardActionHandler?: (action: FeishuCardActionCallback) => Promise<Record<string, unknown> | void>;
   logger?: any;
   rateLimit?: {
@@ -128,6 +137,10 @@ export interface FeishuServerOptions {
  */
 export function createFeishuServer(options: FeishuServerOptions): FastifyInstance<http.Server> {
   const { port, host = '0.0.0.0', feishuAuth, feishuRouter, cardActionHandler, logger } = options;
+  const accounts: FeishuWebhookAccount[] =
+    options.feishuAccounts && options.feishuAccounts.length > 0
+      ? options.feishuAccounts
+      : [{ key: 'feishu', auth: feishuAuth, router: feishuRouter }];
 
   // Initialize rate limiter with config (defaults: 100 requests per 60 seconds)
   const maxRequests = options.rateLimit?.maxRequests ?? 100;
@@ -196,36 +209,81 @@ export function createFeishuServer(options: FeishuServerOptions): FastifyInstanc
       (body.timestamp as string) || (request.headers['x-lark-request-timestamp'] as string);
     const nonce = (body.nonce as string) || (request.headers['x-lark-request-nonce'] as string);
 
-    // Authenticate BEFORE doing any work. Fail-closed: when an encryptKey is
-    // configured the signature (computed over rawBody) and timestamp freshness
-    // are verified on EVERY path, including encrypted events and the URL
-    // verification challenge. When only a verificationToken is set we fall back
-    // to constant-time token comparison.
-    const auth = authenticateEvent(
-      { rawBody, signature, timestamp, nonce, parsedBody: body },
-      feishuAuth,
-    );
-    if (!auth.ok) {
-      const status = auth.reason === 'no-credentials' ? 500 : 403;
-      logger?.warn?.({ reason: auth.reason, clientIp }, 'feishu webhook auth rejected');
+    // Authenticate BEFORE doing any work. Fail-closed: try every configured
+    // account's auth (each app has its own token/encryptKey); the first match
+    // owns the event. When a payload names an app_id, prefer that account.
+    const authInput = { rawBody, signature, timestamp, nonce, parsedBody: body };
+    const matched =
+      accounts.find((account) => {
+        if (!account.appId) return false;
+        const bodyEvent = (
+          typeof body.event === 'object' && body.event !== null ? body.event : {}
+        ) as Record<string, unknown>;
+        const eventHeader = (
+          typeof bodyEvent.header === 'object' && bodyEvent.header !== null ? bodyEvent.header : {}
+        ) as Record<string, unknown>;
+        const payloadAppId =
+          eventHeader.app_id ??
+          body.app_id ??
+          (body.header as Record<string, unknown> | undefined)?.app_id;
+        return !!payloadAppId && payloadAppId === account.appId;
+      }) ?? null;
+    let active = matched;
+    let authResult: { ok: boolean; reason?: string } = active
+      ? authenticateEvent(authInput, active.auth)
+      : { ok: false, reason: 'no-credentials' };
+    let lastReason: string = authResult.ok ? '' : (authResult.reason ?? 'no-credentials');
+    if (!active || !authResult.ok) {
+      active = null;
+      for (const account of accounts) {
+        const attempt = authenticateEvent(authInput, account.auth);
+        if (attempt.ok) {
+          active = account;
+          authResult = attempt;
+          break;
+        }
+        lastReason = attempt.reason ?? lastReason;
+      }
+    }
+    if (!active) {
+      const status = accounts.every((a) => !a.auth.encryptKey && !a.auth.verificationToken)
+        ? 500
+        : lastReason === 'no-credentials'
+          ? 403
+          : 403;
+      logger?.warn?.({ reason: lastReason, clientIp }, 'feishu webhook auth rejected');
       return reply
         .code(status)
         .send({ code: -1, msg: i18n.t('feishu-server:signatureVerifyFailed') });
     }
 
+    const routeFor = (parsed: Record<string, unknown>): FeishuRouter => {
+      const parsedHeader = (
+        typeof parsed.header === 'object' && parsed.header !== null ? parsed.header : {}
+      ) as Record<string, unknown>;
+      const payloadAppId = parsedHeader.app_id;
+      if (payloadAppId) {
+        const byApp = accounts.find((a) => a.appId === payloadAppId);
+        if (byApp) return byApp.router;
+      }
+      return active!.router;
+    };
+
     // Encrypted event — decrypt now that the request is authenticated.
-    if (body.encrypt && feishuAuth.encryptKey) {
+    if (body.encrypt && active.auth.encryptKey) {
       try {
-        const decrypted = decryptEvent(body.encrypt as string, feishuAuth.encryptKey);
-        const parsed = JSON.parse(decrypted);
+        const decrypted = decryptEvent(body.encrypt as string, active.auth.encryptKey);
+        const parsed = JSON.parse(decrypted) as Record<string, unknown>;
 
         if (parsed.challenge) {
           return reply.send({ challenge: parsed.challenge });
         }
 
-        feishuRouter.route(parsed).catch((err) => {
-          logger?.error?.({ err }, 'feishu event routing failed (encrypted)');
-        });
+        routeFor(parsed)
+          .route(parsed)
+          .catch((err) => {
+            logger?.error?.({ err }, 'feishu event routing failed (encrypted)');
+          });
         return reply.send({ code: 0 });
       } catch {
         return reply.code(400).send({ code: -1, msg: i18n.t('feishu-server:decryptFailed') });
@@ -238,9 +296,11 @@ export function createFeishuServer(options: FeishuServerOptions): FastifyInstanc
     }
 
     // Route event (async, return immediately).
-    feishuRouter.route(body).catch((err) => {
-      logger?.error?.({ err }, 'feishu event routing failed');
-    });
+    routeFor(body)
+      .route(body)
+      .catch((err) => {
+        logger?.error?.({ err }, 'feishu event routing failed');
+      });
 
     return reply.send({ code: 0 });
   });
@@ -265,13 +325,30 @@ export function createFeishuServer(options: FeishuServerOptions): FastifyInstanc
       ((body as any).nonce as string) || (request.headers['x-lark-request-nonce'] as string);
 
     // Authenticate before processing (same fail-closed model as /webhook/event).
-    const auth = authenticateEvent(
-      { rawBody, signature, timestamp, nonce, parsedBody: body as any },
-      feishuAuth,
-    );
-    if (!auth.ok) {
-      const status = auth.reason === 'no-credentials' ? 500 : 403;
-      logger?.warn?.({ reason: auth.reason, clientIp }, 'feishu card auth rejected');
+    const authInput = {
+      rawBody,
+      signature,
+      timestamp,
+      nonce,
+      parsedBody: body as unknown as Record<string, unknown>,
+    };
+    let authOk = false;
+    let authReason = 'no-credentials';
+    for (const account of accounts) {
+      const attempt = authenticateEvent(authInput, account.auth);
+      if (attempt.ok) {
+        authOk = true;
+        break;
+      }
+      authReason = attempt.reason ?? authReason;
+    }
+    if (!authOk) {
+      const status = accounts.every((a) => !a.auth.encryptKey && !a.auth.verificationToken)
+        ? 500
+        : authReason === 'no-credentials'
+          ? 500
+          : 403;
+      logger?.warn?.({ reason: authReason, clientIp }, 'feishu card auth rejected');
       return reply
         .code(status)
         .send({ code: -1, msg: i18n.t('feishu-server:signatureVerifyFailed') });

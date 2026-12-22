@@ -593,6 +593,7 @@ export class AgentService {
       chatId: string,
       messageId?: string,
       agentId?: string,
+      channelKey?: string,
     ) => ReplyDispatcher,
     private persistence?: AgentServicePersistenceOptions,
     /** Lazy factory — VisionBridgeService is only created on first image analysis. */
@@ -968,6 +969,7 @@ export class AgentService {
             options?.chatId ?? '',
             options?.messageId,
             agentIdFromSession,
+            options?.channel ?? runtime.channel,
           ));
     runtime.turnContext.chatId = options?.chatId;
     runtime.turnContext.messageId = options?.messageId;
@@ -1956,6 +1958,7 @@ export class AgentService {
       runtime.turnContext.chatId,
       replyToMessageId,
       agentId,
+      runtime.channel,
     );
     runtime.turnContext.replyDispatcher = dispatcher;
 
@@ -2025,7 +2028,12 @@ export class AgentService {
     runtime.bridge?.stop();
     const dispatcher = runtime.turnContext.replyDispatcherFactory
       ? runtime.turnContext.replyDispatcherFactory()
-      : this.replyDispatcherFactory(runtime.turnContext.chatId ?? '', replyToMessageId, agentId);
+      : this.replyDispatcherFactory(
+          runtime.turnContext.chatId ?? '',
+          replyToMessageId,
+          agentId,
+          runtime.channel,
+        );
     runtime.turnContext.replyDispatcher = dispatcher;
     runtime.bridge = new EventBridge(dispatcher, this.persistence?.logger);
     runtime.bridge.start(runtime.agent);

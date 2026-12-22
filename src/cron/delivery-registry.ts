@@ -82,7 +82,17 @@ export class CronDeliveryRegistry {
   }
 
   get(channelId: string): CronDeliveryClient | undefined {
-    return this.clients.get(channelId);
+    const exact = this.clients.get(channelId);
+    if (exact) return exact;
+    // A base channel key (`qq`) falls back to the first registered account for
+    // that channel (`qq:<id>`) so callers that only know the channel type (e.g.
+    // the free-Jev notice) still deliver through an account.
+    if (!channelId.includes(':')) {
+      for (const [key, client] of this.clients) {
+        if (key.startsWith(`${channelId}:`)) return client;
+      }
+    }
+    return undefined;
   }
 
   listChannels(): string[] {

@@ -427,6 +427,8 @@ async function runBootstrap(): Promise<BootstrapResult> {
   });
   const {
     feishuClient,
+    feishuAccountClients,
+    feishuClients,
     commandRegistry,
     channelManager,
     extensionManager,
@@ -455,6 +457,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     approvalGate,
     policyCenter,
     feishuClient,
+    feishuClients,
     replyApprovalRegistry,
     approvalRequestRepo,
     approvalDecisionRepository,
@@ -471,8 +474,20 @@ async function runBootstrap(): Promise<BootstrapResult> {
   const { agentFactory, orchestrator, agentService, cronServiceRef, modelName, userQuestionStore } =
     agentServicesResult;
 
-  const feishuRouter = new FeishuRouter({ logger, processedMessageRepository });
-  feishuRouter.startCleanup(60_000);
+  // One router per runnable Feishu account (legacy single-account config yields
+  // exactly one, keyed `feishu`). Without any account, keep a standalone router
+  // so the HTTP server / services shape stays valid when Feishu is disabled.
+  const feishuRuntimes = feishuAccountClients.map((account) => {
+    const router = new FeishuRouter({ logger, processedMessageRepository });
+    router.startCleanup(60_000);
+    return { account, router };
+  });
+  const fallbackFeishuRouter =
+    feishuRuntimes.length === 0
+      ? new FeishuRouter({ logger, processedMessageRepository })
+      : undefined;
+  fallbackFeishuRouter?.startCleanup(60_000);
+  const feishuRouter = feishuRuntimes[0]?.router ?? fallbackFeishuRouter!;
   const chatQueue = new ChatQueue();
   chatQueue.setLogger(logger);
 
@@ -510,36 +525,58 @@ async function runBootstrap(): Promise<BootstrapResult> {
   servicesMap.set('commandDeps', commandDeps);
 
   // 15. Wire up Feishu event routing (extracted to composers/feishu-services.ts).
-  // Only when the channel actually has a client: the handler sends replies
-  // through it, so registering it without one would turn a Feishu webhook into
-  // a TypeError instead of a clean no-op.
-  if (feishuClient) {
-    const { messageHandler } = createFeishuServices({
-      config,
-      logger,
-      agentService,
-      feishuClient,
-      chatQueue,
-      servicesMap,
-      commandDeps,
-    });
+  // One handler per runnable Feishu account so replies/media/approvals go back
+  // through the app that received the message.
+  if (feishuRuntimes.length > 0) {
+    for (const runtime of feishuRuntimes) {
+      const { account, router } = runtime;
+      const { messageHandler } = createFeishuServices({
+        config,
+        logger,
+        agentService,
+        feishuClient: account.client,
+        chatQueue,
+        servicesMap,
+        commandDeps,
+        account: {
+          key: account.key,
+          appId: account.appId,
+          allowedUsers: account.allowedUsers,
+        },
+      });
 
-    feishuRouter.on('im.message.receive_v1', async (context) => {
-      await messageHandler.handle(context);
-    });
+      router.on('im.message.receive_v1', async (context) => {
+        await messageHandler.handle(context);
+      });
+    }
   } else {
     logger.info('Feishu channel disabled (no credentials) — message routing not registered');
   }
 
   // 14. Create HTTP server
   const serverPort = parseInt(process.env.OHMYAGENT_PORT || process.env.PORT || '9191', 10);
+  const primaryFeishuAuth = {
+    verificationToken:
+      feishuAccountClients[0]?.verificationToken || config.feishu.verificationToken || undefined,
+    encryptKey: feishuAccountClients[0]?.encryptKey || config.feishu.encryptKey || undefined,
+  };
   const server = createFeishuServer({
     port: serverPort,
-    feishuAuth: {
-      verificationToken: config.feishu.verificationToken || undefined,
-      encryptKey: config.feishu.encryptKey || undefined,
-    },
+    feishuAuth: primaryFeishuAuth,
     feishuRouter,
+    ...(feishuRuntimes.length > 0
+      ? {
+          feishuAccounts: feishuRuntimes.map(({ account, router }) => ({
+            key: account.key,
+            appId: account.appId,
+            auth: {
+              verificationToken: account.verificationToken || undefined,
+              encryptKey: account.encryptKey || undefined,
+            },
+            router,
+          })),
+        }
+      : {}),
     logger,
     // Card action callbacks arriving via HTTP webhook (approval buttons,
     // harness improvement proposal buttons, question answers).
@@ -591,8 +628,17 @@ async function runBootstrap(): Promise<BootstrapResult> {
         return userQuestionSenderRegistry.get(sessionKey);
       }
     }
-    // Fall back to channel-wide sender (e.g. Feishu, Telegram, QQ)
-    return userQuestionSenderRegistry.get(channel);
+    // Fall back to channel-wide sender (e.g. Feishu, Telegram, QQ). Account
+    // keys are exact; a base channel key falls back to the first account of
+    // that channel.
+    const direct = userQuestionSenderRegistry.get(channel);
+    if (direct) return direct;
+    if (!channel.includes(':')) {
+      for (const [key, sender] of userQuestionSenderRegistry) {
+        if (key.startsWith(`${channel}:`)) return sender;
+      }
+    }
+    return undefined;
   }
 
   // Make the user question sender registry available to all channel extensions
@@ -607,19 +653,21 @@ async function runBootstrap(): Promise<BootstrapResult> {
   >();
   servicesMap.set('harnessApprovalRegistry', harnessApprovalRegistry);
 
-  // ── Register Feishu UserQuestionSender ──
-  if (feishuClient) {
+  // ── Register Feishu UserQuestionSender (one per account) ──
+  if (feishuAccountClients.length > 0) {
     const { createFeishuUserQuestionSender } =
       await import('../../extensions/channel-feishu/render/user-question-sender.js');
-    userQuestionSenderRegistry.set(
-      'feishu',
-      createFeishuUserQuestionSender({
-        sendCard: (chatId: string, card: Record<string, unknown>) =>
-          feishuClient.sendApprovalCard(chatId, card),
-        updateCard: (messageId: string, card: Record<string, unknown>) =>
-          feishuClient.updateMessage(messageId, 'interactive', card),
-      }),
-    );
+    for (const account of feishuAccountClients) {
+      userQuestionSenderRegistry.set(
+        account.key,
+        createFeishuUserQuestionSender({
+          sendCard: (chatId: string, card: Record<string, unknown>) =>
+            account.client.sendApprovalCard(chatId, card),
+          updateCard: (messageId: string, card: Record<string, unknown>) =>
+            account.client.updateMessage(messageId, 'interactive', card),
+        }),
+      );
+    }
   }
 
   // Now that all services are created, load extensions
@@ -632,25 +680,31 @@ async function runBootstrap(): Promise<BootstrapResult> {
     channelManager.register(channel);
   }
 
-  // 15. Create WebSocket client (if Feishu channel is enabled and WS mode)
-  let wsClient: FeishuWSClient | undefined;
-  if (config.feishu.enabled && config.feishu.wsEnabled) {
-    wsClient = new FeishuWSClient({
-      appId: config.feishu.appId,
-      appSecret: config.feishu.appSecret,
-      eventHandler: async (event: any) => {
-        await feishuRouter.route(event);
-      },
-      cardActionHandler: createWSCardActionHandler({
-        agentFactory,
-        replyApprovalRegistry,
-        approvalDecisionRepository,
-        approvalRequestRepo,
-        userQuestionStore,
+  // 15. Create WebSocket clients (one per Feishu account enabled in WS mode)
+  const cardActionHandler = createWSCardActionHandler({
+    agentFactory,
+    replyApprovalRegistry,
+    approvalDecisionRepository,
+    approvalRequestRepo,
+    userQuestionStore,
+  });
+  const wsClients: FeishuWSClient[] = [];
+  for (const runtime of feishuRuntimes) {
+    const { account, router } = runtime;
+    if (!account.wsEnabled) continue;
+    wsClients.push(
+      new FeishuWSClient({
+        appId: account.appId,
+        appSecret: account.appSecret,
+        eventHandler: async (event: unknown) => {
+          await router.route(event);
+        },
+        cardActionHandler,
+        logger,
       }),
-      logger,
-    });
+    );
   }
+  let wsClient: FeishuWSClient | undefined = wsClients[0];
 
   registerV4ToolDefinitions({
     config,
@@ -1175,9 +1229,9 @@ async function runBootstrap(): Promise<BootstrapResult> {
       dreamCycle.start();
       logger.info('DreamCycle scheduler started');
 
-      // Start WebSocket client if enabled
-      if (wsClient) {
-        await wsClient.start();
+      // Start WebSocket clients if enabled
+      for (const client of wsClients) {
+        await client.start();
         logger.info('WebSocket client started');
       }
 
@@ -1241,14 +1295,15 @@ async function runBootstrap(): Promise<BootstrapResult> {
         stopConfigWatcher();
         stopEnvWatcher();
 
-        // Stop WebSocket client
-        if (wsClient) {
-          wsClient.stop();
-          logger.info('[OhMyAgent] WebSocket client stopped');
+        // Stop WebSocket clients
+        for (const client of wsClients) {
+          client.stop();
         }
+        if (wsClients.length > 0) logger.info('[OhMyAgent] WebSocket client stopped');
 
-        // Stop periodic dedup cleanup timer
-        feishuRouter.stopCleanup();
+        // Stop periodic dedup cleanup timers
+        for (const runtime of feishuRuntimes) runtime.router.stopCleanup();
+        fallbackFeishuRouter?.stopCleanup();
         logger.info('[OhMyAgent] Dedup cleanup timer stopped');
 
         // Bot layer (§7.5): terminate the jobs this process started and leave

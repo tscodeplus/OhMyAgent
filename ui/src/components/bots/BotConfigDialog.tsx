@@ -21,6 +21,8 @@ interface BotConfigDialogProps {
   workers: Array<{ id: string }>;
   /** Schema defaults for a new bot, served by `GET /api/bots/config`. */
   policyDefaults: BotPolicyConfig;
+  /** Base channels plus configured account-scoped keys (`telegram:<id>`). */
+  channelOptions?: string[];
   /** Resolves to whether the write landed; a failure keeps the dialog open. */
   onSave: (input: BotConfigInput) => Promise<boolean>;
   onClose: () => void;
@@ -72,6 +74,7 @@ export default function BotConfigDialog({
   agents,
   workers,
   policyDefaults,
+  channelOptions,
   onSave,
   onClose,
 }: BotConfigDialogProps) {
@@ -110,6 +113,11 @@ export default function BotConfigDialog({
     () => workers.map((worker) => ({ value: worker.id, label: worker.id })),
     [workers],
   );
+  const channelChoices = useMemo(() => {
+    const keys = new Set<string>(channelOptions?.length ? channelOptions : CHANNELS);
+    for (const base of CHANNELS) keys.add(base);
+    return [...keys];
+  }, [channelOptions]);
 
   const submit = async () => {
     if (!form.id.trim()) return setError(t('settings.bots.form.idRequired'));
@@ -249,7 +257,10 @@ export default function BotConfigDialog({
                   <Select
                     compact
                     value={channel.channel}
-                    options={CHANNELS.map((value) => ({ value, label: value }))}
+                    options={(channel.channel && !channelChoices.includes(channel.channel)
+                      ? [...channelChoices, channel.channel]
+                      : channelChoices
+                    ).map((value) => ({ value, label: value }))}
                     onChange={(event) => {
                       const channels = [...form.channels];
                       channels[index] = { ...channel, channel: event.target.value };

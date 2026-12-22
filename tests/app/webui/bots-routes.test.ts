@@ -647,6 +647,32 @@ describe('bot WebUI routes while the layer is on', () => {
     );
   });
 
+  it('binds and unbinds an account-scoped channel key, and rejects invalid keys', async () => {
+    const { app, runtime } = await setup();
+
+    const bind = await app.inject({
+      method: 'POST',
+      url: '/api/bots/dev/bindings',
+      payload: { channel: 'telegram:sales', chatId: '123' },
+    });
+    expect(bind.json().ok).toBe(true);
+    expect(runtime?.botRepository.findBinding('telegram:sales', '123')?.bot_id).toBe('dev');
+
+    const invalid = await app.inject({
+      method: 'POST',
+      url: '/api/bots/dev/bindings',
+      payload: { channel: 'slack:sales', chatId: '123' },
+    });
+    expect(invalid.statusCode).toBe(400);
+
+    const unlink = await app.inject({
+      method: 'DELETE',
+      url: '/api/bots/dev/bindings/telegram%3Asales/123',
+    });
+    expect(unlink.json().ok).toBe(true);
+    expect(runtime?.botRepository.findBinding('telegram:sales', '123')).toBeUndefined();
+  });
+
   it('stops listing a binding the config no longer carries', async () => {
     const { app, runtime } = await setup();
 
@@ -736,6 +762,41 @@ describe('bot WebUI routes while the layer is on', () => {
       channel: 'qq',
       updatedAt: 1_700_000_001_000,
     });
+  });
+
+  it('resolves the bot chat for an account-scoped session and for a base binding fallback', async () => {
+    // Base-channel binding matches an account-scoped session row.
+    const { app: baseApp, db: baseDb } = await setup({
+      items: [botConfig({ channels: [{ channel: 'telegram', chat: '123' }] })],
+    });
+    baseDb
+      .prepare(
+        `INSERT INTO sessions (id, chat_id, user_id, project_id, channel, external_chat_id, title, created_at, updated_at)
+         VALUES ('s_tg', 'telegram:sales:123', 'u', NULL, 'telegram:sales', '123', '销售对话', '1000', '2000')`,
+      )
+      .run();
+    const baseBody = (await baseApp.inject({ method: 'GET', url: '/api/bots/dev/chat' })).json();
+    expect(baseBody.chat?.sessionId).toBe('s_tg');
+
+    // An account-scoped binding only sees its own account's session rows.
+    const { app: accountApp, db: accountDb } = await setup({
+      items: [botConfig({ channels: [{ channel: 'telegram:support', chat: '123' }] })],
+    });
+    accountDb
+      .prepare(
+        `INSERT INTO sessions (id, chat_id, user_id, project_id, channel, external_chat_id, title, created_at, updated_at)
+         VALUES ('s_sales', 'c_1', 'u', NULL, 'telegram:sales', '123', '销售', '1000', '3000')`,
+      )
+      .run();
+    accountDb
+      .prepare(
+        `INSERT INTO sessions (id, chat_id, user_id, project_id, channel, external_chat_id, title, created_at, updated_at)
+         VALUES ('s_support', 'c_2', 'u', NULL, 'telegram:support', '123', '客服', '1000', '2000')`,
+      )
+      .run();
+    // s_sales is newer but must not be picked for the support-scoped bot.
+    const scoped = (await accountApp.inject({ method: 'GET', url: '/api/bots/dev/chat' })).json();
+    expect(scoped.chat?.sessionId).toBe('s_support');
   });
 
   it('reports a bot with no IM binding as having no chat to show', async () => {

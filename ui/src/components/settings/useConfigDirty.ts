@@ -55,7 +55,9 @@ export function useConfigDirty(
    * May be a getter — evaluated lazily at validation time, so it can depend on
    * values derived from this hook (e.g. the selected provider list).
    */
-  requiredRules?: RequiredFieldRule[] | (() => RequiredFieldRule[]),
+  requiredRules?:
+    | RequiredFieldRule[]
+    | ((get: (path: string, fallback?: unknown) => unknown) => RequiredFieldRule[]),
   /**
    * Final say over the PUT payload. Tabs whose editor state is a lossless
    * draft (raw text, half-typed numbers) convert it to config shape here,
@@ -209,7 +211,10 @@ export function useConfigDirty(
   // Marks are the set of paths currently flagged red; validateRequired()
   // recomputes them from the rules and the dirty-first resolver below.
   const [requiredMarks, setRequiredMarks] = useState<Set<string>>(new Set());
-  const rulesRef = useRef<RequiredFieldRule[] | (() => RequiredFieldRule[])>(requiredRules ?? []);
+  const rulesRef = useRef<
+    | RequiredFieldRule[]
+    | ((get: (path: string, fallback?: unknown) => unknown) => RequiredFieldRule[])
+  >(requiredRules ?? []);
   rulesRef.current = requiredRules ?? [];
   const configRef = useRef(config);
   configRef.current = config;
@@ -217,11 +222,24 @@ export function useConfigDirty(
   const getResolved = useCallback((path: string, fallback: unknown = ''): unknown => {
     const dirty = dirtyFieldsRef.current;
     if (path in dirty) return dirty[path];
-    // Saved config lookup: walk 'a.b.c' segments
+    // Dirty-first walk: a dirty ancestor (e.g. `feishu.accounts` replaced as a
+    // whole array) supplies the value for deeper paths
+    // (`feishu.accounts.0.appId`).
+    const segments = path.split('.');
     let cur: unknown = configRef.current;
-    for (const seg of path.split('.')) {
+    let consumed = '';
+    let overridden = false;
+    for (const seg of segments) {
+      const candidate = consumed ? `${consumed}.${seg}` : seg;
+      if (!overridden && candidate in dirty) {
+        cur = dirty[candidate];
+        consumed = candidate;
+        overridden = true;
+        continue;
+      }
       if (cur === null || cur === undefined || typeof cur !== 'object') return fallback;
       cur = (cur as Record<string, unknown>)[seg];
+      consumed = candidate;
     }
     return cur === undefined ? fallback : cur;
   }, []);
@@ -231,7 +249,7 @@ export function useConfigDirty(
   );
   validateRequiredRef.current = (opts?: { mark?: boolean }) => {
     const resolved = rulesRef.current;
-    const rules = typeof resolved === 'function' ? resolved() : resolved;
+    const rules = typeof resolved === 'function' ? resolved(getResolved) : resolved;
     if (rules.length === 0) return [];
     const missing = missingRequiredFields(rules, getResolved);
     setRequiredMarks(opts?.mark ? new Set(missing.map((m) => m.path)) : new Set());

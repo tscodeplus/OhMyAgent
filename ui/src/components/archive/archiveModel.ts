@@ -30,9 +30,7 @@ export function archiveGroupKey(
   projectId: string | null,
   channel: string | null,
 ) {
-  return kind === 'project'
-    ? `project:${projectId ?? ''}`
-    : `inbox:${normalizeInboxChannel(channel ?? 'unknown')}`;
+  return kind === 'project' ? `project:${projectId ?? ''}` : `inbox:${channel ?? 'unknown'}`;
 }
 
 /**
@@ -50,7 +48,7 @@ export function archiveOwnerLabel(
   if (owner.kind === 'project') {
     return owner.project_name || owner.project_id || t('archive.unknownProject');
   }
-  return channelLabel(t, normalizeInboxChannel(owner.channel ?? 'unknown'), owner.bot_name);
+  return channelLabel(t, owner.channel ?? 'unknown', owner.bot_name);
 }
 
 /** Row label: title, then last-message preview, then the transport handle. */
@@ -124,7 +122,7 @@ export function groupArchivedItems(
               channel,
               bot_name: undefined,
             }),
-      channel: kind === 'inbox' ? normalizeInboxChannel(channel ?? 'unknown') : null,
+      channel: kind === 'inbox' ? (channel ?? 'unknown') : null,
       items: [],
       total: owner?.count ?? 0,
     };
@@ -161,11 +159,11 @@ export function groupArchivedItems(
   });
 
   const inbox = [...buckets.values()].filter((group) => group.kind === 'inbox');
-  inbox.sort(
-    (a, b) =>
-      ARCHIVE_CHANNEL_ORDER.indexOf(normalizeInboxChannel(a.channel ?? 'unknown')) -
-      ARCHIVE_CHANNEL_ORDER.indexOf(normalizeInboxChannel(b.channel ?? 'unknown')),
-  );
+  inbox.sort((a, b) => {
+    const ai = ARCHIVE_CHANNEL_ORDER.indexOf(normalizeInboxChannel(a.channel ?? 'unknown'));
+    const bi = ARCHIVE_CHANNEL_ORDER.indexOf(normalizeInboxChannel(b.channel ?? 'unknown'));
+    return ai - bi || (a.channel ?? '').localeCompare(b.channel ?? '');
+  });
 
   return { projects, inbox };
 }

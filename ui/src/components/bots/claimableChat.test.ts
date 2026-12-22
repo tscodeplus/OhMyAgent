@@ -71,3 +71,16 @@ describe('webuiClaimableChat', () => {
     expect(webuiClaimableChat('proj-9')).toEqual({ channel: 'webui', chatId: 'webui:proj-9' });
   });
 });
+
+describe('account-scoped claim targets', () => {
+  it('keeps the account-scoped channel key on an inbox row', () => {
+    expect(
+      claimableChatForSession({
+        chat_id: 'telegram:sales:123',
+        channel: 'telegram:sales',
+        external_chat_id: '123',
+        project_id: null,
+      }),
+    ).toEqual({ channel: 'telegram:sales', chatId: '123' });
+  });
+});

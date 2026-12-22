@@ -661,7 +661,9 @@ export default function BotsSettings({ onRestartRequired }: BotsSettingsProps) {
                   compact
                   value={claimChannel}
                   onChange={(event) => setClaimChannel(event.target.value)}
-                  options={['feishu', 'telegram', 'wechat', 'qq', 'webui'].map((channel) => ({
+                  options={(
+                    config?.channelOptions ?? ['feishu', 'telegram', 'wechat', 'qq', 'webui']
+                  ).map((channel) => ({
                     value: channel,
                     label: channel,
                   }))}
@@ -701,6 +703,7 @@ export default function BotsSettings({ onRestartRequired }: BotsSettingsProps) {
         agents={agents.map((agent) => ({ id: agent.id, name: agent.name }))}
         workers={configWorkers.map((worker) => ({ id: worker.id }))}
         policyDefaults={config?.policyDefaults ?? ({} as BotConfigPayload['policyDefaults'])}
+        channelOptions={config?.channelOptions}
         onSave={onSaveBot}
         onClose={() => setBotDialog({ open: false, bot: null })}
       />

@@ -16,6 +16,7 @@ import { DEFAULT_MCP_SECTION, MCP_SERVER_NAME_PATTERN } from '../mcp/config.js';
 import { envBool } from '../shared/env.js';
 import { ConfigError } from '../shared/errors.js';
 import { THINKING_POLICIES } from '../agent/reasoning-levels.js';
+import { baseChannel, isValidBotChannelKey } from '../channel/channel-accounts.js';
 
 /** Accepts comma-separated string or string array, normalizes to string array. */
 function strListSchema(defaultVal: string) {
@@ -421,7 +422,10 @@ export const conversationSearchSectionSchema = z
 /** One chat a bot answers on (`bot_bindings` is keyed by exactly this pair). */
 export const botChannelSchema = z
   .object({
-    channel: z.enum(['feishu', 'telegram', 'wechat', 'qq', 'webui']),
+    channel: z.string().min(1).refine(isValidBotChannelKey, {
+      message:
+        'invalid channel: use feishu/telegram/wechat/qq/webui or an account-scoped key <type>:<accountId>',
+    }),
     chat: z.string().min(1),
   })
   .strict()
@@ -432,7 +436,7 @@ export const botChannelSchema = z
   // one bot — the most dangerous typo this layer can absorb, and zod is the only
   // place that can refuse it before it becomes a live route.
   .superRefine((value, ctx) => {
-    if (value.chat === '*' && value.channel !== 'webui') {
+    if (value.chat === '*' && baseChannel(value.channel) !== 'webui') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['chat'],
@@ -601,6 +605,101 @@ export const workersSectionSchema = z.array(workerSectionSchema);
 export type NotesSectionConfig = z.infer<typeof notesSectionSchema>;
 export type ConversationSearchSectionConfig = z.infer<typeof conversationSearchSectionSchema>;
 
+// ─── Multi-account channel account schemas ───
+// Per-account credentials/options. The channel-level section keeps the master
+// `enabled` switch and the per-channel reply-detail toggles. Account ids are
+// unique within a channel and become part of the channel key
+// (`<type>:<id>`), so they must not contain `:`.
+
+const accountIdSchema = z
+  .string()
+  .min(1)
+  .regex(
+    /^[A-Za-z0-9._-]+$/,
+    'account id may only contain letters, digits, dot, underscore and hyphen',
+  );
+
+function uniqueAccountIds(accounts: Array<{ id: string }> | undefined, ctx: z.RefinementCtx): void {
+  if (!accounts) return;
+  const seen = new Set<string>();
+  accounts.forEach((account, index) => {
+    if (seen.has(account.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [index, 'id'],
+        message: `Duplicate account id "${account.id}"`,
+      });
+    }
+    seen.add(account.id);
+  });
+}
+
+const feishuAccountSchema = z
+  .object({
+    id: accountIdSchema,
+    name: z.string().default(''),
+    enabled: z.boolean().default(true),
+    appId: z.string().default(''),
+    appSecret: z.string().default(''),
+    botName: z.string().default(''),
+    verificationToken: z.string().default(''),
+    encryptKey: z.string().default(''),
+    wsEnabled: z.boolean().default(true),
+    region: z.enum(['feishu', 'lark']).default('feishu'),
+    allowedUsers: strListSchema(''),
+  })
+  .strict();
+
+const telegramAccountSchema = z
+  .object({
+    id: accountIdSchema,
+    name: z.string().default(''),
+    enabled: z.boolean().default(true),
+    botToken: z.string().default(''),
+    botName: z.string().default(''),
+    mode: z.enum(['polling', 'webhook']).default('polling'),
+    webhookUrl: z.string().optional(),
+    webhookPort: z.coerce.number().int().positive().default(8443),
+    webhookSecret: z.string().optional(),
+    allowedUsers: strListSchema(''),
+    allowedGroups: strListSchema(''),
+    proxyUrl: z.string().optional(),
+    streamMode: z.enum(['edit', 'send']).default('edit'),
+    textLimit: z.coerce.number().int().positive().default(4096),
+    streamIntervalMs: z.coerce.number().int().min(200).max(2000).default(500),
+  })
+  .strict();
+
+const wechatAccountSchema = z
+  .object({
+    id: accountIdSchema,
+    name: z.string().default(''),
+    enabled: z.boolean().default(true),
+    botToken: z.string().optional(),
+    apiBase: z.string().default('https://ilinkai.weixin.qq.com'),
+    cursorDir: z.string().optional(),
+    textLimit: z.coerce.number().int().positive().default(2048),
+    aesKey: z.string().optional(),
+    allowedUsers: strListSchema(''),
+  })
+  .strict();
+
+const qqAccountSchema = z
+  .object({
+    id: accountIdSchema.refine((value) => value !== 'c2c' && value !== 'group', {
+      message: 'account id "c2c" / "group" is reserved for QQ session slots',
+    }),
+    name: z.string().default(''),
+    enabled: z.boolean().default(true),
+    appId: z.string().default(''),
+    clientSecret: z.string().default(''),
+    sandbox: z.boolean().default(false),
+    allowedUsers: strListSchema(''),
+    allowedGroups: strListSchema(''),
+    textLimit: z.coerce.number().int().positive().default(1500),
+  })
+  .strict();
+
 export const configSchema = z.object({
   // NOTE: judgeSectionSchema has all-section defaults; `.optional()` keeps a
   // config.yaml without `judge:` fully inert.
@@ -643,6 +742,7 @@ export const configSchema = z.object({
      *  Empty list = allow all. Also serves as the admin list for privileged
      *  slash commands (e.g. /permission). Mirrors Telegram/WeChat/QQ. */
     allowedUsers: strListSchema(''),
+    accounts: z.array(feishuAccountSchema).superRefine(uniqueAccountIds).optional(),
   }),
   piAi: z.object({
     provider: z.string().default(''),
@@ -956,7 +1056,10 @@ export const configSchema = z.object({
       // Show tool / skill activity inside telegram replies (the WebUI ignores these).
       showToolCalls: z.boolean().default(true),
       showSkillCalls: z.boolean().default(true),
-      botToken: z.string().min(1),
+      // Empty is accepted here because a multi-account section keeps its
+      // credentials under `accounts[]`; runtime/WebUI validation still requires
+      // a token for every enabled account.
+      botToken: z.string().default(''),
       botName: z.string().default(''),
       mode: z.enum(['polling', 'webhook']).default('polling'),
       webhookUrl: z.string().optional(),
@@ -968,6 +1071,7 @@ export const configSchema = z.object({
       streamMode: z.enum(['edit', 'send']).default('edit'),
       textLimit: z.coerce.number().int().positive().default(4096),
       streamIntervalMs: z.coerce.number().int().min(200).max(2000).default(500),
+      accounts: z.array(telegramAccountSchema).superRefine(uniqueAccountIds).optional(),
     })
     .optional(),
   wechat: z
@@ -982,6 +1086,7 @@ export const configSchema = z.object({
       textLimit: z.coerce.number().int().positive().default(2048),
       aesKey: z.string().optional(),
       allowedUsers: strListSchema(''),
+      accounts: z.array(wechatAccountSchema).superRefine(uniqueAccountIds).optional(),
     })
     .optional(),
   qq: z
@@ -990,12 +1095,14 @@ export const configSchema = z.object({
       // Show tool / skill activity inside qq replies (the WebUI ignores these).
       showToolCalls: z.boolean().default(true),
       showSkillCalls: z.boolean().default(true),
-      appId: z.string().min(1),
-      clientSecret: z.string().min(1),
+      // Empty accepted for accounts-only sections; see telegram above.
+      appId: z.string().default(''),
+      clientSecret: z.string().default(''),
       sandbox: z.boolean().default(false),
       allowedUsers: strListSchema(''),
       allowedGroups: strListSchema(''),
       textLimit: z.coerce.number().int().positive().default(1500),
+      accounts: z.array(qqAccountSchema).superRefine(uniqueAccountIds).optional(),
     })
     .optional(),
   computerUse: z
@@ -1444,7 +1551,7 @@ const configWithBotInvariantsSchema = configSchema.superRefine((config, ctx) => 
     }
 
     for (const binding of bot.channels) {
-      const key = `${binding.channel}:${binding.chat}`;
+      const key = `${binding.channel}\u0000${binding.chat}`;
       const owner = bindings.get(key);
       if (owner !== undefined && owner !== bot.id) {
         ctx.addIssue({

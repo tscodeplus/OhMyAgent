@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, ChevronRight, QrCode } from 'lucide-react';
+import { ChevronDown, ChevronRight, QrCode, Plus, Trash2 } from 'lucide-react';
 import type { SettingsTabHandle } from '../useConfigDirty';
 import { useConfigDirty } from '../useConfigDirty';
 import Input from '../../ui/Input';
@@ -8,7 +8,7 @@ import Select from '../../ui/Select';
 import Toggle from '../../ui/Toggle';
 import Spinner from '../../ui/Spinner';
 import QRCodeModal from '../QRCodeModal';
-import { CHANNELS_REQUIRED_RULES } from '../requiredFields';
+import type { RequiredFieldRule } from '../requiredFields';
 
 function ChannelCard({
   name,
@@ -16,14 +16,10 @@ function ChannelCard({
   children,
 }: {
   name: string;
-  /** Open on mount. Only the WebUI card does: it holds two switches and no
-   *  credentials, so a collapsed card would just hide them behind a click. */
   defaultOpen?: boolean;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  // overflow-hidden only while collapsed: when open it would clip the
-  // absolutely-positioned Select dropdown panels rendered inside the content.
   return (
     <div
       className={`border border-neutral-200 dark:border-neutral-800 rounded-lg ${
@@ -46,14 +42,6 @@ function ChannelCard({
   );
 }
 
-/**
- * What a channel's replies show while the agent works.
- *
- * Per channel on purpose: a group chat and a private DM have different noise
- * budgets. The WebUI is not one of these — it renders the turn's work summary
- * instead of 🔧/⚡️ lines, and its own two switches sit in the card above.
- * Both default to on, which is what the retired global switches defaulted to.
- */
 function ReplyDetailToggles({
   channel,
   config,
@@ -106,9 +94,262 @@ interface ChannelsSettingsProps {
 }
 
 type ChannelType = 'feishu' | 'wechat' | 'qq' | 'telegram';
+type Section = Record<string, unknown>;
+type Account = Record<string, unknown> & { id: string; name?: string; enabled?: boolean };
 
 /** Config prefixes whose changes require a gateway restart. */
 const CHANNEL_RESTART_PREFIXES = ['feishu.', 'telegram.', 'wechat.', 'qq.'];
+
+const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const bool = (v: unknown, fallback: boolean): boolean => (typeof v === 'boolean' ? v : fallback);
+const numVal = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : []);
+
+/** Account shape used when a legacy flat section has no `accounts` array yet. */
+function accountFromLegacy(channel: ChannelType, section: Section): Account {
+  switch (channel) {
+    case 'feishu':
+      return {
+        id: 'default',
+        name: str(section.botName),
+        enabled: true,
+        appId: str(section.appId),
+        appSecret: str(section.appSecret),
+        botName: str(section.botName),
+        verificationToken: str(section.verificationToken),
+        encryptKey: str(section.encryptKey),
+        wsEnabled: bool(section.wsEnabled, true),
+        region: str(section.region, 'feishu') || 'feishu',
+        allowedUsers: strArr(section.allowedUsers),
+      };
+    case 'telegram':
+      return {
+        id: 'default',
+        name: str(section.botName),
+        enabled: true,
+        botToken: str(section.botToken),
+        botName: str(section.botName),
+        mode: str(section.mode, 'polling') || 'polling',
+        webhookUrl: str(section.webhookUrl),
+        webhookPort: numVal(section.webhookPort, 8443),
+        webhookSecret: str(section.webhookSecret),
+        allowedUsers: strArr(section.allowedUsers),
+        allowedGroups: strArr(section.allowedGroups),
+        proxyUrl: str(section.proxyUrl),
+        streamMode: str(section.streamMode, 'edit') || 'edit',
+        textLimit: numVal(section.textLimit, 4096),
+        streamIntervalMs: numVal(section.streamIntervalMs, 500),
+      };
+    case 'wechat':
+      return {
+        id: 'default',
+        name: '',
+        enabled: true,
+        botToken: str(section.botToken),
+        apiBase:
+          str(section.apiBase, 'https://ilinkai.weixin.qq.com') || 'https://ilinkai.weixin.qq.com',
+        cursorDir: str(section.cursorDir),
+        textLimit: numVal(section.textLimit, 2048),
+        aesKey: str(section.aesKey),
+        allowedUsers: strArr(section.allowedUsers),
+      };
+    case 'qq':
+      return {
+        id: 'default',
+        name: '',
+        enabled: true,
+        appId: str(section.appId),
+        clientSecret: str(section.clientSecret),
+        sandbox: bool(section.sandbox, false),
+        allowedUsers: strArr(section.allowedUsers),
+        allowedGroups: strArr(section.allowedGroups),
+        textLimit: numVal(section.textLimit, 1500),
+      };
+  }
+}
+
+/** The accounts the UI edits: explicit `accounts[]` or a synthesized legacy one. */
+function readAccounts(channel: ChannelType, section: Section): Account[] {
+  if (Array.isArray(section.accounts)) {
+    return (section.accounts as Account[]).map((a) => ({ ...a }));
+  }
+  return [accountFromLegacy(channel, section)];
+}
+
+function newAccount(channel: ChannelType, existing: Account[]): Account {
+  let n = existing.length + 1;
+  while (existing.some((a) => a.id === `account${n}`)) n += 1;
+  const base: Account = {
+    id: `account${n}`,
+    name: '',
+    enabled: true,
+  };
+  switch (channel) {
+    case 'feishu':
+      return {
+        ...base,
+        appId: '',
+        appSecret: '',
+        botName: '',
+        verificationToken: '',
+        encryptKey: '',
+        wsEnabled: true,
+        region: 'feishu',
+        allowedUsers: [],
+      };
+    case 'telegram':
+      return {
+        ...base,
+        botToken: '',
+        botName: '',
+        mode: 'polling',
+        webhookUrl: '',
+        webhookPort: 8443,
+        webhookSecret: '',
+        allowedUsers: [],
+        allowedGroups: [],
+        proxyUrl: '',
+        streamMode: 'edit',
+        textLimit: 4096,
+        streamIntervalMs: 500,
+      };
+    case 'wechat':
+      return {
+        ...base,
+        botToken: '',
+        apiBase: 'https://ilinkai.weixin.qq.com',
+        cursorDir: '',
+        textLimit: 2048,
+        aesKey: '',
+        allowedUsers: [],
+      };
+    case 'qq':
+      return {
+        ...base,
+        appId: '',
+        clientSecret: '',
+        sandbox: false,
+        allowedUsers: [],
+        allowedGroups: [],
+        textLimit: 1500,
+      };
+  }
+}
+
+/** Required-field rules for one channel, aware of the account array. */
+function buildChannelRules(
+  get: (path: string, fallback?: unknown) => unknown,
+): RequiredFieldRule[] {
+  const rules: RequiredFieldRule[] = [];
+
+  const addCredentialRules = (
+    channel: ChannelType,
+    idx: number | 'legacy',
+    account: Account | undefined,
+  ) => {
+    const channelEnabled = !!get(`${channel}.enabled`, false);
+    const enabled = (() => {
+      if (idx === 'legacy' || !account) return channelEnabled;
+      const prefix = `${channel}.accounts.${idx}`;
+      return channelEnabled && get(`${prefix}.enabled`, true) !== false;
+    })();
+    if (!enabled) return;
+    const prefix = idx === 'legacy' ? channel : `${channel}.accounts.${idx}`;
+    const path = (field: string) =>
+      idx === 'legacy' ? `${channel}.${field}` : `${prefix}.${field}`;
+    const when = () => enabled;
+    switch (channel) {
+      case 'feishu':
+        rules.push({ path: path('appId'), label: 'settings.channels.appId', when });
+        rules.push({ path: path('appSecret'), label: 'settings.channels.appSecret', when });
+        break;
+      case 'telegram': {
+        rules.push({ path: path('botToken'), label: 'settings.channels.botToken', when });
+        const mode =
+          idx === 'legacy' ? get(`${channel}.mode`, 'polling') : (account?.mode ?? 'polling');
+        if (mode === 'webhook') {
+          rules.push({ path: path('webhookUrl'), label: 'settings.channels.webhookUrl', when });
+          rules.push({
+            path: path('webhookSecret'),
+            label: 'settings.channels.webhookSecret',
+            when,
+          });
+        }
+        break;
+      }
+      case 'wechat':
+        rules.push({ path: path('botToken'), label: 'settings.channels.botToken', when });
+        break;
+      case 'qq':
+        rules.push({ path: path('appId'), label: 'settings.channels.appId', when });
+        rules.push({ path: path('clientSecret'), label: 'settings.channels.clientSecret', when });
+        break;
+    }
+  };
+
+  for (const channel of ['feishu', 'telegram', 'wechat', 'qq'] as const) {
+    const rawAccounts = get(`${channel}.accounts`, undefined);
+    if (Array.isArray(rawAccounts)) {
+      const channelEnabled = !!get(`${channel}.enabled`, false);
+      rawAccounts.forEach((account, idx) => {
+        rules.push({
+          path: `${channel}.accounts.${idx}.id`,
+          label: 'settings.channels.accountId',
+          when: () => channelEnabled,
+        });
+        addCredentialRules(channel, idx, account as Account);
+      });
+      continue;
+    }
+    // Legacy flat config: preserve the historical paths. The first edit in the
+    // UI sends a synthesized accounts array, after which indexed rules apply.
+    const section = (get(channel, {}) ?? {}) as Section;
+    const legacyAccount = accountFromLegacy(channel, section);
+    if (channel === 'telegram') {
+      const mode = get('telegram.mode', legacyAccount.mode ?? 'polling');
+      const channelEnabled = !!get('telegram.enabled', false);
+      const when = () => channelEnabled;
+      rules.push({ path: 'telegram.botToken', label: 'settings.channels.botToken', when });
+      if (mode === 'webhook') {
+        rules.push({ path: 'telegram.webhookUrl', label: 'settings.channels.webhookUrl', when });
+        rules.push({
+          path: 'telegram.webhookSecret',
+          label: 'settings.channels.webhookSecret',
+          when,
+        });
+      }
+    } else {
+      addCredentialRules(channel, 'legacy', legacyAccount);
+    }
+  }
+
+  return rules;
+}
+
+/** Refuse patterns the zod account schema would reject, before writing YAML. */
+function validateAccountPayload(payload: Record<string, unknown>): void {
+  for (const channel of ['feishu', 'telegram', 'wechat', 'qq'] as const) {
+    const section = payload[channel];
+    if (!section || typeof section !== 'object') continue;
+    const accounts = (section as Record<string, unknown>).accounts;
+    if (!Array.isArray(accounts)) continue;
+    const seen = new Set<string>();
+    for (const entry of accounts) {
+      if (!entry || typeof entry !== 'object') continue;
+      const record = entry as Record<string, unknown>;
+      const id = typeof record.id === 'string' ? record.id.trim() : '';
+      if (!/^[A-Za-z0-9._-]+$/.test(id)) {
+        throw new Error(`Invalid account id '${id}' on ${channel}`);
+      }
+      if (channel === 'qq' && (id === 'c2c' || id === 'group')) {
+        throw new Error(`Reserved account id '${id}' on qq`);
+      }
+      if (seen.has(id)) throw new Error(`Duplicate account id '${id}' on ${channel}`);
+      seen.add(id);
+    }
+  }
+}
 
 export default function ChannelsSettings({
   tabId = 'channels',
@@ -116,19 +357,30 @@ export default function ChannelsSettings({
   onDirtyChange,
 }: ChannelsSettingsProps) {
   const { t } = useTranslation('common');
-  const { config, loading, getField, setField, fetchConfig, requiredError } = useConfigDirty(
+  const { config, loading, getField, setField, requiredError } = useConfigDirty(
     tabId,
     registerHandle,
     onDirtyChange,
-    // Only a real channel edit needs a gateway restart. The WebUI card below
-    // writes `showReasoning` / `expandWorkTrace`, which the running server picks
-    // up lazily — listing just the channel prefixes keeps its banner honest.
     CHANNEL_RESTART_PREFIXES,
-    CHANNELS_REQUIRED_RULES,
+    buildChannelRules,
+    (payload) => {
+      validateAccountPayload(payload);
+      return payload;
+    },
   );
 
-  const [qrModal, setQrModal] = useState<ChannelType | null>(null);
-  const [confirmChannel, setConfirmChannel] = useState<ChannelType | null>(null);
+  const [qrModal, setQrModal] = useState<{
+    channel: ChannelType;
+    index: number;
+    accountId: string;
+    label: string;
+  } | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<{
+    channel: ChannelType;
+    index: number;
+    accountId: string;
+    label: string;
+  } | null>(null);
 
   if (loading)
     return (
@@ -137,10 +389,366 @@ export default function ChannelsSettings({
       </div>
     );
 
-  const feishu = (config?.feishu as Record<string, unknown>) || {};
-  const telegram = (config?.telegram as Record<string, unknown>) || {};
-  const wechat = (config?.wechat as Record<string, unknown>) || {};
-  const qq = (config?.qq as Record<string, unknown>) || {};
+  const sectionFor = (channel: ChannelType): Section =>
+    ((config?.[channel] as Section | undefined) ?? {}) as Section;
+
+  const dirtyAccounts = (channel: ChannelType): Account[] | null => {
+    const value = getField<Account[] | null>(`${channel}.accounts`, null);
+    return Array.isArray(value) ? value : null;
+  };
+
+  const accountsFor = (channel: ChannelType): Account[] => {
+    const dirty = dirtyAccounts(channel);
+    if (dirty) return dirty;
+    return readAccounts(channel, sectionFor(channel));
+  };
+
+  const usesAccountsArray = (channel: ChannelType): boolean =>
+    dirtyAccounts(channel) !== null || Array.isArray(sectionFor(channel).accounts);
+
+  const writeAccounts = (channel: ChannelType, accounts: Account[]) => {
+    setField(`${channel}.accounts`, accounts);
+  };
+
+  const updateAccount = (channel: ChannelType, index: number, patch: Partial<Account>) => {
+    const list = accountsFor(channel);
+    writeAccounts(
+      channel,
+      list.map((account, i) => (i === index ? { ...account, ...patch } : account)),
+    );
+  };
+
+  const addAccount = (channel: ChannelType) => {
+    const list = accountsFor(channel);
+    writeAccounts(channel, [...list, newAccount(channel, list)]);
+  };
+
+  const removeAccount = (channel: ChannelType, index: number) => {
+    const list = accountsFor(channel);
+    if (list.length <= 1) return;
+    writeAccounts(
+      channel,
+      list.filter((_, i) => i !== index),
+    );
+  };
+
+  const errPath = (channel: ChannelType, index: number, field: string): string =>
+    usesAccountsArray(channel) ? `${channel}.accounts.${index}.${field}` : `${channel}.${field}`;
+
+  const handleQrComplete = (
+    channel: ChannelType,
+    index: number,
+    accountId: string,
+    credentials: Record<string, string>,
+  ) => {
+    const list = accountsFor(channel);
+    let targetIndex = list.findIndex((a) => a.id === accountId);
+    if (targetIndex < 0) targetIndex = Math.min(index, Math.max(list.length - 1, 0));
+    const patch: Partial<Account> = {};
+    switch (channel) {
+      case 'feishu':
+        if (credentials.appId) patch.appId = credentials.appId;
+        if (credentials.appSecret) patch.appSecret = credentials.appSecret;
+        if (credentials.region) patch.region = credentials.region;
+        break;
+      case 'qq':
+        if (credentials.appId) patch.appId = credentials.appId;
+        if (credentials.clientSecret) patch.clientSecret = credentials.clientSecret;
+        break;
+      case 'wechat':
+        if (credentials.botToken) patch.botToken = credentials.botToken;
+        break;
+      case 'telegram':
+        if (credentials.botToken) patch.botToken = credentials.botToken;
+        break;
+    }
+    if (targetIndex >= 0 && Object.keys(patch).length > 0) {
+      updateAccount(channel, targetIndex, patch);
+    }
+    setQrModal(null);
+  };
+
+  const handleScanClick = (channel: ChannelType, index: number, account: Account) => {
+    const hasConfig =
+      channel === 'feishu'
+        ? str(account.appId).length > 0
+        : channel === 'qq'
+          ? str(account.appId).length > 0
+          : str(account.botToken).length > 0;
+    const label = account.name
+      ? `${t(`settings.channels.${channel}`)} · ${account.name}`
+      : t(`settings.channels.${channel}`);
+    const target = { channel, index, accountId: account.id, label };
+    if (hasConfig) setConfirmTarget(target);
+    else setQrModal(target);
+  };
+
+  const scanButton = (channel: ChannelType, index: number, account: Account) => (
+    <button
+      onClick={() => handleScanClick(channel, index, account)}
+      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors"
+    >
+      <QrCode size={13} />
+      {t('settings.channels.scanQrToConfigure')}
+    </button>
+  );
+
+  const accountIdError = (
+    channel: ChannelType,
+    index: number,
+    value: string,
+  ): string | undefined => {
+    const list = accountsFor(channel);
+    const trimmed = value.trim();
+    if (!trimmed) return t('settings.channels.accountIdRequired');
+    if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) return t('settings.channels.accountIdInvalid');
+    if (channel === 'qq' && (trimmed === 'c2c' || trimmed === 'group')) {
+      return t('settings.channels.accountIdReserved');
+    }
+    if (list.some((a, i) => i !== index && a.id === value.trim())) {
+      return t('settings.channels.accountIdDuplicate');
+    }
+    return undefined;
+  };
+
+  const renderAccountHeader = (channel: ChannelType, index: number, account: Account) => (
+    <div className="flex items-end gap-2">
+      <div className="flex-1 min-w-0">
+        <Input
+          label={t('settings.channels.accountId')}
+          value={str(account.id)}
+          error={accountIdError(channel, index, str(account.id))}
+          onChange={(e) => updateAccount(channel, index, { id: e.target.value })}
+        />
+      </div>
+      <div className="flex-1 min-w-0">
+        <Input
+          label={t('settings.channels.accountName')}
+          value={str(account.name)}
+          placeholder={t('settings.channels.accountNamePlaceholder')}
+          onChange={(e) => updateAccount(channel, index, { name: e.target.value })}
+        />
+      </div>
+      <div className="flex items-center gap-2 pb-2">
+        <span className="text-xs text-neutral-500 dark:text-neutral-400">
+          {t('settings.channels.accountEnabled')}
+        </span>
+        <Toggle
+          checked={account.enabled !== false}
+          onChange={(v) => updateAccount(channel, index, { enabled: v })}
+        />
+        {accountsFor(channel).length > 1 && (
+          <button
+            type="button"
+            title={t('settings.channels.removeAccount')}
+            onClick={() => removeAccount(channel, index)}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-neutral-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
+          >
+            <Trash2 size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  const renderAccountFields = (channel: ChannelType, index: number, account: Account) => {
+    switch (channel) {
+      case 'feishu':
+        return (
+          <>
+            <Select
+              label={t('settings.channels.region')}
+              value={str(account.region, 'feishu') || 'feishu'}
+              onChange={(e) => updateAccount(channel, index, { region: e.target.value })}
+              options={[
+                { value: 'feishu', label: t('settings.channels.regionFeishu') },
+                { value: 'lark', label: t('settings.channels.regionLark') },
+              ]}
+            />
+            <Input
+              label="App ID"
+              required
+              error={requiredError(errPath(channel, index, 'appId'))}
+              value={str(account.appId)}
+              onChange={(e) => updateAccount(channel, index, { appId: e.target.value })}
+            />
+            <Input
+              label={t('settings.channels.appSecret')}
+              type="password"
+              required
+              error={requiredError(errPath(channel, index, 'appSecret'))}
+              value={str(account.appSecret)}
+              onChange={(e) => updateAccount(channel, index, { appSecret: e.target.value })}
+            />
+            <div className="flex items-center justify-between">
+              <label className="text-sm">{t('settings.channels.wsEnabled')}</label>
+              <Toggle
+                checked={account.wsEnabled !== false}
+                onChange={(v) => updateAccount(channel, index, { wsEnabled: v })}
+              />
+            </div>
+          </>
+        );
+      case 'telegram': {
+        const mode = str(account.mode, 'polling') || 'polling';
+        return (
+          <>
+            <Input
+              label={t('settings.channels.botToken')}
+              type="password"
+              required
+              error={requiredError(errPath(channel, index, 'botToken'))}
+              value={str(account.botToken)}
+              onChange={(e) => updateAccount(channel, index, { botToken: e.target.value })}
+            />
+            <Input
+              label={t('settings.channels.botName')}
+              value={str(account.botName)}
+              onChange={(e) => updateAccount(channel, index, { botName: e.target.value })}
+              placeholder={t('settings.channels.botNamePlaceholder')}
+            />
+            <Select
+              label={t('settings.channels.mode')}
+              value={mode}
+              onChange={(e) => updateAccount(channel, index, { mode: e.target.value })}
+              options={[
+                { value: 'polling', label: 'Polling' },
+                { value: 'webhook', label: 'Webhook' },
+              ]}
+            />
+            {mode === 'webhook' && (
+              <>
+                <Input
+                  label={t('settings.channels.webhookUrl')}
+                  required
+                  error={requiredError(errPath(channel, index, 'webhookUrl'))}
+                  value={str(account.webhookUrl)}
+                  onChange={(e) => updateAccount(channel, index, { webhookUrl: e.target.value })}
+                  placeholder={
+                    account.id === 'default'
+                      ? 'https://example.com/webhook/telegram'
+                      : `https://example.com/webhook/telegram/${account.id}`
+                  }
+                />
+                <Input
+                  label={t('settings.channels.webhookSecret')}
+                  type="password"
+                  required
+                  error={requiredError(errPath(channel, index, 'webhookSecret'))}
+                  value={str(account.webhookSecret)}
+                  onChange={(e) => updateAccount(channel, index, { webhookSecret: e.target.value })}
+                  placeholder={t('settings.channels.webhookSecretPlaceholder')}
+                />
+              </>
+            )}
+            <Select
+              label={t('settings.channels.streamMode')}
+              value={str(account.streamMode, 'edit') || 'edit'}
+              onChange={(e) => updateAccount(channel, index, { streamMode: e.target.value })}
+              options={[
+                { value: 'edit', label: t('settings.channels.opt_edit') },
+                { value: 'send', label: t('settings.channels.opt_send') },
+              ]}
+            />
+          </>
+        );
+      }
+      case 'wechat':
+        return (
+          <>
+            <Input
+              label={t('settings.channels.botToken')}
+              type="password"
+              required
+              error={requiredError(errPath(channel, index, 'botToken'))}
+              value={str(account.botToken)}
+              onChange={(e) => updateAccount(channel, index, { botToken: e.target.value })}
+              placeholder={t('settings.channels.wechatTokenPlaceholder')}
+            />
+            <Input
+              label={t('settings.channels.cursorDir')}
+              value={str(account.cursorDir)}
+              onChange={(e) => updateAccount(channel, index, { cursorDir: e.target.value })}
+              placeholder={
+                account.id === 'default' ? './data/wechat' : `./data/wechat/${account.id}`
+              }
+            />
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              {t('settings.channels.cursorDirDesc')}
+            </p>
+          </>
+        );
+      case 'qq':
+        return (
+          <>
+            <Input
+              label="App ID"
+              required
+              error={requiredError(errPath(channel, index, 'appId'))}
+              value={str(account.appId)}
+              onChange={(e) => updateAccount(channel, index, { appId: e.target.value })}
+            />
+            <Input
+              label={t('settings.channels.clientSecret')}
+              type="password"
+              required
+              error={requiredError(errPath(channel, index, 'clientSecret'))}
+              value={str(account.clientSecret)}
+              onChange={(e) => updateAccount(channel, index, { clientSecret: e.target.value })}
+            />
+          </>
+        );
+    }
+  };
+
+  const renderAccountList = (channel: ChannelType) => {
+    const accounts = accountsFor(channel);
+    const section = sectionFor(channel);
+    return (
+      <div className="space-y-3">
+        {accounts.length === 0 && (
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.channels.noAccounts')}
+          </p>
+        )}
+        {accounts.map((account, index) => (
+          <div
+            key={`${index}`}
+            className="rounded-lg border border-neutral-200 dark:border-neutral-800 p-3 space-y-3"
+          >
+            {renderAccountHeader(channel, index, account)}
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                {account.name || account.id}
+              </span>
+              {scanButton(channel, index, account)}
+            </div>
+            {renderAccountFields(channel, index, account)}
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={() => addAccount(channel)}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-dashed border-neutral-300 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
+        >
+          <Plus size={13} />
+          {t('settings.channels.addAccount')}
+        </button>
+        <ReplyDetailToggles
+          channel={channel}
+          config={section}
+          getField={getField}
+          setField={setField}
+          t={t}
+        />
+      </div>
+    );
+  };
+
+  const feishu = sectionFor('feishu');
+  const telegram = sectionFor('telegram');
+  const wechat = sectionFor('wechat');
+  const qq = sectionFor('qq');
 
   const feishuEnabled = getField('feishu.enabled', !!feishu.enabled);
   const telegramEnabled = getField('telegram.enabled', !!telegram.enabled);
@@ -149,73 +757,9 @@ export default function ChannelsSettings({
 
   const feishuRegion = getField('feishu.region', String(feishu.region || 'feishu'));
 
-  // Telegram webhook mode requires webhookUrl + webhookSecret (the handler
-  // refuses updates without a secret_token; missing webhookUrl silently
-  // falls back to polling) — markers/rules follow the selected mode.
-  const telegramWebhook =
-    telegramEnabled && getField('telegram.mode', String(telegram.mode || 'polling')) === 'webhook';
-
-  const handleQrComplete = (channel: ChannelType, credentials: Record<string, string>) => {
-    switch (channel) {
-      case 'feishu':
-        if (credentials.appId) setField('feishu.appId', credentials.appId);
-        if (credentials.appSecret) setField('feishu.appSecret', credentials.appSecret);
-        if (credentials.region) setField('feishu.region', credentials.region);
-        break;
-      case 'qq':
-        if (credentials.appId) setField('qq.appId', credentials.appId);
-        if (credentials.clientSecret) setField('qq.clientSecret', credentials.clientSecret);
-        break;
-      case 'wechat':
-        if (credentials.botToken) setField('wechat.botToken', credentials.botToken);
-        fetchConfig(false);
-        break;
-      case 'telegram':
-        if (credentials.botToken) setField('telegram.botToken', credentials.botToken);
-        break;
-    }
-    setQrModal(null);
-  };
-
-  // Detect existing credentials: appId is non-secret and always returned by API;
-  // botToken may be redacted but still non-empty when configured. Use getField
-  // to respect dirty state (user-typed values not yet saved).
-  const hasFeishuConfig = getField('feishu.appId', String(feishu.appId || '')).length > 0;
-  const hasQQConfig = getField('qq.appId', String(qq.appId || '')).length > 0;
-  const hasWechatConfig = getField('wechat.botToken', String(wechat.botToken || '')).length > 0;
-  const hasTelegramConfig =
-    getField('telegram.botToken', String(telegram.botToken || '')).length > 0;
-
-  const handleScanClick = (channel: ChannelType) => {
-    const hasConfig: Record<ChannelType, boolean> = {
-      feishu: hasFeishuConfig,
-      qq: hasQQConfig,
-      wechat: hasWechatConfig,
-      telegram: hasTelegramConfig,
-    };
-    // Only warn about overwriting when there ARE existing credentials
-    if (hasConfig[channel]) {
-      setConfirmChannel(channel);
-    } else {
-      setQrModal(channel);
-    }
-  };
-
-  const scanButton = (channel: ChannelType) => (
-    <button
-      onClick={() => handleScanClick(channel)}
-      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors"
-    >
-      <QrCode size={13} />
-      {t('settings.channels.scanQrToConfigure')}
-    </button>
-  );
-
   return (
     <div className="space-y-3">
-      {/* WebUI — the built-in surface. Listed first because it is what the
-          operator is looking at, and above the IM cards because its two
-          switches only describe this interface. */}
+      {/* WebUI */}
       <ChannelCard name={t('settings.channels.webuiCard')} defaultOpen>
         <p className="text-xs text-neutral-500 dark:text-neutral-400">
           {t('settings.channels.webuiHint')}
@@ -250,217 +794,42 @@ export default function ChannelsSettings({
       <ChannelCard name={t('settings.channels.feishu')}>
         <div className="flex items-center justify-between">
           <label className="text-sm">{t('settings.channels.enabled')}</label>
-          <Toggle
-            checked={getField('feishu.enabled', !!feishu.enabled)}
-            onChange={(v) => setField('feishu.enabled', v)}
-          />
+          <Toggle checked={feishuEnabled} onChange={(v) => setField('feishu.enabled', v)} />
         </div>
-        {feishuEnabled ? (
-          <>
-            {scanButton('feishu')}
-            <Select
-              label={t('settings.channels.region')}
-              value={feishuRegion}
-              onChange={(e) => setField('feishu.region', e.target.value)}
-              options={[
-                { value: 'feishu', label: t('settings.channels.regionFeishu') },
-                { value: 'lark', label: t('settings.channels.regionLark') },
-              ]}
-            />
-            <Input
-              label="App ID"
-              required
-              error={requiredError('feishu.appId')}
-              value={getField('feishu.appId', String(feishu.appId || ''))}
-              onChange={(e) => setField('feishu.appId', e.target.value)}
-            />
-            <Input
-              label={t('settings.channels.appSecret')}
-              type="password"
-              required
-              error={requiredError('feishu.appSecret')}
-              value={getField('feishu.appSecret', String(feishu.appSecret || ''))}
-              onChange={(e) => setField('feishu.appSecret', e.target.value)}
-              placeholder={
-                getField('feishu.appSecret', String(feishu.appSecret || '')) ? undefined : ''
-              }
-            />
-            <div className="flex items-center justify-between">
-              <label className="text-sm">{t('settings.channels.wsEnabled')}</label>
-              <Toggle
-                checked={getField('feishu.wsEnabled', !!feishu.wsEnabled)}
-                onChange={(v) => setField('feishu.wsEnabled', v)}
-              />
-            </div>
-            <ReplyDetailToggles
-              channel="feishu"
-              config={feishu}
-              getField={getField}
-              setField={setField}
-              t={t}
-            />
-          </>
-        ) : null}
+        {feishuEnabled ? renderAccountList('feishu') : null}
       </ChannelCard>
 
       {/* Telegram */}
       <ChannelCard name="Telegram">
         <div className="flex items-center justify-between">
           <label className="text-sm">{t('settings.channels.enabled')}</label>
-          <Toggle
-            checked={getField('telegram.enabled', !!telegram.enabled)}
-            onChange={(v) => setField('telegram.enabled', v)}
-          />
+          <Toggle checked={telegramEnabled} onChange={(v) => setField('telegram.enabled', v)} />
         </div>
-        {telegramEnabled ? (
-          <>
-            {scanButton('telegram')}
-            <Input
-              label={t('settings.channels.botToken')}
-              type="password"
-              required
-              error={requiredError('telegram.botToken')}
-              value={getField('telegram.botToken', String(telegram.botToken || ''))}
-              onChange={(e) => setField('telegram.botToken', e.target.value)}
-              placeholder={
-                getField('telegram.botToken', String(telegram.botToken || '')) ? undefined : ''
-              }
-            />
-            <Input
-              label={t('settings.channels.botName')}
-              value={getField('telegram.botName', String(telegram.botName || ''))}
-              onChange={(e) => setField('telegram.botName', e.target.value)}
-              placeholder={t('settings.channels.botNamePlaceholder')}
-            />
-            <Select
-              label={t('settings.channels.mode')}
-              value={getField('telegram.mode', String(telegram.mode || 'polling'))}
-              onChange={(e) => setField('telegram.mode', e.target.value)}
-              options={[
-                { value: 'polling', label: 'Polling' },
-                { value: 'webhook', label: 'Webhook' },
-              ]}
-            />
-            {telegramWebhook && (
-              <>
-                <Input
-                  label={t('settings.channels.webhookUrl')}
-                  required
-                  error={requiredError('telegram.webhookUrl')}
-                  value={getField('telegram.webhookUrl', String(telegram.webhookUrl || ''))}
-                  onChange={(e) => setField('telegram.webhookUrl', e.target.value)}
-                  placeholder="https://example.com/webhook/telegram"
-                />
-                <Input
-                  label={t('settings.channels.webhookSecret')}
-                  type="password"
-                  required
-                  error={requiredError('telegram.webhookSecret')}
-                  value={getField('telegram.webhookSecret', String(telegram.webhookSecret || ''))}
-                  onChange={(e) => setField('telegram.webhookSecret', e.target.value)}
-                  placeholder={t('settings.channels.webhookSecretPlaceholder')}
-                />
-              </>
-            )}
-            <Select
-              label={t('settings.channels.streamMode')}
-              value={getField('telegram.streamMode', String(telegram.streamMode || 'edit'))}
-              onChange={(e) => setField('telegram.streamMode', e.target.value)}
-              options={[
-                { value: 'edit', label: t('settings.channels.opt_edit') },
-                { value: 'send', label: t('settings.channels.opt_send') },
-              ]}
-            />
-            <ReplyDetailToggles
-              channel="telegram"
-              config={telegram}
-              getField={getField}
-              setField={setField}
-              t={t}
-            />
-          </>
-        ) : null}
+        {telegramEnabled ? renderAccountList('telegram') : null}
       </ChannelCard>
 
       {/* WeChat */}
       <ChannelCard name={t('settings.channels.wechat')}>
         <div className="flex items-center justify-between">
           <label className="text-sm">{t('settings.channels.enabled')}</label>
-          <Toggle
-            checked={getField('wechat.enabled', !!wechat.enabled)}
-            onChange={(v) => setField('wechat.enabled', v)}
-          />
+          <Toggle checked={wechatEnabled} onChange={(v) => setField('wechat.enabled', v)} />
         </div>
-        {wechatEnabled ? (
-          <>
-            {scanButton('wechat')}
-            <Input
-              label={t('settings.channels.botToken')}
-              type="password"
-              required
-              error={requiredError('wechat.botToken')}
-              value={getField('wechat.botToken', String(wechat.botToken || ''))}
-              onChange={(e) => setField('wechat.botToken', e.target.value)}
-              placeholder={
-                getField('wechat.botToken', String(wechat.botToken || '')) ? undefined : ''
-              }
-            />
-            <ReplyDetailToggles
-              channel="wechat"
-              config={wechat}
-              getField={getField}
-              setField={setField}
-              t={t}
-            />
-          </>
-        ) : null}
+        {wechatEnabled ? renderAccountList('wechat') : null}
       </ChannelCard>
 
       {/* QQ */}
       <ChannelCard name="QQ">
         <div className="flex items-center justify-between">
           <label className="text-sm">{t('settings.channels.enabled')}</label>
-          <Toggle
-            checked={getField('qq.enabled', !!qq.enabled)}
-            onChange={(v) => setField('qq.enabled', v)}
-          />
+          <Toggle checked={qqEnabled} onChange={(v) => setField('qq.enabled', v)} />
         </div>
-        {qqEnabled ? (
-          <>
-            {scanButton('qq')}
-            <Input
-              label="App ID"
-              required
-              error={requiredError('qq.appId')}
-              value={getField('qq.appId', String(qq.appId || ''))}
-              onChange={(e) => setField('qq.appId', e.target.value)}
-            />
-            <Input
-              label={t('settings.channels.clientSecret')}
-              type="password"
-              required
-              error={requiredError('qq.clientSecret')}
-              value={getField('qq.clientSecret', String(qq.clientSecret || ''))}
-              onChange={(e) => setField('qq.clientSecret', e.target.value)}
-              placeholder={
-                getField('qq.clientSecret', String(qq.clientSecret || '')) ? undefined : ''
-              }
-            />
-            <ReplyDetailToggles
-              channel="qq"
-              config={qq}
-              getField={getField}
-              setField={setField}
-              t={t}
-            />
-          </>
-        ) : null}
+        {qqEnabled ? renderAccountList('qq') : null}
       </ChannelCard>
 
-      {/* Reconfigure confirmation — centered overlay */}
-      {confirmChannel && (
+      {/* Reconfigure confirmation */}
+      {confirmTarget && (
         <div className="fixed inset-0 z-[110] flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/40" onClick={() => setConfirmChannel(null)} />
+          <div className="absolute inset-0 bg-black/40" onClick={() => setConfirmTarget(null)} />
           <div className="relative w-full max-w-sm rounded-xl border border-amber-200 dark:border-amber-800 bg-white dark:bg-neutral-900 shadow-2xl p-5 space-y-4">
             <div className="flex items-start gap-3">
               <span className="text-amber-500 text-xl leading-none mt-0.5">⚠</span>
@@ -470,23 +839,23 @@ export default function ChannelsSettings({
                 </h4>
                 <p className="text-sm text-neutral-600 dark:text-neutral-400 mt-1">
                   {t('settings.channels.qrReconfigureMessage', {
-                    channel: t(`settings.channels.${confirmChannel}`),
+                    channel: confirmTarget.label,
                   })}
                 </p>
               </div>
             </div>
             <div className="flex justify-end gap-2">
               <button
-                onClick={() => setConfirmChannel(null)}
+                onClick={() => setConfirmTarget(null)}
                 className="px-3 py-1.5 text-xs font-medium rounded-md border border-neutral-300 dark:border-neutral-600 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
               >
                 {t('common.cancel')}
               </button>
               <button
                 onClick={() => {
-                  const ch = confirmChannel;
-                  setConfirmChannel(null);
-                  setQrModal(ch);
+                  const target = confirmTarget;
+                  setConfirmTarget(null);
+                  setQrModal(target);
                 }}
                 className="px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors"
               >
@@ -500,11 +869,21 @@ export default function ChannelsSettings({
       {/* QR Code Modal */}
       {qrModal && (
         <QRCodeModal
-          channel={qrModal}
-          channelLabel={t(`settings.channels.${qrModal}`)}
-          feishuRegion={qrModal === 'feishu' ? feishuRegion : undefined}
+          channel={qrModal.channel}
+          channelLabel={qrModal.label}
+          accountId={qrModal.accountId}
+          feishuRegion={
+            qrModal.channel === 'feishu'
+              ? ((): string => {
+                  const acc = accountsFor('feishu')[qrModal.index];
+                  return str(acc?.region, feishuRegion) || 'feishu';
+                })()
+              : undefined
+          }
           onClose={() => setQrModal(null)}
-          onComplete={(credentials) => handleQrComplete(qrModal, credentials)}
+          onComplete={(credentials) =>
+            handleQrComplete(qrModal.channel, qrModal.index, qrModal.accountId, credentials)
+          }
         />
       )}
     </div>

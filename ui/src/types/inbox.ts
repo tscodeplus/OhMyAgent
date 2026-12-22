@@ -1,16 +1,18 @@
 import type { Message } from './session';
 
 /**
- * Channels the inbox groups sessions by. `unknown` catches anything the server
- * reports that this build does not know yet, so an unrecognised channel still
- * renders instead of disappearing.
+ * Channels the inbox groups sessions by. The value is the raw server channel
+ * key: a legacy channel type (`telegram`) or an account-scoped key
+ * (`telegram:<accountId>`). `normalizeInboxChannel()` maps it to a known base
+ * type for icons/labels, while grouping keeps the full key so each bot account
+ * gets its own sidebar group.
  */
-export type InboxChannel = 'feishu' | 'telegram' | 'wechat' | 'qq' | 'webui' | 'cron' | 'unknown';
+export type InboxChannel = string;
 
 /** One row of `GET /api/inbox`. */
 export interface InboxSessionSummary {
   id: string;
-  /** Raw server value — narrow it through `normalizeInboxChannel()` to display. */
+  /** Raw server value (`telegram:<id>` for a named account). */
   channel: string;
   external_chat_id: string | null;
   title: string | null;
@@ -58,6 +60,7 @@ export interface InboxSessionDetail {
 
 /** Query for `GET /api/inbox`. `before` is an epoch-ms cursor (exclusive). */
 export interface InboxQuery {
+  /** Base channel type; matches every account of that channel. */
   channel?: InboxChannel;
   /** 1..200 */
   limit?: number;

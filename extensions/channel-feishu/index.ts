@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify';
 import { registerFeishuQrRoutes } from './feishu-qr.js';
 import { fixFeishuMarkdown } from './render/markdown-sanitizer.js';
 import { buildSimpleMarkdownCard } from './render/cardkit-builder.js';
+import { resolveFeishuAccounts } from '../../src/channel/channel-accounts.js';
 
 export default function (api: ExtensionAPI) {
   const config = api.getConfig();
@@ -22,22 +23,29 @@ export default function (api: ExtensionAPI) {
     return;
   }
 
-  if (!config.feishu.appId || !config.feishu.appSecret) {
-    logger.warn('Feishu appId or appSecret not configured, skipping channel-feishu');
-    return;
-  }
-
   // Use shared components from bootstrap (not creating duplicates)
   const feishuClient = api.getService<FeishuClient>('feishuClient');
-  if (!feishuClient) {
-    logger.error('FeishuClient not found in services — channel-feishu requires it from bootstrap');
+  const feishuClients = api.getService<Map<string, FeishuClient>>('feishuClients');
+  const accounts = resolveFeishuAccounts(config.feishu).filter((account) => {
+    if (!account.enabled || !account.config.appId || !account.config.appSecret) return false;
+    return !!(
+      feishuClients?.get(account.key) ?? (account.key === 'feishu' ? feishuClient : undefined)
+    );
+  });
+  if (accounts.length === 0 || !feishuClient) {
+    logger.warn('Feishu appId/appSecret not configured, skipping channel-feishu');
     return;
   }
 
-  // Inbox label ("小书 · 飞书"), read from the platform rather than config.yaml.
-  api.getService<BotIdentityRegistry>('botIdentity')?.register('feishu', async () => {
-    return feishuClient.getBotName();
-  });
+  // Inbox labels ("小书 · 飞书"), one resolver per account, read from the
+  // platform rather than config.yaml.
+  const identity = api.getService<BotIdentityRegistry>('botIdentity');
+  for (const account of accounts) {
+    const client =
+      feishuClients?.get(account.key) ?? (account.key === 'feishu' ? feishuClient : undefined);
+    if (!client) continue;
+    identity?.register(account.key, async () => client.getBotName());
+  }
 
   const adapter: ChannelAdapter = {
     id: 'feishu',

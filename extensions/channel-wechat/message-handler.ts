@@ -65,11 +65,20 @@ if (typeof _cleanupInterval === 'object' && 'unref' in _cleanupInterval) {
  * Get a valid context token for a sender, or null if expired / unknown.
  * Used by cron delivery to send messages outside the normal reply flow.
  */
-export function getTokenForCron(senderId: string): { token: string; toUserId: string } | null {
-  const entry = tokenMap.get(senderId);
+/** Per-account context token key: `wechat:<sender>` / `wechat:<accountId>:<sender>`. */
+function scopedTokenKey(accountKey: string, senderId: string): string {
+  return `${accountKey}:${senderId}`;
+}
+
+export function getTokenForCron(
+  senderId: string,
+  accountKey: string = 'wechat',
+): { token: string; toUserId: string } | null {
+  const key = scopedTokenKey(accountKey, senderId);
+  const entry = tokenMap.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
-    tokenMap.delete(senderId);
+    tokenMap.delete(key);
     return null;
   }
   return { token: entry.token, toUserId: entry.toUserId };
@@ -85,6 +94,8 @@ export function setupMessageHandlers(
   api: ExtensionAPI,
   sttTranscriber?: (audioPath: string, language?: string) => Promise<string>,
   sttConfig?: { autoTranscribe?: boolean; enabled?: boolean; language?: string },
+  /** Account channel key: `wechat` (legacy) or `wechat:<id>`. */
+  accountKey: string = 'wechat',
 ): void {
   const chatQueue = new ChatQueue();
   chatQueue.setLogger(logger);
@@ -107,7 +118,7 @@ export function setupMessageHandlers(
       // Store context token for future replies
       const senderId = channelCtx.message.senderId;
       if (msg.context_token) {
-        tokenMap.set(senderId, {
+        tokenMap.set(scopedTokenKey(accountKey, senderId), {
           token: msg.context_token,
           toUserId: senderId,
           expiresAt: Date.now() + CONTEXT_TOKEN_TTL_MS,
@@ -119,12 +130,12 @@ export function setupMessageHandlers(
       const sessionKey =
         api
           .getService<{ resolve(slot: string): string }>('conversations')
-          ?.resolve(`wechat:${senderId}`) ?? `wechat:${senderId}`;
+          ?.resolve(`${accountKey}:${senderId}`) ?? `${accountKey}:${senderId}`;
       const messageId = channelCtx.message.id;
 
       // ── Slash commands (local handler, unrecognized fall through) ──
       if (text.startsWith('/') && commandDeps) {
-        const tokenEntry = tokenMap.get(senderId);
+        const tokenEntry = tokenMap.get(scopedTokenKey(accountKey, senderId));
         if (!tokenEntry) {
           logger.warn({ senderId }, 'No context token for command reply');
           return;
@@ -136,6 +147,7 @@ export function setupMessageHandlers(
           commandDeps,
           messageId,
           senderId,
+          accountKey,
         );
 
         if (cmdResult.handled) {
@@ -183,6 +195,7 @@ export function setupMessageHandlers(
                 logger,
                 fwdImages,
                 api,
+                accountKey,
               ),
             );
             if (!accepted) {
@@ -233,7 +246,7 @@ export function setupMessageHandlers(
                 reject: i18n.t('bootstrap:toast.harnessRejected'),
                 dismiss: i18n.t('bootstrap:toast.harnessIgnored'),
               };
-              const tokenEntry2 = tokenMap.get(senderId);
+              const tokenEntry2 = tokenMap.get(scopedTokenKey(accountKey, senderId));
               if (tokenEntry2) {
                 await sendChunkedText(
                   sender.apiBase,
@@ -252,7 +265,7 @@ export function setupMessageHandlers(
 
         const resolved = agentService.resolveFirstPendingQuestion(sessionKey, agentText);
         if (resolved) {
-          const tokenEntry2 = tokenMap.get(senderId);
+          const tokenEntry2 = tokenMap.get(scopedTokenKey(accountKey, senderId));
           if (tokenEntry2) {
             await sendChunkedText(
               sender.apiBase,
@@ -272,7 +285,7 @@ export function setupMessageHandlers(
       }
 
       // ── Agent execution ──
-      const tokenEntry = tokenMap.get(senderId);
+      const tokenEntry = tokenMap.get(scopedTokenKey(accountKey, senderId));
       if (!tokenEntry) {
         logger.warn({ senderId }, 'No context token available for reply — message skipped');
         return;
@@ -292,6 +305,7 @@ export function setupMessageHandlers(
           logger,
           images,
           api,
+          accountKey,
         ),
       );
       if (!accepted) {
@@ -326,6 +340,7 @@ async function executeAgent(
   logger: Logger,
   images: ImageContent[] | undefined,
   api: ExtensionAPI,
+  accountKey: string = 'wechat',
 ): Promise<void> {
   let typingTicket: string | undefined;
   const live = api.getConfig();
@@ -384,7 +399,7 @@ async function executeAgent(
   const senderRegistry = api.getService<Map<string, UserQuestionSender>>(
     'userQuestionSenderRegistry',
   );
-  const questionSenderKey = `wechat:${sessionKey}`;
+  const questionSenderKey = `${accountKey}:${sessionKey}`;
 
   try {
     const mediaTool = createWechatMediaTool({
@@ -498,7 +513,7 @@ async function executeAgent(
           },
         });
       },
-      channel: 'wechat',
+      channel: accountKey,
     };
     if (images && images.length > 0) {
       execOptions.images = images;
@@ -543,11 +558,14 @@ function isAllowed(ctx: ReturnType<typeof buildMessageContext>, config: WechatCo
 export function getContextToken(
   tokenMap: Map<string, TokenEntry>,
   senderId: string,
+  accountKey: string = 'wechat',
 ): TokenEntry | null {
-  const entry = tokenMap.get(senderId);
+  const scopedKey = scopedTokenKey(accountKey, senderId);
+  const key = tokenMap.has(scopedKey) ? scopedKey : senderId;
+  const entry = tokenMap.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
-    tokenMap.delete(senderId);
+    tokenMap.delete(key);
     return null;
   }
   return entry;
@@ -569,6 +587,7 @@ async function handleSlashCommand(
   deps: CommandDeps,
   messageId: string,
   senderId?: string,
+  accountKey: string = 'wechat',
 ): Promise<{ handled: boolean; reply?: string; forwardText?: string }> {
   const result = await handleCommand(text, sessionKey, deps, messageId, senderId, {
     // Operator identity for privileged commands (e.g. /permission).
@@ -576,7 +595,7 @@ async function handleSlashCommand(
     // unless an allowedUsers whitelist is configured.
     senderId,
     chatType: 'p2p',
-    channel: 'wechat',
+    channel: accountKey,
   });
   if (!result) return { handled: false };
   return { handled: true, reply: result.reply, forwardText: result.forwardText };

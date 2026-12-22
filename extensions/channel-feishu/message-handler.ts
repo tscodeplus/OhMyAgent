@@ -111,6 +111,8 @@ export interface MessageHandlerOptions {
   /** Access control: only these sender open_ids may interact with the bot.
    *  Empty list = allow all (legacy behavior). Mirrors Telegram/WeChat/QQ. */
   allowedUsers?: string[];
+  /** Account channel key: `feishu` (legacy) or `feishu:<id>`. */
+  channelKey?: string;
 }
 
 export class MessageHandler {
@@ -195,11 +197,17 @@ export class MessageHandler {
     if (!this.isAllowedUser(context)) return false;
 
     const text = context.text.trim();
+    const channelKey = this.options.channelKey ?? 'feishu';
 
     // ── Which transcript is this chat writing to? ──
     // `/new` rotates the session id for this chat, so the derived slot has to be
     // resolved once here: every branch below (commands, triage, queue, prompt)
-    // must see the same id, or a message would land in the previous transcript.
+    // must see the same id, or a message would land in an earlier transcript.
+    // Named accounts namespace the slot so two apps sharing an underlying chat
+    // handle cannot collide; the legacy account keeps the raw chat id.
+    if (channelKey !== 'feishu') {
+      context.sessionKey = `${channelKey}:${context.sessionKey}`;
+    }
     if (this.options.conversations) {
       context.sessionKey = this.options.conversations.resolve(context.sessionKey);
     }
@@ -210,7 +218,7 @@ export class MessageHandler {
     // the rest are dropped silently. Private chats are untouched.
     if (context.chatType === 'group') {
       const refusal = this.groupGate.takeRefusal({
-        channel: 'feishu',
+        channel: channelKey,
         chatId: context.chatId,
         chatType: context.chatType,
       });
@@ -246,7 +254,7 @@ export class MessageHandler {
         this.options.commandDeps,
         context.messageId,
         context.chatId,
-        { senderId: context.senderId, chatType: context.chatType },
+        { senderId: context.senderId, chatType: context.chatType, channel: channelKey },
       );
 
       if (result) {
@@ -295,13 +303,33 @@ export class MessageHandler {
     // instead of silently dropping the message or queueing without limit.
     const accepted = this.options.chatQueue.enqueue(context.sessionKey, async () => {
       const mediaTool = this.createMediaTool(context.chatId);
+      const accountKey = this.options.channelKey ?? 'feishu';
       const baseOptions = {
         sessionId: context.sessionKey,
         chatId: context.chatId,
         messageId: context.messageId,
         senderId: context.senderId,
-        channel: 'feishu' as const,
+        channel: accountKey,
         extraTools: mediaTool ? [mediaTool] : [],
+        ...(typeof this.options.feishuClient?.uploadImage === 'function' &&
+        typeof this.options.feishuClient?.sendMessage === 'function'
+          ? {
+              computerUseImageSender: async (image: { data: string; mimeType: string }) => {
+                const buffer = Buffer.from(image.data, 'base64');
+                const { imageKey } = await this.options.feishuClient!.uploadImage!(
+                  buffer,
+                  'message',
+                );
+                await this.options.feishuClient!.sendMessage!({
+                  receive_id: context.chatId,
+                  receive_id_type: 'chat_id',
+                  msg_type: 'image',
+                  content: JSON.stringify({ image_key: imageKey }),
+                });
+                return `Sent to Feishu as image ${imageKey}`;
+              },
+            }
+          : {}),
       };
 
       // ── v4 Phase 4: Multimodal pipeline (when configured) ──
@@ -424,7 +452,13 @@ export class MessageHandler {
   private async processWithMultimodalPipeline(
     text: string,
     context: FeishuMessageContext,
-    baseOptions: { sessionId: string; chatId: string; messageId: string; channel: 'feishu' },
+    baseOptions: {
+      sessionId: string;
+      chatId: string;
+      messageId: string;
+      channel: string;
+      [key: string]: unknown;
+    },
   ): Promise<void> {
     const resolver = this.options.attachmentResolver!;
     const store = this.options.attachmentStore!;

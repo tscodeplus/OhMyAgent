@@ -1188,3 +1188,29 @@ describe('createBotRuntime hot reload', () => {
     expect(workers[0]).toMatchObject({ id: 'win-main', port: 8022 });
   });
 });
+
+describe('account-scoped bindings in the bot runtime', () => {
+  it('syncs and routes account-scoped config bindings without leaking across accounts', () => {
+    const { runtime } = build({
+      config: config({
+        items: [bot({ channels: [{ channel: 'telegram:sales', chat: '123' }] })],
+      }),
+    });
+
+    expect(runtime!.router.resolve('telegram:sales', '123')?.id).toBe('dev');
+    expect(runtime!.router.resolve('telegram:support', '123')).toBeUndefined();
+    expect(runtime!.router.resolve('telegram', '123')).toBeUndefined();
+  });
+
+  it('lets a base-channel config binding cover every account of that channel', () => {
+    const { runtime } = build({
+      config: config({
+        items: [bot({ channels: [{ channel: 'telegram', chat: '123' }] })],
+      }),
+    });
+
+    expect(runtime!.router.resolve('telegram', '123')?.id).toBe('dev');
+    expect(runtime!.router.resolve('telegram:sales', '123')?.id).toBe('dev');
+    expect(runtime!.router.resolve('telegram:sales', '999')).toBeUndefined();
+  });
+});

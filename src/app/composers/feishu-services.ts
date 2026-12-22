@@ -11,6 +11,7 @@ import { fixFeishuMarkdown } from '../../../extensions/channel-feishu/render/mar
 import { buildSimpleMarkdownCard } from '../../../extensions/channel-feishu/render/cardkit-builder.js';
 import { configManager } from '../config-manager.js';
 import { isSenderAllowed } from '../../shared/access-control.js';
+import { allowedUsersForChannel, baseChannel } from '../../channel/channel-accounts.js';
 import type { AppConfig } from '../types.js';
 import type { CommandDeps } from '../../commands/command-handler.js';
 import type { AgentService } from '../../agent/agent-service.js';
@@ -49,19 +50,9 @@ interface AdminOperator {
  */
 export function createChannelIsAdmin(config: AppConfig) {
   return (operator: AdminOperator): boolean => {
-    const channel = operator.channel ?? 'feishu';
-    const allowedUsers = ((): string[] => {
-      switch (channel) {
-        case 'telegram':
-          return config.telegram?.allowedUsers ?? [];
-        case 'wechat':
-          return config.wechat?.allowedUsers ?? [];
-        case 'qq':
-          return config.qq?.allowedUsers ?? [];
-        default:
-          return config.feishu.allowedUsers ?? [];
-      }
-    })();
+    const rawChannel = operator.channel ?? 'feishu';
+    const channel = baseChannel(rawChannel);
+    const allowedUsers = allowedUsersForChannel(config, rawChannel);
     if (allowedUsers.length > 0) {
       return isSenderAllowed(allowedUsers, operator.senderId);
     }
@@ -156,9 +147,18 @@ export function createFeishuServices(options: {
   servicesMap: Map<string, unknown>;
   /** Built by createCommandDeps() regardless of whether Feishu is enabled. */
   commandDeps: CommandDeps;
+  /** Per-account routing key + credentials when the channel has multiple apps. */
+  account?: {
+    key: string;
+    appId: string;
+    allowedUsers: string[];
+  };
 }): FeishuServicesResult {
   const { config, logger, agentService, feishuClient, chatQueue, servicesMap, commandDeps } =
     options;
+  const accountKey = options.account?.key ?? 'feishu';
+  const botAppId = options.account?.appId ?? config.feishu.appId;
+  const allowedUsers = options.account?.allowedUsers ?? config.feishu.allowedUsers;
 
   // STT transcriber — lazy init on first audio message
   const sttCfg = config.multimodal?.stt;
@@ -205,7 +205,9 @@ export function createFeishuServices(options: {
         ? config.tools.fileRead.deniedPatterns
         : undefined,
     logger,
-    commandDeps,
+    // Per-account clone so Feishu-specific commands (e.g. `/cron test`) send
+    // through the same app that received the message.
+    commandDeps: { ...commandDeps, feishuClient },
     sendTextReply,
     addReaction: async (messageId: string, type: string) => {
       return feishuClient.addReaction(messageId, type);
@@ -221,8 +223,9 @@ export function createFeishuServices(options: {
           language: sttCfg.language ?? 'zh',
         }
       : undefined,
-    botAppId: config.feishu.appId,
-    allowedUsers: config.feishu.allowedUsers,
+    botAppId,
+    allowedUsers,
+    channelKey: accountKey,
   });
 
   return { messageHandler };

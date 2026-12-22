@@ -227,3 +227,23 @@ describe('PATCH /api/bots/config/enabled', () => {
     expect(file()).toContain('enabled: false');
   });
 });
+
+describe('GET /api/bots/config channel option list', () => {
+  it('offers base channels plus configured account-scoped keys', async () => {
+    writeFileSync(
+      configPath,
+      `${BASE}channels:
+  telegram:
+    enabled: true
+    accounts:
+      - { id: sales, name: Sales, enabled: true, bot_token: "123:abc" }
+`,
+    );
+    resetConfig();
+    const { app } = await setup();
+    const body = (await app.inject({ method: 'GET', url: '/api/bots/config' })).json();
+    expect(body.channelOptions).toEqual(
+      expect.arrayContaining(['feishu', 'telegram', 'wechat', 'qq', 'webui', 'telegram:sales']),
+    );
+  });
+});

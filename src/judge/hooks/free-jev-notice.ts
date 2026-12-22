@@ -34,22 +34,58 @@ export interface SessionChannelTarget {
  */
 export function mapSessionToChannel(sessionId: string): SessionChannelTarget | undefined {
   if (!sessionId) return undefined;
-  if (sessionId.startsWith('qq:c2c:')) {
-    const id = sessionId.slice('qq:c2c:'.length);
-    return id ? { channel: 'qq', chatId: `u:${id}` } : undefined;
+  if (sessionId.startsWith('qq:')) {
+    const rest = sessionId.slice('qq:'.length);
+    // Legacy: qq:c2c:<openid> / qq:group:<id>; named: qq:<account>:c2c:<openid>.
+    if (rest.startsWith('c2c:')) {
+      const id = rest.slice('c2c:'.length);
+      return id ? { channel: 'qq', chatId: `u:${id}` } : undefined;
+    }
+    if (rest.startsWith('group:')) {
+      const id = rest.slice('group:'.length);
+      return id ? { channel: 'qq', chatId: `g:${id}` } : undefined;
+    }
+    const sep = rest.indexOf(':');
+    if (sep > 0) {
+      const account = rest.slice(0, sep);
+      const remainder = rest.slice(sep + 1);
+      if (remainder.startsWith('c2c:')) {
+        const id = remainder.slice('c2c:'.length);
+        return id ? { channel: `qq:${account}`, chatId: `u:${id}` } : undefined;
+      }
+      if (remainder.startsWith('group:')) {
+        const id = remainder.slice('group:'.length);
+        return id ? { channel: `qq:${account}`, chatId: `g:${id}` } : undefined;
+      }
+    }
+    return undefined;
   }
-  if (sessionId.startsWith('qq:group:')) {
-    const id = sessionId.slice('qq:group:'.length);
-    return id ? { channel: 'qq', chatId: `g:${id}` } : undefined;
-  }
-  for (const prefix of ['telegram', 'wechat', 'webui'] as const) {
+  for (const prefix of ['telegram', 'wechat'] as const) {
     if (sessionId.startsWith(`${prefix}:`)) {
-      const id = sessionId.slice(prefix.length + 1);
-      return id ? { channel: prefix, chatId: id } : undefined;
+      const rest = sessionId.slice(prefix.length + 1);
+      const sep = rest.indexOf(':');
+      const channel = sep > 0 ? `${prefix}:${rest.slice(0, sep)}` : prefix;
+      const id = sep > 0 ? rest.slice(sep + 1) : rest;
+      return id ? { channel, chatId: id } : undefined;
     }
   }
+  if (sessionId.startsWith('webui:')) {
+    const id = sessionId.slice('webui:'.length);
+    return id ? { channel: 'webui', chatId: id } : undefined;
+  }
   if (sessionId.startsWith('cron:')) return undefined;
-  // Feishu: p2p session key is the chat id (oc_...); group keys are
+  // Feishu named account: feishu:<account>:<chatId>[:<thread>].
+  if (sessionId.startsWith('feishu:')) {
+    const rest = sessionId.slice('feishu:'.length);
+    const sep = rest.indexOf(':');
+    if (sep > 0) {
+      const channel = `feishu:${rest.slice(0, sep)}`;
+      const chatId = rest.slice(sep + 1).split(':')[0] ?? '';
+      return chatId ? { channel, chatId } : undefined;
+    }
+    return undefined;
+  }
+  // Feishu legacy: p2p session key is the chat id (oc_...); group keys are
   // "<chatId>:<threadId>" — strip the thread suffix before delivering.
   const chatId = sessionId.split(':')[0] ?? '';
   if (chatId.startsWith('oc_')) return { channel: 'feishu', chatId };

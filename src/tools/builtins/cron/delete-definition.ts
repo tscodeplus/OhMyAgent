@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 
 import { Type } from 'typebox';
+import { splitSessionSlot } from '../../../channel/channel-accounts.js';
 import type { ToolDefinition } from '../../platform/tool-definition.js';
 import type { ToolCapabilityDescriptor } from '../../platform/tool-capabilities.js';
 import type { ToolExecutionContext } from '../../platform/tool-context.js';
@@ -50,11 +51,11 @@ export function createCronDeleteToolDefinition(): ToolDefinition {
       let currentChannel: string;
       let currentChatId: string;
 
+      const parsedScope = ctx.sessionId ? splitSessionSlot(ctx.sessionId) : null;
       if (ctx.sessionId) {
-        const colonIdx = ctx.sessionId.indexOf(':');
-        if (colonIdx > 0 && colonIdx < ctx.sessionId.length - 1) {
-          currentChannel = ctx.sessionId.slice(0, colonIdx);
-          currentChatId = ctx.sessionId.slice(colonIdx + 1);
+        if (parsedScope) {
+          currentChannel = parsedScope.channel;
+          currentChatId = parsedScope.chatId;
         } else {
           currentChannel = ctx.channel ?? 'unknown';
           currentChatId = ctx.sessionId;

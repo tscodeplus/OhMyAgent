@@ -7,7 +7,26 @@
  * from the identifiers those rows do carry.
  */
 
-export type SessionChannel = 'webui' | 'feishu' | 'telegram' | 'wechat' | 'qq' | 'cron' | 'unknown';
+export type SessionChannel =
+  | 'webui'
+  | 'feishu'
+  | 'telegram'
+  | 'wechat'
+  | 'qq'
+  | 'cron'
+  | 'unknown'
+  // Account-scoped channel keys: `<type>:<accountId>` (see channel-accounts.ts).
+  | `feishu:${string}`
+  | `telegram:${string}`
+  | `wechat:${string}`
+  | `qq:${string}`;
+
+/** Base channel type of a channel key (composite keys keep their account suffix after `:`). */
+export function sessionChannelBase(channel: string): SessionChannel {
+  const idx = channel.indexOf(':');
+  const base = idx === -1 ? channel : channel.slice(0, idx);
+  return (INBOX_CHANNELS as string[]).includes(base) ? (base as SessionChannel) : 'unknown';
+}
 
 /**
  * Channels in inbox display order: IM transports first (the inbox exists for
@@ -24,7 +43,12 @@ export const INBOX_CHANNELS: readonly SessionChannel[] = [
 ];
 
 export function isInboxChannel(value: string): value is SessionChannel {
-  return (INBOX_CHANNELS as readonly string[]).includes(value);
+  if ((INBOX_CHANNELS as readonly string[]).includes(value)) return true;
+  // Account-scoped keys (`telegram:<id>`) are inbox channels too; the base must
+  // be a known channel.
+  if (!value.includes(':')) return false;
+  const base = sessionChannelBase(value);
+  return base !== 'unknown' && (INBOX_CHANNELS as readonly string[]).includes(base);
 }
 
 /** Feishu session ids are the raw chat_id (`oc_…`) or `chatId:threadId`. */
@@ -41,10 +65,33 @@ export function inferChannel(sessionId: string, chatId?: string | null): Session
   if (chatId && chatId.startsWith('webui:')) return 'webui';
 
   if (sessionId.startsWith('webui:')) return 'webui';
-  if (sessionId.startsWith('telegram:')) return 'telegram';
-  if (sessionId.startsWith('wechat:')) return 'wechat';
-  if (sessionId.startsWith('qq:')) return 'qq';
+
+  // Account-scoped slots: `<type>:<accountId>:<handle...>`. A legacy slot has
+  // only `<type>:<handle>`, so the presence of a second colon identifies the
+  // account segment. QQ's legacy slot is `qq:c2c:<id>` / `qq:group:<id>` —
+  // `c2c` and `group` are reserved and never account ids.
+  if (sessionId.startsWith('telegram:')) {
+    const rest = sessionId.slice('telegram:'.length);
+    const idx = rest.indexOf(':');
+    return (idx > 0 ? `telegram:${rest.slice(0, idx)}` : 'telegram') as SessionChannel;
+  }
+  if (sessionId.startsWith('wechat:')) {
+    const rest = sessionId.slice('wechat:'.length);
+    const idx = rest.indexOf(':');
+    return (idx > 0 ? `wechat:${rest.slice(0, idx)}` : 'wechat') as SessionChannel;
+  }
+  if (sessionId.startsWith('qq:')) {
+    const rest = sessionId.slice('qq:'.length);
+    if (rest.startsWith('c2c:') || rest.startsWith('group:')) return 'qq';
+    const idx = rest.indexOf(':');
+    return (idx > 0 ? `qq:${rest.slice(0, idx)}` : 'qq') as SessionChannel;
+  }
   if (sessionId.startsWith('cron:')) return 'cron';
+  if (sessionId.startsWith('feishu:')) {
+    const rest = sessionId.slice('feishu:'.length);
+    const idx = rest.indexOf(':');
+    return (idx > 0 ? `feishu:${rest.slice(0, idx)}` : 'feishu') as SessionChannel;
+  }
   if (FEISHU_ID_PREFIX.test(sessionId)) return 'feishu';
 
   return 'unknown';
