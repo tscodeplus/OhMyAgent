@@ -1,18 +1,17 @@
 /**
- * What the bot pages render while the layer is off (§17.1).
- *
- * `bots:` absent and `bots.enabled: false` are the same *screen* but not the same
- * message: the first means this build was never configured, the second means
- * someone switched it off — and the fix for both is a config edit the hint spells
- * out, because there is no UI that can create a bot (the plan keeps `config.yaml`
- * the source of truth for identity, bindings and policy).
+ * What the bot pages render while the layer is off or its setup is incomplete
+ * (§17.1). Both cases lead to the same place — Settings → Bot 实验层 — which is
+ * where the layer is switched on and its Worker, Bot and entry bindings created.
  */
 
 import { useTranslation } from 'react-i18next';
 import { BotLayerIcon } from '../../lib/bot-icon';
+import { useSettings } from '../../contexts/SettingsContext';
 
 export default function BotsEmptyState() {
   const { t } = useTranslation('common');
+  const { openSettings } = useSettings();
+
   return (
     <div className="flex h-full items-center justify-center px-8">
       <div className="max-w-md text-center">
@@ -22,15 +21,17 @@ export default function BotsEmptyState() {
             strokeWidth={1.5}
           />
         </div>
-        <h2 className="text-sm font-semibold text-neutral-800 dark:text-neutral-100">
-          {t('bots.empty.title')}
-        </h2>
-        <p className="mt-2 text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-          {t('bots.empty.hint')}
+        <p className="text-sm font-medium text-neutral-800 dark:text-neutral-100">
+          {t('bots.empty.prefix')}
+          <button
+            type="button"
+            onClick={() => openSettings('bots')}
+            className="rounded text-blue-600 transition-colors hover:text-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-400 dark:hover:text-blue-300"
+          >
+            {t('bots.empty.settingsLink')}
+          </button>
+          {t('bots.empty.suffix')}
         </p>
-        <pre className="mt-3 overflow-x-auto rounded-md bg-neutral-100 px-3 py-2 text-left font-mono text-[11px] leading-relaxed text-neutral-700 dark:bg-neutral-900 dark:text-neutral-300">
-          {'bots:\n  enabled: true\n  items:\n    - id: dev\n      agent: coder'}
-        </pre>
       </div>
     </div>
   );

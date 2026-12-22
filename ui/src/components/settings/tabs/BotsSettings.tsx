@@ -53,6 +53,7 @@ import {
 import { formatRelativeTime } from '../../../lib/utils';
 import { apiRequestShared } from '../../../utils/api';
 import { useBotsOverview, invalidateBotsOverview } from '../../../state/bots-store';
+import { isBotConfigComplete } from '../../../lib/bot-config';
 import type {
   BotBinding,
   BotConfigInput,
@@ -84,7 +85,12 @@ function errorText(err: unknown): string {
   return String(err);
 }
 
-export default function BotsSettings() {
+interface BotsSettingsProps {
+  /** Use the shell's shared restart prompt (sticky toast with a restart action). */
+  onRestartRequired?: () => void;
+}
+
+export default function BotsSettings({ onRestartRequired }: BotsSettingsProps) {
   const { t } = useTranslation('common');
   const { showToast } = useToast();
 
@@ -237,10 +243,12 @@ export default function BotsSettings() {
       setTogglingEnabled(true);
       try {
         const result = await setBotsEnabled(next);
-        showToast(
-          result.restartRequired ? t('settings.bots.restartRequired') : t('settings.bots.saved'),
-          result.restartRequired ? 'info' : 'success',
-        );
+        if (result.restartRequired) {
+          if (onRestartRequired) onRestartRequired();
+          else showToast(t('settings.restartNeeded'), 'info', 6000);
+        } else {
+          showToast(t('settings.bots.saved'), 'success');
+        }
         await afterSave();
       } catch (err) {
         showToast(errorText(err), 'error');
@@ -248,7 +256,7 @@ export default function BotsSettings() {
         setTogglingEnabled(false);
       }
     },
-    [afterSave, showToast, t],
+    [afterSave, onRestartRequired, showToast, t],
   );
 
   const onSaveBot = useCallback(
@@ -325,6 +333,7 @@ export default function BotsSettings() {
   const runtimeById = new Map((workers ?? []).map((worker) => [worker.id, worker]));
   const configWorkers = config?.workers ?? [];
   const configBots = config?.bots ?? [];
+  const configComplete = isBotConfigComplete(config, bindings?.length ?? 0);
 
   const iconButton =
     'inline-flex h-7 w-7 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:hover:bg-neutral-800 dark:hover:text-neutral-200';
@@ -348,11 +357,13 @@ export default function BotsSettings() {
             {t('settings.bots.layerTitle')}
           </p>
           <p className="mt-0.5 text-[11px] text-neutral-500 dark:text-neutral-400">
-            {config?.configured === false
-              ? t('settings.bots.notConfigured')
-              : enabled
+            {enabled
+              ? configComplete
                 ? t('settings.bots.layerOn')
-                : t('settings.bots.disabled')}
+                : t('settings.bots.layerIncomplete')
+              : configComplete
+                ? t('settings.bots.layerOff')
+                : t('settings.bots.notConfigured')}
           </p>
         </div>
         <Toggle
@@ -362,6 +373,129 @@ export default function BotsSettings() {
           onChange={(next) => void onToggleEnabled(next)}
         />
       </div>
+
+      {/* Workers: config entries + the live status a probe writes. */}
+      <AccordionItem title={`${t('settings.bots.workers')} (${configWorkers.length})`} defaultOpen>
+        {configWorkers.length === 0 ? (
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            {t('settings.bots.noWorkers')}
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {configWorkers.map((worker) => {
+              const live = runtimeById.get(worker.id);
+              const probe = probes[worker.id];
+              return (
+                <div
+                  key={worker.id}
+                  className="rounded-lg border border-neutral-200 px-3 py-2 dark:border-neutral-800"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-neutral-800 dark:text-neutral-200">
+                      {worker.id}
+                    </span>
+                    <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {worker.user}@{worker.host}:{worker.port}
+                    </span>
+                    <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
+                      {worker.os}
+                    </span>
+                    {enabled && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${workerStatusClass(
+                          live?.status ?? 'unknown',
+                        )}`}
+                      >
+                        {live?.status === 'ok'
+                          ? t('bots.worker.reachable')
+                          : live?.status === 'unreachable'
+                            ? t('bots.worker.unreachable')
+                            : t('bots.worker.unknown')}
+                      </span>
+                    )}
+                    <span className="ml-auto flex items-center gap-1">
+                      {enabled && (
+                        <button
+                          type="button"
+                          onClick={() => void onTest(worker.id)}
+                          disabled={testing !== null}
+                          className="inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-700 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
+                        >
+                          {testing === worker.id ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : null}
+                          {testing === worker.id ? t('bots.worker.testing') : t('bots.worker.test')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={iconButton}
+                        aria-label={t('settings.bots.editWorker')}
+                        onClick={() => setWorkerDialog({ open: true, worker })}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`${iconButton} hover:text-red-600 dark:hover:text-red-400`}
+                        aria-label={t('settings.bots.deleteWorker')}
+                        onClick={() => setConfirmWorkerDelete(worker)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    {worker.harnesses.map((harness) => {
+                      const answer = probe?.harnesses.find((entry) => entry.harness === harness);
+                      const present = answer?.present === true;
+                      return (
+                        <span
+                          key={harness}
+                          title={answer?.version ?? undefined}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                            answer === undefined
+                              ? 'bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400'
+                              : present
+                                ? 'bg-green-50 text-green-700 dark:bg-green-950/50 dark:text-green-300'
+                                : 'bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300'
+                          }`}
+                        >
+                          {answer === undefined ? null : present ? (
+                            <Check size={10} />
+                          ) : (
+                            <X size={10} />
+                          )}
+                          {harness}
+                        </span>
+                      );
+                    })}
+                    {live?.lastSeenAt != null && (
+                      <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                        {t('bots.worker.lastSeen', { ago: formatRelativeTime(live.lastSeenAt) })}
+                      </span>
+                    )}
+                    {probe?.error && (
+                      <span className="min-w-0 truncate text-[11px] text-red-600 dark:text-red-400">
+                        {probe.error}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <Button
+          variant="secondary"
+          size="sm"
+          className="mt-2"
+          onClick={() => setWorkerDialog({ open: true, worker: null })}
+        >
+          <Plus size={12} />
+          {t('settings.bots.newWorker')}
+        </Button>
+      </AccordionItem>
 
       {/* Bots: the config entries, editable. */}
       <AccordionItem title={`${t('settings.bots.botConfig')} (${configBots.length})`} defaultOpen>
@@ -559,133 +693,6 @@ export default function BotsSettings() {
           </div>
         </AccordionItem>
       )}
-
-      {/* Workers: config entries + the live status a probe writes. */}
-      <AccordionItem title={`${t('settings.bots.workers')} (${configWorkers.length})`} defaultOpen>
-        {configWorkers.length === 0 ? (
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            {t('settings.bots.noWorkers')}
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {configWorkers.map((worker) => {
-              const live = runtimeById.get(worker.id);
-              const probe = probes[worker.id];
-              return (
-                <div
-                  key={worker.id}
-                  className="rounded-lg border border-neutral-200 px-3 py-2 dark:border-neutral-800"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium text-neutral-800 dark:text-neutral-200">
-                      {worker.id}
-                    </span>
-                    <span className="font-mono text-[11px] text-neutral-500 dark:text-neutral-400">
-                      {worker.user}@{worker.host}:{worker.port}
-                    </span>
-                    <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600 dark:bg-neutral-800 dark:text-neutral-300">
-                      {worker.os}
-                    </span>
-                    {enabled && (
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${workerStatusClass(
-                          live?.status ?? 'unknown',
-                        )}`}
-                      >
-                        {live?.status === 'ok'
-                          ? t('bots.worker.reachable')
-                          : live?.status === 'unreachable'
-                            ? t('bots.worker.unreachable')
-                            : t('bots.worker.unknown')}
-                      </span>
-                    )}
-                    <span className="ml-auto flex items-center gap-1">
-                      {enabled && (
-                        <button
-                          type="button"
-                          onClick={() => void onTest(worker.id)}
-                          disabled={testing !== null}
-                          className="inline-flex items-center gap-1 rounded-md border border-neutral-300 px-2 py-1 text-[11px] text-neutral-700 transition-colors hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-neutral-700 dark:text-neutral-200 dark:hover:bg-neutral-800"
-                        >
-                          {testing === worker.id ? (
-                            <Loader2 size={11} className="animate-spin" />
-                          ) : null}
-                          {testing === worker.id ? t('bots.worker.testing') : t('bots.worker.test')}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={iconButton}
-                        aria-label={t('settings.bots.editWorker')}
-                        onClick={() => setWorkerDialog({ open: true, worker })}
-                      >
-                        <Pencil size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        className={`${iconButton} hover:text-red-600 dark:hover:text-red-400`}
-                        aria-label={t('settings.bots.deleteWorker')}
-                        onClick={() => setConfirmWorkerDelete(worker)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                    {worker.harnesses.map((harness) => {
-                      const answer = probe?.harnesses.find((entry) => entry.harness === harness);
-                      const present = answer?.present === true;
-                      return (
-                        <span
-                          key={harness}
-                          title={answer?.version ?? undefined}
-                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                            answer === undefined
-                              ? 'bg-neutral-100 text-neutral-500 dark:bg-neutral-800 dark:text-neutral-400'
-                              : present
-                                ? 'bg-green-50 text-green-700 dark:bg-green-950/50 dark:text-green-300'
-                                : 'bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300'
-                          }`}
-                        >
-                          {answer === undefined ? null : present ? (
-                            <Check size={10} />
-                          ) : (
-                            <X size={10} />
-                          )}
-                          {harness}
-                        </span>
-                      );
-                    })}
-                    {live?.lastSeenAt != null && (
-                      <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
-                        {t('bots.worker.lastSeen', { ago: formatRelativeTime(live.lastSeenAt) })}
-                      </span>
-                    )}
-                    {probe?.error && (
-                      <span className="min-w-0 truncate text-[11px] text-red-600 dark:text-red-400">
-                        {probe.error}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        <Button
-          variant="secondary"
-          size="sm"
-          className="mt-2"
-          onClick={() => setWorkerDialog({ open: true, worker: null })}
-        >
-          <Plus size={12} />
-          {t('settings.bots.newWorker')}
-        </Button>
-      </AccordionItem>
-
-      <p className="text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
-        {t('settings.bots.fileHint')}
-      </p>
 
       {/* Dialogs: the write happens on 保存, a failure keeps the form open. */}
       <BotConfigDialog

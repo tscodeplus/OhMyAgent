@@ -1303,16 +1303,15 @@
       "boundWholeChannel": "Bound every chat on {{channel}}",
       "bound": "Bound {{chat}}",
       "workers": "Workers",
-      "noWorkers": "No workers: in config.yaml",
+      "noWorkers": "No Workers yet",
       "noBindings": "No entry points yet",
       "testOk": "{{worker}} is reachable",
       "testFailed": "Probing {{worker}} failed",
-      "disabled": "The bot layer is off (bots.enabled is false)",
-      "fileHint": "Bots, workers and policy are written back to config.yaml and hot-applied on save; flipping the layer on/off needs a restart.",
       "layerTitle": "Bot layer",
-      "notConfigured": "No bots: section yet — add a Bot to create one",
+      "notConfigured": "Enable and configure a Worker, Bot, and entry points to turn on Bots",
+      "layerOff": "The bot layer is configured but off — turn on the switch to enable it",
+      "layerIncomplete": "On; finish configuring a Worker, Bot, and entry points",
       "layerOn": "On; Bot / Worker edits are hot-applied",
-      "restartRequired": "Saved; the on/off change needs a service restart",
       "saved": "Saved",
       "deleted": "Deleted {{id}}",
       "botConfig": "Bots",
@@ -2123,8 +2122,9 @@
     "running": "Running",
     "done": "Recently finished",
     "empty": {
-      "title": "The bot layer is off",
-      "hint": "The bot layer is experimental and absent by default. Add a bots: section to config.yaml to switch it on (it needs workers: and agents: to point at)."
+      "prefix": "Enable and configure a Worker, Bot, and entry points in ",
+      "settingsLink": "Settings",
+      "suffix": "."
     },
     "board": {
       "bindings": "{{count}} entry point(s) · {{channels}}",

@@ -1303,16 +1303,15 @@
       "boundWholeChannel": "已绑定 {{channel}} 的全部会话",
       "bound": "已绑定 {{chat}}",
       "workers": "Worker",
-      "noWorkers": "config.yaml 里没有 workers:",
+      "noWorkers": "还没有 Worker",
       "noBindings": "还没有任何入口绑定",
       "testOk": "{{worker}} 可达",
       "testFailed": "{{worker}} 探测失败",
-      "disabled": "Bot 层未启用（bots.enabled 为 false）",
-      "fileHint": "Bot、Worker 与策略会写回 config.yaml，保存后热加载；启用状态的切换需要重启。",
       "layerTitle": "Bot 实验层",
-      "notConfigured": "还没有 bots: 配置，添加一个 Bot 即可创建",
+      "notConfigured": "开启并配置 Worker、Bot 和入口绑定来启用 Bot",
+      "layerOff": "Bot 层已配置但未启用，打开开关即可启用",
+      "layerIncomplete": "已启用；请完成 Worker、Bot 和入口绑定配置",
       "layerOn": "已启用；Bot / Worker 的修改会热加载",
-      "restartRequired": "已保存；启用状态的变更需要重启服务",
       "saved": "已保存",
       "deleted": "已删除 {{id}}",
       "botConfig": "Bot",
@@ -2123,8 +2122,9 @@
     "running": "在跑",
     "done": "最近完成",
     "empty": {
-      "title": "Bot 层未启用",
-      "hint": "Bot 层是实验功能，缺省不存在。在 config.yaml 里加一段 bots: 即可开启（需要同时配好 workers: 与 agents:）。"
+      "prefix": "请在",
+      "settingsLink": "设置",
+      "suffix": "中开启并配置 Worker、Bot 和入口绑定"
     },
     "board": {
       "bindings": "{{count}} 个入口（{{channels}}）",

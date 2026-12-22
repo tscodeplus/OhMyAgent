@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import { useProject } from '../../contexts/ProjectContext';
 import { useSettings } from '../../contexts/SettingsContext';
-import { useBotsOverview } from '../../state/bots-store';
 import { useWebSocket } from '../../contexts/WebSocketContext';
 import { apiRequest, fetchProjectSession } from '../../utils/api';
 import { useDesktopPlatform } from '../../utils/desktop';
@@ -79,11 +78,11 @@ const RAIL_TABS: Tab[] = [CHAT_TAB, ...TOOL_TABS];
 /**
  * The bot board (MyDocs/BOT_FEATURE_PLAN.md §16.2).
  *
- * Kept out of {@link TOOL_TABS} instead of being filtered from it, because the
- * entry's gate is `bots:` *existing*, not the layer being on (§17.1): an absent
- * section must render exactly the shell that predates this feature, while a
- * section that is configured but switched off keeps the entry point that leads to
- * the "how to enable" empty state.
+ * Always listed, like the Settings tab that configures it: the Bot page is the
+ * empty state that explains how to enable the layer, so gating the entry on
+ * `bots:` already existing would lock out the very place that onboards the
+ * operator. The page itself renders the disabled/unconfigured answer from
+ * `GET /api/bots`.
  */
 const BOTS_TAB: Tab = {
   id: 'bots',
@@ -101,16 +100,12 @@ export default function AppShell() {
   const { selectedProjectId, setSelectedProjectId, setSelectedSessionId, bumpSessionsRefreshKey } =
     useProject();
   const { settingsOpen, settingsTab, settingsSubTab, setSettingsOpen } = useSettings();
-  // `GET /api/bots` answers `{ enabled: false, configured: false }` while `bots:`
-  // is absent, and `configured: true` while the section exists but is switched off
-  // (§17.1) — one shared read, also used by the bot pages.
-  const { configured: botsConfigured } = useBotsOverview();
   const { showToast } = useToast();
   const { subscribe } = useWebSocket();
   // Chat navigation flyout (collapsed rail): conversation spaces + sessions
   // for switching chats without hiding the currently open conversation.
-  const toolTabs: Tab[] = botsConfigured ? [...TOOL_TABS, BOTS_TAB] : TOOL_TABS;
-  const railTabs: Tab[] = botsConfigured ? [...RAIL_TABS, BOTS_TAB] : RAIL_TABS;
+  const toolTabs: Tab[] = [...TOOL_TABS, BOTS_TAB];
+  const railTabs: Tab[] = [...RAIL_TABS, BOTS_TAB];
   const [chatNavOpen, setChatNavOpen] = useState(false);
   const chatNavRef = useRef<HTMLDivElement>(null);
   const chatRailBtnRef = useRef<HTMLButtonElement>(null);

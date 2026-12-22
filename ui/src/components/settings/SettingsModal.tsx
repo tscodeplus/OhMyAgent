@@ -285,6 +285,23 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
     }
   }, [showToast, dismissToast, t]);
 
+  // Shared restart prompt: sticky toast with the "restart now" action, used by
+  // the save flow and any tab that applies its change immediately (Bots).
+  const showRestartToast = useCallback(() => {
+    const restartNow: ToastAction = {
+      label: t('settings.restartNow'),
+      onClick: () => {
+        void (canRestartService() ? handleRestart() : handleServerRestart());
+      },
+    };
+    showToast(t('settings.restartNeeded'), 'info', 0, [restartNow]);
+  }, [handleRestart, handleServerRestart, showToast, t]);
+
+  const handleBotsRestartRequired = useCallback(() => {
+    setRestartRequiredTabs((prev) => new Set([...prev, 'bots']));
+    showRestartToast();
+  }, [showRestartToast]);
+
   const handleSave = useCallback(async () => {
     setSaving(true);
     let savedCount = 0;
@@ -333,27 +350,18 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
         }
       }
       if (savedCount > 0) {
-        if (needsRestart) {
-          // Both desktop and WebUI get a restart action; the button renders
-          // bottom-right of the toast. Desktop uses the shell IPC, WebUI
-          // goes through the server-side restart endpoint.
-          const restartNow: ToastAction = {
-            label: t('settings.restartNow'),
-            onClick: () => {
-              void (canRestartService() ? handleRestart() : handleServerRestart());
-            },
-          };
-          showToast(t('settings.restartNeeded'), 'info', 0, [restartNow]);
-        } else {
-          showToast(t('settings.saved'), 'success');
-        }
+        // Both desktop and WebUI get a restart action; the button renders
+        // bottom-right of the toast. Desktop uses the shell IPC, WebUI
+        // goes through the server-side restart endpoint.
+        if (needsRestart) showRestartToast();
+        else showToast(t('settings.saved'), 'success');
       }
     } catch {
       // Error toast already shown by individual save
     } finally {
       setSaving(false);
     }
-  }, [dirtyTabs, showToast, t, listSeparator, handleRestart, handleServerRestart]);
+  }, [dirtyTabs, showToast, t, listSeparator, showRestartToast]);
 
   const handleCancel = useCallback(() => {
     // Cancel ALL registered tabs
@@ -507,7 +515,7 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
             {mountedTabs.has('bots') && (
               <div style={{ display: activeGroup === 'bots' ? undefined : 'none' }}>
                 {/* Immediate actions only (probe, unlink) — no dirty state to save. */}
-                <BotsSettings />
+                <BotsSettings onRestartRequired={handleBotsRestartRequired} />
               </div>
             )}
             {mountedTabs.has('tools') && (
