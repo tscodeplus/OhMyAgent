@@ -195,6 +195,9 @@
     "play": "Play voice message",
     "pause": "Pause voice message",
     "panelTitle": "Voice call",
+    "backToChat": "Switch to chat",
+    "chatShort": "Chat",
+    "returnToCall": "Return to call",
     "dismiss": "Dismiss",
     "status": {
       "idle": "Not connected",

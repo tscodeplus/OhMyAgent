@@ -573,6 +573,24 @@ html.dark .markdown-content a {
   width: 7rem;
   height: 7rem;
 }
+.voice-orb--compact {
+  width: 5.5rem;
+  height: 5.5rem;
+}
+.voice-orb--compact .voice-orb-core {
+  width: 3.75rem;
+  height: 3.75rem;
+}
+@media (min-width: 640px) {
+  .voice-orb--compact {
+    width: 6.125rem;
+    height: 6.125rem;
+  }
+  .voice-orb--compact .voice-orb-core {
+    width: 4.25rem;
+    height: 4.25rem;
+  }
+}
 .voice-orb-core {
   position: relative;
   z-index: 1;

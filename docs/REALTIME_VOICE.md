@@ -63,6 +63,15 @@ and use `region: cn-beijing` for the legacy domain.
    voice orb (color/motion follow connecting/listening/thinking/speaking/
    waiting/muted) with mute and hangup controls; it intentionally renders no
    transcript, caption, or text input, leaving chat cards visible underneath.
+   While a call is open the chat composer itself is replaced in place by the
+   inline voice surface — the textarea, slash/model/attachment/send controls
+   and any open palette disappear — with the same width, `rounded-xl` border,
+   light/dark surfaces and 4-row height as the normal composer (responsive from
+   narrow phones to desktop). The surface shows the state label/dot, the
+   animated orb (`VoiceOrb` compact variant), mute/hangup controls and a
+   **"Switch to chat" / "切换到聊天"** pill. Switching back restores the normal
+   composer while keeping the call active; the corner phone button turns
+   emerald and reopens the voice surface (hang up lives on the voice surface).
    The persisted history for that session shows a compact voice bar above each
    voice-turn message (both the user's recorded utterance and the assistant's
    spoken reply): click play to replay the archived WAV, or read the transcript

@@ -22,4 +22,11 @@ describe('VoiceOrb', () => {
     expect(orb.className).toContain('voice-orb--speaking');
     expect(container.textContent).toBe('');
   });
+
+  it('renders the compact variant used inside the inline composer box', () => {
+    const { getByRole } = render(
+      <VoiceOrb compact status="active" voiceState="listening" muted={false} label="Listening" />,
+    );
+    expect(getByRole('img', { name: 'Listening' }).className).toContain('voice-orb--compact');
+  });
 });

@@ -10,6 +10,7 @@ import { useWebSocket } from '../../contexts/WebSocketContext';
 import { useToast } from '../ui/Toast';
 import MessageList from './MessageList';
 import ChatInput from './ChatInput';
+import { VoiceCallProvider } from '../voice/VoiceCallProvider';
 import { chatStreamStore } from '../../state/chat-stream-store';
 import { fetchConfig, onConfigUpdated } from '../../utils/config-cache';
 import { useChatStream, useChatTurnComplete } from '../../state/useChatStream';
@@ -247,16 +248,20 @@ export default function ChatView() {
         )}
       </div>
       {/* The running turn is handed to the composer, which owns the box it is
-          now the top half of (see `ActivityDock`). */}
-      <ChatInput
-        projectId={projectId}
-        sessionId={sessionId}
-        centered={centeredNewSession}
-        activity={stream.activity}
-        isThinking={stream.thinking}
-        expandWorkTrace={expandWorkTrace}
-        onQuickStart={handleQuickStart}
-      />
+          now the top half of (see `ActivityDock`). VoiceCallProvider owns the
+          per-page voice call so the inline composer surface and its high-rate
+          ASR state stay out of ChatInput's render path. */}
+      <VoiceCallProvider projectId={projectId} sessionId={sessionId}>
+        <ChatInput
+          projectId={projectId}
+          sessionId={sessionId}
+          centered={centeredNewSession}
+          activity={stream.activity}
+          isThinking={stream.thinking}
+          expandWorkTrace={expandWorkTrace}
+          onQuickStart={handleQuickStart}
+        />
+      </VoiceCallProvider>
     </div>
   );
 }

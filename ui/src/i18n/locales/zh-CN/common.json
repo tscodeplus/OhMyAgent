@@ -195,6 +195,9 @@
     "play": "播放语音",
     "pause": "暂停播放",
     "panelTitle": "语音通话",
+    "backToChat": "切换到聊天",
+    "chatShort": "聊天",
+    "returnToCall": "返回语音通话",
     "dismiss": "关闭",
     "status": {
       "idle": "未连接",

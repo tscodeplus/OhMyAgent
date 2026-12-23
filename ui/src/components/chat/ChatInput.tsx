@@ -24,6 +24,8 @@ import { useChatSending } from '../../state/useChatStream';
 import { useRunningTasks } from '../../state/bot-progress';
 import ActivityDock from './ActivityDock';
 import VoiceCallButton from '../voice/VoiceCallButton';
+import { VoiceCallSurfaceHost } from '../voice/VoiceCallSurface';
+import { useVoiceCallUi } from '../voice/VoiceCallProvider';
 import {
   clearComposer,
   composerKey,
@@ -138,6 +140,11 @@ export default function ChatInput({
   const { t } = useTranslation('common');
   const { openSettings } = useSettings();
   const location = useLocation();
+  const voiceUi = useVoiceCallUi();
+  // Inline voice-call composer replaces the textarea and every composer button.
+  // Subscribing only to the lightweight UI context keeps ASR/caption updates
+  // inside VoiceCallSurface instead of re-rendering this whole component.
+  const voiceSurfaceVisible = voiceUi.enabled && voiceUi.surfaceVisible;
   // This composer's persisted record (utils/chat-composer): a phone that drops
   // the page — lock screen, app switch, OOM reclaim — brings back the unsent
   // text, the agent/model/reasoning picks and the uploaded attachments instead
@@ -614,6 +621,16 @@ export default function ChatInput({
   const [slashUp, setSlashUp] = useState(false);
   const [slashMaxH, setSlashMaxH] = useState<number | null>(null);
   const slashBtnRef = useRef<HTMLButtonElement>(null);
+
+  // Entering voice mode dismisses any open palette/menu so returning to text
+  // chat never restores a stale popover over the voice animation.
+  useEffect(() => {
+    if (!voiceSurfaceVisible) return;
+    setSlashOpen(false);
+    setSlashHidden(true);
+    setAgentMenuOpen(false);
+    setModelMenuOpen(false);
+  }, [voiceSurfaceVisible]);
 
   // Load available skills once so they can be offered as /skill-id commands.
   useEffect(() => {
@@ -1325,7 +1342,7 @@ export default function ChatInput({
       }}
     >
       {/* Drag-over overlay */}
-      {isDragOver && (
+      {isDragOver && !voiceSurfaceVisible && (
         <div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-blue-400 bg-blue-50/80 dark:bg-blue-900/40 dark:border-blue-500">
           <p className="text-sm font-medium text-blue-600 dark:text-blue-300">
             {t('chat.input.dragActive')}
@@ -1334,7 +1351,7 @@ export default function ChatInput({
       )}
 
       {/* File upload chips */}
-      {fileUploads.length > 0 && (
+      {!voiceSurfaceVisible && fileUploads.length > 0 && (
         <div className="flex flex-wrap gap-2 mb-2 max-w-3xl mx-auto w-full">
           {fileUploads.map((item) => (
             <div
@@ -1404,17 +1421,19 @@ export default function ChatInput({
         )}
 
         {/* Hidden file input */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            setAttachActive(false);
-            if (e.target.files && e.target.files.length > 0) handleFilesSelected(e.target.files);
-            e.target.value = '';
-          }}
-        />
+        {!voiceSurfaceVisible && (
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              setAttachActive(false);
+              if (e.target.files && e.target.files.length > 0) handleFilesSelected(e.target.files);
+              e.target.value = '';
+            }}
+          />
+        )}
 
         {/* Anchor wrapper — the palette and the corner buttons are positioned
             relative to the textarea itself, not the outer column, so the
@@ -1435,7 +1454,7 @@ export default function ChatInput({
             Saying so here is what keeps "I sent three questions and got one
             answer" from reading as a bug — /queue is how to ask for a separate
             answer. */}
-        {sending && (hasInput || hasDoneFiles) && !slashVisible && (
+        {!voiceSurfaceVisible && sending && (hasInput || hasDoneFiles) && !slashVisible && (
           <p className="mb-1 px-1 text-[11px] leading-relaxed text-neutral-400 dark:text-neutral-500">
             {t('chat.input.steerHint')}
           </p>
@@ -1445,7 +1464,7 @@ export default function ChatInput({
             below, the textarea's top border as the divider between them. The
             card must stay the LAST thing before the textarea wrapper — the
             corner shapes below assume they are adjacent. */}
-        {dockVisible && (
+        {!voiceSurfaceVisible && dockVisible && (
           <ActivityDock
             activity={activity}
             isThinking={isThinking}
@@ -1459,83 +1478,91 @@ export default function ChatInput({
             100-odd pixels above the box it belongs to. Not flush with the bottom of
             the column, hence `centered` rather than a bottom bar. */}
         <div data-notes-avoid={centered ? 'centered' : undefined} className="relative">
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={(e) => {
-              setDraftText(e.target.value);
-              setSlashHidden(false);
-            }}
-            onKeyDown={handleKeyDown}
-            onFocus={() => setSlashHidden(false)}
-            onBlur={() => {
-              setSlashOpen(false);
-              setSlashHidden(true);
-            }}
-            placeholder={
-              isCompactViewport ? t('chat.input.placeholderMobile') : t('chat.input.placeholder')
-            }
-            rows={4}
-            disabled={!projectId || (!sessionId && !onQuickStart)}
-            enterKeyHint="send"
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            className={`block w-full resize-none ${dockVisible ? 'rounded-b-xl rounded-t-none' : 'rounded-xl'} border border-neutral-300 bg-white px-3 pt-2.5 pb-[40px] text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none disabled:opacity-50 sm:px-4 sm:pt-3 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-100 dark:focus:border-neutral-600`}
-          />
+          {voiceSurfaceVisible ? (
+            <VoiceCallSurfaceHost />
+          ) : (
+            <>
+              <textarea
+                ref={textareaRef}
+                value={input}
+                onChange={(e) => {
+                  setDraftText(e.target.value);
+                  setSlashHidden(false);
+                }}
+                onKeyDown={handleKeyDown}
+                onFocus={() => setSlashHidden(false)}
+                onBlur={() => {
+                  setSlashOpen(false);
+                  setSlashHidden(true);
+                }}
+                placeholder={
+                  isCompactViewport
+                    ? t('chat.input.placeholderMobile')
+                    : t('chat.input.placeholder')
+                }
+                rows={4}
+                disabled={!projectId || (!sessionId && !onQuickStart)}
+                enterKeyHint="send"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                className={`block w-full resize-none ${dockVisible ? 'rounded-b-xl rounded-t-none' : 'rounded-xl'} border border-neutral-300 bg-white px-3 pt-2.5 pb-[40px] text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none disabled:opacity-50 sm:px-4 sm:pt-3 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-100 dark:focus:border-neutral-600`}
+              />
 
-          {/* Slash command palette — opens toward whichever side of the textarea
+              {/* Slash command palette — opens toward whichever side of the textarea
             has more room (auto-flips when either side is too tight), with its
             height capped to that side so the bottom edge always stays visible.
             Commands and skills render as two A-Z sorted sections. */}
-          {slashVisible && (
-            <div
-              ref={slashListRef}
-              style={slashMaxH != null ? { maxHeight: slashMaxH } : undefined}
-              className={`absolute right-0 left-0 z-20 max-h-[min(16rem,40vh)] overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900 ${
-                slashUp ? 'bottom-full mb-2' : 'top-full mt-2'
-              }`}
-            >
-              {filteredCommands.length > 0 && (
-                <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                  {t('chat.slash.commandsHeader')}
+              {slashVisible && (
+                <div
+                  ref={slashListRef}
+                  style={slashMaxH != null ? { maxHeight: slashMaxH } : undefined}
+                  className={`absolute right-0 left-0 z-20 max-h-[min(16rem,40vh)] overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900 ${
+                    slashUp ? 'bottom-full mb-2' : 'top-full mt-2'
+                  }`}
+                >
+                  {filteredCommands.length > 0 && (
+                    <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                      {t('chat.slash.commandsHeader')}
+                    </div>
+                  )}
+                  {filteredCommands.map((c, i) => renderSlashItem(c, i))}
+                  {filteredSkillCommands.length > 0 && (
+                    <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                      {t('chat.slash.skillsHeader')}
+                    </div>
+                  )}
+                  {filteredSkillCommands.map((c, i) =>
+                    renderSlashItem(c, filteredCommands.length + i),
+                  )}
                 </div>
               )}
-              {filteredCommands.map((c, i) => renderSlashItem(c, i))}
-              {filteredSkillCommands.length > 0 && (
-                <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                  {t('chat.slash.skillsHeader')}
-                </div>
-              )}
-              {filteredSkillCommands.map((c, i) => renderSlashItem(c, filteredCommands.length + i))}
-            </div>
-          )}
 
-          {/* Slash command button — bottom-left inside the textarea (small circle).
+              {/* Slash command button — bottom-left inside the textarea (small circle).
             Unified style: no border when idle, blue background + white icon on
             hover. */}
-          <button
-            ref={slashBtnRef}
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setSlashOpen((o) => !o);
-              setSlashHidden(false);
-            }}
-            disabled={!projectId || (!sessionId && !onQuickStart)}
-            aria-label={t('chat.input.slashCommands')}
-            title={t('chat.input.slashCommands')}
-            className={`absolute bottom-1.5 left-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full border text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
-              slashActive
-                ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
-                : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
-            }`}
-          >
-            /
-          </button>
+              <button
+                ref={slashBtnRef}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setSlashOpen((o) => !o);
+                  setSlashHidden(false);
+                }}
+                disabled={!projectId || (!sessionId && !onQuickStart)}
+                aria-label={t('chat.input.slashCommands')}
+                title={t('chat.input.slashCommands')}
+                className={`absolute bottom-1.5 left-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full border text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                  slashActive
+                    ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
+                    : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
+                }`}
+              >
+                /
+              </button>
 
-          {/* Agent + Model selectors — immediately to the right of the slash
+              {/* Agent + Model selectors — immediately to the right of the slash
             button, bottom-left inside the textarea. Each opens a compact
             menu; the agent menu lists configured agents (default: the
             session project's default agent) and the model menu lists models
@@ -1549,202 +1576,204 @@ export default function ChatInput({
             overlapping the attachment button — auto-width is preserved for
             short names. Mobile uses tighter left offset/gap to keep the
             three pills visually adjacent. */}
-          <div
-            ref={selectorRef}
-            className="absolute bottom-1.5 left-[30px] flex max-w-[calc(100%-6rem)] items-center gap-0 sm:left-9 sm:gap-1"
-          >
-            {/* Agent selector */}
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (agentMenuOpen) {
-                    setAgentMenuOpen(false);
-                    return;
-                  }
-                  // Measure synchronously BEFORE opening so the first frame
-                  // already has the capped height (panel opens upward, capped
-                  // to the space above the input).
-                  measureSelectorMenus(false);
-                  setAgentMenuOpen(true);
-                  setModelMenuOpen(false);
-                }}
-                disabled={!projectId || (!sessionId && !onQuickStart) || agents.length === 0}
-                aria-label={t('chat.input.agentSelector')}
-                title={t('chat.input.agentSelector')}
-                className="inline-flex h-6 max-w-[130px] items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:max-w-[160px] sm:px-2"
+              <div
+                ref={selectorRef}
+                className="absolute bottom-1.5 left-[30px] flex max-w-[calc(100%-6rem)] items-center gap-0 sm:left-9 sm:gap-1"
               >
-                <Bot size={12} className="shrink-0" />
-                <span className="truncate">
-                  {effectiveAgent?.name ?? t('chat.input.agentDefault')}
-                </span>
-                <ChevronDown size={11} className="shrink-0 opacity-60" />
-              </button>
-              {agentMenuOpen && (
-                <div
-                  style={selectorMenuMaxH != null ? { maxHeight: selectorMenuMaxH } : undefined}
-                  className="absolute bottom-full left-0 z-30 mb-2 w-56 overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900"
-                >
-                  <div className="flex items-center justify-between gap-2 pb-1 pe-2 ps-3 pt-1.5">
-                    <span className="text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                      {t('chat.input.agentMenuHeader')}
-                    </span>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
+                {/* Agent selector */}
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (agentMenuOpen) {
                         setAgentMenuOpen(false);
-                        openSettings('agents');
-                      }}
-                      aria-label={t('chat.input.manageAgents')}
-                      title={t('chat.input.manageAgents')}
-                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                        return;
+                      }
+                      // Measure synchronously BEFORE opening so the first frame
+                      // already has the capped height (panel opens upward, capped
+                      // to the space above the input).
+                      measureSelectorMenus(false);
+                      setAgentMenuOpen(true);
+                      setModelMenuOpen(false);
+                    }}
+                    disabled={!projectId || (!sessionId && !onQuickStart) || agents.length === 0}
+                    aria-label={t('chat.input.agentSelector')}
+                    title={t('chat.input.agentSelector')}
+                    className="inline-flex h-6 max-w-[130px] items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:max-w-[160px] sm:px-2"
+                  >
+                    <Bot size={12} className="shrink-0" />
+                    <span className="truncate">
+                      {effectiveAgent?.name ?? t('chat.input.agentDefault')}
+                    </span>
+                    <ChevronDown size={11} className="shrink-0 opacity-60" />
+                  </button>
+                  {agentMenuOpen && (
+                    <div
+                      style={selectorMenuMaxH != null ? { maxHeight: selectorMenuMaxH } : undefined}
+                      className="absolute bottom-full left-0 z-30 mb-2 w-56 overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900"
                     >
-                      <Settings size={13} />
-                    </button>
-                  </div>
-                  {agents.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => handleSelectAgent(a.id)}
-                      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
-                        a.id === effectiveAgentId
-                          ? 'bg-neutral-100 dark:bg-neutral-800'
-                          : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                      }`}
-                    >
-                      <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
-                        {a.name}
-                      </span>
-                      {a.id === effectiveAgentId && (
-                        <Check size={12} className="shrink-0 text-blue-500" />
-                      )}
-                    </button>
-                  ))}
+                      <div className="flex items-center justify-between gap-2 pb-1 pe-2 ps-3 pt-1.5">
+                        <span className="text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                          {t('chat.input.agentMenuHeader')}
+                        </span>
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setAgentMenuOpen(false);
+                            openSettings('agents');
+                          }}
+                          aria-label={t('chat.input.manageAgents')}
+                          title={t('chat.input.manageAgents')}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                        >
+                          <Settings size={13} />
+                        </button>
+                      </div>
+                      {agents.map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleSelectAgent(a.id)}
+                          className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                            a.id === effectiveAgentId
+                              ? 'bg-neutral-100 dark:bg-neutral-800'
+                              : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
+                            {a.name}
+                          </span>
+                          {a.id === effectiveAgentId && (
+                            <Check size={12} className="shrink-0 text-blue-500" />
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
 
-            {/* Model selector — min-w-0 lets the flex row shrink this pill
+                {/* Model selector — min-w-0 lets the flex row shrink this pill
               (never the agent pill) when the combined width would reach the
               right-side corner buttons; the ref text truncates. */}
-            <div className="relative min-w-0">
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (modelMenuOpen) {
-                    setModelMenuOpen(false);
-                    return;
-                  }
-                  // Measure synchronously BEFORE opening so the first frame
-                  // already has the capped height; the panel opens upward in
-                  // every mode (incl. centered new-session) and stays inside
-                  // the space above the input, so the search box is visible.
-                  measureSelectorMenus(true);
-                  setModelMenuOpen(true);
-                  setAgentMenuOpen(false);
-                }}
-                disabled={!projectId || (!sessionId && !onQuickStart) || modelGroups.length === 0}
-                aria-label={t('chat.input.modelSelector')}
-                title={t('chat.input.modelSelector')}
-                className="inline-flex h-6 min-w-0 max-w-full items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:px-2"
-              >
-                <Brain size={12} className="shrink-0" />
-                <span className="min-w-0 truncate">
-                  {effectiveModel ?? t('chat.input.modelDefault')}
-                </span>
-                {/* Reasoning-level override badge — only shown when the user
+                <div className="relative min-w-0">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (modelMenuOpen) {
+                        setModelMenuOpen(false);
+                        return;
+                      }
+                      // Measure synchronously BEFORE opening so the first frame
+                      // already has the capped height; the panel opens upward in
+                      // every mode (incl. centered new-session) and stays inside
+                      // the space above the input, so the search box is visible.
+                      measureSelectorMenus(true);
+                      setModelMenuOpen(true);
+                      setAgentMenuOpen(false);
+                    }}
+                    disabled={
+                      !projectId || (!sessionId && !onQuickStart) || modelGroups.length === 0
+                    }
+                    aria-label={t('chat.input.modelSelector')}
+                    title={t('chat.input.modelSelector')}
+                    className="inline-flex h-6 min-w-0 max-w-full items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:px-2"
+                  >
+                    <Brain size={12} className="shrink-0" />
+                    <span className="min-w-0 truncate">
+                      {effectiveModel ?? t('chat.input.modelDefault')}
+                    </span>
+                    {/* Reasoning-level override badge — only shown when the user
                   deviates from the model's effective default (which would just
                   duplicate the model name otherwise). */}
-                {selectedReasoningLevel && reasoningAvailable && (
-                  <span className="shrink-0 rounded-full bg-blue-100 px-1.5 py-px text-[10px] font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
-                    {reasoningLevelLabel(selectedReasoningLevel)}
-                  </span>
-                )}
-                <ChevronDown size={11} className="shrink-0 opacity-60" />
-              </button>
-              {modelMenuOpen && (
-                <div
-                  style={selectorMenuMaxH != null ? { maxHeight: selectorMenuMaxH } : undefined}
-                  className="absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(24rem,70vh)] w-64 flex-col overflow-hidden rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900"
-                >
-                  {/* Keyword search — filters the model list as you type.
+                    {selectedReasoningLevel && reasoningAvailable && (
+                      <span className="shrink-0 rounded-full bg-blue-100 px-1.5 py-px text-[10px] font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
+                        {reasoningLevelLabel(selectedReasoningLevel)}
+                      </span>
+                    )}
+                    <ChevronDown size={11} className="shrink-0 opacity-60" />
+                  </button>
+                  {modelMenuOpen && (
+                    <div
+                      style={selectorMenuMaxH != null ? { maxHeight: selectorMenuMaxH } : undefined}
+                      className="absolute bottom-full left-0 z-30 mb-2 flex max-h-[min(24rem,70vh)] w-64 flex-col overflow-hidden rounded-xl border border-neutral-200 bg-white py-1 shadow-xl dark:border-neutral-700 dark:bg-neutral-900"
+                    >
+                      {/* Keyword search — filters the model list as you type.
                     The + button on the right opens settings on the providers
                     sub-tab for adding providers/models. */}
-                  <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-white pe-1.5 ps-2 pb-1.5 pt-1.5 dark:bg-neutral-900">
-                    <input
-                      ref={modelSearchRef}
-                      type="text"
-                      value={modelSearch}
-                      onChange={(e) => setModelSearch(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && firstFilteredModelRef) {
-                          e.preventDefault();
-                          handleSelectModel(firstFilteredModelRef);
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          setModelMenuOpen(false);
-                        }
-                      }}
-                      placeholder={t('chat.input.modelSearch')}
-                      className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-neutral-50 px-2 py-1 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100 dark:focus:border-neutral-600"
-                    />
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setModelMenuOpen(false);
-                        openSettings('models', 'providers');
-                      }}
-                      aria-label={t('chat.input.manageProviders')}
-                      title={t('chat.input.manageProviders')}
-                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
-                    >
-                      <Settings size={14} />
-                    </button>
-                  </div>
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    {filteredModelGroups.length === 0 && (
-                      <div className="px-3 py-2 text-xs text-neutral-400 dark:text-neutral-500">
-                        {t('chat.input.modelSearchNoMatch')}
+                      <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-white pe-1.5 ps-2 pb-1.5 pt-1.5 dark:bg-neutral-900">
+                        <input
+                          ref={modelSearchRef}
+                          type="text"
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && firstFilteredModelRef) {
+                              e.preventDefault();
+                              handleSelectModel(firstFilteredModelRef);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setModelMenuOpen(false);
+                            }
+                          }}
+                          placeholder={t('chat.input.modelSearch')}
+                          className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-neutral-50 px-2 py-1 text-xs text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-100 dark:focus:border-neutral-600"
+                        />
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            openSettings('models', 'providers');
+                          }}
+                          aria-label={t('chat.input.manageProviders')}
+                          title={t('chat.input.manageProviders')}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-800 dark:hover:text-neutral-200"
+                        >
+                          <Settings size={14} />
+                        </button>
                       </div>
-                    )}
-                    {filteredModelGroups.map((g) => (
-                      <div key={g.provider}>
-                        <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
-                          {g.provider}
-                        </div>
-                        {g.models.map((m) => {
-                          const ref = `${g.provider}/${m.id}`;
-                          return (
-                            <button
-                              key={ref}
-                              type="button"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handleSelectModel(ref)}
-                              className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
-                                ref === effectiveModel
-                                  ? 'bg-neutral-100 dark:bg-neutral-800'
-                                  : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                              }`}
-                            >
-                              <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
-                                {m.name}
-                              </span>
-                              {ref === effectiveModel && (
-                                <Check size={12} className="shrink-0 text-blue-500" />
-                              )}
-                            </button>
-                          );
-                        })}
+                      <div className="min-h-0 flex-1 overflow-y-auto">
+                        {filteredModelGroups.length === 0 && (
+                          <div className="px-3 py-2 text-xs text-neutral-400 dark:text-neutral-500">
+                            {t('chat.input.modelSearchNoMatch')}
+                          </div>
+                        )}
+                        {filteredModelGroups.map((g) => (
+                          <div key={g.provider}>
+                            <div className="px-3 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400 dark:text-neutral-500">
+                              {g.provider}
+                            </div>
+                            {g.models.map((m) => {
+                              const ref = `${g.provider}/${m.id}`;
+                              return (
+                                <button
+                                  key={ref}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => handleSelectModel(ref)}
+                                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors ${
+                                    ref === effectiveModel
+                                      ? 'bg-neutral-100 dark:bg-neutral-800'
+                                      : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                                  }`}
+                                >
+                                  <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
+                                    {m.name}
+                                  </span>
+                                  {ref === effectiveModel && (
+                                    <Check size={12} className="shrink-0 text-blue-500" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                  {/* Deep thinking — inline at the bottom of the same menu
+                      {/* Deep thinking — inline at the bottom of the same menu
                     instead of a separate selector/bottom-bar button (the mobile
                     input bar has no room for one). The 深度思考 switch off =
                     'off' level; on = pick a level in the native select below
@@ -1754,158 +1783,162 @@ export default function ChatInput({
                     selection equals the global default (Model Router tab's
                     defaultReasoningLevel) and restores it in one click. Hidden
                     for models the catalog marks non-reasoning. */}
-                  {reasoningAvailable && (
-                    <div className="shrink-0 border-t border-neutral-200 dark:border-neutral-700">
-                      <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
-                            {t('chat.input.reasoningLevel')}
-                          </span>
-                          <Toggle
-                            checked={depthEnabled}
-                            onChange={handleToggleDepth}
-                            ariaLabel={t('chat.input.reasoningLevel')}
-                            // Same colors as a selected level chip, with the
-                            // tinted background one step deeper for contrast.
-                            checkedClassName="border-blue-500 bg-blue-100 dark:border-blue-400 dark:bg-blue-500/25"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
-                            {t('chat.input.reasoningLevelDefault')}
-                          </span>
-                          <Toggle
-                            checked={followingDefault}
-                            onChange={handleToggleDefault}
-                            ariaLabel={t('chat.input.reasoningLevelDefault')}
-                            checkedClassName="border-blue-500 bg-blue-100 dark:border-blue-400 dark:bg-blue-500/25"
-                          />
-                        </div>
-                      </div>
-                      {depthEnabled && (
-                        // Rows, not a native <select>: a select cannot be
-                        // rounded per row nor match the model list's hover
-                        // fill, and this list lives in the same popover.
-                        <div
-                          role="listbox"
-                          aria-label={t('chat.input.reasoningLevel')}
-                          className="mt-1 max-h-[6.25rem] overflow-y-auto overscroll-contain border-t border-neutral-200/70 px-1 pt-1 dark:border-neutral-700/70"
-                        >
-                          {(
-                            ['auto', ...REASONING_LEVELS.filter((l) => l !== 'off')] as string[]
-                          ).map((level) => {
-                            const current = selectedReasoningLevel ?? policyDefaultLevel;
-                            const active = current === level;
-                            return (
-                              <button
-                                key={level}
-                                type="button"
-                                role="option"
-                                aria-selected={active}
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  // Auto is a per-turn POLICY, not an
-                                  // inherit: it wins over the global default
-                                  // and resolves by rules. A concrete level
-                                  // goes through the same "equals the global
-                                  // default" normalization.
-                                  if (level === 'auto') setSelectedReasoningLevel('auto');
-                                  else handleSelectReasoningLevel(level);
-                                }}
-                                className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors ${
-                                  active
-                                    ? 'bg-neutral-100 dark:bg-neutral-800'
-                                    : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
-                                }`}
-                              >
-                                <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
-                                  {level === 'auto'
-                                    ? t('settings.models.reasoningLevels.auto')
-                                    : reasoningLevelLabel(level)}
-                                </span>
-                                {active && <Check size={12} className="shrink-0 text-blue-500" />}
-                              </button>
-                            );
-                          })}
+                      {reasoningAvailable && (
+                        <div className="shrink-0 border-t border-neutral-200 dark:border-neutral-700">
+                          <div className="flex items-center justify-between px-2.5 pb-1 pt-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
+                                {t('chat.input.reasoningLevel')}
+                              </span>
+                              <Toggle
+                                checked={depthEnabled}
+                                onChange={handleToggleDepth}
+                                ariaLabel={t('chat.input.reasoningLevel')}
+                                // Same colors as a selected level chip, with the
+                                // tinted background one step deeper for contrast.
+                                checkedClassName="border-blue-500 bg-blue-100 dark:border-blue-400 dark:bg-blue-500/25"
+                              />
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[11px] text-neutral-400 dark:text-neutral-500">
+                                {t('chat.input.reasoningLevelDefault')}
+                              </span>
+                              <Toggle
+                                checked={followingDefault}
+                                onChange={handleToggleDefault}
+                                ariaLabel={t('chat.input.reasoningLevelDefault')}
+                                checkedClassName="border-blue-500 bg-blue-100 dark:border-blue-400 dark:bg-blue-500/25"
+                              />
+                            </div>
+                          </div>
+                          {depthEnabled && (
+                            // Rows, not a native <select>: a select cannot be
+                            // rounded per row nor match the model list's hover
+                            // fill, and this list lives in the same popover.
+                            <div
+                              role="listbox"
+                              aria-label={t('chat.input.reasoningLevel')}
+                              className="mt-1 max-h-[6.25rem] overflow-y-auto overscroll-contain border-t border-neutral-200/70 px-1 pt-1 dark:border-neutral-700/70"
+                            >
+                              {(
+                                ['auto', ...REASONING_LEVELS.filter((l) => l !== 'off')] as string[]
+                              ).map((level) => {
+                                const current = selectedReasoningLevel ?? policyDefaultLevel;
+                                const active = current === level;
+                                return (
+                                  <button
+                                    key={level}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={active}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      // Auto is a per-turn POLICY, not an
+                                      // inherit: it wins over the global default
+                                      // and resolves by rules. A concrete level
+                                      // goes through the same "equals the global
+                                      // default" normalization.
+                                      if (level === 'auto') setSelectedReasoningLevel('auto');
+                                      else handleSelectReasoningLevel(level);
+                                    }}
+                                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11px] transition-colors ${
+                                      active
+                                        ? 'bg-neutral-100 dark:bg-neutral-800'
+                                        : 'hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                                    }`}
+                                  >
+                                    <span className="min-w-0 flex-1 truncate text-neutral-800 dark:text-neutral-200">
+                                      {level === 'auto'
+                                        ? t('settings.models.reasoningLevels.auto')
+                                        : reasoningLevelLabel(level)}
+                                    </span>
+                                    {active && (
+                                      <Check size={12} className="shrink-0 text-blue-500" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
                   )}
                 </div>
-              )}
-            </div>
-          </div>
+              </div>
 
-          {/* Corner buttons — bottom-right inside the textarea */}
-          <div className="absolute right-1 bottom-1.5 flex items-center gap-1">
-            {/* Voice call (only renders when the gateway reports voice enabled) */}
-            <VoiceCallButton projectId={projectId} sessionId={sessionId} />
+              {/* Corner buttons — bottom-right inside the textarea */}
+              <div className="absolute right-1 bottom-1.5 flex items-center gap-1">
+                {/* Voice call (only renders when the gateway reports voice enabled) */}
+                <VoiceCallButton />
 
-            {/* Attachment button — unified style: no border when idle, blue
+                {/* Attachment button — unified style: no border when idle, blue
               background + white icon while the native file-picker dialog is
               open (same active style as the slash button). The dialog steals
               window focus; when it closes, focus returns and we drop the
               active style. */}
-            <button
-              onClick={() => {
-                if (attachActive) return;
-                setAttachActive(true);
-                fileInputRef.current?.click();
-              }}
-              disabled={!projectId || (!sessionId && !onQuickStart)}
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
-                attachActive
-                  ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
-                  : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
-              }`}
-              aria-label={t('chat.input.attachFiles')}
-              title={t('chat.input.attachFiles')}
-            >
-              <Paperclip size={16} />
-            </button>
+                <button
+                  onClick={() => {
+                    if (attachActive) return;
+                    setAttachActive(true);
+                    fileInputRef.current?.click();
+                  }}
+                  disabled={!projectId || (!sessionId && !onQuickStart)}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                    attachActive
+                      ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
+                      : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
+                  }`}
+                  aria-label={t('chat.input.attachFiles')}
+                  title={t('chat.input.attachFiles')}
+                >
+                  <Paperclip size={16} />
+                </button>
 
-            {/* Send button — circular when active (blue background). While the
+                {/* Send button — circular when active (blue background). While the
               agent is running it turns into a stop button (bigger square icon,
               same active-blue background); clicking stops the agent. But if
               the user has typed new content (or attached files) while the
               agent is running, show the send button instead — sending then
               routes through steer, not abort. */}
-            {sending && sessionId && !hasInput && !hasDoneFiles ? (
-              <button
-                onClick={() => sendMessage('/stop')}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 dark:bg-blue-400 dark:hover:bg-blue-500"
-                aria-label={t('chat.slash.stop')}
-                title={t('chat.slash.stop')}
-              >
-                <Square size={13} fill="currentColor" />
-              </button>
-            ) : (
-              <button
-                onClick={() => {
-                  const text = textareaRef.current?.value.trim() || input.trim();
-                  if (text || hasDoneFiles) {
-                    handleSend();
-                  } else if (sessionId && !sending) {
-                    sendMessage('/stop');
-                  }
-                }}
-                disabled={
-                  (!hasInput && !hasDoneFiles) ||
-                  !projectId ||
-                  hasUploading ||
-                  (!sessionId && !onQuickStart)
-                }
-                className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
-                  hasInput || hasDoneFiles
-                    ? 'border-blue-500 bg-blue-500 text-white hover:border-blue-600 hover:bg-blue-600 dark:border-blue-400 dark:bg-blue-400 dark:hover:border-blue-500 dark:hover:bg-blue-500'
-                    : 'border-transparent text-neutral-400 dark:text-neutral-500'
-                }`}
-                aria-label={t('chat.send')}
-              >
-                <Send size={16} />
-              </button>
-            )}
-          </div>
+                {sending && sessionId && !hasInput && !hasDoneFiles ? (
+                  <button
+                    onClick={() => sendMessage('/stop')}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 dark:bg-blue-400 dark:hover:bg-blue-500"
+                    aria-label={t('chat.slash.stop')}
+                    title={t('chat.slash.stop')}
+                  >
+                    <Square size={13} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      const text = textareaRef.current?.value.trim() || input.trim();
+                      if (text || hasDoneFiles) {
+                        handleSend();
+                      } else if (sessionId && !sending) {
+                        sendMessage('/stop');
+                      }
+                    }}
+                    disabled={
+                      (!hasInput && !hasDoneFiles) ||
+                      !projectId ||
+                      hasUploading ||
+                      (!sessionId && !onQuickStart)
+                    }
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                      hasInput || hasDoneFiles
+                        ? 'border-blue-500 bg-blue-500 text-white hover:border-blue-600 hover:bg-blue-600 dark:border-blue-400 dark:bg-blue-400 dark:hover:border-blue-500 dark:hover:bg-blue-500'
+                        : 'border-transparent text-neutral-400 dark:text-neutral-500'
+                    }`}
+                    aria-label={t('chat.send')}
+                  >
+                    <Send size={16} />
+                  </button>
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>
