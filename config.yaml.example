@@ -758,7 +758,7 @@ channels:
 #   voiceModelRef: ''              # optional voice-only model ref, e.g. a faster chat model
 #   reasoningLevel: low            # optional thinking policy override for voice turns (off | minimal | low | ...)
 #   stt:
-#     provider: dashscope          # adapter id (test baseline; or "mock" for plumbing)
+#     provider: dashscope          # dashscope | qwen | qwen-realtime | mock
 #     model: paraformer-realtime-v2
 #     apiKey: ${DASHSCOPE_API_KEY}
 #     region: cn-beijing           # or baseUrl: wss://<business-space-domain>/api-ws/v1/inference
@@ -770,6 +770,21 @@ channels:
 #     apiKey: ${DASHSCOPE_API_KEY}
 #     region: cn-beijing
 #     sampleRate: 24000
+#   # Qwen realtime ASR/TTS alternative (OpenAI Realtime-style WebSocket):
+#   # stt:
+#   #   provider: qwen
+#   #   model: qwen3-asr-flash-realtime
+#   #   apiKey: ${DASHSCOPE_API_KEY}
+#   #   region: cn-beijing           # or baseUrl: wss://<workspace>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime
+#   #   language: zh-CN
+#   # tts:
+#   #   provider: qwen
+#   #   model: qwen3-tts-flash-realtime
+#   #   voice: Cherry                # required by Qwen TTS
+#   #   apiKey: ${DASHSCOPE_API_KEY}
+#   #   region: cn-beijing
+#   #   languageType: Chinese        # optional: Auto | Chinese | English | ...
+#   #   sampleRate: 24000
 #   output:
 #     filler:
 #       enabled: true

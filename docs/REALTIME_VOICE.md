@@ -40,11 +40,59 @@ voice:
 ```
 
 `provider` is an adapter id resolved by the provider registry; model, voice,
-baseUrl and region are configuration values, not hardcoded assumptions. The
-`dashscope` adapters are the first implementation (tested against the Beijing
-region); add another adapter under `src/media-providers/{stt,tts}/adapters/`
-and register it in the corresponding factory to switch vendors without touching
-`src/voice/`.
+baseUrl and region are configuration values, not hardcoded assumptions.
+Registered adapters: `dashscope` (native Paraformer/CosyVoice-style streaming),
+`qwen` / `qwen-realtime` (Qwen3-ASR-Flash-Realtime + Qwen3-TTS-Flash-Realtime,
+OpenAI Realtime-style WebSocket), and `mock` (local plumbing). The `dashscope`
+and `qwen` adapters are tested against the Beijing region; add another adapter
+under `src/media-providers/{stt,tts}/adapters/` and register it in the
+corresponding factory to switch vendors without touching `src/voice/`.
+
+### Qwen realtime ASR/TTS
+
+Qwen's realtime speech models use the OpenAI Realtime-style WebSocket endpoint
+`wss://<domain>/api-ws/v1/realtime?model=<model>`:
+
+```yaml
+voice:
+  enabled: true
+  language: zh-CN
+  stt:
+    provider: qwen
+    model: qwen3-asr-flash-realtime
+    apiKey: ${DASHSCOPE_API_KEY}
+    region: cn-beijing # or baseUrl: wss://<workspace>.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime
+    language: zh-CN
+  tts:
+    provider: qwen
+    model: qwen3-tts-flash-realtime
+    voice: Cherry
+    apiKey: ${DASHSCOPE_API_KEY}
+    region: cn-beijing
+    languageType: Chinese # optional; Auto | Chinese | English | ...
+    sampleRate: 24000
+```
+
+- The `qwen` STT adapter sends `session.update` with `turn_detection: null`
+  (Manual mode), streams base64 PCM in `input_audio_buffer.append`, and uses the
+  gateway's local VAD endpoint to send `input_audio_buffer.commit` +
+  `session.finish`; partials come from
+  `conversation.item.input_audio_transcription.text` (`text + stash`) and the
+  final from `conversation.item.input_audio_transcription.completed`. It opens a
+  fresh Qwen session lazily for the next utterance.
+- The `qwen` TTS adapter uses `mode: "commit"`, sends one
+  `input_text_buffer.append` + `input_text_buffer.commit` per text clause, and
+  streams `response.audio.delta` base64 PCM into the existing TTS queue until
+  `session.finish` → `session.finished`. `voice` is required by Qwen TTS;
+  `languageType` maps to `language_type` (`Auto` by default).
+- `baseUrl` may be the full `/api-ws/v1/realtime` URL, a business-space domain
+  root, or the native `/api-ws/v1/inference` URL (the adapter swaps the path to
+  `/realtime`); `region` defaults to `cn-beijing`, with `ap-southeast-1` for
+  Singapore. `qwen-realtime` is an alias of `qwen`.
+- These adapters cover Qwen's realtime ASR/TTS endpoints in cascade mode.
+  Qwen-Omni speech-to-speech (audio-in/audio-out with delegated tools) would be
+  a separate `mode: realtime` flow; see `MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md`
+  §12 for that design.
 
 For Bailian/DashScope, the API-key console's **按量付费 Base URL** ends in
 `/compatible-mode/v1` — that URL is the OpenAI-compatible REST endpoint, not the

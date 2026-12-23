@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { MessageSquare, Mic, MicOff, PhoneOff, X } from 'lucide-react';
+import { AlertCircle, MessageSquare, Mic, MicOff, PhoneOff, X } from 'lucide-react';
 import type { VoiceSessionStatus } from '../../lib/voice/useVoiceSession';
 import type { VoiceServerState } from '../../lib/voice/protocol';
 import VoiceOrb, { resolveVoiceOrbState } from './VoiceOrb';
@@ -19,6 +19,44 @@ const DOT_TONE: Record<string, string> = {
   waiting_user: 'bg-amber-500 dark:bg-amber-400',
   muted: 'bg-neutral-400 dark:bg-neutral-500',
 };
+
+interface ErrorNoticeProps {
+  code: string;
+  text: string;
+  onDismiss: () => void;
+}
+
+/**
+ * Compact inline notice blending with the composer surfaces: a neutral card
+ * matching the "switch to chat" pill, with a small red exclamation accent.
+ */
+function ErrorNotice({ code, text, onDismiss }: ErrorNoticeProps) {
+  const { t } = useTranslation('common');
+  const informational = code === 'insecure_context';
+  return (
+    <div
+      role="alert"
+      className="inline-flex min-h-[56px] w-fit min-w-0 max-w-full items-center gap-2.5 rounded-lg border px-3.5 py-3 text-[13px] leading-5 text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800/80 dark:text-neutral-300 border-neutral-200 bg-neutral-50"
+    >
+      <AlertCircle
+        size={16}
+        className={`shrink-0 ${
+          informational ? 'text-red-500 dark:text-red-400' : 'text-red-600 dark:text-red-300'
+        }`}
+      />
+      <span className="min-w-0 flex-1 self-center break-words">{text}</span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label={t('voice.dismiss')}
+        title={t('voice.dismiss')}
+        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-neutral-200/70 hover:text-neutral-600 dark:text-neutral-500 dark:hover:bg-white/10 dark:hover:text-neutral-300"
+      >
+        <X size={15} strokeWidth={2} />
+      </button>
+    </div>
+  );
+}
 
 interface VoiceCallSurfaceProps {
   status: VoiceSessionStatus;
@@ -126,38 +164,35 @@ export default function VoiceCallSurface({
       </span>
 
       {error ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center gap-2 px-2.5 pb-1.5 pt-6 sm:gap-3 sm:px-4 sm:pb-2 sm:pt-7">
-          <VoiceOrb
-            compact
-            status={status}
-            voiceState={voiceState}
-            muted={muted}
-            label={statusLabel}
-          />
-          <div className="flex min-w-0 max-w-[18rem] flex-1 flex-col gap-1.5">
-            <div
-              role="alert"
-              className="flex items-start gap-1 rounded-lg bg-red-50 px-2 py-1 text-[11px] leading-snug text-red-700 dark:bg-red-500/10 dark:text-red-200"
-            >
-              <span className="min-w-0 flex-1 line-clamp-2 break-words">{errorText}</span>
-              <button
-                type="button"
-                onClick={onDismissError}
-                aria-label={t('voice.dismiss')}
-                title={t('voice.dismiss')}
-                className="shrink-0 text-red-500 transition-colors hover:text-red-700 dark:text-red-300 dark:hover:text-red-100"
-              >
-                <X size={12} />
-              </button>
-            </div>
-            {active && (
+        active ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center gap-3 px-3 pb-2 pt-7 sm:gap-4 sm:px-4">
+            <VoiceOrb
+              compact
+              status={status}
+              voiceState={voiceState}
+              muted={muted}
+              label={statusLabel}
+            />
+            <div className="flex min-w-0 max-w-[20rem] flex-1 flex-col gap-2">
+              <ErrorNotice code={error.code} text={errorText} onDismiss={onDismissError} />
               <div className="flex items-center gap-1.5">
                 {muteButton}
                 {hangupButton}
               </div>
-            )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 items-center justify-center gap-3 px-3 pb-1.5 pt-6 sm:gap-4 sm:px-4">
+            <VoiceOrb
+              compact
+              status={status}
+              voiceState={voiceState}
+              muted={muted}
+              label={statusLabel}
+            />
+            <ErrorNotice code={error.code} text={errorText} onDismiss={onDismissError} />
+          </div>
+        )
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center gap-3 px-3 sm:gap-5">
           {active && muteButton}

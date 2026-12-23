@@ -5,12 +5,15 @@
 // a concrete vendor adapter. Add new providers here by id.
 
 import { DashScopeCosyVoiceTTSProvider } from './adapters/dashscope-cosyvoice.js';
+import { QwenRealtimeTTSProvider } from './adapters/qwen-realtime.js';
 import type { TTSProvider, TTSProviderConfig, TTSStream, TTSStreamOptions } from './types.js';
 
 type TTSProviderCreator = (config: TTSProviderConfig) => TTSProvider;
 
 const providers = new Map<string, TTSProviderCreator>([
   ['dashscope', (config) => new DashScopeCosyVoiceTTSProvider(config)],
+  ['qwen', (config) => new QwenRealtimeTTSProvider(config)],
+  ['qwen-realtime', (config) => new QwenRealtimeTTSProvider(config)],
   ['mock', () => new MockTTSProvider()],
 ]);
 

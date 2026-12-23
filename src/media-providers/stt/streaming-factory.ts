@@ -5,6 +5,7 @@
 // a concrete vendor adapter. Add new providers here by id.
 
 import { DashScopeRealtimeSTTProvider } from './adapters/dashscope-realtime.js';
+import { QwenRealtimeSTTProvider } from './adapters/qwen-realtime.js';
 import type {
   StreamingSTTCallbacks,
   StreamingSTTOptions,
@@ -17,6 +18,8 @@ type StreamingSTTProviderCreator = (config: StreamingSTTProviderConfig) => Strea
 
 const providers = new Map<string, StreamingSTTProviderCreator>([
   ['dashscope', (config) => new DashScopeRealtimeSTTProvider(config)],
+  ['qwen', (config) => new QwenRealtimeSTTProvider(config)],
+  ['qwen-realtime', (config) => new QwenRealtimeSTTProvider(config)],
   ['mock', () => new MockStreamingSTTProvider()],
 ]);
 

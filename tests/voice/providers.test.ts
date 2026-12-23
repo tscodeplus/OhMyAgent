@@ -13,6 +13,7 @@ import {
 } from '../../src/media-providers/stt/streaming-factory.js';
 import { createTTSProvider, listTTSProviders } from '../../src/media-providers/tts/factory.js';
 import type { TTSStreamOptions } from '../../src/media-providers/tts/types.js';
+import { resolveRealtimeEndpoint } from '../../src/media-providers/realtime-endpoint.js';
 
 interface TestServer {
   url: string;
@@ -803,5 +804,472 @@ describe('DashScope TTS adapter', () => {
       stream.cancel();
       await server.close();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Qwen Realtime STT adapter (OpenAI Realtime-style transcription protocol)
+// ---------------------------------------------------------------------------
+
+describe('realtime endpoint resolution', () => {
+  it('maps region, root, /inference and REST base URLs to /realtime?model=...', () => {
+    expect(resolveRealtimeEndpoint({ region: 'cn-beijing' }, 'qwen3-asr-flash-realtime')).toBe(
+      'wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime',
+    );
+    expect(resolveRealtimeEndpoint({ region: 'ap-southeast-1' }, 'qwen3-tts-flash-realtime')).toBe(
+      'wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3-tts-flash-realtime',
+    );
+    expect(
+      resolveRealtimeEndpoint(
+        { baseUrl: 'https://ws-caa.example.cn-beijing.maas.aliyuncs.com' },
+        'qwen3-asr-flash-realtime',
+      ),
+    ).toBe(
+      'wss://ws-caa.example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime',
+    );
+    expect(
+      resolveRealtimeEndpoint(
+        {
+          baseUrl: 'wss://ws-caa.example.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference?keep=1',
+        },
+        'qwen3-tts-flash-realtime',
+      ),
+    ).toBe(
+      'wss://ws-caa.example.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?keep=1&model=qwen3-tts-flash-realtime',
+    );
+    expect(
+      resolveRealtimeEndpoint(
+        { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+        'qwen3-asr-flash-realtime',
+      ),
+    ).toBe('wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime');
+  });
+});
+
+describe('Qwen realtime STT adapter', () => {
+  it('connects to /realtime?model=..., updates a manual-mode session, streams base64 PCM and emits partial/final', async () => {
+    const state = {
+      urls: [] as string[],
+      auth: [] as string[],
+      updates: [] as Array<Record<string, unknown>>,
+      binaries: [] as Buffer[],
+      commits: 0,
+      finishes: 0,
+    };
+
+    const server = await createTestServer((socket, request) => {
+      state.urls.push(request.url ?? '');
+      state.auth.push(asString(request.headers.authorization) ?? '');
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_1' } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          state.updates.push(msg);
+          sendJson(socket, { type: 'session.updated', session: { id: 'sess_1' } });
+        } else if (type === 'input_audio_buffer.append') {
+          state.binaries.push(Buffer.from(asString(msg.audio) ?? '', 'base64'));
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.text',
+            text: '你',
+            stash: '好',
+          });
+        } else if (type === 'input_audio_buffer.commit') {
+          state.commits += 1;
+        } else if (type === 'session.finish') {
+          state.finishes += 1;
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.completed',
+            transcript: '你好',
+          });
+          sendJson(socket, { type: 'session.finished' });
+        }
+      });
+    });
+
+    const partials: string[] = [];
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    const errors: Error[] = [];
+    const provider = createStreamingSTTProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+
+    const session = await provider.open(
+      { ...STT_OPEN_OPTS, model: 'qwen3-asr-flash-realtime', language: 'zh-CN' },
+      {
+        onPartial: (text) => partials.push(text),
+        onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+        onError: (err) => errors.push(err),
+      },
+    );
+
+    try {
+      expect(state.urls[0]).toContain('/api-ws/v1/realtime');
+      expect(state.urls[0]).toContain('model=qwen3-asr-flash-realtime');
+      expect(state.auth[0]).toBe('Bearer qwen-key');
+      expect(state.updates).toHaveLength(1);
+      expect(state.updates[0].type).toBe('session.update');
+      const updateSession = asRecord(state.updates[0].session);
+      expect(updateSession?.modalities).toEqual(['text']);
+      expect(updateSession?.input_audio_format).toBe('pcm');
+      expect(updateSession?.sample_rate).toBe(16_000);
+      expect(updateSession?.turn_detection).toBeNull();
+      expect(asRecord(updateSession?.input_audio_transcription)?.language).toBe('zh');
+
+      session.pushPcm(Buffer.from([1, 2, 3, 4]));
+      session.endUtterance();
+      await waitFor(() => finals.length === 1);
+
+      expect(partials).toEqual(['你好']);
+      expect(finals[0]).toEqual({ text: '你好', utteranceId: '1' });
+      expect(Buffer.concat(state.binaries)).toEqual(Buffer.from([1, 2, 3, 4]));
+      expect(state.commits).toBe(1);
+      expect(state.finishes).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('cancels an utterance, reconnects lazily for the next one, and ignores the cancelled result', async () => {
+    const state = {
+      connections: 0,
+      appends: [] as Buffer[],
+      finalsFromCancel: [] as string[],
+    };
+    const partials: string[] = [];
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    const errors: Error[] = [];
+
+    const server = await createTestServer((socket) => {
+      const connectionIndex = state.connections++;
+      sendJson(socket, { type: 'session.created', session: { id: `sess_${connectionIndex}` } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          sendJson(socket, { type: 'session.updated', session: { id: `sess_${connectionIndex}` } });
+        } else if (type === 'input_audio_buffer.append') {
+          state.appends.push(Buffer.from(asString(msg.audio) ?? '', 'base64'));
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.text',
+            text: connectionIndex === 0 ? '应丢弃' : '新',
+            stash: '',
+          });
+        } else if (type === 'session.finish') {
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.completed',
+            transcript: connectionIndex === 0 ? '应丢弃' : '新的',
+          });
+          sendJson(socket, { type: 'session.finished' });
+        }
+      });
+    });
+
+    const provider = createStreamingSTTProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      chunkMs: 10,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onPartial: (text) => partials.push(text),
+      onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      session.pushPcm(Buffer.alloc(320, 1));
+      await waitFor(() => partials.length === 1);
+      expect(partials[0]).toBe('应丢弃');
+
+      session.cancelUtterance();
+      session.pushPcm(Buffer.alloc(320, 2));
+      await waitFor(() => state.connections === 2 && state.appends.length >= 2);
+      await waitFor(() => partials.length === 2);
+      expect(state.appends[1]).toEqual(Buffer.alloc(320, 2));
+
+      session.endUtterance();
+      await waitFor(() => finals.length >= 1);
+      await sleep(20);
+      expect(finals).toEqual([{ text: '新的', utteranceId: '1' }]);
+      state.finalsFromCancel = finals.map((f) => f.text);
+      expect(state.finalsFromCancel).not.toContain('应丢弃');
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('rejects open on a provider error and maps runtime errors to onError', async () => {
+    const failingServer = await createTestServer((socket) => {
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_bad' } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        if (asString(msg.type) === 'session.update') {
+          sendJson(socket, {
+            type: 'error',
+            error: { code: 'InvalidApiKey', message: 'bad key' },
+          });
+        }
+      });
+    });
+    const provider = createStreamingSTTProvider('qwen', {
+      apiKey: 'bad-key',
+      baseUrl: new URL(failingServer.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      openTimeoutMs: 2_000,
+    });
+    try {
+      await expect(provider.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
+        /InvalidApiKey: bad key/,
+      );
+    } finally {
+      await failingServer.close();
+    }
+
+    const errors: Error[] = [];
+    const runtimeServer = await createTestServer((socket) => {
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_runtime' } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        if (asString(msg.type) === 'session.update') {
+          sendJson(socket, { type: 'session.updated', session: { id: 'sess_runtime' } });
+        } else if (asString(msg.type) === 'input_audio_buffer.commit') {
+          sendJson(socket, {
+            type: 'error',
+            error: { code: 'RateLimit', message: 'too many requests' },
+          });
+        }
+      });
+    });
+    const runtimeProvider = createStreamingSTTProvider('qwen', {
+      apiKey: 'key',
+      baseUrl: new URL(runtimeServer.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    const session = await runtimeProvider.open(STT_OPEN_OPTS, {
+      onFinal: () => undefined,
+      onError: (err) => errors.push(err),
+    });
+    try {
+      session.pushPcm(Buffer.from([1, 2]));
+      session.endUtterance();
+      await waitFor(() => errors.length === 1);
+      expect(errors[0].message).toContain('RateLimit');
+      expect(errors[0].message).toContain('too many requests');
+    } finally {
+      await session.close();
+      await runtimeServer.close();
+    }
+
+    const noKey = createStreamingSTTProvider('qwen', { model: 'qwen3-asr-flash-realtime' });
+    await expect(noKey.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(/apiKey/);
+    const noModel = createStreamingSTTProvider('qwen', { apiKey: 'key' });
+    await expect(
+      noModel.open({ ...STT_OPEN_OPTS, model: '' }, { onFinal: () => undefined }),
+    ).rejects.toThrow(/model/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Qwen Realtime TTS adapter (OpenAI Realtime-style synthesis protocol)
+// ---------------------------------------------------------------------------
+
+describe('Qwen realtime TTS adapter', () => {
+  it('connects to /realtime?model=..., updates a commit-mode session and streams audio deltas per clause', async () => {
+    const state = {
+      urls: [] as string[],
+      auth: [] as string[],
+      updates: [] as Array<Record<string, unknown>>,
+      appends: [] as string[],
+      commits: 0,
+      finishes: 0,
+      closedSockets: 0,
+    };
+
+    const server = await createTestServer((socket, request) => {
+      state.urls.push(request.url ?? '');
+      state.auth.push(asString(request.headers.authorization) ?? '');
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_tts' } });
+      socket.on('close', () => {
+        state.closedSockets += 1;
+      });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          state.updates.push(msg);
+          sendJson(socket, { type: 'session.updated', session: { id: 'sess_tts' } });
+        } else if (type === 'input_text_buffer.append') {
+          state.appends.push(asString(msg.text) ?? '');
+        } else if (type === 'input_text_buffer.commit') {
+          state.commits += 1;
+          const bytes = state.commits === 1 ? [1, 2] : [3, 4];
+          sendJson(socket, {
+            type: 'response.audio.delta',
+            delta: Buffer.from(bytes).toString('base64'),
+          });
+          sendJson(socket, { type: 'response.audio.done' });
+          sendJson(socket, { type: 'response.done' });
+        } else if (type === 'session.finish') {
+          state.finishes += 1;
+          sendJson(socket, { type: 'session.finished' });
+        }
+      });
+    });
+
+    const provider = createTTSProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-tts-flash-realtime',
+      voice: 'Cherry',
+      languageType: 'zh-CN',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+      yield '世界';
+    }
+
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    try {
+      const chunks = await collectChunks(stream.chunks);
+      expect(Buffer.concat(chunks)).toEqual(Buffer.from([1, 2, 3, 4]));
+      expect(state.urls[0]).toContain('/api-ws/v1/realtime');
+      expect(state.urls[0]).toContain('model=qwen3-tts-flash-realtime');
+      expect(state.auth[0]).toBe('Bearer qwen-key');
+      expect(state.updates).toHaveLength(1);
+      const updateSession = asRecord(state.updates[0].session);
+      expect(updateSession?.voice).toBe('Cherry');
+      expect(updateSession?.mode).toBe('commit');
+      expect(updateSession?.language_type).toBe('Chinese');
+      expect(updateSession?.response_format).toBe('pcm');
+      expect(updateSession?.sample_rate).toBe(24_000);
+      expect(state.appends).toEqual(['你好', '世界']);
+      expect(state.commits).toBe(2);
+      expect(state.finishes).toBe(1);
+      await waitFor(() => state.closedSockets >= 1);
+    } finally {
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('cancel aborts the stream and socket promptly', async () => {
+    const state = {
+      appends: [] as string[],
+      closedSockets: 0,
+    };
+    const server = await createTestServer((socket) => {
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_tts_cancel' } });
+      socket.on('close', () => {
+        state.closedSockets += 1;
+      });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          sendJson(socket, { type: 'session.updated', session: { id: 'sess_tts_cancel' } });
+        } else if (type === 'input_text_buffer.append') {
+          state.appends.push(asString(msg.text) ?? '');
+        } else if (type === 'input_text_buffer.commit') {
+          sendJson(socket, {
+            type: 'response.audio.delta',
+            delta: Buffer.from([1, 2, 3, 4]).toString('base64'),
+          });
+        }
+      });
+    });
+
+    const provider = createTTSProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-tts-flash-realtime',
+      voice: 'Cherry',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    async function* slowText(): AsyncGenerator<string> {
+      yield '第一段';
+      await gate;
+      yield '第二段';
+    }
+
+    const stream = await provider.synthesizeStream(slowText(), TTS_STREAM_OPTS);
+    try {
+      const iterator = stream.chunks[Symbol.asyncIterator]();
+      const first = await iterator.next();
+      expect(first.done).toBe(false);
+      expect(first.value).toEqual(Buffer.from([1, 2, 3, 4]));
+
+      stream.cancel();
+      const second = await iterator.next();
+      expect(second.done).toBe(true);
+      await waitFor(() => state.closedSockets === 1);
+      expect(state.appends).toEqual(['第一段']);
+    } finally {
+      release();
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('maps provider errors and missing credentials to clear rejections', async () => {
+    const server = await createTestServer((socket) => {
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_tts_err' } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        if (asString(msg.type) === 'session.update') {
+          sendJson(socket, {
+            type: 'error',
+            error: { code: 'RateLimit', message: 'too many requests' },
+          });
+        }
+      });
+    });
+    const provider = createTTSProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-tts-flash-realtime',
+      voice: 'Cherry',
+      openTimeoutMs: 2_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+    try {
+      await expect(provider.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
+        /RateLimit: too many requests/,
+      );
+    } finally {
+      await server.close();
+    }
+
+    const noKey = createTTSProvider('qwen', { model: 'qwen3-tts-flash-realtime', voice: 'Cherry' });
+    await expect(noKey.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(/apiKey/);
+    const noModel = createTTSProvider('qwen', { apiKey: 'key', voice: 'Cherry' });
+    await expect(noModel.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(/model/);
+    const noVoice = createTTSProvider('qwen', {
+      apiKey: 'key',
+      model: 'qwen3-tts-flash-realtime',
+    });
+    await expect(noVoice.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(/voice/);
   });
 });

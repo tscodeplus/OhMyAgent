@@ -30,6 +30,8 @@ const ttsSectionSchema = z
     baseUrl: z.string().optional(),
     region: z.string().optional(),
     sampleRate: z.coerce.number().int().positive().default(24000),
+    /** Qwen realtime TTS language hint (Auto | Chinese | English | ...). */
+    languageType: z.string().optional(),
   })
   .passthrough();
 

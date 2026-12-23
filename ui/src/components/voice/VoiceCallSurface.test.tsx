@@ -69,4 +69,35 @@ describe('VoiceCallSurface', () => {
     expect(props.onDismissError).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Switch to chat' })).toBeInTheDocument();
   });
+
+  it('renders the insecure-context hint as a compact centered neutral notice beside the orb', () => {
+    const { container } = renderSurface({
+      status: 'idle',
+      voiceState: null,
+      error: { code: 'insecure_context' },
+    });
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('Microphone requires HTTPS or localhost');
+    expect(alert).toHaveClass(
+      'inline-flex',
+      'min-h-[56px]',
+      'w-fit',
+      'items-center',
+      'rounded-lg',
+      'px-3.5',
+      'py-3',
+      'text-[13px]',
+    );
+    expect(alert.className).toContain('border-neutral-200');
+    expect(alert.className).toContain('bg-neutral-50');
+    expect(alert.className).toContain('dark:border-neutral-700');
+    expect(alert.className).toContain('dark:bg-neutral-800/80');
+    expect(alert.className).not.toContain('sky-');
+    expect(alert.className).not.toContain('blue-');
+    expect(alert.querySelector('.line-clamp-2')).toBeNull();
+    expect(container.querySelector('.voice-orb')).not.toBeNull();
+    const icon = alert.querySelector('svg');
+    expect(icon?.getAttribute('class')).toContain('text-red-500');
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
+  });
 });
