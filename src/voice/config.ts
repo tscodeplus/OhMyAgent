@@ -33,11 +33,24 @@ const ttsSectionSchema = z
   })
   .passthrough();
 
+export const fillerKindsSchema = z.object({
+  /** Thinking/reasoning fillers (e.g. "嗯，我想一下"). */
+  thinking: z.boolean().default(true),
+  /** Tool-start fillers (search/shell/screen/generic). */
+  tool: z.boolean().default(true),
+  /** Periodic "still working" progress fillers during tool execution. */
+  progress: z.boolean().default(true),
+  /** One-time retry filler after a stream retry. */
+  retry: z.boolean().default(true),
+});
+
 const fillerSectionSchema = z.object({
   enabled: z.boolean().default(true),
   firstDelayMs: z.coerce.number().int().nonnegative().default(500),
   progressIntervalMs: z.coerce.number().int().positive().default(12000),
   maxPerTurn: z.coerce.number().int().nonnegative().default(3),
+  /** Per-type switches; all enabled by default. */
+  kinds: fillerKindsSchema.default({}),
 });
 
 const outputSectionSchema = z.object({
@@ -68,3 +81,4 @@ export const voiceSectionSchema = z.object({
 });
 
 export type VoiceConfig = z.infer<typeof voiceSectionSchema>;
+export type FillerKindConfig = z.infer<typeof fillerKindsSchema>;

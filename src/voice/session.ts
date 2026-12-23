@@ -647,7 +647,8 @@ export class VoiceCallSession {
     if (
       this.deps.prewarmFiller !== false &&
       this.deps.config.output.filler.enabled &&
-      this.deps.config.output.filler.maxPerTurn > 0
+      this.deps.config.output.filler.maxPerTurn > 0 &&
+      this.deps.config.output.filler.kinds?.thinking !== false
     ) {
       // Warm the first thinking filler in the background so the first "hold on"
       // clip plays immediately instead of paying another TTS handshake/synthesis.
@@ -657,6 +658,7 @@ export class VoiceCallSession {
 
   private async prewarmFirstFiller(): Promise<void> {
     if (this.fillerPrewarmStarted || this.disposed) return;
+    if (this.deps.config.output.filler.kinds?.thinking === false) return;
     const text = selectFiller(this.deps.config.language, 'thinking');
     if (!text || this.fillerAudioCache.has(text)) return;
     const fillerText = text;

@@ -136,6 +136,48 @@ describe('FillerScheduler', () => {
     expect(emitted[1].text).toBe(firstText);
   });
 
+  it('disables only the configured filler kinds', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(0);
+
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].key).toBe('tool_shell');
+    expect(emitted[0].reason).toBe('tool');
+
+    vi.advanceTimersByTime(12000);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].reason).toBe('progress');
+  });
+
+  it('can disable tool and progress independently while keeping thinking', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { tool: false, progress: false } });
+
+    scheduler.startTurn();
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(1);
+    // Thinking was already pending and enabled, so it still wins.
+    expect(emitted[0].reason).toBe('thinking');
+    vi.advanceTimersByTime(24000);
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('suppresses the retry filler when retry is disabled', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { retry: false } });
+    scheduler.startTurn();
+    scheduler.onRetry();
+    scheduler.onRetry();
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
+  });
+
   it('clears timers on turn end and dispose', () => {
     scheduler.startTurn();
     scheduler.onTurnEnd();

@@ -13,6 +13,28 @@ export type FillerKey =
   'thinking' | 'tool_search' | 'tool_shell' | 'tool_screen' | 'tool_generic' | 'progress' | 'retry';
 
 export type FillerReason = 'thinking' | 'tool' | 'progress' | 'retry';
+export type FillerKind = FillerReason;
+
+export interface FillerKindSwitches {
+  thinking?: boolean;
+  tool?: boolean;
+  progress?: boolean;
+  retry?: boolean;
+}
+
+/** Map a concrete phrase key to its configurable class. */
+export function fillerKindOf(key: FillerKey): FillerKind {
+  switch (key) {
+    case 'thinking':
+      return 'thinking';
+    case 'progress':
+      return 'progress';
+    case 'retry':
+      return 'retry';
+    default:
+      return 'tool';
+  }
+}
 
 export const FILLER_CATALOG: Record<FillerLanguage, Record<FillerKey, readonly string[]>> = {
   'zh-CN': {
@@ -66,6 +88,8 @@ export interface FillerSchedulerOptions {
   firstDelayMs: number;
   progressIntervalMs: number;
   maxPerTurn: number;
+  /** Per-type switches; omitted types default to enabled. */
+  kinds?: FillerKindSwitches;
   language?: string;
   onFiller: (text: string, key: FillerKey, reason: FillerReason) => void;
   logger?: VoiceLogger;
@@ -81,6 +105,7 @@ export class FillerScheduler {
   private readonly firstDelayMs: number;
   private readonly progressIntervalMs: number;
   private readonly maxPerTurn: number;
+  private readonly kinds: Required<FillerKindSwitches>;
   private readonly onFiller: (text: string, key: FillerKey, reason: FillerReason) => void;
   private readonly logger?: VoiceLogger;
 
@@ -105,6 +130,12 @@ export class FillerScheduler {
     this.firstDelayMs = options.firstDelayMs;
     this.progressIntervalMs = options.progressIntervalMs;
     this.maxPerTurn = options.maxPerTurn;
+    this.kinds = {
+      thinking: options.kinds?.thinking ?? true,
+      tool: options.kinds?.tool ?? true,
+      progress: options.kinds?.progress ?? true,
+      retry: options.kinds?.retry ?? true,
+    };
     this.onFiller = options.onFiller;
     this.logger = options.logger;
   }
@@ -163,6 +194,7 @@ export class FillerScheduler {
   /** One-time retry filler for `stream_retry`. */
   onRetry(): void {
     if (!this.turnActive || this.retrySpoken) return;
+    if (!this.isKindEnabled('retry')) return;
     if (this.emit('retry', 'retry')) {
       this.retrySpoken = true;
     } else if (this.enabled && !this.paused && this.count < this.maxPerTurn) {
@@ -211,8 +243,15 @@ export class FillerScheduler {
     this.turnActive = false;
   }
 
+  private isKindEnabled(key: FillerKey): boolean {
+    return this.kinds[fillerKindOf(key)];
+  }
+
   private requestFirst(key: FillerKey, reason: FillerReason): void {
     if (this.answerStarted) return;
+    // A disabled kind must not overwrite/cancel an already pending enabled
+    // first filler (e.g. thinking is disabled but tool starts later).
+    if (!this.isKindEnabled(key)) return;
     this.pendingFirstKey = key;
     this.pendingFirstReason = reason;
     if (!this.enabled || this.paused || !this.turnActive) return;
@@ -231,6 +270,7 @@ export class FillerScheduler {
 
   private startProgress(): void {
     if (!this.enabled || this.paused || !this.turnActive) return;
+    if (!this.isKindEnabled('progress')) return;
     if (this.progressTimer) return;
     this.progressTimer = setInterval(() => {
       if (!this.turnActive || this.paused) return;
@@ -267,6 +307,7 @@ export class FillerScheduler {
 
   private emit(key: FillerKey, reason: FillerReason): boolean {
     if (!this.enabled || this.paused || !this.turnActive) return false;
+    if (!this.isKindEnabled(key)) return false;
     if (this.count >= this.maxPerTurn) return false;
     const text = selectFiller(this.language, key, this.used);
     if (!text) return false;

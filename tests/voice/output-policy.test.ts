@@ -129,6 +129,20 @@ describe('VoiceOutputPolicy', () => {
     expect(new Set(fillers.map((d) => d.text)).size).toBe(3);
   });
 
+  it('honors per-kind filler switches from config', () => {
+    const ctx = makePolicy({ filler: { kinds: { thinking: false } } });
+    policy = ctx.policy;
+    policy.onEvent({ type: 'turn_start' });
+    vi.advanceTimersByTime(5000);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler')).toHaveLength(0);
+
+    policy.onEvent({ type: 'tool_call_start', toolName: 'bash' });
+    vi.advanceTimersByTime(500);
+    const fillers = ctx.deltas.filter((d) => d.kind === 'filler');
+    expect(fillers).toHaveLength(1);
+    if (fillers[0]?.kind === 'filler') expect(fillers[0].reason).toBe('tool');
+  });
+
   it('emits a one-time retry filler', () => {
     const ctx = makePolicy();
     policy = ctx.policy;

@@ -776,6 +776,11 @@ channels:
 #       firstDelayMs: 500             # pre-warmed short filler starts shortly after 500 ms
 #       progressIntervalMs: 12000
 #       maxPerTurn: 3
+#       kinds:                        # per-type switches (all default to true)
+#         thinking: false             # disable only thinking fillers like "嗯，我想一下"
+#         tool: true                  # tool-start fillers
+#         progress: true              # periodic "still working" fillers
+#         retry: true                 # stream-retry filler
 #     maxSpeakChars: 1200
 #     speakQuestions: true
 #     speakApprovalNotice: true

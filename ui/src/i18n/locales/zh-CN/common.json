@@ -193,10 +193,6 @@
     "unmute": "取消静音",
     "muted": "已静音",
     "panelTitle": "语音通话",
-    "transcript": "你：",
-    "caption": "朗读：",
-    "textPlaceholder": "语音不可用时可输入文字发送",
-    "send": "发送",
     "dismiss": "关闭",
     "status": {
       "idle": "未连接",
@@ -216,7 +212,7 @@
       "audio_unsupported": "当前浏览器不支持语音采集",
       "connection_failed": "语音连接失败",
       "connection_lost": "语音连接已断开",
-      "asr_error": "语音识别出错，可改用文字输入",
+      "asr_error": "语音识别出错，请重试或挂断后改用聊天输入框",
       "tts_error": "语音合成出错，回复会显示在聊天中",
       "agent_error": "处理消息时出错",
       "provider_error": "语音服务暂时不可用",
@@ -935,7 +931,7 @@
       },
       "form": {
         "name": "名称",
-      "namePlaceholder": "小D",
+        "namePlaceholder": "小D",
         "command": "命令",
         "commandHint": "一个可执行文件；留空默认使用 npx",
         "args": "参数",

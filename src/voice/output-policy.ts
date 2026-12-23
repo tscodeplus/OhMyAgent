@@ -137,6 +137,7 @@ export class VoiceOutputPolicy {
       firstDelayMs: this.output.filler.firstDelayMs,
       progressIntervalMs: this.output.filler.progressIntervalMs,
       maxPerTurn: this.output.filler.maxPerTurn,
+      kinds: this.output.filler.kinds,
       language: this.language,
       onFiller: (text, key, reason) => this.handleFiller(text, key, reason),
       logger: this.logger,

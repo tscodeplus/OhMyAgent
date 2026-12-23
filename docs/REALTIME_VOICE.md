@@ -59,9 +59,10 @@ and use `region: cn-beijing` for the legacy domain.
 
 3. Select a chat session; a phone button appears next to the composer when
    `/api/voice/status` reports `enabled: true`. Click it, allow microphone
-   access and talk. Click the red button or use the floating panel to hang up /
-   mute; the panel also shows live ASR/caption text and has a text fallback box
-   if voice fails.
+   access and talk. During a call the floating panel shows only an animated
+   voice orb (color/motion follow connecting/listening/thinking/speaking/
+   waiting/muted) with mute and hangup controls; it intentionally renders no
+   transcript, caption, or text input, leaving chat cards visible underneath.
 
 `voice.enabled` is read live on each new call and status request, so a config
 hot reload applies when opening the next call without restarting the gateway
@@ -115,7 +116,7 @@ Use a real streaming provider for an actual conversation.
 - **Voice model / thinking**: `voice.voiceModelRef` selects an optional
   voice-only chat model without changing typed chat; an explicit
   `voice.reasoningLevel` (`off | minimal | low | medium | high | xhigh | max |
-  auto`) becomes the thinking policy for spoken turns (it wins over a session
+auto`) becomes the thinking policy for spoken turns (it wins over a session
   pin). A fast flash model with `low` thinking gives a much shorter first-token
   latency than a slow reasoning model.
 - **Endpointing**: `voice.endpointSilenceMs` (client VAD trailing silence before
@@ -125,9 +126,13 @@ Use a real streaming provider for an actual conversation.
 - **Fillers**: `voice.output.filler.firstDelayMs` (default 500) controls when a
   short "hold on" clip starts while the Agent is still thinking. Right after
   `ready`, the server pre-synthesizes the first thinking filler in the
-  background and caches its PCM for the call, so the first filler sound starts
-  without paying another TTS WebSocket handshake/synthesis; `TtsQueue` streams
-  cached PCM directly and still serializes it with answer audio.
+  background and caches its PCM for the call (skipped when `kinds.thinking` is
+  false), so the first filler sound starts without paying another TTS WebSocket
+  handshake/synthesis; `TtsQueue` streams cached PCM directly and still
+  serializes it with answer audio. Per-type switches live under
+  `voice.output.filler.kinds` (`thinking`, `tool`, `progress`, `retry`, all
+  default `true`); set `thinking: false` to keep tool/progress fillers while
+  removing "嗯，我想一下".
 - **Playback smoothing**: the browser decodes 24k PCM16LE into a continuous
   `StreamingResampler` (phase and last sample carried across every provider
   frame), applies only a short 4 ms fade-in at segment start, and schedules

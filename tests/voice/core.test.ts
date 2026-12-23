@@ -298,7 +298,13 @@ describe('voice config schema', () => {
       onHangup: 'continue',
       voiceModelRef: '',
       output: {
-        filler: { enabled: true, firstDelayMs: 500, progressIntervalMs: 12000, maxPerTurn: 3 },
+        filler: {
+          enabled: true,
+          firstDelayMs: 500,
+          progressIntervalMs: 12000,
+          maxPerTurn: 3,
+          kinds: { thinking: true, tool: true, progress: true, retry: true },
+        },
         maxSpeakChars: 1200,
         speakQuestions: true,
         speakApprovalNotice: true,
@@ -1029,6 +1035,31 @@ describe('VoiceCallSession approval consent edge cases (review fix)', () => {
     await session.handleJson({ type: 'text', text: '不同意' });
     expect(runner.steer).toHaveBeenCalledTimes(1);
     expect(runner.steer.mock.calls[0][1]).toBe('不同意');
+  });
+});
+
+describe('VoiceCallSession filler kinds', () => {
+  it('skips thinking prewarm and still emits tool filler when thinking is disabled', async () => {
+    const { session, ttsProvider, ws, runner } = makeSession(
+      { output: { filler: { kinds: { thinking: false } } } },
+      { prewarmFiller: true },
+    );
+    await startCall(session);
+    await settle(20);
+    expect(ttsProvider.calls).toHaveLength(0);
+
+    await session.handleJson({ type: 'text', text: '查一下' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    runner.emit({ type: 'turn_start' });
+    await settle(650); // past firstDelayMs (500) — thinking filler must stay silent
+    expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(false);
+
+    runner.emit({ type: 'tool_call_start', toolName: 'bash' });
+    await vi.waitFor(
+      () => expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(true),
+      { timeout: 1500 },
+    );
+    expect(ttsProvider.calls.some((c) => c.text.includes('执行'))).toBe(true);
   });
 });
 

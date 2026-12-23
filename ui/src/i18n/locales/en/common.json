@@ -193,10 +193,6 @@
     "unmute": "Unmute",
     "muted": "Muted",
     "panelTitle": "Voice call",
-    "transcript": "You:",
-    "caption": "Reading:",
-    "textPlaceholder": "Type a message if voice isn't working",
-    "send": "Send",
     "dismiss": "Dismiss",
     "status": {
       "idle": "Not connected",
@@ -216,7 +212,7 @@
       "audio_unsupported": "This browser does not support audio capture",
       "connection_failed": "Voice connection failed",
       "connection_lost": "Voice connection lost",
-      "asr_error": "Speech recognition failed; you can type instead",
+      "asr_error": "Speech recognition failed; try again or use the chat composer",
       "tts_error": "Speech synthesis failed; replies will still appear in chat",
       "agent_error": "Error while handling the message",
       "provider_error": "Voice service is temporarily unavailable",
@@ -935,7 +931,7 @@
       },
       "form": {
         "name": "Name",
-      "namePlaceholder": "MyBot",
+        "namePlaceholder": "MyBot",
         "command": "Command",
         "commandHint": "A single executable; leave blank to use npx",
         "args": "Arguments",
