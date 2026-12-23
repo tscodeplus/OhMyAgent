@@ -70,6 +70,7 @@ describe('parseServerVoiceMessage', () => {
         'ready',
       ],
       [JSON.stringify({ type: 'state', state: 'speaking' }), 'state'],
+      [JSON.stringify({ type: 'mute', muted: true }), 'mute'],
       [JSON.stringify({ type: 'asr.partial', text: 'hel' }), 'asr.partial'],
       [JSON.stringify({ type: 'asr.final', text: 'hello', utteranceId: 'u1' }), 'asr.final'],
       [JSON.stringify({ type: 'turn.start', turnId: 't1' }), 'turn.start'],
@@ -121,6 +122,8 @@ describe('parseServerVoiceMessage', () => {
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'future.event' }))).toBeNull();
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'asr.partial' }))).toBeNull();
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'audio.start' }))).toBeNull();
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'mute' }))).toBeNull();
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'mute', muted: 'yes' }))).toBeNull();
   });
 
   it('normalizes missing optional fields', () => {

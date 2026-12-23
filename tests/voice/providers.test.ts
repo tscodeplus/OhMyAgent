@@ -876,12 +876,12 @@ describe('Qwen realtime STT adapter', () => {
           });
         } else if (type === 'input_audio_buffer.commit') {
           state.commits += 1;
-        } else if (type === 'session.finish') {
-          state.finishes += 1;
           sendJson(socket, {
             type: 'conversation.item.input_audio_transcription.completed',
             transcript: '你好',
           });
+        } else if (type === 'session.finish') {
+          state.finishes += 1;
           sendJson(socket, { type: 'session.finished' });
         }
       });
@@ -928,7 +928,81 @@ describe('Qwen realtime STT adapter', () => {
       expect(finals[0]).toEqual({ text: '你好', utteranceId: '1' });
       expect(Buffer.concat(state.binaries)).toEqual(Buffer.from([1, 2, 3, 4]));
       expect(state.commits).toBe(1);
-      expect(state.finishes).toBe(1);
+      expect(state.finishes).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('keeps one WebSocket across multiple utterances using commit only (no session.finish between)', async () => {
+    const state = {
+      connections: 0,
+      appends: [] as Buffer[],
+      commits: 0,
+      finishes: 0,
+    };
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    const errors: Error[] = [];
+
+    const server = await createTestServer((socket) => {
+      state.connections += 1;
+      sendJson(socket, { type: 'session.created', session: { id: 'sess_persist' } });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          sendJson(socket, { type: 'session.updated', session: { id: 'sess_persist' } });
+        } else if (type === 'input_audio_buffer.append') {
+          state.appends.push(Buffer.from(asString(msg.audio) ?? '', 'base64'));
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.text',
+            text: `片段${state.commits + 1}`,
+            stash: '',
+          });
+        } else if (type === 'input_audio_buffer.commit') {
+          state.commits += 1;
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.completed',
+            transcript: state.commits === 1 ? '第一句' : '第二句',
+          });
+        } else if (type === 'session.finish') {
+          state.finishes += 1;
+          sendJson(socket, { type: 'session.finished' });
+        }
+      });
+    });
+
+    const provider = createStreamingSTTProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      chunkMs: 10,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      session.pushPcm(Buffer.alloc(320, 1));
+      session.endUtterance();
+      await waitFor(() => finals.length === 1);
+      expect(finals[0]).toEqual({ text: '第一句', utteranceId: '1' });
+
+      // Second utterance continues on the same live provider session.
+      session.pushPcm(Buffer.alloc(320, 2));
+      session.endUtterance();
+      await waitFor(() => finals.length === 2);
+      expect(finals[1]).toEqual({ text: '第二句', utteranceId: '2' });
+
+      expect(state.connections).toBe(1);
+      expect(state.commits).toBe(2);
+      expect(state.finishes).toBe(0);
+      expect(state.appends).toEqual([Buffer.alloc(320, 1), Buffer.alloc(320, 2)]);
       expect(errors).toEqual([]);
     } finally {
       await session.close();
@@ -961,12 +1035,11 @@ describe('Qwen realtime STT adapter', () => {
             text: connectionIndex === 0 ? '应丢弃' : '新',
             stash: '',
           });
-        } else if (type === 'session.finish') {
+        } else if (type === 'input_audio_buffer.commit') {
           sendJson(socket, {
             type: 'conversation.item.input_audio_transcription.completed',
             transcript: connectionIndex === 0 ? '应丢弃' : '新的',
           });
-          sendJson(socket, { type: 'session.finished' });
         }
       });
     });

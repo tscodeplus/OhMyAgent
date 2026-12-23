@@ -752,11 +752,21 @@ channels:
 #   enabled: false
 #   mode: cascade                  # only cascade is implemented
 #   language: zh-CN
-#   endpointSilenceMs: 400
+#   endpointSilenceMs: 400          # trailing silence before speech.end
+#   minSpeechMs: 200                # onset confirmation before speech.start
+#   uplinkPrerollMs: 320            # local pre-roll flushed on speech onset (no silent upload)
 #   maxCallSeconds: 1800
 #   onHangup: continue             # continue | abort
 #   voiceModelRef: ''              # optional voice-only model ref, e.g. a faster chat model
 #   reasoningLevel: low            # optional thinking policy override for voice turns (off | minimal | low | ...)
+#   # Two-layer timeouts for realtime speech-to-speech provider sessions
+#   # (OpenAI Realtime / Gemini Live / Doubao realtime ...); 0 disables a timer.
+#   realtimeTimeouts:
+#     connectMs: 10000             # session layer: WS open + session.ready
+#     idleMs: 120000               # session layer: no activity -> close
+#     maxSessionMs: 1800000        # session layer: hard cap, never reset
+#     firstResponseMs: 8000        # response layer: wait for first audio before cancel
+#     responseMs: 30000            # response layer: max duration of one response
 #   stt:
 #     provider: dashscope          # dashscope | qwen | qwen-realtime | mock
 #     model: paraformer-realtime-v2

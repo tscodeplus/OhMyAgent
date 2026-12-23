@@ -25,6 +25,7 @@ import {
   type VoiceServerState,
 } from './protocol';
 import { VoiceActivityDetector, type VadEvent } from './vad';
+import { DEFAULT_UPLINK_PREROLL_MS, VoiceUplinkGate, prerollFrameCount } from './uplink';
 
 export type VoiceSessionStatus = 'idle' | 'starting' | 'active';
 
@@ -41,6 +42,8 @@ export interface UseVoiceSessionParams {
   endpointSilenceMs?: number;
   /** Client VAD onset confirmation before speech.start. */
   minSpeechMs?: number;
+  /** Silence pre-roll kept locally and uploaded when speech starts. */
+  uplinkPrerollMs?: number;
 }
 
 function canUploadAudio(state: VoiceServerState | null): boolean {
@@ -67,6 +70,7 @@ export function useVoiceSession({
   sessionId,
   endpointSilenceMs,
   minSpeechMs,
+  uplinkPrerollMs,
 }: UseVoiceSessionParams): VoiceSessionController {
   const [status, setStatus] = useState<VoiceSessionStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceServerState | null>(null);
@@ -85,6 +89,7 @@ export function useVoiceSession({
   const resamplerRef = useRef<StreamingResampler | null>(null);
   const assemblerRef = useRef<PcmFrameAssembler | null>(null);
   const vadRef = useRef<VoiceActivityDetector | null>(null);
+  const uplinkGateRef = useRef<VoiceUplinkGate | null>(null);
   const readyRef = useRef(false);
   const serverStateRef = useRef<VoiceServerState | null>(null);
   const mutedRef = useRef(false);
@@ -157,6 +162,7 @@ export function useVoiceSession({
       resamplerRef.current = null;
       assemblerRef.current = null;
       vadRef.current = null;
+      uplinkGateRef.current = null;
       speechStartSentRef.current = false;
       bargeInSentRef.current = false;
       mutedRef.current = false;
@@ -193,6 +199,47 @@ export function useVoiceSession({
     }
   }, []);
 
+  /** True when the socket is ready and the server can accept a new utterance. */
+  const canSendAudioNow = useCallback((): boolean => {
+    return (
+      readyRef.current &&
+      !mutedRef.current &&
+      canUploadAudio(serverStateRef.current) &&
+      !playbackRef.current?.isBusy()
+    );
+  }, []);
+
+  /**
+   * Begin one utterance uplink: send `speech.start`, then the locally buffered
+   * pre-roll followed by live speech frames. Called only once per VAD onset.
+   */
+  const startUplink = useCallback(
+    (allowWhileSpeaking = false) => {
+      if (mutedRef.current || speechStartSentRef.current) return;
+      if (!readyRef.current) return;
+      if (
+        !allowWhileSpeaking &&
+        (!canUploadAudio(serverStateRef.current) || playbackRef.current?.isBusy())
+      ) {
+        return;
+      }
+      speechStartSentRef.current = true;
+      sendClientMessage({ type: 'speech.start' });
+      const gate = uplinkGateRef.current;
+      if (!gate) return;
+      const preroll = gate.beginUtterance();
+      for (const frame of preroll) sendBinary(frame);
+    },
+    [sendBinary, sendClientMessage],
+  );
+
+  /** End the utterance uplink and discard any leftover pre-roll. */
+  const stopUplink = useCallback(() => {
+    speechStartSentRef.current = false;
+    uplinkGateRef.current?.endUtterance();
+    sendClientMessage({ type: 'speech.end' });
+  }, [sendClientMessage]);
+
   const flushPlayback = useCallback(() => {
     playbackRef.current?.flush();
     if (mountedRef.current) setCaption('');
@@ -202,8 +249,7 @@ export function useVoiceSession({
     (event: VadEvent) => {
       if (mutedRef.current) {
         if (event.type === 'speech.end' && speechStartSentRef.current) {
-          speechStartSentRef.current = false;
-          sendClientMessage({ type: 'speech.end' });
+          stopUplink();
         }
         return;
       }
@@ -219,24 +265,32 @@ export function useVoiceSession({
             flushPlayback();
             sendClientMessage({ type: 'barge_in' });
           }
+          // Start the interrupting utterance immediately after barge_in:
+          // sending speech.start + the local pre-roll now avoids dropping the
+          // first syllables while waiting for the server's `listening` event.
+          // Server JSON is processed in order (barge_in then speech.start).
+          startUplink(true);
           return;
         }
         if (playbackRef.current?.isBusy()) {
           flushPlayback();
         }
         if (canUploadAudio(serverStateRef.current) && !speechStartSentRef.current) {
-          speechStartSentRef.current = true;
-          sendClientMessage({ type: 'speech.start' });
+          startUplink();
         }
         return;
       }
       bargeInSentRef.current = false;
       if (speechStartSentRef.current) {
-        speechStartSentRef.current = false;
-        sendClientMessage({ type: 'speech.end' });
+        stopUplink();
+      } else {
+        // The utterance ended before the server could accept it (e.g. a very
+        // short barge-in while the server was still speaking). Drop its
+        // pre-roll so it cannot leak into the next utterance.
+        uplinkGateRef.current?.endUtterance();
       }
     },
-    [flushPlayback, sendClientMessage],
+    [flushPlayback, sendClientMessage, startUplink, stopUplink],
   );
 
   const handleCaptureSamples = useCallback(
@@ -244,23 +298,26 @@ export function useVoiceSession({
       const resampler = resamplerRef.current;
       const assembler = assemblerRef.current;
       const vad = vadRef.current;
+      const gate = uplinkGateRef.current;
       if (!resampler || !assembler || !vad) return;
       const resampled = resampler.push(samples);
       if (resampled.length === 0) return;
+
+      // VAD runs on every block (needed for barge-in detection even while
+      // playback is busy), but event dispatch waits until this block's frames
+      // are accounted for so an onset frame joins the pre-roll flush and an
+      // endpoint frame is sent before `speech.end`.
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
-      for (const event of events) handleVadEvent(event);
       const frames = assembler.push(resampled);
-      if (
-        !readyRef.current ||
-        mutedRef.current ||
-        !canUploadAudio(serverStateRef.current) ||
-        playbackRef.current?.isBusy()
-      ) {
-        return;
+      if (gate && !mutedRef.current) {
+        const sendNow = canSendAudioNow();
+        for (const frame of frames) {
+          if (gate.acceptFrame(frame, sendNow)) sendBinary(frame);
+        }
       }
-      for (const frame of frames) sendBinary(frame);
+      for (const event of events) handleVadEvent(event);
     },
-    [handleVadEvent, sendBinary],
+    [canSendAudioNow, handleVadEvent, sendBinary],
   );
 
   const handleServerMessage = useCallback(
@@ -270,27 +327,31 @@ export function useVoiceSession({
           readyRef.current = true;
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
-          if (
-            canUploadAudio(serverStateRef.current) &&
-            vadRef.current?.isSpeaking &&
-            !speechStartSentRef.current
-          ) {
-            speechStartSentRef.current = true;
-            sendClientMessage({ type: 'speech.start' });
+          if (canUploadAudio(serverStateRef.current) && vadRef.current?.isSpeaking) {
+            startUplink();
           }
           return;
         case 'state':
           applyVoiceState(message.state);
           if (message.state !== 'speaking') bargeInSentRef.current = false;
-          if (
-            canUploadAudio(message.state) &&
-            vadRef.current?.isSpeaking &&
-            !speechStartSentRef.current
-          ) {
-            speechStartSentRef.current = true;
-            sendClientMessage({ type: 'speech.start' });
+          if (canUploadAudio(message.state) && vadRef.current?.isSpeaking) {
+            startUplink();
           }
           return;
+        case 'mute': {
+          // Server-initiated mute state (e.g. spoken "静音" command).
+          const nextMuted = message.muted;
+          mutedRef.current = nextMuted;
+          if (mountedRef.current) setMuted(nextMuted);
+          bargeInSentRef.current = false;
+          if (nextMuted && speechStartSentRef.current) {
+            speechStartSentRef.current = false;
+            sendClientMessage({ type: 'speech.end' });
+          }
+          uplinkGateRef.current?.reset();
+          vadRef.current?.reset();
+          return;
+        }
         case 'asr.partial':
           if (mountedRef.current) {
             setAsrPartial(message.text);
@@ -337,7 +398,7 @@ export function useVoiceSession({
           return;
       }
     },
-    [applyError, applyStatus, applyVoiceState, sendClientMessage, teardown],
+    [applyError, applyStatus, applyVoiceState, sendClientMessage, startUplink, teardown],
   );
 
   const handleSocketData = useCallback(
@@ -438,6 +499,9 @@ export function useVoiceSession({
         ...(endpointSilenceMs !== undefined ? { silenceMs: endpointSilenceMs } : {}),
         ...(minSpeechMs !== undefined ? { onsetMs: minSpeechMs } : {}),
       });
+      uplinkGateRef.current = new VoiceUplinkGate(
+        prerollFrameCount(uplinkPrerollMs ?? DEFAULT_UPLINK_PREROLL_MS),
+      );
       readyRef.current = false;
       speechStartSentRef.current = false;
       bargeInSentRef.current = false;
@@ -486,6 +550,7 @@ export function useVoiceSession({
       resamplerRef.current = null;
       assemblerRef.current = null;
       vadRef.current = null;
+      uplinkGateRef.current = null;
       readyRef.current = false;
       wsRef.current = null;
       applyVoiceState(null);
@@ -505,6 +570,7 @@ export function useVoiceSession({
     sessionId,
     endpointSilenceMs,
     minSpeechMs,
+    uplinkPrerollMs,
     applyError,
     applyStatus,
     applyVoiceState,
@@ -521,13 +587,13 @@ export function useVoiceSession({
     mutedRef.current = next;
     if (mountedRef.current) setMuted(next);
     if (next && speechStartSentRef.current) {
-      speechStartSentRef.current = false;
-      sendClientMessage({ type: 'speech.end' });
+      stopUplink();
     }
     bargeInSentRef.current = false;
+    uplinkGateRef.current?.reset();
     vadRef.current?.reset();
     sendClientMessage({ type: 'mute', muted: next });
-  }, [sendClientMessage]);
+  }, [sendClientMessage, stopUplink]);
 
   const sendText = useCallback((text: string): boolean => {
     const trimmed = text.trim();

@@ -634,6 +634,7 @@ describe('voice routes', () => {
     expect(res.json().capabilities).toMatchObject({
       sttConfigured: true,
       ttsConfigured: true,
+      uplinkPrerollMs: 320,
       inputFormat: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
     });
     expect(body).not.toContain('super-secret-stt-key');

@@ -188,6 +188,7 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         voiceApproval: false,
         endpointSilenceMs: voice?.endpointSilenceMs ?? 500,
         minSpeechMs: voice?.minSpeechMs ?? 200,
+        uplinkPrerollMs: voice?.uplinkPrerollMs ?? 320,
         speakQuestions: voice?.output?.speakQuestions ?? true,
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
         sttConfigured: Boolean(voice?.stt?.provider),

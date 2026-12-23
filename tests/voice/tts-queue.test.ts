@@ -149,6 +149,21 @@ describe('TtsQueue', () => {
     expect(ctx.json.filter((m) => m.type === 'audio.start')).toHaveLength(1);
   });
 
+  it('defers audio.start until the provider yields the first chunk', async () => {
+    const provider = new FakeTtsProvider();
+    provider.delayMs = 40;
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueue({ kind: 'answer', text: '稍后', segmentId: 'late-1' });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(ctx.binary).toHaveLength(0);
+    expect(ctx.json.some((m) => m.type === 'audio.start')).toBe(false);
+
+    await ctx.queue.drain();
+    expect(ctx.json.filter((m) => m.type === 'audio.start')).toHaveLength(1);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'late-1' });
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:稍后']);
+  });
+
   it('cancels an active filler and flushes when answer arrives', async () => {
     const provider = new FakeTtsProvider();
     const gate = deferred();

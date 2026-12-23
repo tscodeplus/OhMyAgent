@@ -21,6 +21,7 @@ import {
   type VoicePolicyOutput,
 } from './output-policy.js';
 import { selectFiller } from './filler.js';
+import { classifyVoiceControlIntent } from './control-commands.js';
 import { TtsQueue } from './tts-queue.js';
 import { voiceTurnKey } from './types.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
@@ -259,6 +260,8 @@ interface SessionCopy {
   questionRecorded: string;
   questionAmbiguous: (candidates: VoiceUserQuestionOption[]) => string;
   questionRepeat: (options: VoiceUserQuestionOption[]) => string;
+  mutedNotice: string;
+  unmutedNotice: string;
   asrError: string;
   ttsError: string;
   agentError: string;
@@ -280,6 +283,8 @@ function sessionCopy(language?: string): SessionCopy {
         options.length > 0
           ? "I didn't catch that. Please say the option letter, or choose it on the screen."
           : 'Please say that again, or enter your answer on the screen.',
+      mutedNotice: 'Microphone muted. Tap the microphone button to unmute.',
+      unmutedNotice: 'Microphone unmuted.',
       asrError: 'Speech recognition is temporarily unavailable. You can type instead.',
       ttsError: 'Audio playback failed; the reply is on the screen.',
       agentError: 'The assistant could not complete this turn.',
@@ -299,6 +304,8 @@ function sessionCopy(language?: string): SessionCopy {
       options.length > 0
         ? '我没听清，请说选项字母，或者直接在屏幕上点选。'
         : '请再说一次，或者在屏幕上输入回答。',
+    mutedNotice: '已静音，点击麦克风按钮可以恢复。',
+    unmutedNotice: '麦克风已恢复。',
     asrError: '语音识别暂时不可用，稍后可以重试，或者直接打字。',
     ttsError: '语音播放失败了，回复已经放在屏幕上。',
     agentError: '助手没能完成这一轮处理，详情在屏幕上。',
@@ -569,7 +576,8 @@ export class VoiceCallSession {
           this.sendError('invalid_message', 'mute requires a boolean muted field', true);
           return;
         }
-        this.muted = muted;
+        // Client button state is authoritative; no echo is needed here.
+        this.setMutedState(muted, false);
         return;
       }
       case 'text': {
@@ -854,6 +862,14 @@ export class VoiceCallSession {
     }
   }
 
+  private setMutedState(next: boolean, notifyClient: boolean): void {
+    const changed = this.muted !== next;
+    this.muted = next;
+    if (notifyClient && this.started && !this.disposed && changed) {
+      this.sendJson({ type: 'mute', muted: next });
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Transcript routing
   // -------------------------------------------------------------------------
@@ -908,6 +924,21 @@ export class VoiceCallSession {
     const trimmed = text.trim();
     if (!trimmed) return;
     this.touchActivity();
+
+    const control = classifyVoiceControlIntent(trimmed);
+    if (control === 'exit') {
+      // Fire-and-forget: dispose waits for routeTasks, so awaiting it here
+      // would deadlock on the current route task. call.end follows immediately.
+      this.fireDispose('voice_command');
+      return;
+    }
+    if (control === 'mute' || control === 'unmute') {
+      const nextMuted = control === 'mute';
+      this.setMutedState(nextMuted, true);
+      if (nextMuted) this.ttsQueue.flush();
+      this.speakSystemNotice(nextMuted ? this.copy.mutedNotice : this.copy.unmutedNotice);
+      return;
+    }
 
     let active = false;
     try {

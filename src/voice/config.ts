@@ -55,6 +55,22 @@ const fillerSectionSchema = z.object({
   kinds: fillerKindsSchema.default({}),
 });
 
+/**
+ * Two-layer timeouts for realtime speech-to-speech provider sessions
+ * (OpenAI Realtime, Gemini Live, Doubao realtime, ...). 0 disables a timeout.
+ * Session layer: connect / idle / hard max duration.
+ * Response layer: first response audio / max response duration.
+ */
+const realtimeTimeoutsSchema = z
+  .object({
+    connectMs: z.coerce.number().int().nonnegative().default(10000),
+    idleMs: z.coerce.number().int().nonnegative().default(120000),
+    maxSessionMs: z.coerce.number().int().nonnegative().default(1800000),
+    firstResponseMs: z.coerce.number().int().nonnegative().default(8000),
+    responseMs: z.coerce.number().int().nonnegative().default(30000),
+  })
+  .default({});
+
 const outputSectionSchema = z.object({
   filler: fillerSectionSchema.default({}),
   /** Hard cap on spoken text per reply; prompt asks for far less, this is the guard. */
@@ -71,6 +87,8 @@ export const voiceSectionSchema = z.object({
   language: z.string().default('zh-CN'),
   endpointSilenceMs: z.coerce.number().int().positive().default(500),
   minSpeechMs: z.coerce.number().int().nonnegative().default(200),
+  /** Client-side pre-roll kept in memory and uploaded when speech starts. */
+  uplinkPrerollMs: z.coerce.number().int().nonnegative().default(320),
   maxUtteranceMs: z.coerce.number().int().positive().default(60000),
   idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
   maxCallSeconds: z.coerce.number().int().positive().default(1800),
@@ -80,6 +98,7 @@ export const voiceSectionSchema = z.object({
   reasoningLevel: z.enum(THINKING_POLICIES).optional(),
   stt: sttSectionSchema.optional(),
   tts: ttsSectionSchema.optional(),
+  realtimeTimeouts: realtimeTimeoutsSchema,
   output: outputSectionSchema.default({}),
 });
 

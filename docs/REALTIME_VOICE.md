@@ -75,11 +75,13 @@ voice:
 
 - The `qwen` STT adapter sends `session.update` with `turn_detection: null`
   (Manual mode), streams base64 PCM in `input_audio_buffer.append`, and uses the
-  gateway's local VAD endpoint to send `input_audio_buffer.commit` +
-  `session.finish`; partials come from
-  `conversation.item.input_audio_transcription.text` (`text + stash`) and the
-  final from `conversation.item.input_audio_transcription.completed`. It opens a
-  fresh Qwen session lazily for the next utterance.
+  gateway's local VAD endpoint to send `input_audio_buffer.commit`; partials
+  come from `conversation.item.input_audio_transcription.text` (`text + stash`)
+  and the final from `conversation.item.input_audio_transcription.completed`.
+  The WebSocket session stays open across utterances (Qwen supports repeated
+  committed utterances on one session), so there is no reconnect handshake per
+  utterance; `session.finish` is only used when ending a session, and a fresh
+  connection opens lazily only after a provider error or cancel.
 - The `qwen` TTS adapter uses `mode: "commit"`, sends one
   `input_text_buffer.append` + `input_text_buffer.commit` per text clause, and
   streams `response.audio.delta` base64 PCM into the existing TTS queue until
@@ -132,6 +134,32 @@ hot reload applies when opening the next call without restarting the gateway
 `voice:` section the subsystem is inert: no provider connection is created and
 `/ws/voice` refuses upgrades.
 
+### Two-layer timeouts for realtime speech-to-speech providers
+
+Realtime speech-to-speech APIs (OpenAI Realtime, Gemini Live, Doubao realtime,
+…) keep one long-lived provider session per call and synthesize a response
+turn internally. The provider-neutral `RealtimeTimeoutGuard`
+(`src/voice/realtime/timeouts.ts`) implements the usual two timeout layers and
+is safe to wire into every such adapter:
+
+- **Session layer (outer):** `connectMs` bounds WebSocket open + session ready;
+  `idleMs` closes a connected session after no user/provider activity (reset
+  with `touchActivity()`); `maxSessionMs` is a hard cap that activity never
+  resets (provider session limits / runaway cost).
+- **Response layer (inner):** `firstResponseMs` bounds the wait from
+  `startResponse(turnId)` to the first audio delta (`markFirstAudio()`); if it
+  fires, cancel the provider response and recover. `responseMs` bounds the
+  entire response turn even if audio chunks keep arriving; `cancelResponse()` /
+  `endResponse()` clear both. Stale turn ids are ignored.
+
+Defaults live in `voice.realtimeTimeouts` (connectMs 10s, idleMs 120s,
+maxSessionMs 30min, firstResponseMs 8s, responseMs 30s; `0` or explicit
+`undefined` disables a timer). The guard itself never touches the socket: the
+adapter maps its callbacks to `close()` / `response.cancel` and logs or reports
+the timeout reason. The cascade session keeps its own equivalent call-level
+watchdogs (`start_timeout`, `idleTimeoutSec`, `maxCallSeconds`,
+provider open/finish timeouts and the new deferred `audio.start`).
+
 ### Local plumbing test without credentials
 
 The built-in `mock` providers let you exercise the protocol/audio path locally
@@ -153,6 +181,26 @@ Use a real streaming provider for an actual conversation.
 - **One session, one turn.** Voice turns reuse the WebUI session and its
   concurrency rules: a turn already running is steered, an explicit stop word
   ("停/取消/stop/cancel") aborts it; barge-in only flushes playback.
+- **Voice control commands.** A complete transcript matching mute ("静音" /
+  "mute"), unmute ("取消静音" / "unmute") or exit ("退出/挂断" / "hang up")
+  is handled as a call-control command, never as an Agent turn. Mute updates
+  the server state and sends `{type:'mute',muted:true}` to the client (the UI
+  button restores audio; while muted the mic audio is neither uploaded nor
+  heard, so unmute/exit by voice require an unmuted mic). Exit ends the call
+  with `call.end` reason `voice_command`. Matching is strict and
+  whole-utterance, so normal speech like "取消订单" or "停车场在哪" is unaffected.
+- **Local VAD-gated uplink.** The browser keeps only a short pre-roll ring of
+  16k PCM frames (`voice.uplinkPrerollMs`, default 320 ms) and uploads
+  **nothing during silence**. When local VAD reports speech onset it sends
+  `speech.start`, then the pre-roll plus live speech frames, and stops on
+  `speech.end`; the Agent still runs exactly one turn per ASR final. The
+  pre-roll is kept locally while the agent is playing audio / server state is
+  still `speaking`. On barge-in the client sends `barge_in` + `speech.start`
+  immediately (in that order) and flushes the pre-roll plus live frames without
+  waiting for the server's `listening` state, so the first part of an
+  interrupting utterance is not dropped; this also keeps the gateway's capture
+  pre-roll + archive clip continuous without billing silent audio. Set
+  `uplinkPrerollMs: 0` to disable it.
 - **Voice prompt + speech cap.** Voice turns are tagged with
   `userMessageMetadata.modality = 'voice'`; the turn context sets a per-turn
   `<voice_reply>` instruction in the trailing context block (never the system
@@ -200,8 +248,15 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   latency than a slow reasoning model.
 - **Endpointing**: `voice.endpointSilenceMs` (client VAD trailing silence before
   `speech.end`, default 500, tuned example 400) trades endpoint latency against
-  cutting off a speaker who pauses mid-sentence. STT `finish-task` after
-  `speech.end` adds the remaining ASR finalization time.
+  cutting off a speaker who pauses mid-sentence. `voice.minSpeechMs` (onset
+  confirmation before `speech.start`, default 200) filters short clicks; for
+  faster turn-taking use 120–150 ms. `voice.uplinkPrerollMs` (default 320 ms)
+  is the local pre-roll uploaded when an utterance starts; silence before/after
+  is not uploaded. STT finalization after `speech.end` adds the remaining ASR
+  time. With the Qwen realtime provider this is typically 130–300 ms, while the
+  dominant perceived delay is usually the chat model's first token (1.8–3.5 s)
+  plus TTS first chunk (0.3–0.8 s); enable `filler.kinds.thinking` and/or a
+  faster `voiceModelRef` if that gap feels long.
 - **Fillers**: `voice.output.filler.firstDelayMs` (default 500) controls when a
   short "hold on" clip starts while the Agent is still thinking. Right after
   `ready`, the server pre-synthesizes the first thinking filler in the
@@ -217,6 +272,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   reply prompt targets roughly 100 Chinese chars / 40 English words first.
   Truncation prefers a complete sentence ending before emitting the "long
   reply" notice.
+- **Audio start timing**: `TtsQueue` waits for the provider's first non-empty
+  audio chunk before emitting `audio.start` (and firing `onAudioStart`), so a
+  slow TTS WebSocket handshake/first chunk no longer marks the client playback
+  queue busy before any audio is audible and cannot block mic uplink early.
 - **Playback smoothing**: the browser decodes 24k PCM16LE into a continuous
   `StreamingResampler` (phase and last sample carried across every provider
   frame), applies only a short 4 ms fade-in at segment start, and schedules

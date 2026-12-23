@@ -314,17 +314,25 @@ export class TtsQueue {
         const item = this.queue.shift()!;
         const gen = this.generation;
         this.active = { item };
-        this.safeSendJson({
-          type: 'audio.start',
-          segmentId: item.segmentId,
-          kind: item.kind,
-          format: this.format,
-        });
-        try {
-          this.onAudioStart?.(item);
-        } catch (cbErr) {
-          this.logger?.warn?.('voice TTS audio.start callback failed', cbErr);
-        }
+        // Do not send `audio.start` (and mark the client playback busy) until
+        // the provider actually yields audio. A slow WS handshake / first
+        // chunk must not block the user's mic uplink or barge-in detection.
+        let segmentStarted = false;
+        const announceStart = (): void => {
+          if (segmentStarted) return;
+          segmentStarted = true;
+          this.safeSendJson({
+            type: 'audio.start',
+            segmentId: item.segmentId,
+            kind: item.kind,
+            format: this.format,
+          });
+          try {
+            this.onAudioStart?.(item);
+          } catch (cbErr) {
+            this.logger?.warn?.('voice TTS audio.start callback failed', cbErr);
+          }
+        };
         let firstChunkSent = false;
         try {
           if (item.pcm && item.pcm.length > 0) {
@@ -339,6 +347,7 @@ export class TtsQueue {
                 offset,
                 Math.min(cached.length, offset + chunkBytes),
               );
+              announceStart();
               this.safeSendBinary(cachedChunk);
               this.notifyAudioChunk(cachedChunk, item);
               if (!firstChunkSent) {
@@ -380,6 +389,7 @@ export class TtsQueue {
             if (chunk.length === 0) continue;
             const allowed = await this.waitForCapacity(gen);
             if (!allowed || this.disposed || gen !== this.generation) break;
+            announceStart();
             this.safeSendBinary(chunk);
             this.notifyAudioChunk(chunk, item);
             if (!firstChunkSent) {

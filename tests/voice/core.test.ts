@@ -292,11 +292,19 @@ describe('voice config schema', () => {
       language: 'zh-CN',
       endpointSilenceMs: 500,
       minSpeechMs: 200,
+      uplinkPrerollMs: 320,
       maxUtteranceMs: 60000,
       idleTimeoutSec: 120,
       maxCallSeconds: 1800,
       onHangup: 'continue',
       voiceModelRef: '',
+      realtimeTimeouts: {
+        connectMs: 10000,
+        idleMs: 120000,
+        maxSessionMs: 1800000,
+        firstResponseMs: 8000,
+        responseMs: 30000,
+      },
       output: {
         filler: {
           enabled: true,
@@ -986,6 +994,78 @@ describe('matchQuestionAnswer', () => {
     expect(matchQuestionAnswer('第五个', options)).toEqual({ status: 'unmatched' });
     expect(matchQuestionAnswer('A', [])).toEqual({ status: 'unmatched' });
     expect(matchQuestionAnswer('   ', options)).toEqual({ status: 'unmatched' });
+  });
+});
+
+describe('VoiceCallSession voice control commands', () => {
+  it('mutes by spoken command, notifies the client, ignores audio and still speaks a notice', async () => {
+    const { session, ws, sttProvider, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitFinal('静音', 'utt-mute');
+    await vi.waitFor(() =>
+      expect(ws.messagesOfType('mute')).toEqual([{ type: 'mute', muted: true }]),
+    );
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(runner.steer).not.toHaveBeenCalled();
+    expect(ws.messagesOfType('asr.final').at(-1)).toMatchObject({ text: '静音' });
+    await vi.waitFor(() =>
+      expect(ttsProvider.calls.some((c) => c.text.includes('已静音'))).toBe(true),
+    );
+
+    const pushedBefore = sttProvider.session.pushed.length;
+    session.handleBinary(Buffer.from([1, 2]));
+    expect(sttProvider.session.pushed).toHaveLength(pushedBefore);
+
+    // Text control still works while muted (the mic path cannot hear audio).
+    await session.handleJson({ type: 'text', text: '取消静音' });
+    expect(ws.messagesOfType('mute').at(-1)).toEqual({ type: 'mute', muted: false });
+    session.handleBinary(Buffer.from([3, 4]));
+    expect(sttProvider.session.pushed).toHaveLength(pushedBefore + 1);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+  });
+
+  it('hangs up by spoken exit command without starting an agent turn', async () => {
+    const { session, ws, runner, sttProvider } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitFinal('退出', 'utt-exit');
+    await vi.waitFor(() =>
+      expect(ws.messagesOfType('call.end')).toEqual([
+        { type: 'call.end', reason: 'voice_command' },
+      ]),
+    );
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(runner.steer).not.toHaveBeenCalled();
+  });
+
+  it('keeps 取消 as stop-intent and lets exit win while a question is pending', async () => {
+    const { session, ws, runner, sttProvider } = makeSession();
+    await startCall(session);
+    runner.active = true;
+    await session.handleJson({ type: 'text', text: '取消' });
+    expect(runner.abort).toHaveBeenCalledTimes(1);
+    expect(ws.messagesOfType('call.end')).toHaveLength(0);
+
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({
+      type: 'user_question',
+      requestId: 'q-exit',
+      question: '选哪个？',
+      options: [{ label: '北京', value: 'bj' }],
+    });
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitFinal('退出语音', 'utt-exit');
+    await vi.waitFor(() =>
+      expect(ws.messagesOfType('call.end').at(-1)).toEqual({
+        type: 'call.end',
+        reason: 'voice_command',
+      }),
+    );
+    expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
   });
 });
 

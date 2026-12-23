@@ -66,7 +66,11 @@ interface VoiceCallProviderProps {
  */
 export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallProviderProps) {
   const [available, setAvailable] = useState(false);
-  const [vad, setVad] = useState<{ endpointSilenceMs?: number; minSpeechMs?: number }>({});
+  const [vad, setVad] = useState<{
+    endpointSilenceMs?: number;
+    minSpeechMs?: number;
+    uplinkPrerollMs?: number;
+  }>({});
   const [surfaceOpen, setSurfaceOpen] = useState(false);
   const voice = useVoiceSession({ projectId, sessionId, ...vad });
 
@@ -74,7 +78,11 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
     let cancelled = false;
     apiRequestShared<{
       enabled?: boolean;
-      capabilities?: { endpointSilenceMs?: number; minSpeechMs?: number };
+      capabilities?: {
+        endpointSilenceMs?: number;
+        minSpeechMs?: number;
+        uplinkPrerollMs?: number;
+      };
     }>('/api/voice/status')
       .then((data) => {
         if (cancelled) return;
@@ -84,8 +92,11 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
           ...(typeof caps?.endpointSilenceMs === 'number' && caps.endpointSilenceMs > 0
             ? { endpointSilenceMs: caps.endpointSilenceMs }
             : {}),
-          ...(typeof caps?.minSpeechMs === 'number' && caps.minSpeechMs > 0
+          ...(typeof caps?.minSpeechMs === 'number' && caps.minSpeechMs >= 0
             ? { minSpeechMs: caps.minSpeechMs }
+            : {}),
+          ...(typeof caps?.uplinkPrerollMs === 'number' && caps.uplinkPrerollMs >= 0
+            ? { uplinkPrerollMs: caps.uplinkPrerollMs }
             : {}),
         });
       })

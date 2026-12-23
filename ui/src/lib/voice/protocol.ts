@@ -50,6 +50,7 @@ export type ServerVoiceMessage =
       outputFormat?: PcmAudioFormat;
     }
   | { type: 'state'; state: VoiceServerState }
+  | { type: 'mute'; muted: boolean }
   | { type: 'asr.partial'; text: string }
   | { type: 'asr.final'; text: string; utteranceId?: string }
   | { type: 'turn.start'; turnId?: string; utteranceId?: string }
@@ -190,6 +191,8 @@ export function parseServerVoiceMessage(raw: string): ServerVoiceMessage | null 
       const state = asServerState(parsed.state);
       return state ? { type: 'state', state } : null;
     }
+    case 'mute':
+      return typeof parsed.muted === 'boolean' ? { type: 'mute', muted: parsed.muted } : null;
     case 'asr.partial':
       return typeof parsed.text === 'string' ? { type: 'asr.partial', text: parsed.text } : null;
     case 'asr.final': {

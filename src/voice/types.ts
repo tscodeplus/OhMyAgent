@@ -114,6 +114,12 @@ export interface VoiceMuteMessage {
   muted: boolean;
 }
 
+/** Server-to-client authoritative mute state (e.g. after a spoken mute command). */
+export interface VoiceServerMuteMessage {
+  type: 'mute';
+  muted: boolean;
+}
+
 export interface VoiceCallEndMessage {
   type: 'call.end';
 }
@@ -201,6 +207,7 @@ export interface VoiceServerCallEndMessage {
 export type VoiceServerMessage =
   | VoiceReadyMessage
   | VoiceStateMessage
+  | VoiceServerMuteMessage
   | VoiceAsrPartialMessage
   | VoiceAsrFinalMessage
   | VoiceTurnStartMessage
