@@ -511,9 +511,12 @@ export default function ChannelsSettings({
     return undefined;
   };
 
+  // On phones the two text fields stack full-width: sharing one row with the
+  // enabled/toggle block left each input ~70px wide, too narrow to read or
+  // edit a token in. From `sm` up the original three-column row returns.
   const renderAccountHeader = (channel: ChannelType, index: number, account: Account) => (
-    <div className="flex items-end gap-2">
-      <div className="flex-1 min-w-0">
+    <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+      <div className="min-w-0 sm:flex-1">
         <Input
           label={t('settings.channels.accountId')}
           value={str(account.id)}
@@ -521,7 +524,7 @@ export default function ChannelsSettings({
           onChange={(e) => updateAccount(channel, index, { id: e.target.value })}
         />
       </div>
-      <div className="flex-1 min-w-0">
+      <div className="min-w-0 sm:flex-1">
         <Input
           label={t('settings.channels.accountName')}
           value={str(account.name)}
@@ -529,7 +532,7 @@ export default function ChannelsSettings({
           onChange={(e) => updateAccount(channel, index, { name: e.target.value })}
         />
       </div>
-      <div className="flex items-center gap-2 pb-2">
+      <div className="flex items-center justify-between gap-2 sm:justify-start sm:pb-2">
         <span className="text-xs text-neutral-500 dark:text-neutral-400">
           {t('settings.channels.accountEnabled')}
         </span>
