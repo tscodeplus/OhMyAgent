@@ -186,6 +186,43 @@
       "skillsHeader": "Skills"
     }
   },
+  "voice": {
+    "start": "Voice call",
+    "hangup": "Hang up",
+    "mute": "Mute",
+    "unmute": "Unmute",
+    "muted": "Muted",
+    "panelTitle": "Voice call",
+    "transcript": "You:",
+    "caption": "Reading:",
+    "textPlaceholder": "Type a message if voice isn't working",
+    "send": "Send",
+    "dismiss": "Dismiss",
+    "status": {
+      "idle": "Not connected",
+      "connecting": "Connecting…",
+      "listening": "Listening",
+      "thinking": "Thinking",
+      "speaking": "Speaking",
+      "waiting_user": "Waiting for you"
+    },
+    "errors": {
+      "unknown": "Voice service error",
+      "not_connected": "Voice service is not connected",
+      "insecure_context": "Microphone requires HTTPS or localhost",
+      "mic_denied": "Microphone permission denied",
+      "mic_unavailable": "No microphone available",
+      "mic_failed": "Could not open the microphone",
+      "audio_unsupported": "This browser does not support audio capture",
+      "connection_failed": "Voice connection failed",
+      "connection_lost": "Voice connection lost",
+      "asr_error": "Speech recognition failed; you can type instead",
+      "tts_error": "Speech synthesis failed; replies will still appear in chat",
+      "agent_error": "Error while handling the message",
+      "provider_error": "Voice service is temporarily unavailable",
+      "busy": "A call is already active for this session"
+    }
+  },
   "project": {
     "defaultName": "Default Space",
     "create": "Create Project",

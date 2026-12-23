@@ -186,6 +186,43 @@
       "skillsHeader": "技能"
     }
   },
+  "voice": {
+    "start": "语音通话",
+    "hangup": "挂断",
+    "mute": "静音",
+    "unmute": "取消静音",
+    "muted": "已静音",
+    "panelTitle": "语音通话",
+    "transcript": "你：",
+    "caption": "朗读：",
+    "textPlaceholder": "语音不可用时可输入文字发送",
+    "send": "发送",
+    "dismiss": "关闭",
+    "status": {
+      "idle": "未连接",
+      "connecting": "连接中…",
+      "listening": "聆听中",
+      "thinking": "思考中",
+      "speaking": "说话中",
+      "waiting_user": "等待确认"
+    },
+    "errors": {
+      "unknown": "语音服务出错",
+      "not_connected": "语音服务未连接",
+      "insecure_context": "麦克风需要 HTTPS 或 localhost 才能使用",
+      "mic_denied": "麦克风权限被拒绝",
+      "mic_unavailable": "未找到可用的麦克风",
+      "mic_failed": "无法打开麦克风",
+      "audio_unsupported": "当前浏览器不支持语音采集",
+      "connection_failed": "语音连接失败",
+      "connection_lost": "语音连接已断开",
+      "asr_error": "语音识别出错，可改用文字输入",
+      "tts_error": "语音合成出错，回复会显示在聊天中",
+      "agent_error": "处理消息时出错",
+      "provider_error": "语音服务暂时不可用",
+      "busy": "当前会话正在通话中"
+    }
+  },
   "project": {
     "defaultName": "默认空间",
     "create": "创建对话空间",

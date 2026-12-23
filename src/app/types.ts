@@ -31,6 +31,7 @@ import type { VisionBridgeConfig } from '../vision-bridge/vision-bridge-types.js
 import type { AgentConfig } from '../agent/config-types.js';
 import type { OpenAICompletionsCompat, OpenAIResponsesCompat } from '../pi-mono/ai/types.js';
 import type { McpSectionConfig } from '../mcp/types.js';
+import type { VoiceConfig } from '../voice/config.js';
 import type { ThinkingPolicy } from '../agent/reasoning-levels.js';
 
 // ---------------------------------------------------------------------------
@@ -489,6 +490,14 @@ export interface AppConfig {
    * (`archiveSectionSchema`).
    */
   archive?: ArchiveSectionConfig;
+  /**
+   * Realtime voice dialogue (MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md §11.8).
+   * Absent when `config.yaml` has no `voice:` section, which keeps the voice
+   * gateway inert (no provider connections/cache; `/api/voice/status` answers
+   * disabled and `/ws/voice` rejects). The zod schema lives in
+   * `src/voice/config.ts` and is wired into `src/app/config.ts`.
+   */
+  voice?: VoiceConfig;
   /**
    * Bot layer (MyDocs/BOT_FEATURE_PLAN.md §5.1, §17.1). Absent when
    * `config.yaml` has no `bots:` section, which means the layer does not exist:
@@ -1499,6 +1508,12 @@ export interface AppServices {
   bots?: import('./composers/bot-runtime.js').BotRuntime;
   /** Self-Harness: automatic failure analysis and harness optimization services. */
   harness?: import('../harness/factory.js').HarnessServices;
+  /**
+   * Realtime voice gateway (cascade: streaming STT → agent turn → TTS).
+   * Present even when `voice:` is absent/disabled, but inert: no provider is
+   * connected until `openCall()` passes the live `voice.enabled` check.
+   */
+  voiceService?: import('../voice/service.js').VoiceService;
 }
 
 // ── Domain-specific service subsets (narrower types for consumers) ──

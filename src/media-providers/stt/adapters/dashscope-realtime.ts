@@ -1,0 +1,819 @@
+// ---------------------------------------------------------------------------
+// DashScope realtime ASR streaming STT adapter
+// ---------------------------------------------------------------------------
+// Wire protocol (DashScope "paraformer-realtime-v2" style WebSocket APIs):
+//   connect wss endpoint with `Authorization: Bearer <apiKey>`
+//   -> {"header":{"action":"run-task","task_id":"...","streaming":"duplex"},
+//       "payload":{"task_group":"audio","task":"asr","function":"recognition",
+//                  "model":"...","parameters":{"format":"pcm","sample_rate":...,
+//                  "language_hints":[...],"max_sentence_silence":...},"input":{}}}
+//   <- {"header":{"event":"task-started",...}}
+//   -> binary PCM16LE frames
+//   <- {"header":{"event":"result-generated",...},
+//       "payload":{"output":{"sentence":{"text":"...","sentence_end":false}}}}
+//   -> {"header":{"action":"finish-task",...},"payload":{"input":{}}}
+//   <- {"header":{"event":"task-finished",...}}
+//
+// Some deployments omit `task-finished` and simply close the socket after
+// `finish-task`; a close after finish is treated as clean completion. A task
+// that ends without a `sentence_end` result finalizes the last interim text so
+// a client-side endpoint never loses an utterance. The adapter keeps one task
+// per live connection and lazily reopens on the next PCM frame after a finish
+// or cancellation; `src/voice/` only sees the stable StreamingSTTSession.
+
+import { randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
+import type {
+  StreamingSTTCallbacks,
+  StreamingSTTOptions,
+  StreamingSTTProvider,
+  StreamingSTTProviderConfig,
+  StreamingSTTSession,
+} from '../streaming.js';
+
+const DEFAULT_ENDPOINT = 'wss://dashscope.aliyuncs.com/api-ws/v1/inference';
+const DEFAULT_ENDPOINT_PATH = '/api-ws/v1/inference';
+const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
+const DEFAULT_FINISH_TIMEOUT_MS = 3_000;
+const DEFAULT_MAX_SENTENCE_SILENCE_MS = 800;
+
+const REGION_ENDPOINTS: Record<string, string> = {
+  'cn-beijing': DEFAULT_ENDPOINT,
+  beijing: DEFAULT_ENDPOINT,
+  'china-beijing': DEFAULT_ENDPOINT,
+  'ap-southeast-1': 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference',
+  singapore: 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference',
+  intl: 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference',
+  international: 'wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference',
+};
+
+interface TaskConnection {
+  ws: WebSocket;
+  taskId: string;
+  started: boolean;
+  startSettled: boolean;
+  resolveStart: () => void;
+  rejectStart: (err: Error) => void;
+  finishSent: boolean;
+  failed: boolean;
+  failureError?: Error;
+  closed: boolean;
+  suppressOutput: boolean;
+  startTimer?: NodeJS.Timeout;
+  finishTimer?: NodeJS.Timeout;
+}
+
+export class DashScopeRealtimeSTTProvider implements StreamingSTTProvider {
+  readonly id = 'dashscope';
+
+  constructor(private readonly config: StreamingSTTProviderConfig) {}
+
+  async open(opts: StreamingSTTOptions, cb: StreamingSTTCallbacks): Promise<StreamingSTTSession> {
+    const session = new DashScopeRealtimeSTTSession(this.config, opts, cb);
+    await session.start();
+    return session;
+  }
+}
+
+class DashScopeRealtimeSTTSession implements StreamingSTTSession {
+  private readonly endpoint: string;
+  private readonly apiKey: string;
+  private readonly model: string;
+  private readonly sampleRate: number;
+  private readonly languageHints: string[] | undefined;
+  private readonly openTimeoutMs: number;
+  private readonly finishTimeoutMs: number;
+  private readonly maxSentenceSilenceMs: number;
+  private readonly callbacks: StreamingSTTCallbacks;
+
+  private conn: TaskConnection | null = null;
+  private openingPromise: Promise<TaskConnection> | null = null;
+  private pendingFrames: Buffer[] = [];
+  private endAfterStart = false;
+  private closed = false;
+  private hasOpenedOnce = false;
+  private closePromise: Promise<void> | null = null;
+  private partialText = '';
+  private utteranceCounter = 0;
+
+  constructor(
+    config: StreamingSTTProviderConfig,
+    opts: StreamingSTTOptions,
+    cb: StreamingSTTCallbacks,
+  ) {
+    const apiKey = asNonEmptyString(config.apiKey);
+    if (!apiKey) throw new Error('DashScope realtime STT requires an apiKey');
+    const model = asNonEmptyString(opts.model) ?? asNonEmptyString(config.model);
+    if (!model) throw new Error('DashScope realtime STT requires a model');
+    const sampleRate = readPositiveNumber(opts.sampleRate) ?? readPositiveNumber(config.sampleRate);
+    if (!sampleRate) throw new Error('DashScope realtime STT requires a positive sampleRate');
+    if (opts.channels !== 1) {
+      throw new Error('DashScope realtime STT supports only mono (channels: 1) audio');
+    }
+
+    this.callbacks = cb;
+    this.endpoint = resolveEndpoint(config);
+    this.apiKey = apiKey;
+    this.model = model;
+    this.sampleRate = sampleRate;
+    this.languageHints = resolveLanguageHints(opts.language ?? asNonEmptyString(config.language));
+    this.openTimeoutMs =
+      readPositiveNumber(config.openTimeoutMs) ??
+      readPositiveNumber(config.connectTimeoutMs) ??
+      DEFAULT_OPEN_TIMEOUT_MS;
+    this.finishTimeoutMs = readPositiveNumber(config.finishTimeoutMs) ?? DEFAULT_FINISH_TIMEOUT_MS;
+    this.maxSentenceSilenceMs =
+      readPositiveNumber(config.maxSentenceSilence) ??
+      readPositiveNumber(config.max_sentence_silence) ??
+      DEFAULT_MAX_SENTENCE_SILENCE_MS;
+  }
+
+  async start(): Promise<void> {
+    await this.openTask();
+  }
+
+  pushPcm(frame: Buffer): void {
+    if (this.closed || !Buffer.isBuffer(frame) || frame.length === 0) return;
+
+    const task = this.conn;
+    if (
+      task &&
+      !task.suppressOutput &&
+      !task.failed &&
+      task.started &&
+      !task.finishSent &&
+      task.ws.readyState === WebSocket.OPEN
+    ) {
+      this.sendBinary(task, frame);
+      return;
+    }
+
+    this.pendingFrames.push(frame);
+
+    if (!task) {
+      this.startTaskInBackground();
+      return;
+    }
+    if (!task.started && !task.startSettled) {
+      // Still connecting: openTask() flushes pendingFrames once task-started.
+      return;
+    }
+    if (task.suppressOutput || task.failed) {
+      if (!this.openingPromise) this.startTaskInBackground();
+    }
+    // If task.finishSent, frames wait for task-finished; maybeReopen() starts
+    // the next task and flushes them.
+  }
+
+  endUtterance(): void {
+    if (this.closed) return;
+    const task = this.conn;
+
+    if (task && !task.suppressOutput && !task.failed && task.started && !task.finishSent) {
+      this.sendFinishTask(task);
+      return;
+    }
+    if (this.openingPromise || (task && !task.startSettled)) {
+      if (this.pendingFrames.length > 0) this.endAfterStart = true;
+      return;
+    }
+    if (task && task.finishSent) {
+      // The previous utterance is finishing; queued frames are the next one.
+      if (this.pendingFrames.length > 0) this.endAfterStart = true;
+      return;
+    }
+    if (this.pendingFrames.length > 0) {
+      this.endAfterStart = true;
+      this.startTaskInBackground();
+      return;
+    }
+    this.finalizePendingUtterance();
+  }
+
+  cancelUtterance(): void {
+    if (this.closed) return;
+    this.partialText = '';
+    this.endAfterStart = false;
+    const task = this.conn;
+
+    if (!task) {
+      this.pendingFrames = [];
+      return;
+    }
+    if (!task.started) {
+      // No audio has reached the provider yet; drop queued frames and keep the
+      // in-flight handshake alive for the next push.
+      this.pendingFrames = [];
+      return;
+    }
+
+    this.pendingFrames = [];
+    task.suppressOutput = true;
+    if (!task.finishSent && task.ws.readyState === WebSocket.OPEN) {
+      this.sendJson(task, {
+        header: { action: 'finish-task', task_id: task.taskId, streaming: 'duplex' },
+        payload: { input: {} },
+      });
+    }
+    this.retireTask(task, true);
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+
+    this.closed = true;
+    this.endAfterStart = false;
+    this.pendingFrames = [];
+    this.partialText = '';
+
+    const task = this.conn;
+    this.conn = null;
+    if (task) {
+      this.clearTaskTimers(task);
+      task.suppressOutput = true;
+      if (!task.startSettled) {
+        task.startSettled = true;
+        task.rejectStart(new Error('DashScope realtime STT session closed before task started'));
+      }
+    }
+    const opening = this.openingPromise;
+
+    this.closePromise = (async () => {
+      if (opening) {
+        try {
+          await opening;
+        } catch {
+          // The pending open rejects when the session is closed; expected.
+        }
+      }
+      await this.closeSocketAndWait(task?.ws ?? null);
+    })();
+    return this.closePromise;
+  }
+
+  // -------------------------------------------------------------------
+  // Connection / task lifecycle
+  // -------------------------------------------------------------------
+
+  private openTask(): Promise<TaskConnection> {
+    if (this.closed) {
+      return Promise.reject(new Error('DashScope realtime STT session is closed'));
+    }
+    if (this.openingPromise) return this.openingPromise;
+
+    const run = async (): Promise<TaskConnection> => {
+      try {
+        return await this.createTaskConnection();
+      } finally {
+        this.openingPromise = null;
+      }
+    };
+    const promise = run();
+    this.openingPromise = promise;
+    return promise;
+  }
+
+  private startTaskInBackground(): void {
+    if (this.closed || this.openingPromise) return;
+    const promise = this.openTask();
+    promise.catch((err: unknown) => {
+      this.pendingFrames = [];
+      if (this.closed) return;
+      this.emitError(toError(err));
+    });
+  }
+
+  private async createTaskConnection(): Promise<TaskConnection> {
+    const taskId = `asr-${randomUUID()}`;
+    const ws = new WebSocket(this.endpoint, {
+      headers: { Authorization: `Bearer ${this.apiKey}` },
+    });
+
+    let resolveStart!: () => void;
+    let rejectStart!: (err: Error) => void;
+    const startPromise = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve;
+      rejectStart = reject;
+    });
+
+    const task: TaskConnection = {
+      ws,
+      taskId,
+      started: false,
+      startSettled: false,
+      resolveStart,
+      rejectStart,
+      finishSent: false,
+      failed: false,
+      closed: false,
+      suppressOutput: false,
+    };
+    this.conn = task;
+
+    ws.on('open', () => this.onTaskOpen(task));
+    ws.on('message', (data, isBinary) => this.onTaskMessage(task, data, isBinary));
+    ws.on('error', (err) => this.handleTaskError(task, err));
+    ws.on('close', (code, reason) => this.handleTaskClose(task, code, reason.toString()));
+
+    task.startTimer = setTimeout(() => {
+      if (task.startSettled || this.closed) return;
+      this.handleTaskError(
+        task,
+        new Error(`DashScope realtime STT open timed out after ${this.openTimeoutMs} ms`),
+      );
+    }, this.openTimeoutMs);
+
+    try {
+      await startPromise;
+    } catch (err) {
+      this.clearTaskTimers(task);
+      if (this.conn === task) this.conn = null;
+      task.suppressOutput = true;
+      this.closeSocket(task.ws);
+      throw toError(err);
+    }
+
+    if (this.closed) {
+      this.retireTask(task, true);
+      throw new Error('DashScope realtime STT session was closed while opening');
+    }
+    if (task.failed || task.suppressOutput) {
+      throw task.failureError ?? new Error('DashScope realtime STT task failed while opening');
+    }
+
+    this.clearStartTimer(task);
+    this.flushPendingFrames(task);
+    if (this.endAfterStart) {
+      this.endAfterStart = false;
+      this.sendFinishTask(task);
+    }
+    if (!this.hasOpenedOnce) {
+      this.hasOpenedOnce = true;
+      try {
+        this.callbacks.onOpen?.();
+      } catch (err) {
+        this.emitError(toError(err));
+      }
+    }
+    return task;
+  }
+
+  private onTaskOpen(task: TaskConnection): void {
+    if (this.closed || task.failed || task.closed || task.suppressOutput) return;
+    this.sendJson(task, this.buildRunTaskPayload(task));
+  }
+
+  private buildRunTaskPayload(task: TaskConnection): Record<string, unknown> {
+    const parameters: Record<string, unknown> = {
+      format: 'pcm',
+      sample_rate: this.sampleRate,
+      max_sentence_silence: this.maxSentenceSilenceMs,
+    };
+    if (this.languageHints && this.languageHints.length > 0) {
+      parameters.language_hints = this.languageHints;
+    }
+    return {
+      header: { action: 'run-task', task_id: task.taskId, streaming: 'duplex' },
+      payload: {
+        task_group: 'audio',
+        task: 'asr',
+        function: 'recognition',
+        model: this.model,
+        parameters,
+        input: {},
+      },
+    };
+  }
+
+  private sendFinishTask(task: TaskConnection): void {
+    if (task.finishSent || task.suppressOutput || task.failed) return;
+    task.finishSent = true;
+    const sent = this.sendJson(task, {
+      header: { action: 'finish-task', task_id: task.taskId, streaming: 'duplex' },
+      payload: { input: {} },
+    });
+    if (!sent) {
+      this.finalizePendingUtterance();
+      this.retireTask(task, true);
+      this.maybeReopen();
+      return;
+    }
+
+    this.clearFinishTimer(task);
+    task.finishTimer = setTimeout(() => {
+      if (this.closed || task.closed || task.suppressOutput || task.failed) return;
+      this.handleTaskError(
+        task,
+        new Error(`DashScope realtime STT finish timed out after ${this.finishTimeoutMs} ms`),
+      );
+    }, this.finishTimeoutMs);
+  }
+
+  private retireTask(task: TaskConnection, closeSocket: boolean): void {
+    task.suppressOutput = true;
+    this.clearTaskTimers(task);
+    if (this.conn === task) this.conn = null;
+    if (closeSocket) this.closeSocket(task.ws);
+  }
+
+  private maybeReopen(): void {
+    if (this.closed || this.pendingFrames.length === 0) return;
+    if (this.conn || this.openingPromise) return;
+    this.startTaskInBackground();
+  }
+
+  private flushPendingFrames(task: TaskConnection): void {
+    while (this.pendingFrames.length > 0) {
+      const frame = this.pendingFrames.shift();
+      if (!frame || frame.length === 0) continue;
+      if (task.failed || task.suppressOutput || task.ws.readyState !== WebSocket.OPEN) {
+        this.pendingFrames.unshift(frame);
+        return;
+      }
+      this.sendBinary(task, frame);
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // WebSocket handling
+  // -------------------------------------------------------------------
+
+  private onTaskMessage(task: TaskConnection, data: WebSocket.RawData, isBinary: boolean): void {
+    if (this.closed || task.closed || task.suppressOutput || task.failed) return;
+    if (isBinary) return;
+
+    const text = rawDataText(data);
+    if (!text) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      const err = new Error('DashScope realtime STT received malformed JSON message');
+      if (task.started) this.emitError(err);
+      else this.handleTaskError(task, err);
+      return;
+    }
+
+    const msg = asRecord(parsed);
+    const header = asRecord(msg?.header);
+    const event = asString(header?.event);
+    switch (event) {
+      case 'task-started':
+        this.handleTaskStarted(task);
+        break;
+      case 'result-generated':
+        this.handleResultGenerated(msg);
+        break;
+      case 'task-finished':
+        this.handleTaskFinished(task);
+        break;
+      case 'task-failed':
+        this.handleTaskFailed(task, msg);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private handleTaskStarted(task: TaskConnection): void {
+    if (task.started || task.startSettled) return;
+    task.started = true;
+    task.startSettled = true;
+    this.clearStartTimer(task);
+    task.resolveStart();
+  }
+
+  private handleResultGenerated(msg: Record<string, unknown> | undefined): void {
+    if (this.closed) return;
+    const payload = asRecord(msg?.payload);
+    const output = asRecord(payload?.output);
+    const sentence = asRecord(output?.sentence);
+    if (!sentence) return;
+
+    const text = asString(sentence.text);
+    if (text === undefined) return;
+    const sentenceEnd = sentence.sentence_end === true || sentence.sentence_end === 'true';
+
+    if (sentenceEnd) {
+      this.partialText = '';
+      if (text.trim().length === 0) return;
+      const utteranceId = String(++this.utteranceCounter);
+      this.emitFinal(text, utteranceId);
+      return;
+    }
+
+    if (text.length === 0) return;
+    this.partialText = text;
+    this.emitPartial(text);
+  }
+
+  private handleTaskFinished(task: TaskConnection): void {
+    if (this.closed || task.failed || task.closed || task.suppressOutput) return;
+    if (!task.started) {
+      this.handleTaskError(task, new Error('DashScope realtime STT task finished before starting'));
+      return;
+    }
+    this.clearTaskTimers(task);
+    this.finalizePendingUtterance();
+    this.retireTask(task, true);
+    this.maybeReopen();
+  }
+
+  private handleTaskFailed(task: TaskConnection, msg: Record<string, unknown> | undefined): void {
+    const header = asRecord(msg?.header);
+    const payload = asRecord(msg?.payload);
+    const code =
+      asString(header?.error_code) ??
+      asString(header?.code) ??
+      asString(payload?.error_code) ??
+      asString(payload?.code);
+    const message =
+      asString(header?.error_message) ??
+      asString(header?.message) ??
+      asString(payload?.error_message) ??
+      asString(payload?.message) ??
+      'unknown error';
+    const err = new Error(
+      `DashScope realtime STT task failed${code ? ` (${code})` : ''}: ${message}`,
+    );
+    this.handleTaskError(task, err);
+  }
+
+  private handleTaskError(task: TaskConnection, errorLike: unknown): void {
+    if (task.closed || task.failed || task.suppressOutput) return;
+    const err = toError(errorLike);
+    task.failed = true;
+    task.failureError = err;
+    task.suppressOutput = true;
+    this.clearTaskTimers(task);
+    if (this.conn === task) this.conn = null;
+    this.pendingFrames = [];
+
+    if (!task.startSettled) {
+      task.startSettled = true;
+      task.rejectStart(err);
+      if (!this.closed) this.closeSocket(task.ws);
+      return;
+    }
+
+    this.partialText = '';
+    if (this.closed) {
+      this.closeSocket(task.ws);
+      return;
+    }
+    this.closeSocket(task.ws);
+    // While openTask() is still settling, its caller surfaces the error (open()
+    // rejects for the first task; the background wrapper emits on lazy reopen).
+    if (!this.openingPromise) this.emitError(err);
+  }
+
+  private handleTaskClose(task: TaskConnection, code: number, reason: string): void {
+    if (task.closed) return;
+    task.closed = true;
+    this.clearTaskTimers(task);
+    if (this.conn === task) this.conn = null;
+
+    if (this.closed || task.suppressOutput || task.failed) return;
+
+    if (!task.startSettled) {
+      const reasonSuffix = reason ? `: ${reason}` : '';
+      const err = new Error(
+        `DashScope realtime STT connection closed before task started (code ${code}${reasonSuffix})`,
+      );
+      task.startSettled = true;
+      task.suppressOutput = true;
+      task.rejectStart(err);
+      return;
+    }
+    if (!task.started) return;
+
+    if (task.finishSent) {
+      // Some deployments close after finish-task without task-finished.
+      task.suppressOutput = true;
+      this.finalizePendingUtterance();
+      this.maybeReopen();
+      return;
+    }
+
+    task.suppressOutput = true;
+    this.partialText = '';
+    this.pendingFrames = [];
+    this.emitError(
+      new Error(`DashScope realtime STT connection closed unexpectedly (code ${code})`),
+    );
+  }
+
+  // -------------------------------------------------------------------
+  // Callbacks / socket helpers
+  // -------------------------------------------------------------------
+
+  private finalizePendingUtterance(): void {
+    const text = this.partialText;
+    this.partialText = '';
+    if (this.closed) return;
+    if (text.trim().length === 0) return;
+    const utteranceId = String(++this.utteranceCounter);
+    this.emitFinal(text, utteranceId);
+  }
+
+  private emitPartial(text: string): void {
+    if (this.closed) return;
+    try {
+      this.callbacks.onPartial?.(text);
+    } catch (err) {
+      this.emitError(toError(err));
+    }
+  }
+
+  private emitFinal(text: string, utteranceId: string): void {
+    if (this.closed) return;
+    try {
+      this.callbacks.onFinal(text, { utteranceId });
+    } catch (err) {
+      this.emitError(toError(err));
+    }
+  }
+
+  private emitError(err: Error): void {
+    if (this.closed) return;
+    try {
+      this.callbacks.onError?.(err);
+    } catch {
+      // A callback exception must not escape the WebSocket event handler.
+    }
+  }
+
+  private sendJson(task: TaskConnection, payload: Record<string, unknown>): boolean {
+    if (task.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      task.ws.send(JSON.stringify(payload), (err?: Error) => {
+        if (err) this.handleTaskError(task, err);
+      });
+      return true;
+    } catch (err) {
+      this.handleTaskError(task, err);
+      return false;
+    }
+  }
+
+  private sendBinary(task: TaskConnection, frame: Buffer): void {
+    if (task.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      task.ws.send(frame, (err?: Error) => {
+        if (err) this.handleTaskError(task, err);
+      });
+    } catch (err) {
+      this.handleTaskError(task, err);
+    }
+  }
+
+  private closeSocket(ws: WebSocket): void {
+    try {
+      if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+      else if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
+    } catch {
+      try {
+        ws.terminate();
+      } catch {
+        // Socket already torn down.
+      }
+    }
+  }
+
+  private closeSocketAndWait(ws: WebSocket | null): Promise<void> {
+    if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        ws.off('close', finish);
+        resolve();
+      };
+      ws.once('close', finish);
+      timer = setTimeout(() => {
+        if (settled) return;
+        try {
+          ws.terminate();
+        } catch {
+          // Already closed.
+        }
+        finish();
+      }, 1_000);
+      try {
+        if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+        else if (ws.readyState === WebSocket.CONNECTING) ws.terminate();
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // Already closed.
+        }
+        finish();
+      }
+    });
+  }
+
+  private clearStartTimer(task: TaskConnection): void {
+    if (task.startTimer) {
+      clearTimeout(task.startTimer);
+      task.startTimer = undefined;
+    }
+  }
+
+  private clearFinishTimer(task: TaskConnection): void {
+    if (task.finishTimer) {
+      clearTimeout(task.finishTimer);
+      task.finishTimer = undefined;
+    }
+  }
+
+  private clearTaskTimers(task: TaskConnection): void {
+    this.clearStartTimer(task);
+    this.clearFinishTimer(task);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function resolveEndpoint(config: StreamingSTTProviderConfig): string {
+  const baseUrl = asNonEmptyString(config.baseUrl);
+  if (baseUrl) return normalizeEndpointUrl(baseUrl);
+
+  const region = asNonEmptyString(config.region);
+  if (region) {
+    if (/^(wss?|https?):\/\//i.test(region)) return normalizeEndpointUrl(region);
+    const mapped = REGION_ENDPOINTS[region.toLowerCase()];
+    if (mapped) return mapped;
+    throw new Error(
+      `Unsupported DashScope region "${region}". Configure baseUrl to use a custom endpoint.`,
+    );
+  }
+  return DEFAULT_ENDPOINT;
+}
+
+function normalizeEndpointUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid DashScope endpoint URL: ${raw}`);
+  }
+  if (url.protocol === 'http:') url.protocol = 'ws:';
+  else if (url.protocol === 'https:') url.protocol = 'wss:';
+  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
+    throw new Error(`DashScope endpoint must be a WebSocket URL: ${raw}`);
+  }
+  if (url.pathname === '' || url.pathname === '/') url.pathname = DEFAULT_ENDPOINT_PATH;
+  return url.toString();
+}
+
+function resolveLanguageHints(language: string | undefined): string[] | undefined {
+  if (!language) return undefined;
+  const pieces = language
+    .split(/[,;\s]+/)
+    .map((piece) => piece.trim().toLowerCase())
+    .filter((piece) => piece.length > 0 && piece !== 'auto');
+  if (pieces.length === 0) return undefined;
+  const hints = pieces.map((piece) => piece.split(/[-_]/)[0]).filter((piece) => piece.length > 0);
+  return [...new Set(hints)];
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function readPositiveNumber(value: unknown): number | undefined {
+  const num =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim().length > 0
+        ? Number(value)
+        : NaN;
+  return Number.isFinite(num) && num > 0 ? num : undefined;
+}
+
+function rawDataText(raw: WebSocket.RawData): string {
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8');
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8');
+  return raw.toString('utf8');
+}
+
+function toError(errorLike: unknown): Error {
+  return errorLike instanceof Error ? errorLike : new Error(String(errorLike));
+}

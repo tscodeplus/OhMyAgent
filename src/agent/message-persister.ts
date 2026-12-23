@@ -55,6 +55,8 @@ export interface PersistMessagesOptions {
     agentName?: string;
     /** Skill name activated for this turn (consumed on first assistant message). */
     skillActivatedName?: string;
+    /** Metadata for the turn's opening user row when it was not pre-persisted. */
+    userMessageMetadata?: Record<string, unknown>;
     /**
      * The turn's ordered work steps, captured from the dispatcher. Split across
      * the assistant rows the turn produces: each row's summary describes the
@@ -716,6 +718,10 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       -1,
     );
 
+    // Voice/modality metadata rides on the opening user message only; steered
+    // rows carry their own metadata below.
+    let initialUserMetadataApplied = false;
+
     for (let mi = 0; mi < newMessages.length; mi++) {
       const msg = newMessages[mi];
       splitAtCard(msg.timestamp);
@@ -771,21 +777,40 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         // the WebUI echoes dedupe by exact id) instead of collapsing them into a
         // blob the user never wrote.
         const steerParts = (
-          msg as { ohmyagentSteerParts?: Array<{ text?: unknown; id?: unknown; at?: unknown }> }
+          msg as {
+            ohmyagentSteerParts?: Array<{
+              text?: unknown;
+              id?: unknown;
+              at?: unknown;
+              metadata?: unknown;
+            }>;
+          }
         ).ohmyagentSteerParts;
-        const rowsToWrite: Array<{ text: string; id?: string; at?: number }> =
+        const steerMetadata = (msg as { ohmyagentSteerMetadata?: Record<string, unknown> })
+          .ohmyagentSteerMetadata;
+        const rowsToWrite: Array<{
+          text: string;
+          id?: string;
+          at?: number;
+          metadata?: Record<string, unknown>;
+        }> =
           Array.isArray(steerParts) && steerParts.length > 0
-            ? steerParts.flatMap((part) =>
-                typeof part?.text === 'string' && part.text.trim()
+            ? steerParts.flatMap((part) => {
+                const metadata =
+                  part?.metadata && typeof part.metadata === 'object'
+                    ? (part.metadata as Record<string, unknown>)
+                    : undefined;
+                return typeof part?.text === 'string' && part.text.trim()
                   ? [
                       {
                         text: part.text,
                         ...(typeof part.id === 'string' ? { id: part.id } : {}),
                         ...(typeof part.at === 'number' ? { at: part.at } : {}),
+                        ...(metadata ? { metadata } : {}),
                       },
                     ]
-                  : [],
-              )
+                  : [];
+              })
             : content.trim()
               ? [
                   {
@@ -799,6 +824,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
                       ? { id: (msg as { ohmyagentMessageId?: string }).ohmyagentMessageId! }
                       : {}),
                     at: msg.timestamp,
+                    ...(steerMetadata ? { metadata: steerMetadata } : {}),
                   },
                 ]
               : [];
@@ -821,13 +847,18 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
               userFiles.push({ name: ufMatch[1], path: linkUrl });
             }
           }
-          const userMeta =
-            userFiles.length > 0 || isSteer
-              ? JSON.stringify({
-                  ...(userFiles.length > 0 ? { files: userFiles } : {}),
-                  ...(isSteer ? { steer: true } : {}),
-                })
-              : null;
+          const turnMetadata =
+            row.metadata ??
+            (!isSteer && !initialUserMetadataApplied ? runtime.userMessageMetadata : undefined);
+          if (!isSteer && turnMetadata) initialUserMetadataApplied = true;
+          const hasUserMeta = userFiles.length > 0 || isSteer || turnMetadata !== undefined;
+          const userMeta = hasUserMeta
+            ? JSON.stringify({
+                ...(userFiles.length > 0 ? { files: userFiles } : {}),
+                ...(isSteer ? { steer: true } : {}),
+                ...(turnMetadata ?? {}),
+              })
+            : null;
           messageRepository.create({
             id: row.id || generateId(),
             session_id: sessionKey,

@@ -153,6 +153,12 @@ export interface AgentServiceOptions {
    *  persisted user message reuses this id so the WebUI can dedupe its
    *  local streaming copy against the refetched API copy by exact id. */
   clientMsgId?: string;
+  /** Extra metadata stored on this turn's user message row as a JSON object
+   *  (e.g. voice: `{ modality: 'voice', voiceCallId, utteranceId, ... }`).
+   *  When set the row is pre-persisted like `eagerPersistUserMessage` so the
+   *  metadata rides on the single user row and the turn-end persister skips
+   *  it; absent leaves every existing path unchanged (metadata null). */
+  userMessageMetadata?: Record<string, unknown>;
 }
 
 export interface AgentServicePersistenceOptions {
@@ -554,6 +560,9 @@ export class AgentService {
        * rows the user actually sent.
        */
       pendingSteer?: { parts: Array<{ text: string; id?: string; at: number }> };
+      /** Extra metadata for the turn's opening user row (e.g. voice modality),
+       *  used by persistMessages when the eager pre-persist did not write it. */
+      userMessageMetadata?: Record<string, unknown>;
       /** True while execute() is running a turn; the sweeper must never drop
        *  a runtime that is mid-turn (or waiting on an approval). */
       turnActive: boolean;
@@ -1010,6 +1019,7 @@ export class AgentService {
     }
 
     const agent = runtime.agent;
+    runtime.userMessageMetadata = options?.userMessageMetadata;
 
     // Capture turn start for elapsed-time computation in the pre-complete
     // callback (which fires before agent.prompt() returns).
@@ -1082,7 +1092,14 @@ export class AgentService {
       // Eagerly persist the user message so the frontend can show it
       // immediately via API fetch even if the user refreshes or switches
       // sessions while the agent is still generating a reply.
-      if (this.persistence && sessionId && options?.eagerPersistUserMessage) {
+      const userMessageMetadata = options?.userMessageMetadata;
+      const hasUserMessageMetadata =
+        !!userMessageMetadata && Object.keys(userMessageMetadata).length > 0;
+      if (
+        this.persistence &&
+        sessionId &&
+        (options?.eagerPersistUserMessage || hasUserMessageMetadata)
+      ) {
         try {
           const now = Date.now();
           this.persistence.messageRepository.create({
@@ -1092,7 +1109,7 @@ export class AgentService {
             session_id: sessionId,
             role: 'user',
             content: input,
-            metadata: null,
+            metadata: hasUserMessageMetadata ? JSON.stringify(userMessageMetadata) : null,
             created_at: now,
           });
           // Bump the counter so persistMessages() at turn end skips this
@@ -1805,7 +1822,12 @@ export class AgentService {
    * dedupes by exact id against the persisted copy instead of lingering as a
    * second bubble of the same message.
    */
-  steer(sessionId: string, message: string, clientMsgId?: string): boolean {
+  steer(
+    sessionId: string,
+    message: string,
+    clientMsgId?: string,
+    metadata?: Record<string, unknown>,
+  ): boolean {
     const runtime = this.runtimes.get(sessionId);
     if (!runtime) return false;
     // Nothing else feeds the steering queue, so `hasQueuedMessages()` answers
@@ -1820,6 +1842,7 @@ export class AgentService {
         text: message,
         ...(clientMsgId ? { id: clientMsgId } : {}),
         at: Date.now(),
+        ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
       },
     ];
     // 1. Exactly one queued steer: the merged text of everything typed so far.
@@ -1838,6 +1861,7 @@ export class AgentService {
       // inside the running turn, so the transcript has to say why this message
       // got no reply of its own (see WebUI `chat.steerBadge`).
       ohmyagentSteer: true,
+      ...(parts.length === 1 && metadata ? { ohmyagentSteerMetadata: metadata } : {}),
       // A merge keeps the individual messages (text, id, time) on the message,
       // so the transcript can still write one row per message the user actually
       // sent — and the WebUI echoes dedupe by id — while the model read them as
@@ -2444,6 +2468,7 @@ export class AgentService {
        *  needs the same identity to stamp the channel columns. */
       channel?: string;
       turnContext: { chatId?: string };
+      userMessageMetadata?: Record<string, unknown>;
     },
   ): Promise<void> {
     const { messageRepository, logger } = this.persistence!;

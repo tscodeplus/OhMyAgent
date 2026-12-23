@@ -1,0 +1,145 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  classifyToolFiller,
+  FillerScheduler,
+  FILLER_CATALOG,
+  resolveFillerLanguage,
+  selectFiller,
+  type FillerKey,
+  type FillerReason,
+} from '../../src/voice/filler.js';
+
+describe('filler catalog', () => {
+  it('has zh-CN and en catalogs with distinct phrases', () => {
+    expect(resolveFillerLanguage('zh-CN')).toBe('zh-CN');
+    expect(resolveFillerLanguage('en-US')).toBe('en');
+    expect(FILLER_CATALOG['zh-CN'].thinking.length).toBeGreaterThan(1);
+    expect(FILLER_CATALOG.en.thinking.length).toBeGreaterThan(1);
+    expect(FILLER_CATALOG['zh-CN'].thinking[0]).not.toBe(FILLER_CATALOG.en.thinking[0]);
+  });
+
+  it('classifies tool categories without leaking tool names', () => {
+    expect(classifyToolFiller('web_search')).toBe('tool_search');
+    expect(classifyToolFiller('bash')).toBe('tool_shell');
+    expect(classifyToolFiller('computer_use')).toBe('tool_screen');
+    expect(classifyToolFiller('mystery_tool')).toBe('tool_generic');
+    for (const key of Object.keys(FILLER_CATALOG['zh-CN']) as FillerKey[]) {
+      for (const phrase of FILLER_CATALOG['zh-CN'][key]) {
+        expect(phrase).not.toContain('web_search');
+        expect(phrase).not.toContain('computer_use');
+      }
+    }
+  });
+
+  it('dedupes selected phrases', () => {
+    const used = new Set<string>();
+    const first = selectFiller('zh-CN', 'tool_search', used)!;
+    used.add(first);
+    const second = selectFiller('zh-CN', 'tool_search', used)!;
+    expect(second).not.toBe(first);
+  });
+});
+
+describe('FillerScheduler', () => {
+  let emitted: Array<{ text: string; key: FillerKey; reason: FillerReason }>;
+  let scheduler: FillerScheduler;
+
+  const makeScheduler = (
+    overrides: Partial<ConstructorParameters<typeof FillerScheduler>[0]> = {},
+  ) =>
+    new FillerScheduler({
+      enabled: true,
+      firstDelayMs: 900,
+      progressIntervalMs: 12000,
+      maxPerTurn: 3,
+      language: 'zh-CN',
+      onFiller: (text, key, reason) => emitted.push({ text, key, reason }),
+      ...overrides,
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    emitted = [];
+    scheduler = makeScheduler();
+  });
+
+  afterEach(() => {
+    scheduler.dispose();
+    vi.useRealTimers();
+  });
+
+  it('emits the first filler after firstDelayMs', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(899);
+    expect(emitted).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].reason).toBe('thinking');
+    expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].thinking[0]);
+  });
+
+  it('cancels the first filler when speakable answer text arrives first', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(300);
+    scheduler.onSpeakableText();
+    vi.advanceTimersByTime(5000);
+    expect(emitted).toHaveLength(0);
+  });
+
+  it('uses the tool category for the first filler', () => {
+    scheduler.startTurn();
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].key).toBe('tool_shell');
+    expect(emitted[0].text).toContain('执行');
+  });
+
+  it('emits periodic progress fillers and respects maxPerTurn', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900); // first filler = 1
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(12000); // progress = 2
+    vi.advanceTimersByTime(12000); // progress = 3
+    vi.advanceTimersByTime(12000); // capped
+    expect(emitted).toHaveLength(3);
+    expect(new Set(emitted.map((e) => e.text)).size).toBe(3);
+    expect(emitted.slice(1).every((e) => e.reason === 'progress')).toBe(true);
+  });
+
+  it('emits a one-time retry filler', () => {
+    scheduler.startTurn();
+    scheduler.onRetry();
+    scheduler.onRetry();
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+  });
+
+  it('suppresses filler while paused in waiting_user and resumes', () => {
+    scheduler.startTurn();
+    scheduler.setPaused(true);
+    vi.advanceTimersByTime(2000);
+    expect(emitted).toHaveLength(0);
+    scheduler.setPaused(false);
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('resets count/dedupe/timers on barge-in but leaves already emitted output', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(1);
+    const firstText = emitted[0].text;
+    scheduler.onBargeIn();
+    scheduler.onPhase('reasoning');
+    vi.advanceTimersByTime(900);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1].text).toBe(firstText);
+  });
+
+  it('clears timers on turn end and dispose', () => {
+    scheduler.startTurn();
+    scheduler.onTurnEnd();
+    vi.advanceTimersByTime(5000);
+    expect(emitted).toHaveLength(0);
+  });
+});

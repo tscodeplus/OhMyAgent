@@ -1706,6 +1706,12 @@ export function yamlToAppConfigRaw(root: Record<string, any>): Record<string, un
 
     notes: buildNotesSection(root.notes),
 
+    // Voice dialogue section (MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md §11.8).
+    // Provider-neutral camelCase keys pass through as-is; an empty YAML
+    // `voice:` (null) stays absent so the subsystem remains inert. The zod
+    // schema in src/voice/config.ts owns defaults and validation.
+    voice: root.voice == null ? undefined : root.voice,
+
     // Accept the WebUI's camelCase spelling of the section key as well.
     conversationSearch: buildConversationSearchSection(
       root.conversation_search ?? root.conversationSearch,

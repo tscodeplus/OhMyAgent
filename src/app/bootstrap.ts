@@ -58,6 +58,7 @@ import { withTimeout } from '../shared/with-timeout.js';
 // v4 Phase 5: Orchestrator
 import { createMemoryServices } from './composers/memory-services.js';
 import { createNotesServices } from './composers/notes-services.js';
+import { createVoiceServices } from './composers/voice-services.js';
 import { createPolicyServices } from './composers/policy-services.js';
 import { createToolServices, registerV4ToolDefinitions } from './composers/tool-services.js';
 import { createChannelServices } from './composers/channel-services.js';
@@ -388,6 +389,17 @@ async function runBootstrap(): Promise<BootstrapResult> {
     db,
     logger,
     auxConfig: memoryServices.auxModelConfig,
+  });
+
+  // Voice gateway service (MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md). Inert at
+  // construction: no provider connections/cache until `openCall()` and the
+  // live config getter makes a hot reload apply to the next call. The WebUI
+  // turn runner is attached in registerWebUIRoutes once the chat hub and
+  // WebSocketManager exist.
+  const voiceServices = createVoiceServices({
+    config,
+    logger,
+    getConfig: () => loadConfig(),
   });
 
   const policyServices = createPolicyServices(config, db);
@@ -843,6 +855,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     episodeRepository,
     toolRunRepository,
     notesService: notesServices.notesService,
+    voiceService: voiceServices.voiceService,
     approvalGate,
     skillRegistry,
     skillMetricsService,
@@ -925,6 +938,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     onConfigSaved: (newConfig) => onConfigSavedRef.current?.(newConfig),
     onConfigChanged: createOnConfigChanged(logger),
     qrSessionStore,
+    voiceService: voiceServices.voiceService,
   });
 
   // Store the Desktop Bridge registry so agent-factory can inject it into tool contexts

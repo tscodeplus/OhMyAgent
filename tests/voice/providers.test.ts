@@ -1,0 +1,807 @@
+// ---------------------------------------------------------------------------
+// Streaming STT/TTS provider layer tests (interfaces, factories, adapters)
+// ---------------------------------------------------------------------------
+// The DashScope adapters are exercised against an in-process `ws` server that
+// speaks the same JSON/binary framing as the real endpoints. No network or API
+// key is required.
+
+import { describe, expect, it } from 'vitest';
+import WebSocket, { WebSocketServer } from 'ws';
+import {
+  createStreamingSTTProvider,
+  listStreamingSTTProviders,
+} from '../../src/media-providers/stt/streaming-factory.js';
+import { createTTSProvider, listTTSProviders } from '../../src/media-providers/tts/factory.js';
+import type { TTSStreamOptions } from '../../src/media-providers/tts/types.js';
+
+interface TestServer {
+  url: string;
+  close(): Promise<void>;
+}
+
+function createTestServer(
+  onConnection: (socket: WebSocket, request: import('node:http').IncomingMessage) => void,
+): Promise<TestServer> {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  wss.on('connection', (socket, request) => onConnection(socket, request));
+  return new Promise<TestServer>((resolve, reject) => {
+    wss.once('listening', () => {
+      const address = wss.address();
+      if (!address || typeof address === 'string') {
+        reject(new Error('Test WebSocketServer has no TCP address'));
+        return;
+      }
+      resolve({
+        url: `ws://127.0.0.1:${address.port}/api-ws/v1/inference`,
+        close: async () => {
+          for (const client of wss.clients) {
+            try {
+              client.terminate();
+            } catch {
+              // Already closed.
+            }
+          }
+          await new Promise<void>((done) => wss.close(() => done()));
+        },
+      });
+    });
+    wss.once('error', reject);
+  });
+}
+
+function rawToBuffer(data: WebSocket.RawData): Buffer {
+  if (Buffer.isBuffer(data)) return data;
+  if (Array.isArray(data)) return Buffer.concat(data);
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  return Buffer.from(String(data));
+}
+
+function parseJson(data: WebSocket.RawData): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(rawToBuffer(data).toString('utf8'));
+  const record = asRecord(parsed);
+  if (!record) throw new Error('Expected JSON object');
+  return record;
+}
+
+function sendJson(socket: WebSocket, payload: unknown): void {
+  if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function headerAction(msg: Record<string, unknown>): string | undefined {
+  return asString(asRecord(msg.header)?.action);
+}
+
+function headerEvent(msg: Record<string, unknown>): string | undefined {
+  return asString(asRecord(msg.header)?.event);
+}
+
+function taskIdOf(msg: Record<string, unknown>): string {
+  return asString(asRecord(msg.header)?.task_id) ?? '';
+}
+
+function sttResult(taskId: string, text: string, sentenceEnd: boolean): unknown {
+  return {
+    header: { task_id: taskId, event: 'result-generated' },
+    payload: { output: { sentence: { text, sentence_end: sentenceEnd } } },
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for test condition');
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function collectChunks(iterable: AsyncIterable<Buffer>): Promise<Buffer[]> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of iterable) chunks.push(chunk);
+  return chunks;
+}
+
+const STT_OPEN_OPTS = {
+  model: 'paraformer-realtime-v2',
+  language: 'zh-CN',
+  sampleRate: 16_000,
+  channels: 1 as const,
+};
+
+const TTS_STREAM_OPTS: TTSStreamOptions = {
+  sampleRate: 24_000,
+  channels: 1,
+  format: 'pcm_s16le',
+};
+
+// ---------------------------------------------------------------------------
+// Factories + mock providers
+// ---------------------------------------------------------------------------
+
+describe('streaming STT factory and mock provider', () => {
+  it('lists registered providers and rejects unknown ids', () => {
+    const ids = listStreamingSTTProviders();
+    expect(ids).toContain('dashscope');
+    expect(ids).toContain('mock');
+    expect(createStreamingSTTProvider('mock', {}).id).toBe('mock');
+    expect(() => createStreamingSTTProvider('nope', {})).toThrow(
+      /Unknown streaming STT provider "nope"/,
+    );
+  });
+
+  it('mock STT emits partial/final on endUtterance and stops after close', async () => {
+    const partials: string[] = [];
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    let opened = 0;
+    const provider = createStreamingSTTProvider('mock', {});
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onOpen: () => {
+        opened += 1;
+      },
+      onPartial: (text) => partials.push(text),
+      onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+    });
+
+    expect(opened).toBe(1);
+    session.pushPcm(Buffer.alloc(320));
+    session.endUtterance();
+    expect(partials).toEqual(['mock partial']);
+    expect(finals).toHaveLength(1);
+    expect(finals[0].text).toBe('mock transcript');
+
+    session.cancelUtterance();
+    session.endUtterance();
+    expect(finals).toHaveLength(2);
+    expect(finals[0].utteranceId).not.toBe(finals[1].utteranceId);
+
+    await session.close();
+    await session.close();
+    session.endUtterance();
+    expect(finals).toHaveLength(2);
+  });
+});
+
+describe('TTS factory and mock provider', () => {
+  it('lists registered providers and rejects unknown ids', () => {
+    const ids = listTTSProviders();
+    expect(ids).toContain('dashscope');
+    expect(ids).toContain('mock');
+    expect(createTTSProvider('mock', {}).id).toBe('mock');
+    expect(() => createTTSProvider('nope', {})).toThrow(/Unknown TTS provider "nope"/);
+  });
+
+  it('mock TTS yields even PCM silence and stops on cancel', async () => {
+    const provider = createTTSProvider('mock', {});
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    const chunks = await collectChunks(stream.chunks);
+    expect(chunks.length).toBeGreaterThan(0);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeGreaterThan(0);
+      expect(chunk.length % 2).toBe(0);
+    }
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    async function* slowText(): AsyncGenerator<string> {
+      yield '第一段';
+      await gate;
+      yield '第二段';
+    }
+    const stream2 = await provider.synthesizeStream(slowText(), TTS_STREAM_OPTS);
+    const iterator = stream2.chunks[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    expect(first.done).toBe(false);
+    stream2.cancel();
+    const second = await iterator.next();
+    expect(second.done).toBe(true);
+    release();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DashScope realtime STT adapter
+// ---------------------------------------------------------------------------
+
+describe('DashScope realtime STT adapter', () => {
+  it('sends run-task, streams partial/final, finalizes trailing text, and reopens lazily', async () => {
+    const state = {
+      auth: [] as string[],
+      runTasks: [] as Array<Record<string, unknown>>,
+      binaries: [] as Buffer[],
+      secondConnectionBinaries: [] as Buffer[],
+      finishTasks: 0,
+      connections: 0,
+    };
+
+    const server = await createTestServer((socket, request) => {
+      const connectionIndex = state.connections++;
+      state.auth.push(asString(request.headers.authorization) ?? '');
+      let taskId = '';
+      let binaryCount = 0;
+
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) {
+          const frame = rawToBuffer(data);
+          state.binaries.push(frame);
+          if (connectionIndex === 0) {
+            binaryCount += 1;
+            if (binaryCount === 1) {
+              sendJson(socket, sttResult(taskId, '你', false));
+            } else if (binaryCount === 2) {
+              sendJson(socket, sttResult(taskId, '你好', true));
+            } else if (binaryCount === 3) {
+              sendJson(socket, sttResult(taskId, '未完', false));
+            }
+          } else {
+            state.secondConnectionBinaries.push(frame);
+          }
+          return;
+        }
+
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          state.runTasks.push(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'finish-task') {
+          state.finishTasks += 1;
+          sendJson(socket, { header: { task_id: taskId, event: 'task-finished' } });
+        }
+      });
+    });
+
+    const partials: string[] = [];
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    const errors: Error[] = [];
+    const provider = createStreamingSTTProvider('dashscope', {
+      apiKey: 'test-key',
+      baseUrl: server.url,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onPartial: (text) => partials.push(text),
+      onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      expect(state.auth[0]).toBe('Bearer test-key');
+      expect(state.runTasks).toHaveLength(1);
+      const runPayload = asRecord(state.runTasks[0].payload);
+      expect(runPayload?.task_group).toBe('audio');
+      expect(runPayload?.task).toBe('asr');
+      expect(runPayload?.function).toBe('recognition');
+      expect(runPayload?.model).toBe('paraformer-realtime-v2');
+      const params = asRecord(runPayload?.parameters);
+      expect(params?.format).toBe('pcm');
+      expect(params?.sample_rate).toBe(16_000);
+      expect(params?.language_hints).toEqual(['zh']);
+      expect(typeof params?.max_sentence_silence).toBe('number');
+
+      session.pushPcm(Buffer.from([1, 2]));
+      await waitFor(() => partials.length === 1);
+      expect(partials).toEqual(['你']);
+
+      session.pushPcm(Buffer.from([3, 4]));
+      await waitFor(() => finals.length === 1);
+      expect(finals[0]).toEqual({ text: '你好', utteranceId: '1' });
+
+      session.pushPcm(Buffer.from([5, 6]));
+      await waitFor(() => partials.length === 2);
+      expect(partials[1]).toBe('未完');
+
+      session.endUtterance();
+      await waitFor(() => finals.length === 2 && state.finishTasks === 1);
+      expect(finals[1]).toEqual({ text: '未完', utteranceId: '2' });
+
+      session.pushPcm(Buffer.from([7, 8]));
+      await waitFor(
+        () => state.runTasks.length === 2 && state.secondConnectionBinaries.length === 1,
+      );
+      expect(state.auth[1]).toBe('Bearer test-key');
+      expect(state.secondConnectionBinaries[0]).toEqual(Buffer.from([7, 8]));
+
+      await session.close();
+      session.pushPcm(Buffer.from([9]));
+      session.endUtterance();
+      await sleep(30);
+      expect(state.runTasks).toHaveLength(2);
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('discards text and reopens on the next frame after cancelUtterance', async () => {
+    const state = {
+      runTasks: 0,
+      secondConnectionBinaries: [] as Buffer[],
+      connections: 0,
+    };
+    const partials: string[] = [];
+    const finals: string[] = [];
+    const errors: Error[] = [];
+
+    const server = await createTestServer((socket) => {
+      const connectionIndex = state.connections++;
+      let taskId = '';
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) {
+          if (connectionIndex === 0) {
+            sendJson(socket, sttResult(taskId, '应丢弃', false));
+          } else {
+            state.secondConnectionBinaries.push(rawToBuffer(data));
+          }
+          return;
+        }
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          state.runTasks += 1;
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'finish-task') {
+          // A late result from the cancelled task must be ignored.
+          sendJson(socket, sttResult(taskId, '应丢弃', true));
+          sendJson(socket, { header: { task_id: taskId, event: 'task-finished' } });
+        }
+      });
+    });
+
+    const provider = createStreamingSTTProvider('dashscope', {
+      apiKey: 'test-key',
+      baseUrl: server.url,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onPartial: (text) => partials.push(text),
+      onFinal: (text) => finals.push(text),
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      session.pushPcm(Buffer.from([1, 2]));
+      await waitFor(() => partials.length === 1);
+      expect(partials[0]).toBe('应丢弃');
+
+      session.cancelUtterance();
+      session.pushPcm(Buffer.from([3, 4]));
+      await waitFor(() => state.runTasks === 2 && state.secondConnectionBinaries.length === 1);
+      await sleep(20);
+      expect(finals).toEqual([]);
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('maps runtime task-failed to onError', async () => {
+    const server = await createTestServer((socket) => {
+      let taskId = '';
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) {
+          sendJson(socket, {
+            header: {
+              task_id: taskId,
+              event: 'task-failed',
+              error_code: 'InvalidParameter',
+              error_message: 'boom',
+            },
+            payload: {},
+          });
+          return;
+        }
+        const msg = parseJson(data);
+        if (headerAction(msg) === 'run-task') {
+          taskId = taskIdOf(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        }
+      });
+    });
+
+    const errors: Error[] = [];
+    const provider = createStreamingSTTProvider('dashscope', {
+      apiKey: 'test-key',
+      baseUrl: server.url,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onFinal: () => undefined,
+      onError: (err) => errors.push(err),
+    });
+
+    try {
+      session.pushPcm(Buffer.from([1, 2]));
+      await waitFor(() => errors.length === 1);
+      expect(errors[0].message).toContain('InvalidParameter');
+      expect(errors[0].message).toContain('boom');
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
+  it('rejects initial open on connection close or task failure before task-started', async () => {
+    const closingServer = await createTestServer((socket) => {
+      socket.close();
+    });
+    const providerA = createStreamingSTTProvider('dashscope', {
+      apiKey: 'test-key',
+      baseUrl: closingServer.url,
+      openTimeoutMs: 2_000,
+    });
+    try {
+      await expect(providerA.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
+        /closed before task started/,
+      );
+    } finally {
+      await closingServer.close();
+    }
+
+    const failingServer = await createTestServer((socket) => {
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        if (headerAction(msg) !== 'run-task') return;
+        sendJson(socket, {
+          header: {
+            task_id: taskIdOf(msg),
+            event: 'task-failed',
+            error_code: 'InvalidApiKey',
+            error_message: 'bad key',
+          },
+          payload: {},
+        });
+      });
+    });
+    const providerB = createStreamingSTTProvider('dashscope', {
+      apiKey: 'bad-key',
+      baseUrl: failingServer.url,
+      openTimeoutMs: 2_000,
+    });
+    try {
+      await expect(providerB.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
+        /InvalidApiKey/,
+      );
+    } finally {
+      await failingServer.close();
+    }
+
+    const noKeyProvider = createStreamingSTTProvider('dashscope', { baseUrl: 'ws://127.0.0.1:1' });
+    await expect(noKeyProvider.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
+      /apiKey/,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DashScope TTS adapter
+// ---------------------------------------------------------------------------
+
+describe('DashScope TTS adapter', () => {
+  it('sends run-task/continue-task/finish-task and streams PCM chunks', async () => {
+    const state = {
+      auth: [] as string[],
+      runTasks: [] as Array<Record<string, unknown>>,
+      continues: [] as string[],
+      finishTasks: 0,
+      closedSockets: 0,
+    };
+
+    const server = await createTestServer((socket, request) => {
+      state.auth.push(asString(request.headers.authorization) ?? '');
+      let taskId = '';
+      socket.on('close', () => {
+        state.closedSockets += 1;
+      });
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          state.runTasks.push(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'continue-task') {
+          const text = asString(asRecord(asRecord(msg.payload)?.input)?.text) ?? '';
+          state.continues.push(text);
+          socket.send(text === '你好' ? Buffer.from([1, 2]) : Buffer.from([3, 4]));
+        } else if (action === 'finish-task') {
+          state.finishTasks += 1;
+          socket.send(Buffer.from([5, 6]));
+          sendJson(socket, { header: { task_id: taskId, event: 'task-finished' } });
+        }
+      });
+    });
+
+    const provider = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: server.url,
+      model: 'cosyvoice-v2',
+      voice: 'longxiaochun_v2',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+      yield '世界';
+    }
+
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    try {
+      const chunks = await collectChunks(stream.chunks);
+      expect(Buffer.concat(chunks)).toEqual(Buffer.from([1, 2, 3, 4, 5, 6]));
+
+      expect(state.auth[0]).toBe('Bearer tts-key');
+      expect(state.continues).toEqual(['你好', '世界']);
+      expect(state.finishTasks).toBe(1);
+      const runPayload = asRecord(state.runTasks[0].payload);
+      expect(runPayload?.task_group).toBe('audio');
+      expect(runPayload?.task).toBe('tts');
+      expect(runPayload?.function).toBe('SpeechSynthesizer');
+      expect(runPayload?.model).toBe('cosyvoice-v2');
+      const params = asRecord(runPayload?.parameters);
+      expect(params?.text_type).toBe('PlainText');
+      expect(params?.format).toBe('pcm');
+      expect(params?.sample_rate).toBe(24_000);
+      expect(params?.voice).toBe('longxiaochun_v2');
+
+      await waitFor(() => state.closedSockets === 1);
+    } finally {
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('cancel aborts the stream and socket promptly', async () => {
+    const state = {
+      continues: [] as string[],
+      closedSockets: 0,
+    };
+    const server = await createTestServer((socket) => {
+      let taskId = '';
+      socket.on('close', () => {
+        state.closedSockets += 1;
+      });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'continue-task') {
+          const text = asString(asRecord(asRecord(msg.payload)?.input)?.text) ?? '';
+          state.continues.push(text);
+          socket.send(Buffer.from([1, 2, 3, 4]));
+        }
+      });
+    });
+
+    const provider = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: server.url,
+      model: 'cosyvoice-v2',
+      voice: 'longxiaochun_v2',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    async function* slowText(): AsyncGenerator<string> {
+      yield '第一段';
+      await gate;
+      yield '第二段';
+    }
+
+    const stream = await provider.synthesizeStream(slowText(), TTS_STREAM_OPTS);
+    try {
+      const iterator = stream.chunks[Symbol.asyncIterator]();
+      const first = await iterator.next();
+      expect(first.done).toBe(false);
+      expect(first.value).toEqual(Buffer.from([1, 2, 3, 4]));
+
+      stream.cancel();
+      const second = await iterator.next();
+      expect(second.done).toBe(true);
+      await waitFor(() => state.closedSockets === 1);
+      expect(state.continues).toEqual(['第一段']);
+    } finally {
+      release();
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('maps task-failed to a chunks error', async () => {
+    const server = await createTestServer((socket) => {
+      let taskId = '';
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'continue-task') {
+          sendJson(socket, {
+            header: {
+              task_id: taskId,
+              event: 'task-failed',
+              error_code: 'RateLimit',
+              error_message: 'too many requests',
+            },
+            payload: {},
+          });
+        }
+      });
+    });
+
+    const provider = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: server.url,
+      model: 'cosyvoice-v2',
+      voice: 'longxiaochun_v2',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    try {
+      await expect(collectChunks(stream.chunks)).rejects.toThrow(/RateLimit/);
+    } finally {
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('closes cleanly when the server hangs up after finish-task without task-finished', async () => {
+    const server = await createTestServer((socket) => {
+      let taskId = '';
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'continue-task') {
+          socket.send(Buffer.from([7, 8]));
+        } else if (action === 'finish-task') {
+          socket.close();
+        }
+      });
+    });
+
+    const provider = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: server.url,
+      model: 'cosyvoice-v2',
+      voice: 'longxiaochun_v2',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 1_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    try {
+      const chunks = await collectChunks(stream.chunks);
+      expect(Buffer.concat(chunks)).toEqual(Buffer.from([7, 8]));
+    } finally {
+      stream.cancel();
+      await server.close();
+    }
+  });
+
+  it('rejects on open failure, missing credentials, and never hangs on a silent server', async () => {
+    const closingServer = await createTestServer((socket) => {
+      socket.close();
+    });
+    const providerA = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: closingServer.url,
+      model: 'cosyvoice-v2',
+      openTimeoutMs: 2_000,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+    try {
+      await expect(providerA.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
+        /closed before task started/,
+      );
+    } finally {
+      await closingServer.close();
+    }
+
+    const silentServer = await createTestServer((socket) => {
+      socket.on('message', () => {
+        // Never send task-started.
+      });
+    });
+    const providerB = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: silentServer.url,
+      model: 'cosyvoice-v2',
+      openTimeoutMs: 50,
+    });
+    try {
+      await expect(providerB.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
+        /timed out/,
+      );
+    } finally {
+      await silentServer.close();
+    }
+
+    const noKey = createTTSProvider('dashscope', { model: 'cosyvoice-v2' });
+    await expect(noKey.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(/apiKey/);
+    const noModel = createTTSProvider('dashscope', { apiKey: 'tts-key' });
+    await expect(noModel.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(/model/);
+  });
+
+  it('errors instead of hanging when task-finished never arrives', async () => {
+    const server = await createTestServer((socket) => {
+      let taskId = '';
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const action = headerAction(msg);
+        if (action === 'run-task') {
+          taskId = taskIdOf(msg);
+          sendJson(socket, { header: { task_id: taskId, event: 'task-started' } });
+        } else if (action === 'continue-task') {
+          socket.send(Buffer.from([9, 10]));
+        } else if (action === 'finish-task') {
+          // Never send task-finished.
+        }
+      });
+    });
+
+    const provider = createTTSProvider('dashscope', {
+      apiKey: 'tts-key',
+      baseUrl: server.url,
+      model: 'cosyvoice-v2',
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 50,
+    });
+    async function* text(): AsyncGenerator<string> {
+      yield '你好';
+    }
+
+    const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+    try {
+      await expect(collectChunks(stream.chunks)).rejects.toThrow(/timed out/);
+    } finally {
+      stream.cancel();
+      await server.close();
+    }
+  });
+});

@@ -1,0 +1,67 @@
+import { z } from 'zod';
+
+/**
+ * Zod schema for the `voice:` config section (see
+ * MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md §11.8).
+ *
+ * Provider-neutral: `provider` is an opaque adapter id, model/voice/endpoint
+ * values come from config, and nothing here hardcodes a vendor or region.
+ */
+const sttSectionSchema = z
+  .object({
+    provider: z.string().min(1),
+    model: z.string(),
+    apiKey: z.string().optional(),
+    baseUrl: z.string().optional(),
+    region: z.string().optional(),
+    language: z.string().optional(),
+  })
+  // Keep adapter-specific tuning fields (timeouts, maxSentenceSilence, ...)
+  // instead of stripping them; provider ids stay opaque strings.
+  .passthrough();
+
+const ttsSectionSchema = z
+  .object({
+    provider: z.string().min(1),
+    model: z.string().optional(),
+    voice: z.string().optional(),
+    apiKey: z.string().optional(),
+    baseUrl: z.string().optional(),
+    region: z.string().optional(),
+    sampleRate: z.coerce.number().int().positive().default(24000),
+  })
+  .passthrough();
+
+const fillerSectionSchema = z.object({
+  enabled: z.boolean().default(true),
+  firstDelayMs: z.coerce.number().int().nonnegative().default(900),
+  progressIntervalMs: z.coerce.number().int().positive().default(12000),
+  maxPerTurn: z.coerce.number().int().nonnegative().default(3),
+});
+
+const outputSectionSchema = z.object({
+  filler: fillerSectionSchema.default({}),
+  maxSpeakChars: z.coerce.number().int().positive().default(1200),
+  speakQuestions: z.boolean().default(true),
+  speakApprovalNotice: z.boolean().default(true),
+  answerQuestionsByVoice: z.enum(['options', 'all', 'off']).default('options'),
+  voiceApproval: z.boolean().default(false),
+});
+
+export const voiceSectionSchema = z.object({
+  enabled: z.boolean().default(false),
+  mode: z.enum(['cascade']).default('cascade'),
+  language: z.string().default('zh-CN'),
+  endpointSilenceMs: z.coerce.number().int().positive().default(500),
+  minSpeechMs: z.coerce.number().int().nonnegative().default(200),
+  maxUtteranceMs: z.coerce.number().int().positive().default(60000),
+  idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
+  maxCallSeconds: z.coerce.number().int().positive().default(1800),
+  onHangup: z.enum(['continue', 'abort']).default('continue'),
+  voiceModelRef: z.string().default(''),
+  stt: sttSectionSchema.optional(),
+  tts: ttsSectionSchema.optional(),
+  output: outputSectionSchema.default({}),
+});
+
+export type VoiceConfig = z.infer<typeof voiceSectionSchema>;

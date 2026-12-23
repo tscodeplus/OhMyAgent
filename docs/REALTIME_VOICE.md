@@ -1,0 +1,119 @@
+# Realtime Voice (MVP: cascade voice conversation)
+
+The voice MVP adds a full-duplex experience over the existing WebUI chat session:
+
+```
+microphone PCM -> /ws/voice -> streaming STT -> AgentService turn -> streaming TTS -> speaker
+```
+
+The Agent turn is the same turn the chat uses (same session, history, tools,
+approvals, questions and persisted transcript); the voice layer only decides
+what is spoken, when to emit fillers and how barge-in works. Reasoning,
+thinking tokens, tool arguments and raw errors are never spoken — the user hears
+a short filler ("let me check") and sees details in the chat.
+
+## Enable it
+
+1. Configure a streaming STT and streaming TTS provider in `config.yaml`
+   (or through env interpolation):
+
+```yaml
+voice:
+  enabled: true
+  language: zh-CN
+  stt:
+    provider: dashscope
+    model: paraformer-realtime-v2
+    apiKey: ${DASHSCOPE_API_KEY}
+    region: cn-beijing # or set baseUrl to override the endpoint
+    language: zh-CN
+  tts:
+    provider: dashscope
+    model: cosyvoice-v2
+    voice: longxiaochun_v2
+    apiKey: ${DASHSCOPE_API_KEY}
+    region: cn-beijing
+    sampleRate: 24000
+  output:
+    answerQuestionsByVoice: options
+    voiceApproval: false
+```
+
+`provider` is an adapter id resolved by the provider registry; model, voice,
+baseUrl and region are configuration values, not hardcoded assumptions. The
+`dashscope` adapters are the first implementation (tested against the Beijing
+region); add another adapter under `src/media-providers/{stt,tts}/adapters/`
+and register it in the corresponding factory to switch vendors without touching
+`src/voice/`.
+
+2. Start the gateway (`pnpm dev`) and open the WebUI over HTTPS or
+   `http://localhost` (browsers block microphone capture on plain remote HTTP).
+
+3. Select a chat session; a phone button appears next to the composer when
+   `/api/voice/status` reports `enabled: true`. Click it, allow microphone
+   access and talk. Click the red button or use the floating panel to hang up /
+   mute; the panel also shows live ASR/caption text and has a text fallback box
+   if voice fails.
+
+`voice.enabled` is read live on each new call and status request, so a config
+hot reload applies when opening the next call without restarting the gateway
+(reload the WebUI page to refresh the voice button visibility). With no
+`voice:` section the subsystem is inert: no provider connection is created and
+`/ws/voice` refuses upgrades.
+
+### Local plumbing test without credentials
+
+The built-in `mock` providers let you exercise the protocol/audio path locally
+without vendor keys:
+
+```yaml
+voice:
+  enabled: true
+  stt: { provider: mock, model: mock-stt }
+  tts: { provider: mock, sampleRate: 24000 }
+```
+
+The mock STT emits a fixed transcript on endpoint and the mock TTS emits short
+silence frames; it verifies the socket/UI/turn plumbing, not speech recognition.
+Use a real streaming provider for an actual conversation.
+
+## Behaviour
+
+- **One session, one turn.** Voice turns reuse the WebUI session and its
+  concurrency rules: a turn already running is steered, an explicit stop word
+  ("停/取消/stop/cancel") aborts it; barge-in only flushes playback.
+- **Speech output policy.** Answer text is sanitized (markdown/code/tables/URLs
+  stripped, code blocks replaced by a short "code is on screen" notice), split
+  into clauses for low-latency TTS, with thinking/tool/progress fillers capped
+  per turn and cancelled as soon as real answer text arrives.
+- **Approvals stay on screen.** Voice only announces that a confirmation card is
+  waiting; spoken "yes/同意" is not accepted as approval — click the card.
+- **Questions can be answered by voice.** The question and up to four options
+  are read aloud (options as A/B/C...); a spoken option label/value/letter/
+  ordinal is mapped to the option and resolved through the normal question
+  endpoint. Ambiguous or unmatched answers prompt again instead of guessing.
+- **Persistence.** The final user transcript is stored once with
+  `metadata.modality = 'voice'` (call/utterance id, STT provider/model,
+  duration); assistant text is persisted by the existing message persister.
+  Partial ASR, filler audio, captions and tool narration are never stored. No
+  new table or schema migration was added.
+- **Transport.** The browser talks only to the gateway's own `/ws/voice`
+  WebSocket (token auth via query, one call per session, 256 KiB payload cap,
+  binary PCM frames); provider secrets stay server-side. WebRTC/LiveKit/Pipecat
+  are intentionally not part of this MVP.
+
+## Tests
+
+```bash
+pnpm exec vitest run tests/voice          # voice pipeline + gateway/server
+pnpm -C ui exec vitest run src/lib/voice  # pure frontend audio/protocol/VAD
+pnpm typecheck
+pnpm lint
+```
+
+Manual E2E needs a real provider key and a browser with HTTPS/localhost:
+start a call, speak a question, barge in during a long answer, exercise a tool
+call (filler + silent progress), hang up and verify the chat history. The voice
+call summary is logged (`voice call ended`) with speech/ASR/turn/audio timings
+for latency tuning; see `MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md` for the full
+design and configuration defaults.

@@ -1,0 +1,294 @@
+/**
+ * Voice gateway routes (MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md §11.5 / §10 R7-R8).
+ *
+ * - `GET /api/voice/status` — enabled/capabilities only, no secrets; reads the
+ *   live config so a hot reload flips the WebUI voice button without restart.
+ * - `GET /ws/voice` upgrade — its own `ws` noServer listener matching only
+ *   `/ws/voice` (Vite HMR and `/ws` are untouched), token verified from the
+ *   query string (`verifyToken`, WebSocket cannot carry Authorization),
+ *   project/session existence validated, then `VoiceService.openCall()`.
+ *
+ * Registered after the WebSocketManager exists so voice turns can broadcast
+ * `agent_turn_complete` through the normal WebUI push channel.
+ */
+
+import type { FastifyInstance } from 'fastify';
+import type Database from 'better-sqlite3';
+import { WebSocketServer } from 'ws';
+import type { WebSocket } from 'ws';
+import { verifyToken } from '../webui-auth.js';
+import type { AppConfig } from '../types.js';
+import type { ProjectStore } from './project-store.js';
+import {
+  VoiceServiceError,
+  type VoiceCallHandle,
+  type VoiceService,
+  type VoiceServiceLogger,
+} from '../../voice/service.js';
+import type { VoiceSocketLike } from '../../voice/types.js';
+
+export const VOICE_WS_PATH = '/ws/voice';
+/** Control frames are small JSON; audio frames are ~1–2 KiB. 256 KiB is generous. */
+export const VOICE_WS_MAX_PAYLOAD_BYTES = 256 * 1024;
+
+export interface VoiceRouteConfig {
+  voiceService?: VoiceService;
+  /** Live config getter (`loadConfig()` in production). */
+  getConfig: () => AppConfig;
+  projectStore: ProjectStore;
+  db: Database.Database;
+  logger?: VoiceServiceLogger;
+}
+
+interface UpgradeSocket {
+  write(data: string): unknown;
+  destroy(): void;
+}
+
+function rejectUpgrade(socket: UpgradeSocket, status: number, reason: string, code: string): void {
+  const body = JSON.stringify({ error: code, message: reason });
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\n` +
+        'Connection: close\r\n' +
+        'Content-Type: application/json\r\n' +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+        '\r\n' +
+        body,
+    );
+  } catch {
+    /* socket already gone */
+  }
+  socket.destroy();
+}
+
+function toBuffer(data: unknown): Buffer {
+  if (Buffer.isBuffer(data)) return data;
+  if (Array.isArray(data)) return Buffer.concat(data as Buffer[]);
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return Buffer.from(String(data));
+}
+
+/** Validate the session row exists under the requested project (no cross-project injection). */
+function validateSession(
+  db: Database.Database,
+  sessionId: string,
+  projectId: string,
+): 'ok' | 'missing' | 'mismatch' | 'unavailable' {
+  try {
+    const row = db.prepare('SELECT project_id FROM sessions WHERE id = ?').get(sessionId) as
+      { project_id?: string | null } | undefined;
+    if (!row) return 'missing';
+    if (row.project_id !== projectId) return 'mismatch';
+    return 'ok';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig): void {
+  const logger = cfg.logger;
+
+  // ── Status: enabled + provider-neutral capabilities, never secrets ──
+  app.get('/api/voice/status', async (_request, reply) => {
+    const voice = cfg.getConfig().voice;
+    const enabled = voice?.enabled === true;
+    return reply.send({
+      enabled,
+      capabilities: {
+        protocol: 1,
+        mode: voice?.mode ?? 'cascade',
+        inputFormat: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
+        outputFormat: {
+          encoding: 'pcm_s16le',
+          sampleRate: voice?.tts?.sampleRate ?? 24000,
+          channels: 1,
+        },
+        voiceApproval: false,
+        endpointSilenceMs: voice?.endpointSilenceMs ?? 500,
+        minSpeechMs: voice?.minSpeechMs ?? 200,
+        speakQuestions: voice?.output?.speakQuestions ?? true,
+        answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
+        sttConfigured: Boolean(voice?.stt?.provider),
+        ttsConfigured: Boolean(voice?.tts?.provider),
+      },
+    });
+  });
+
+  // ── /ws/voice upgrade (noServer so other Upgrade paths pass through) ──
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: VOICE_WS_MAX_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+  });
+
+  app.server.on('upgrade', (request, socket, head) => {
+    // A malformed Host/URL would throw inside the upgrade listener and take the
+    // whole gateway down (top-level uncaughtException exits) — guard first.
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (url.pathname !== VOICE_WS_PATH) return;
+
+    const token = url.searchParams.get('token') || '';
+    if (!verifyToken(token)) {
+      rejectUpgrade(socket, 401, 'Unauthorized', 'unauthorized');
+      return;
+    }
+
+    const voice = cfg.getConfig().voice;
+    if (!voice?.enabled) {
+      rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_disabled');
+      return;
+    }
+    const voiceService = cfg.voiceService;
+    if (!voiceService) {
+      rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_unavailable');
+      return;
+    }
+
+    const projectId = url.searchParams.get('projectId') || '';
+    const sessionId = url.searchParams.get('sessionId') || '';
+    if (!projectId || !sessionId) {
+      rejectUpgrade(socket, 400, 'Bad Request', 'missing_project_or_session');
+      return;
+    }
+
+    if (!cfg.projectStore.getById(projectId)) {
+      rejectUpgrade(socket, 404, 'Not Found', 'project_not_found');
+      return;
+    }
+    const sessionState = validateSession(cfg.db, sessionId, projectId);
+    if (sessionState === 'missing') {
+      rejectUpgrade(socket, 404, 'Not Found', 'session_not_found');
+      return;
+    }
+    if (sessionState === 'mismatch') {
+      rejectUpgrade(socket, 403, 'Forbidden', 'session_project_mismatch');
+      return;
+    }
+    if (sessionState === 'unavailable') {
+      rejectUpgrade(socket, 503, 'Service Unavailable', 'session_lookup_failed');
+      return;
+    }
+    if (voiceService.hasActiveCallForSession(sessionId)) {
+      rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      let call: VoiceCallHandle;
+      try {
+        call = voiceService.openCall(ws as unknown as VoiceSocketLike, { projectId, sessionId });
+      } catch (err) {
+        const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
+        const message = err instanceof Error ? err.message : String(err);
+        logger?.warn({ err, projectId, sessionId }, '[voice] Failed to open call');
+        try {
+          ws.send(JSON.stringify({ type: 'error', code, message, recoverable: false }));
+        } catch {
+          /* socket already gone */
+        }
+        try {
+          ws.close(1011, code);
+        } catch {
+          /* already closed */
+        }
+        return;
+      }
+
+      wireVoiceSocket(ws, call, logger);
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, 'server_shutdown');
+      } catch {
+        /* already closed */
+      }
+    }
+    try {
+      wss.close();
+    } catch {
+      /* already closed */
+    }
+    try {
+      await cfg.voiceService?.closeAll();
+    } catch (err) {
+      logger?.warn({ err }, '[voice] closeAll failed during shutdown');
+    }
+  });
+}
+
+/**
+ * Wire one WebSocket to its VoiceCallSession.
+ *
+ * JSON control frames are serialized through a promise chain so two messages
+ * keep arrival order; every promise has a catch (no floating rejections — an
+ * unhandled rejection exits the gateway). Binary frames go straight to the
+ * session's PCM sink. close/error funnel into an idempotent dispose.
+ */
+function wireVoiceSocket(ws: WebSocket, call: VoiceCallHandle, logger?: VoiceServiceLogger): void {
+  let jsonChain: Promise<void> = Promise.resolve();
+  const enqueueJson = (msg: unknown): void => {
+    jsonChain = jsonChain
+      .then(() => call.handleJson(msg))
+      .catch((err) => {
+        logger?.warn({ err, callId: call.callId }, '[voice] handleJson failed');
+      });
+  };
+
+  ws.on('message', (data, isBinary) => {
+    if (isBinary) {
+      try {
+        call.handleBinary(toBuffer(data));
+      } catch (err) {
+        logger?.warn({ err, callId: call.callId }, '[voice] handleBinary failed');
+      }
+      return;
+    }
+    let msg: unknown;
+    try {
+      msg = JSON.parse(toBuffer(data).toString('utf8'));
+    } catch {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'error',
+            code: 'bad_message',
+            message: 'Malformed JSON control frame',
+            recoverable: true,
+          }),
+        );
+      } catch {
+        /* socket already gone */
+      }
+      return;
+    }
+    enqueueJson(msg);
+  });
+
+  let disposed = false;
+  const dispose = (reason: string): void => {
+    if (disposed) return;
+    disposed = true;
+    call.dispose(reason).catch((err) => {
+      logger?.warn({ err, callId: call.callId }, '[voice] call dispose failed');
+    });
+  };
+
+  ws.on('close', () => dispose('ws_close'));
+  ws.on('error', (err) => {
+    logger?.warn({ err, callId: call.callId }, '[voice] WebSocket error');
+    dispose('ws_error');
+  });
+}

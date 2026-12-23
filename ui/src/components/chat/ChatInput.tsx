@@ -23,6 +23,7 @@ import type { ChatActivity } from '../../state/chat-stream-store';
 import { useChatSending } from '../../state/useChatStream';
 import { useRunningTasks } from '../../state/bot-progress';
 import ActivityDock from './ActivityDock';
+import VoiceCallButton from '../voice/VoiceCallButton';
 import {
   clearComposer,
   composerKey,
@@ -1837,6 +1838,9 @@ export default function ChatInput({
 
           {/* Corner buttons — bottom-right inside the textarea */}
           <div className="absolute right-1 bottom-1.5 flex items-center gap-1">
+            {/* Voice call (only renders when the gateway reports voice enabled) */}
+            <VoiceCallButton projectId={projectId} sessionId={sessionId} />
+
             {/* Attachment button — unified style: no border when idle, blue
               background + white icon while the native file-picker dialog is
               open (same active style as the slash button). The dialog steals

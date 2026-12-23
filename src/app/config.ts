@@ -13,6 +13,7 @@ import {
   SESSION_ROWS_MIN,
 } from '../notes/output-budget.js';
 import { DEFAULT_MCP_SECTION, MCP_SERVER_NAME_PATTERN } from '../mcp/config.js';
+import { voiceSectionSchema } from '../voice/config.js';
 import { envBool } from '../shared/env.js';
 import { ConfigError } from '../shared/errors.js';
 import { THINKING_POLICIES } from '../agent/reasoning-levels.js';
@@ -707,6 +708,11 @@ export const configSchema = z.object({
   // keeps a config.yaml without `archive:` fully inert.
   archive: archiveSectionSchema.optional(),
   judge: judgeSectionSchema.optional(),
+  // Voice dialogue subsystem (MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md §11.8).
+  // `.optional()` keeps a config.yaml without `voice:` inert: voice stays
+  // disabled (no provider connections/cache; status reports disabled and the
+  // upgrade rejects). Defaults live in voiceSectionSchema.
+  voice: voiceSectionSchema.optional(),
   // Same again for the bot layer: `.optional()` on both keys is what makes an
   // absent section mean "the layer does not exist" (§17.1) instead of
   // "enabled with empty items".

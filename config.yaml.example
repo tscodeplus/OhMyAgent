@@ -743,3 +743,40 @@ channels:
 # ui_language: en                # en | zh-CN
 # log_level: info                # fatal | error | warn | info | debug | trace
 # setup_wizard_done: false       # Set by the WebUI first-run wizard
+
+# --- Realtime Voice (cascade: streaming STT -> Agent turn -> streaming TTS) ---
+# Disabled/absent by default. Configure a streaming STT and streaming TTS
+# provider; provider/model/endpoint/region are configurable (provider-neutral).
+# The WebUI shows a voice call button only while enabled.
+# voice:
+#   enabled: false
+#   mode: cascade                  # only cascade is implemented
+#   language: zh-CN
+#   endpointSilenceMs: 500
+#   maxCallSeconds: 1800
+#   onHangup: continue             # continue | abort
+#   voiceModelRef: ''              # optional model ref, empty = session/default model
+#   stt:
+#     provider: dashscope          # adapter id (test baseline; or "mock" for plumbing)
+#     model: paraformer-realtime-v2
+#     apiKey: ${DASHSCOPE_API_KEY}
+#     region: cn-beijing           # or baseUrl; override for your endpoint
+#     language: zh-CN
+#   tts:
+#     provider: dashscope
+#     model: cosyvoice-v2
+#     voice: longxiaochun_v2
+#     apiKey: ${DASHSCOPE_API_KEY}
+#     region: cn-beijing
+#     sampleRate: 24000
+#   output:
+#     filler:
+#       enabled: true
+#       firstDelayMs: 900
+#       progressIntervalMs: 12000
+#       maxPerTurn: 3
+#     maxSpeakChars: 1200
+#     speakQuestions: true
+#     speakApprovalNotice: true
+#     answerQuestionsByVoice: options   # options | all | off
+#     voiceApproval: false              # approval still requires a UI click

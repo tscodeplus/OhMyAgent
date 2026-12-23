@@ -1,0 +1,1346 @@
+/**
+ * VoiceCallSession — state machine for one cascade voice call
+ * (listening → thinking → speaking → listening, plus waiting_user for
+ * approvals/questions).
+ *
+ * Coordinates WebSocket protocol v1, streaming STT, output policy, TTS queue
+ * and the host's turn runner. It never resolves approvals by voice and never
+ * holds global config; all provider/model choices arrive through config.
+ */
+
+import type {
+  StreamingSTTCallbacks,
+  StreamingSTTProvider,
+  StreamingSTTSession,
+} from '../media-providers/stt/streaming.js';
+import type { TTSProvider } from '../media-providers/tts/types.js';
+import type { VoiceConfig } from './config.js';
+import {
+  VoiceOutputPolicy,
+  parseVoiceQuestionOptions,
+  type VoicePolicyOutput,
+} from './output-policy.js';
+import { TtsQueue } from './tts-queue.js';
+import type {
+  AudioFormat,
+  VoiceCallState,
+  VoiceLogger,
+  VoiceServerMessage,
+  VoiceSocketLike,
+  VoiceTurnHandle,
+  VoiceTurnRequest,
+  VoiceTurnRunner,
+  VoiceTurnTapEvent,
+  VoiceUserQuestionOption,
+} from './types.js';
+
+export interface VoiceCallSessionDeps {
+  callId: string;
+  projectId: string;
+  sessionId: string;
+  ws: VoiceSocketLike;
+  config: VoiceConfig;
+  sttProvider: StreamingSTTProvider;
+  ttsProvider: TTSProvider;
+  turnRunner: VoiceTurnRunner;
+  sttProviderId?: string;
+  sttModel?: string;
+  logger?: VoiceLogger;
+}
+
+export const QUESTION_TTL_MS = 5 * 60_000;
+
+const STOP_INTENT_RE =
+  /^(?:停(?:下|止|一下)?|别(?:说|讲)了|不要(?:说|讲)了|取消(?:掉)?|算了|stop|cancel)[吧啊呀了。.!！\s]*$/i;
+const APPROVAL_CONSENT_RE =
+  /\b(?:approve|approved|confirm|confirmed|yes|ok|okay)\b|同意|批准|允许|确认/i;
+
+const DEFAULT_INPUT_FORMAT: AudioFormat = {
+  encoding: 'pcm_s16le',
+  sampleRate: 16000,
+  channels: 1,
+};
+
+// ---------------------------------------------------------------------------
+// Voice question-option answer mapping (decision ③)
+// ---------------------------------------------------------------------------
+
+export type VoiceQuestionMatch =
+  | { status: 'matched'; index: number; option: VoiceUserQuestionOption }
+  | { status: 'ambiguous'; candidates: VoiceUserQuestionOption[] }
+  | { status: 'unmatched' };
+
+export function normalizeVoiceAnswerText(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+const CN_DIGITS: Record<string, number> = {
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+function parseChineseNumber(text: string): number | undefined {
+  if (!text) return undefined;
+  if (text === '十') return 10;
+  if (text.length === 1) return CN_DIGITS[text];
+  if (text.startsWith('十')) {
+    const ones = CN_DIGITS[text.slice(1)];
+    return ones ? 10 + ones : undefined;
+  }
+  const tenIndex = text.indexOf('十');
+  if (tenIndex > 0 && tenIndex === text.length - 2) {
+    const tens = CN_DIGITS[text[0]];
+    const ones = CN_DIGITS[text[tenIndex + 1]];
+    return tens && ones ? tens * 10 + ones : undefined;
+  }
+  if (text.endsWith('十') && text.length === 2) {
+    const tens = CN_DIGITS[text[0]];
+    return tens ? tens * 10 : undefined;
+  }
+  return undefined;
+}
+
+const EN_NUMBER_WORDS: Record<string, number> = {
+  first: 1,
+  second: 2,
+  third: 3,
+  fourth: 4,
+  fifth: 5,
+  sixth: 6,
+  seventh: 7,
+  eighth: 8,
+  ninth: 9,
+  tenth: 10,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function answerCandidates(normalized: string): string[] {
+  const out = new Set<string>();
+  if (!normalized) return [];
+  out.add(normalized);
+  const leadingStripped = normalized.replace(
+    /^(?:我)?(?:选择的是|选择|选的是|选|就选|就要|要|是|回答|答案|选项|option|choose|answer)/,
+    '',
+  );
+  if (leadingStripped) out.add(leadingStripped);
+  const trailingStripped = leadingStripped.replace(
+    /(?:就行|就可以|好了|吧|啊|呀|了|的|谢谢)+$/,
+    '',
+  );
+  if (trailingStripped) out.add(trailingStripped);
+  return [...out];
+}
+
+function parseOptionIndexFromNormalized(
+  normalized: string,
+  optionCount: number,
+): number | undefined {
+  const candidates = answerCandidates(normalized);
+  for (const cand of candidates) {
+    if (!cand) continue;
+
+    const letter =
+      /^(?:选|选项|选择|就选|就要|要|是|就|我选|我选择|回答|答案|option|answer|choice|choose|letter)?([a-z])(?:项|选项|个|号)?$/.exec(
+        cand,
+      );
+    if (letter) {
+      const idx = letter[1].charCodeAt(0) - 97;
+      if (idx >= 0 && idx < optionCount) return idx;
+    }
+
+    const digits =
+      /^(?:选|选项|选择|就选|就要|要|是|就|我选|我选择|回答|答案|第|option|number|choice)?(?:第)?([0-9]+)(?:个|项|条|号|选项)?$/.exec(
+        cand,
+      );
+    if (digits) {
+      const n = Number.parseInt(digits[1], 10);
+      const idx = n - 1;
+      if (idx >= 0 && idx < optionCount) return idx;
+    }
+
+    const chinese =
+      /^(?:选|选项|选择|就选|就要|要|是|就|我选|我选择|回答|答案|第|option|number|choice)?(?:第)?([一二两三四五六七八九十]+)(?:个|项|条|号|选项)?$/.exec(
+        cand,
+      );
+    if (chinese) {
+      const n = parseChineseNumber(chinese[1]);
+      if (n !== undefined) {
+        const idx = n - 1;
+        if (idx >= 0 && idx < optionCount) return idx;
+      }
+    }
+
+    const word = cand.replace(/^(?:the|option|number|choice)/, '');
+    const n = EN_NUMBER_WORDS[word];
+    if (n !== undefined) {
+      const idx = n - 1;
+      if (idx >= 0 && idx < optionCount) return idx;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Match a voice transcript against a pending question's options.
+ * Direct label/value matches win; ambiguous duplicates return `ambiguous`;
+ * letters/ordinals ("A", "选 B", "第一个", "第2个", "option 1") map by index.
+ */
+export function matchQuestionAnswer(
+  transcript: string,
+  options: readonly VoiceUserQuestionOption[],
+): VoiceQuestionMatch {
+  if (!options.length) return { status: 'unmatched' };
+  const normalized = normalizeVoiceAnswerText(transcript);
+  if (!normalized) return { status: 'unmatched' };
+  const candidates = answerCandidates(normalized);
+
+  const hits: number[] = [];
+  options.forEach((option, index) => {
+    const labels = [option.label, option.value]
+      .map((value) => normalizeVoiceAnswerText(value))
+      .filter(Boolean);
+    if (labels.some((label) => candidates.includes(label))) hits.push(index);
+  });
+  if (hits.length > 0) {
+    if (hits.length === 1) {
+      return { status: 'matched', index: hits[0], option: options[hits[0]] };
+    }
+    const uniqueValues = new Set(hits.map((index) => options[index].value));
+    if (uniqueValues.size === 1) {
+      return { status: 'matched', index: hits[0], option: options[hits[0]] };
+    }
+    return { status: 'ambiguous', candidates: hits.map((index) => options[index]) };
+  }
+
+  const index = parseOptionIndexFromNormalized(normalized, options.length);
+  if (index !== undefined) {
+    return { status: 'matched', index, option: options[index] };
+  }
+  return { status: 'unmatched' };
+}
+
+// ---------------------------------------------------------------------------
+// UI copy for session-level speech (zh-CN / en)
+// ---------------------------------------------------------------------------
+
+interface SessionCopy {
+  approvalReminder: string;
+  questionExpired: string;
+  questionConfirmation: (label: string) => string;
+  questionRecorded: string;
+  questionAmbiguous: (candidates: VoiceUserQuestionOption[]) => string;
+  questionRepeat: (options: VoiceUserQuestionOption[]) => string;
+  asrError: string;
+  ttsError: string;
+  agentError: string;
+}
+
+function sessionCopy(language?: string): SessionCopy {
+  if (language?.toLowerCase().startsWith('en')) {
+    return {
+      approvalReminder: 'Please confirm this action on the screen. Voice approval is not accepted.',
+      questionExpired: 'That question has expired.',
+      questionConfirmation: (label) => `Okay, ${label}.`,
+      questionRecorded: "Okay, I've noted your answer.",
+      questionAmbiguous: (candidates) =>
+        `I didn't catch that. Do you mean ${candidates
+          .slice(0, 4)
+          .map((option) => option.label)
+          .join(', ')}? Please say an option letter or choose on the screen.`,
+      questionRepeat: (options) =>
+        options.length > 0
+          ? "I didn't catch that. Please say the option letter, or choose it on the screen."
+          : 'Please say that again, or enter your answer on the screen.',
+      asrError: 'Speech recognition is temporarily unavailable. You can type instead.',
+      ttsError: 'Audio playback failed; the reply is on the screen.',
+      agentError: 'The assistant could not complete this turn.',
+    };
+  }
+  return {
+    approvalReminder: '请在屏幕上确认这个操作，语音不能直接批准。',
+    questionExpired: '这个问题已经过期了。',
+    questionConfirmation: (label) => `好的，选${label}。`,
+    questionRecorded: '好的，我记下你的回答了。',
+    questionAmbiguous: (candidates) =>
+      `我没听清，你是指${candidates
+        .slice(0, 4)
+        .map((option) => option.label)
+        .join('、')}吗？请说选项字母，或者在屏幕上选择。`,
+    questionRepeat: (options) =>
+      options.length > 0
+        ? '我没听清，请说选项字母，或者直接在屏幕上点选。'
+        : '请再说一次，或者在屏幕上输入回答。',
+    asrError: '语音识别暂时不可用，稍后可以重试，或者直接打字。',
+    ttsError: '语音播放失败了，回复已经放在屏幕上。',
+    agentError: '助手没能完成这一轮处理，详情在屏幕上。',
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function fieldString(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function isSessionBusyError(err: unknown): boolean {
+  const rec = isRecord(err) ? err : {};
+  const name = typeof rec.name === 'string' ? rec.name : '';
+  const code = typeof rec.code === 'string' ? rec.code : '';
+  const message = err instanceof Error ? err.message : String(err);
+  const text = `${name} ${code} ${message}`.toLowerCase();
+  return (
+    text.includes('sessionbusy') ||
+    text.includes('session_busy') ||
+    text.includes('session busy') ||
+    code === 'SESSION_BUSY'
+  );
+}
+
+function isValidAudioFormat(value: unknown): value is AudioFormat {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.encoding === 'string' &&
+    value.encoding.toLowerCase() === 'pcm_s16le' &&
+    typeof value.sampleRate === 'number' &&
+    Number.isFinite(value.sampleRate) &&
+    value.sampleRate > 0 &&
+    value.channels === 1
+  );
+}
+
+interface PendingQuestion {
+  requestId: string;
+  question: string;
+  options: VoiceUserQuestionOption[];
+  receivedAt: number;
+}
+
+interface CurrentTurn {
+  turnId: string;
+  utteranceId: string;
+  done: Promise<void>;
+}
+
+export class VoiceCallSession {
+  private readonly deps: VoiceCallSessionDeps;
+  private readonly logger?: VoiceLogger;
+  private readonly copy: SessionCopy;
+  private readonly ttsQueue: TtsQueue;
+  private readonly policy: VoiceOutputPolicy;
+
+  private state: VoiceCallState = 'listening';
+  private started = false;
+  private disposed = false;
+  private disposePromise?: Promise<void>;
+  private muted = false;
+
+  private inputFormat: AudioFormat = { ...DEFAULT_INPUT_FORMAT };
+  private outputFormat: AudioFormat = {
+    encoding: 'pcm_s16le',
+    sampleRate: 24000,
+    channels: 1,
+  };
+
+  private sttSession?: StreamingSTTSession;
+  private currentTurn?: CurrentTurn;
+  private pendingQuestion?: PendingQuestion;
+  private pendingApproval?: { requestId: string };
+
+  private startTimer?: ReturnType<typeof setTimeout>;
+  private maxCallTimer?: ReturnType<typeof setTimeout>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private utteranceTimer?: ReturnType<typeof setTimeout>;
+  private utteranceStartedAt?: number;
+  private utteranceSeq = 0;
+  private systemSeq = 0;
+
+  private readonly routeTasks = new Set<Promise<void>>();
+  private readonly detachedTasks = new Set<Promise<void>>();
+
+  // Lightweight call telemetry (§11.10) logged once on dispose.
+  private readonly callStartedAt: number;
+  private speechEndTs?: number;
+  private asrFinalTs?: number;
+  private turnStartTs?: number;
+  private firstTextDeltaTs?: number;
+  private firstAudioTs?: number;
+  private bargeInCount = 0;
+  private fillerCount = 0;
+  private errorCodes: string[] = [];
+
+  constructor(deps: VoiceCallSessionDeps) {
+    this.deps = deps;
+    this.logger = deps.logger;
+    this.copy = sessionCopy(deps.config.language);
+    this.callStartedAt = Date.now();
+
+    const sampleRate = deps.config.tts?.sampleRate ?? 24000;
+    this.ttsQueue = new TtsQueue({
+      provider: deps.ttsProvider,
+      sendJson: (msg) => this.sendJson(msg),
+      sendBinary: (chunk) => this.sendBinary(chunk),
+      getBufferedAmount: () => {
+        try {
+          return deps.ws.bufferedAmount ?? 0;
+        } catch {
+          return 0;
+        }
+      },
+      voice: deps.config.tts?.voice,
+      sampleRate,
+      logger: this.logger,
+      onError: (err) => {
+        this.logger?.error?.('voice TTS provider error', err);
+        if (!this.disposed) this.sendError('tts_error', this.copy.ttsError, true);
+      },
+      onIdle: () => this.handleQueueIdle(),
+    });
+
+    this.policy = new VoiceOutputPolicy({
+      output: deps.config.output,
+      language: deps.config.language,
+      logger: this.logger,
+      segmentIdPrefix: `seg-${deps.callId}`,
+      sink: (delta) => this.handlePolicyOutput(delta),
+    });
+
+    // A socket that upgrades but never sends call.start must not hold the
+    // per-session call slot forever (idle/maxCall timers start only after STT
+    // opens). Give the client a bounded window to send call.start.
+    this.startTimer = setTimeout(() => {
+      this.startTimer = undefined;
+      if (!this.started && !this.disposed) this.fireDispose('start_timeout');
+    }, 15_000);
+    this.startTimer.unref?.();
+  }
+
+  getState(): VoiceCallState {
+    return this.state;
+  }
+
+  // -------------------------------------------------------------------------
+  // Public transport entry points
+  // -------------------------------------------------------------------------
+
+  async handleJson(msg: unknown): Promise<void> {
+    let raw: unknown = msg;
+    if (typeof raw === 'string') {
+      try {
+        raw = JSON.parse(raw);
+      } catch {
+        this.sendError('invalid_message', 'Invalid JSON message', true);
+        return;
+      }
+    }
+    if (!isRecord(raw)) {
+      this.sendError('invalid_message', 'Message must be a JSON object', true);
+      return;
+    }
+    const type = raw.type;
+    if (typeof type !== 'string') {
+      this.sendError('invalid_message', 'Message type is required', true);
+      return;
+    }
+    if (this.disposed && type !== 'call.end') return;
+    if (type !== 'call.start') this.touchActivity();
+
+    switch (type) {
+      case 'call.start':
+        await this.handleCallStart(raw);
+        return;
+      case 'speech.start':
+        if (!this.requireStarted()) return;
+        if (this.state === 'speaking') this.handleBargeIn('speech.start');
+        if (!this.muted) this.armUtteranceTimer();
+        return;
+      case 'speech.end':
+        if (!this.requireStarted()) return;
+        this.speechEndTs = Date.now();
+        this.clearUtteranceTimer();
+        this.forceEndUtterance();
+        return;
+      case 'barge_in':
+        if (this.disposed) return;
+        this.handleBargeIn('barge_in');
+        return;
+      case 'mute': {
+        const muted = raw.muted;
+        if (typeof muted !== 'boolean') {
+          this.sendError('invalid_message', 'mute requires a boolean muted field', true);
+          return;
+        }
+        this.muted = muted;
+        return;
+      }
+      case 'text': {
+        if (!this.requireStarted()) return;
+        const text = typeof raw.text === 'string' ? raw.text.trim() : '';
+        if (!text) return;
+        const utteranceId = `text-${++this.utteranceSeq}`;
+        try {
+          await this.routeTranscript(text, utteranceId, { source: 'text' });
+        } catch (err) {
+          this.logger?.error?.('voice text route failed', err);
+          this.sendError('agent_error', this.copy.agentError, true);
+        }
+        return;
+      }
+      case 'call.end':
+        await this.dispose('client_hangup');
+        return;
+      default:
+        this.sendError('invalid_message', `Unsupported message type: ${type}`, true);
+        return;
+    }
+  }
+
+  handleBinary(frame: Buffer): void {
+    if (this.disposed || !this.started || this.muted) return;
+    if (!this.sttSession) return;
+    const chunk = Buffer.isBuffer(frame) ? frame : Buffer.from(frame);
+    if (chunk.length === 0) return;
+    this.touchActivity();
+    this.armUtteranceTimer();
+    try {
+      this.sttSession.pushPcm(chunk);
+    } catch (err) {
+      this.logger?.warn?.('voice STT pushPcm failed', err);
+      this.sendError('asr_error', this.copy.asrError, true);
+    }
+  }
+
+  async dispose(reason: string): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.disposed = true;
+    this.disposePromise = this.performDispose(reason);
+    return this.disposePromise;
+  }
+
+  // -------------------------------------------------------------------------
+  // call.start / STT lifecycle
+  // -------------------------------------------------------------------------
+
+  private async handleCallStart(msg: Record<string, unknown>): Promise<void> {
+    this.clearStartTimer();
+    if (this.started) {
+      this.sendError('invalid_message', 'Call already started', true);
+      return;
+    }
+    const validation = this.validateCallStart(msg);
+    if (!validation.ok) {
+      this.sendError('invalid_message', validation.message, false);
+      return;
+    }
+    const ttsSampleRate = this.deps.config.tts?.sampleRate ?? validation.outputFormat.sampleRate;
+    this.inputFormat = { ...validation.inputFormat, channels: 1 };
+    this.outputFormat = {
+      ...validation.outputFormat,
+      encoding: 'pcm_s16le',
+      channels: 1,
+      sampleRate: ttsSampleRate,
+    };
+    this.ttsQueue.setSampleRate(ttsSampleRate);
+    this.ttsQueue.setVoice(validation.voice ?? this.deps.config.tts?.voice);
+    this.started = true;
+    this.muted = false;
+    this.state = 'listening';
+
+    const callbacks: StreamingSTTCallbacks = {
+      onPartial: (text) => this.onSttPartial(text),
+      onFinal: (text, meta) => this.onSttFinal(text, meta),
+      onError: (err) => this.onSttError(err),
+      onOpen: () => {},
+    };
+
+    let session: StreamingSTTSession;
+    try {
+      session = await this.deps.sttProvider.open(
+        {
+          model: this.deps.config.stt?.model ?? '',
+          language: this.deps.config.stt?.language ?? this.deps.config.language,
+          sampleRate: 16000,
+          channels: 1,
+        },
+        callbacks,
+      );
+    } catch (err) {
+      this.logger?.error?.('voice STT open failed', err);
+      if (!this.disposed) {
+        this.sendError('asr_error', errorMessage(err) || this.copy.asrError, false);
+      }
+      await this.dispose('stt_open_failed');
+      return;
+    }
+    if (this.disposed) {
+      try {
+        await session.close();
+      } catch (err) {
+        this.logger?.warn?.('voice STT close after dispose failed', err);
+      }
+      return;
+    }
+    this.sttSession = session;
+    this.sendJson({
+      type: 'ready',
+      callId: this.deps.callId,
+      state: this.state,
+      inputFormat: this.inputFormat,
+      outputFormat: this.outputFormat,
+    });
+    this.armMaxCallTimer();
+    this.armIdleTimer();
+  }
+
+  private validateCallStart(
+    msg: Record<string, unknown>,
+  ):
+    | { ok: true; inputFormat: AudioFormat; outputFormat: AudioFormat; voice?: string }
+    | { ok: false; message: string } {
+    if (msg.protocol !== 1) {
+      return { ok: false, message: 'Unsupported protocol version (expected 1)' };
+    }
+    if (msg.mode !== 'cascade') {
+      return { ok: false, message: 'Unsupported voice mode (expected cascade)' };
+    }
+    if (!isValidAudioFormat(msg.inputFormat)) {
+      return { ok: false, message: 'Invalid inputFormat (expected pcm_s16le mono)' };
+    }
+    if (msg.inputFormat.sampleRate !== 16000) {
+      return { ok: false, message: 'Unsupported inputFormat.sampleRate (expected 16000)' };
+    }
+    if (!isValidAudioFormat(msg.outputFormat)) {
+      return { ok: false, message: 'Invalid outputFormat (expected pcm_s16le mono)' };
+    }
+    if (msg.voice !== undefined && typeof msg.voice !== 'string') {
+      return { ok: false, message: 'voice must be a string when provided' };
+    }
+    return {
+      ok: true,
+      inputFormat: msg.inputFormat,
+      outputFormat: msg.outputFormat,
+      ...(typeof msg.voice === 'string' ? { voice: msg.voice } : {}),
+    };
+  }
+
+  private requireStarted(): boolean {
+    if (this.disposed || !this.started || !this.sttSession) {
+      this.sendError('invalid_message', 'call.start is required before this message', true);
+      return false;
+    }
+    return true;
+  }
+
+  private onSttPartial(text: string): void {
+    if (this.disposed || !this.started) return;
+    if (typeof text !== 'string') return;
+    this.touchActivity();
+    this.sendJson({ type: 'asr.partial', text });
+  }
+
+  private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
+    if (this.disposed || !this.started) return;
+    this.clearUtteranceTimer();
+    const trimmed = (text ?? '').trim();
+    const utteranceId =
+      typeof meta?.utteranceId === 'string' && meta.utteranceId
+        ? meta.utteranceId
+        : `utt-${++this.utteranceSeq}`;
+    if (!trimmed) return;
+    this.asrFinalTs = Date.now();
+    this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
+    const durationMs = this.takeUtteranceDuration();
+    this.touchActivity();
+    this.trackRoute(
+      this.routeTranscript(trimmed, utteranceId, {
+        source: 'stt',
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      }),
+    );
+  }
+
+  private onSttError(err: unknown): void {
+    if (this.disposed) return;
+    this.logger?.warn?.('voice STT error', err);
+    this.sendError('asr_error', this.copy.asrError, true);
+  }
+
+  private forceEndUtterance(): void {
+    if (this.disposed || !this.sttSession) return;
+    try {
+      this.sttSession.endUtterance();
+    } catch (err) {
+      this.logger?.warn?.('voice STT endUtterance failed', err);
+      this.sendError('asr_error', this.copy.asrError, true);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Barge-in / mute / state helpers
+  // -------------------------------------------------------------------------
+
+  private handleBargeIn(trigger: string): void {
+    if (this.disposed) return;
+    this.bargeInCount++;
+    this.logger?.debug?.('voice barge-in', { trigger });
+    this.policy.onBargeIn();
+    this.ttsQueue.flush();
+    this.setState('listening');
+    // barge-in never aborts the Agent turn; it only stops playback.
+  }
+
+  private setState(next: VoiceCallState): void {
+    if (this.state === next) return;
+    this.state = next;
+    if (this.started && !this.disposed) {
+      this.sendJson({ type: 'state', state: next });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Transcript routing
+  // -------------------------------------------------------------------------
+
+  private trackRoute(promise: Promise<void>): void {
+    const tracked = promise.catch((err) => {
+      try {
+        this.logger?.error?.('voice route task failed', err);
+      } catch {
+        // ignore logger failure
+      }
+      if (!this.disposed) {
+        this.sendError('agent_error', this.copy.agentError, true);
+      }
+    });
+    this.routeTasks.add(tracked);
+  }
+
+  private trackDetached(promise: Promise<void>): void {
+    const tracked = promise.catch((err) => {
+      try {
+        this.logger?.error?.('voice background task failed', err);
+      } catch {
+        // ignore logger failure
+      }
+    });
+    this.detachedTasks.add(tracked);
+  }
+
+  private async routeTranscript(
+    text: string,
+    utteranceId: string,
+    meta: { source: 'stt' | 'text'; durationMs?: number },
+  ): Promise<void> {
+    if (this.disposed) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.touchActivity();
+
+    let active = false;
+    try {
+      active = Boolean(await this.deps.turnRunner.isTurnActive(this.deps.sessionId));
+    } catch (err) {
+      this.logger?.warn?.('voice isTurnActive failed', err);
+      active = Boolean(this.currentTurn);
+    }
+    if (this.disposed) return;
+
+    // A whole-utterance stop command wins even while a question/approval is
+    // pending (e.g. "取消" aborts the paused turn and rejects its cards).
+    if (active && STOP_INTENT_RE.test(trimmed)) {
+      try {
+        await this.deps.turnRunner.abort(this.deps.sessionId);
+      } catch (err) {
+        this.logger?.error?.('voice abort failed', err);
+        if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
+      }
+      this.pendingApproval = undefined;
+      this.pendingQuestion = undefined;
+      this.ttsQueue.flush();
+      this.setState('listening');
+      return;
+    }
+
+    // Approvals are never resolved by voice; only swallow consent-like phrases
+    // so an accidental "同意" cannot steer a paused turn into rejecting it.
+    if (this.pendingApproval && APPROVAL_CONSENT_RE.test(trimmed)) {
+      this.speakSystemNotice(this.copy.approvalReminder);
+      return;
+    }
+
+    const answerMode = this.deps.config.output.answerQuestionsByVoice;
+    if (this.pendingQuestion && answerMode !== 'off') {
+      await this.handlePendingQuestionAnswer(trimmed);
+      return;
+    }
+
+    if (active) {
+      const clientMsgId = `voice-${this.deps.callId}-${utteranceId}`;
+      const steerMetadata = this.voiceMessageMetadata(utteranceId, meta.durationMs);
+      let steered = false;
+      try {
+        steered = Boolean(
+          await this.deps.turnRunner.steer(
+            this.deps.sessionId,
+            trimmed,
+            clientMsgId,
+            steerMetadata,
+          ),
+        );
+      } catch (err) {
+        this.logger?.warn?.('voice steer failed', err);
+        if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
+        return;
+      }
+      if (this.disposed) return;
+      if (!steered) {
+        this.sendError('busy', 'Unable to steer the active turn', true);
+        return;
+      }
+      if (this.state === 'listening') this.setState('thinking');
+      return;
+    }
+
+    await this.startAgentTurn(trimmed, utteranceId, meta);
+  }
+
+  private voiceMessageMetadata(utteranceId: string, durationMs?: number): Record<string, unknown> {
+    const sttProvider = this.deps.sttProviderId ?? this.deps.config.stt?.provider;
+    const sttModel = this.deps.sttModel ?? this.deps.config.stt?.model;
+    return {
+      modality: 'voice',
+      voiceCallId: this.deps.callId,
+      utteranceId,
+      ...(sttProvider ? { sttProvider } : {}),
+      ...(sttModel ? { sttModel } : {}),
+      ...(typeof durationMs === 'number' ? { durationMs } : {}),
+    };
+  }
+
+  private async startAgentTurn(
+    transcript: string,
+    utteranceId: string,
+    meta: { source: 'stt' | 'text'; durationMs?: number },
+  ): Promise<void> {
+    if (this.disposed) return;
+    if (this.currentTurn) {
+      this.sendError('busy', 'A turn is already active', true);
+      return;
+    }
+    this.clearIdleTimer();
+    this.turnStartTs = Date.now();
+    this.setState('thinking');
+    this.policy.onTurnStart();
+
+    const sttProvider = this.deps.sttProviderId ?? this.deps.config.stt?.provider;
+    const sttModel = this.deps.sttModel ?? this.deps.config.stt?.model;
+    const req: VoiceTurnRequest = {
+      sessionId: this.deps.sessionId,
+      projectId: this.deps.projectId,
+      callId: this.deps.callId,
+      utteranceId,
+      transcript,
+      onEvent: (evt) => this.handleTurnTapEvent(evt),
+    };
+    if (sttProvider !== undefined) req.sttProvider = sttProvider;
+    if (sttModel !== undefined) req.sttModel = sttModel;
+    if (meta.durationMs !== undefined) req.durationMs = meta.durationMs;
+
+    let handle: VoiceTurnHandle;
+    try {
+      handle = await this.deps.turnRunner.startTurn(req);
+    } catch (err) {
+      if (this.disposed) return;
+      if (isSessionBusyError(err)) {
+        const clientMsgId = `voice-${this.deps.callId}-${utteranceId}`;
+        let steered = false;
+        try {
+          steered = Boolean(
+            await this.deps.turnRunner.steer(this.deps.sessionId, transcript, clientMsgId),
+          );
+        } catch (steerErr) {
+          this.logger?.warn?.('voice busy fallback steer failed', steerErr);
+        }
+        if (steered) {
+          this.setState('thinking');
+          return;
+        }
+        this.policy.onAborted();
+        this.sendError('busy', 'A turn is already active', true);
+        this.setState('listening');
+        return;
+      }
+      this.logger?.error?.('voice startTurn failed', err);
+      this.policy.onAborted();
+      this.sendError('agent_error', errorMessage(err) || this.copy.agentError, true);
+      this.setState('listening');
+      this.armIdleTimer();
+      return;
+    }
+
+    if (this.disposed) {
+      if (this.deps.config.onHangup === 'abort') {
+        try {
+          await this.deps.turnRunner.abort(this.deps.sessionId);
+        } catch (err) {
+          this.logger?.warn?.('voice abort after hangup failed', err);
+        }
+      }
+      return;
+    }
+
+    this.currentTurn = { turnId: handle.turnId, utteranceId, done: handle.done };
+    this.clearIdleTimer();
+    this.sendJson({ type: 'turn.start', turnId: handle.turnId, utteranceId });
+
+    const turnId = handle.turnId;
+    const doneTask = handle.done.then(
+      () => {
+        try {
+          this.onTurnFinished(turnId);
+        } catch (err) {
+          this.logger?.warn?.('voice onTurnFinished failed', err);
+        }
+      },
+      (err) => {
+        this.logger?.error?.('voice turn failed', err);
+        if (!this.disposed) {
+          this.policy.onAborted();
+          this.sendError('agent_error', errorMessage(err) || this.copy.agentError, true);
+          try {
+            this.onTurnFinished(turnId);
+          } catch (finishErr) {
+            this.logger?.warn?.('voice onTurnFinished failed', finishErr);
+          }
+        }
+      },
+    );
+    this.trackDetached(doneTask);
+  }
+
+  // -------------------------------------------------------------------------
+  // Pending user_question voice answer mapping
+  // -------------------------------------------------------------------------
+
+  private async resolveUserQuestion(requestId: string, answer: string): Promise<boolean> {
+    const resolver = this.deps.turnRunner.resolveUserQuestion;
+    if (typeof resolver !== 'function') {
+      this.logger?.warn?.('voice turnRunner has no resolveUserQuestion');
+      return false;
+    }
+    try {
+      return Boolean(
+        await resolver.call(this.deps.turnRunner, this.deps.sessionId, requestId, answer),
+      );
+    } catch (err) {
+      this.logger?.warn?.('voice resolveUserQuestion failed', err);
+      return false;
+    }
+  }
+
+  private async handlePendingQuestionAnswer(text: string): Promise<void> {
+    const pending = this.pendingQuestion;
+    if (!pending) return;
+    if (Date.now() - pending.receivedAt > QUESTION_TTL_MS) {
+      this.pendingQuestion = undefined;
+      this.speakSystemNotice(this.copy.questionExpired);
+      return;
+    }
+
+    const match = matchQuestionAnswer(text, pending.options);
+    if (match.status === 'matched') {
+      const resolved = await this.resolveUserQuestion(pending.requestId, match.option.value);
+      if (this.disposed) return;
+      this.pendingQuestion = undefined;
+      this.speakSystemNotice(
+        resolved ? this.copy.questionConfirmation(match.option.label) : this.copy.questionExpired,
+      );
+      return;
+    }
+
+    const mode = this.deps.config.output.answerQuestionsByVoice;
+    if (mode === 'all' && pending.options.length === 0 && text.trim()) {
+      const resolved = await this.resolveUserQuestion(pending.requestId, text.trim());
+      if (this.disposed) return;
+      this.pendingQuestion = undefined;
+      this.speakSystemNotice(resolved ? this.copy.questionRecorded : this.copy.questionExpired);
+      return;
+    }
+
+    // Ambiguous / unmatched: speak a short prompt, stay on the question, and
+    // never start a new agent turn for a failed answer.
+    if (this.disposed) return;
+    this.speakSystemNotice(
+      match.status === 'ambiguous'
+        ? this.copy.questionAmbiguous(match.candidates)
+        : this.copy.questionRepeat(pending.options),
+    );
+  }
+
+  private speakSystemNotice(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed || this.disposed) return;
+    this.setState('speaking');
+    this.sendJson({ type: 'caption', text: trimmed, final: true });
+    this.ttsQueue.enqueue({ kind: 'notice', text: trimmed });
+  }
+
+  // -------------------------------------------------------------------------
+  // Turn tap → output policy → TTS queue
+  // -------------------------------------------------------------------------
+
+  private handleTurnTapEvent(evt: VoiceTurnTapEvent): void {
+    if (this.disposed || !evt || typeof evt.type !== 'string') return;
+    this.policy.onEvent(evt);
+    if (this.disposed) return;
+
+    switch (evt.type) {
+      case 'approval_required': {
+        const requestId = fieldString(evt, 'requestId', 'approvalId', 'approval_id') ?? 'approval';
+        this.pendingApproval = { requestId };
+        this.setState('waiting_user');
+        break;
+      }
+      case 'approval_resolved': {
+        const requestId = fieldString(evt, 'requestId', 'approvalId', 'approval_id');
+        if (!this.pendingApproval || !requestId || this.pendingApproval.requestId === requestId) {
+          this.pendingApproval = undefined;
+        }
+        if (!this.pendingApproval && !this.pendingQuestion) {
+          this.setState(this.currentTurn ? 'thinking' : 'listening');
+        }
+        break;
+      }
+      case 'user_question': {
+        const requestId = fieldString(evt, 'requestId', 'request_id') ?? '';
+        const question = fieldString(evt, 'question') ?? '';
+        this.pendingQuestion = {
+          requestId,
+          question,
+          options: parseVoiceQuestionOptions(evt.options),
+          receivedAt: Date.now(),
+        };
+        this.setState('waiting_user');
+        break;
+      }
+      case 'user_question_resolved': {
+        const requestId = fieldString(evt, 'requestId', 'request_id');
+        if (!this.pendingQuestion || !requestId || this.pendingQuestion.requestId === requestId) {
+          this.pendingQuestion = undefined;
+        }
+        if (!this.pendingApproval && !this.pendingQuestion) {
+          this.setState(this.currentTurn ? 'thinking' : 'listening');
+        }
+        break;
+      }
+      case 'aborted': {
+        this.pendingApproval = undefined;
+        this.pendingQuestion = undefined;
+        this.ttsQueue.flush();
+        this.setState('listening');
+        break;
+      }
+      case 'error': {
+        const errText = fieldString(evt, 'error', 'message') ?? '';
+        if (/^aborted$/i.test(errText.trim())) {
+          this.pendingApproval = undefined;
+          this.pendingQuestion = undefined;
+          this.ttsQueue.flush();
+          this.setState('listening');
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private handlePolicyOutput(delta: VoicePolicyOutput): void {
+    if (this.disposed) return;
+    switch (delta.kind) {
+      case 'speak': {
+        const text = delta.text.trim();
+        if (!text) return;
+        if (this.firstTextDeltaTs === undefined) this.firstTextDeltaTs = Date.now();
+        this.setState('speaking');
+        this.sendJson({ type: 'caption', text, final: delta.finalChunk ?? false });
+        this.ttsQueue.enqueue({ kind: 'answer', text, segmentId: delta.segmentId });
+        break;
+      }
+      case 'notice': {
+        const text = delta.text.trim();
+        if (!text) return;
+        this.setState('speaking');
+        this.sendJson({ type: 'caption', text, final: true });
+        this.ttsQueue.enqueue({ kind: 'notice', text, segmentId: delta.segmentId });
+        break;
+      }
+      case 'filler': {
+        const text = delta.text.trim();
+        if (!text) return;
+        this.fillerCount++;
+        this.setState('speaking');
+        this.ttsQueue.enqueue({ kind: 'filler', text });
+        break;
+      }
+      case 'waitUser':
+        // State is set to waiting_user by the tap event handler; nothing to play.
+        break;
+      default:
+        break;
+    }
+    if (this.firstAudioTs === undefined && delta.kind !== 'waitUser') {
+      this.firstAudioTs = Date.now();
+    }
+  }
+
+  private handleQueueIdle(): void {
+    if (this.disposed) return;
+    if (this.state !== 'speaking') return;
+    if (this.pendingApproval || this.pendingQuestion) {
+      this.setState('waiting_user');
+      return;
+    }
+    this.setState(this.currentTurn ? 'thinking' : 'listening');
+  }
+
+  private onTurnFinished(turnId: string): void {
+    if (this.currentTurn?.turnId === turnId) this.currentTurn = undefined;
+    if (this.disposed) return;
+    this.armIdleTimer();
+    if (this.pendingApproval || this.pendingQuestion) {
+      this.setState('waiting_user');
+      return;
+    }
+    if (this.state === 'speaking' && this.ttsQueue.isActive()) {
+      // Let the queue's idle callback move the state once audio finishes.
+      return;
+    }
+    this.setState('listening');
+  }
+
+  // -------------------------------------------------------------------------
+  // Timers & lifecycle
+  // -------------------------------------------------------------------------
+
+  private touchActivity(): void {
+    this.armIdleTimer();
+  }
+
+  private armMaxCallTimer(): void {
+    this.clearMaxCallTimer();
+    const seconds = this.deps.config.maxCallSeconds;
+    if (!(seconds > 0) || this.disposed) return;
+    this.maxCallTimer = setTimeout(() => {
+      this.maxCallTimer = undefined;
+      this.fireDispose('max_call_seconds');
+    }, seconds * 1000);
+    this.maxCallTimer.unref?.();
+  }
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
+    const seconds = this.deps.config.idleTimeoutSec;
+    if (!(seconds > 0) || this.disposed || !this.started || this.currentTurn) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.fireDispose('idle_timeout');
+    }, seconds * 1000);
+    this.idleTimer.unref?.();
+  }
+
+  private armUtteranceTimer(): void {
+    if (this.disposed || !this.started) return;
+    if (this.utteranceStartedAt === undefined) this.utteranceStartedAt = Date.now();
+    if (this.utteranceTimer) return;
+    const ms = this.deps.config.maxUtteranceMs;
+    if (!(ms > 0)) return;
+    this.utteranceTimer = setTimeout(() => {
+      this.utteranceTimer = undefined;
+      this.logger?.debug?.('voice max utterance reached; finalizing');
+      this.forceEndUtterance();
+    }, ms);
+    this.utteranceTimer.unref?.();
+  }
+
+  private takeUtteranceDuration(): number | undefined {
+    if (this.utteranceStartedAt === undefined) return undefined;
+    const durationMs = Math.max(0, Date.now() - this.utteranceStartedAt);
+    this.utteranceStartedAt = undefined;
+    return durationMs;
+  }
+
+  private clearUtteranceTimer(): void {
+    if (this.utteranceTimer) {
+      clearTimeout(this.utteranceTimer);
+      this.utteranceTimer = undefined;
+    }
+  }
+
+  private clearStartTimer(): void {
+    if (this.startTimer) {
+      clearTimeout(this.startTimer);
+      this.startTimer = undefined;
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private clearMaxCallTimer(): void {
+    if (this.maxCallTimer) {
+      clearTimeout(this.maxCallTimer);
+      this.maxCallTimer = undefined;
+    }
+  }
+
+  private fireDispose(reason: string): void {
+    this.trackDetached(this.dispose(reason));
+  }
+
+  private async performDispose(reason: string): Promise<void> {
+    this.clearStartTimer();
+    this.clearMaxCallTimer();
+    this.clearIdleTimer();
+    this.clearUtteranceTimer();
+    try {
+      this.policy.dispose();
+    } catch (err) {
+      this.logger?.warn?.('voice policy dispose failed', err);
+    }
+    try {
+      this.ttsQueue.dispose();
+    } catch (err) {
+      this.logger?.warn?.('voice TTS queue dispose failed', err);
+    }
+
+    const stt = this.sttSession;
+    this.sttSession = undefined;
+    if (stt) {
+      try {
+        await stt.close();
+      } catch (err) {
+        this.logger?.warn?.('voice STT close failed', err);
+      }
+    }
+
+    if (this.deps.config.onHangup === 'abort') {
+      try {
+        const active = this.currentTurn || (await this.safeIsTurnActive());
+        if (active) {
+          await this.deps.turnRunner.abort(this.deps.sessionId);
+        }
+      } catch (err) {
+        this.logger?.warn?.('voice abort on hangup failed', err);
+      }
+    }
+
+    // call.end must precede ws.close so the client knows why the call stopped.
+    try {
+      this.deps.ws.send(JSON.stringify({ type: 'call.end', reason }));
+    } catch (err) {
+      this.logger?.warn?.('voice call.end send failed', err);
+    }
+    try {
+      this.deps.ws.close(1000, reason.slice(0, 120));
+    } catch (err) {
+      this.logger?.warn?.('voice socket close failed', err);
+    }
+
+    await Promise.allSettled([...this.routeTasks]);
+    this.logSummary(reason);
+  }
+
+  private async safeIsTurnActive(): Promise<boolean> {
+    try {
+      return Boolean(await this.deps.turnRunner.isTurnActive(this.deps.sessionId));
+    } catch (err) {
+      this.logger?.warn?.('voice isTurnActive during dispose failed', err);
+      return false;
+    }
+  }
+
+  private logSummary(reason: string): void {
+    const summary = {
+      callId: this.deps.callId,
+      sessionId: this.deps.sessionId,
+      reason,
+      durationMs: Date.now() - this.callStartedAt,
+      speechEndTs: this.speechEndTs,
+      asrFinalTs: this.asrFinalTs,
+      turnStartTs: this.turnStartTs,
+      firstTextDeltaTs: this.firstTextDeltaTs,
+      firstAudioTs: this.firstAudioTs,
+      bargeInCount: this.bargeInCount,
+      fillerCount: this.fillerCount,
+      errorCodes: this.errorCodes,
+    };
+    try {
+      this.logger?.info?.('voice call ended', summary);
+    } catch {
+      // ignore logger failure
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Socket send helpers
+  // -------------------------------------------------------------------------
+
+  private sendJson(msg: VoiceServerMessage): void {
+    if (this.disposed && msg.type !== 'call.end') return;
+    try {
+      this.deps.ws.send(JSON.stringify(msg));
+    } catch (err) {
+      this.logger?.warn?.('voice ws send failed', err);
+    }
+  }
+
+  private sendBinary(chunk: Buffer): void {
+    if (this.disposed) return;
+    try {
+      this.deps.ws.send(chunk);
+    } catch (err) {
+      this.logger?.warn?.('voice ws binary send failed', err);
+    }
+  }
+
+  private sendError(code: string, message: string, recoverable: boolean): void {
+    this.errorCodes.push(code);
+    if (this.errorCodes.length > 20) this.errorCodes.shift();
+    this.sendJson({ type: 'error', code, message, recoverable });
+  }
+}

@@ -20,6 +20,9 @@ import { registerInboxRoutes } from './webui/inbox-routes.js';
 import { registerArchiveRoutes } from './webui/archive-routes.js';
 import { registerSessionDeleteRoutes } from './webui/session-delete-routes.js';
 import { registerChatRoutes, type ChatRouteConfig } from './webui/chat-routes.js';
+import { registerVoiceRoutes } from './webui/voice-routes.js';
+import { WebUIVoiceTurnRunner } from '../voice/turn-runner.js';
+import type { VoiceService } from '../voice/service.js';
 import { registerConfigRoutes } from './webui/config-routes.js';
 import { registerJudgeRoutes } from './webui/judge-routes.js';
 import { registerMcpRoutes } from './webui/mcp-routes.js';
@@ -67,6 +70,8 @@ export interface WebUIRouteConfig {
   liveConfigRef?: { current: AppConfig };
   /** QR session store for channel QR-based configuration flows. */
   qrSessionStore?: QrSessionStore;
+  /** Voice gateway service (inert until `voice.enabled` / a call opens). */
+  voiceService?: VoiceService;
 }
 
 export async function registerWebUIRoutes(
@@ -357,6 +362,40 @@ export async function registerWebUIRoutes(
   wsManager.setLogger(app.log);
   chatConfig.wsManager = wsManager;
   app.register(createWebSocketPlugin(wsManager));
+
+  // 6b. Voice gateway (`/ws/voice` + `/api/voice/status`). Registered AFTER the
+  // WebSocketManager exists so a voice-triggered turn can broadcast
+  // `agent_turn_complete` like any other WebUI turn;
+  //  the turn runner also needs the shared ChatStreamHub created above.
+  //  Routes are always registered (status answers `{enabled:false}` and the
+  //  upgrade rejects clearly while disabled) — no provider is connected until
+  //  a call actually opens.
+  const voiceService = cfg.voiceService ?? cfg.services.voiceService;
+  if (voiceService) {
+    voiceService.setTurnRunner(
+      new WebUIVoiceTurnRunner({
+        agentService: cfg.services.agentService,
+        projectStore,
+        db: cfg.db,
+        logger: app.log,
+        streamHub: chatStreamHub,
+        wsManager,
+        agentManager: cfg.services.agentManager,
+        getConfig: () => cfg.getConfig(),
+        getFooterConfig: () => cfg.getConfig().footer,
+        getShowReasoning: () => cfg.getConfig().showReasoning,
+        userQuestionSenderRegistry: cfg.services.userQuestionSenderRegistry,
+        harnessApprovalRegistry: cfg.services.harnessApprovalRegistry,
+      }),
+    );
+  }
+  registerVoiceRoutes(app, {
+    voiceService,
+    getConfig: () => cfg.getConfig(),
+    projectStore,
+    db: cfg.db,
+    logger: app.log,
+  });
 
   // 7. Register Desktop Bridge WebSocket (for remote tool execution)
   const bridgeRegistry = registerDesktopBridge(app);
