@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { THINKING_POLICIES } from '../agent/reasoning-levels.js';
 
 /**
  * Zod schema for the `voice:` config section (see
@@ -34,7 +35,7 @@ const ttsSectionSchema = z
 
 const fillerSectionSchema = z.object({
   enabled: z.boolean().default(true),
-  firstDelayMs: z.coerce.number().int().nonnegative().default(900),
+  firstDelayMs: z.coerce.number().int().nonnegative().default(500),
   progressIntervalMs: z.coerce.number().int().positive().default(12000),
   maxPerTurn: z.coerce.number().int().nonnegative().default(3),
 });
@@ -59,6 +60,8 @@ export const voiceSectionSchema = z.object({
   maxCallSeconds: z.coerce.number().int().positive().default(1800),
   onHangup: z.enum(['continue', 'abort']).default('continue'),
   voiceModelRef: z.string().default(''),
+  /** Optional thinking policy override for voice turns (e.g. 'low'/'off' for faster first token). */
+  reasoningLevel: z.enum(THINKING_POLICIES).optional(),
   stt: sttSectionSchema.optional(),
   tts: ttsSectionSchema.optional(),
   output: outputSectionSchema.default({}),

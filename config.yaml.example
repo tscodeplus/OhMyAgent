@@ -752,10 +752,11 @@ channels:
 #   enabled: false
 #   mode: cascade                  # only cascade is implemented
 #   language: zh-CN
-#   endpointSilenceMs: 500
+#   endpointSilenceMs: 400
 #   maxCallSeconds: 1800
 #   onHangup: continue             # continue | abort
-#   voiceModelRef: ''              # optional model ref, empty = session/default model
+#   voiceModelRef: ''              # optional voice-only model ref, e.g. a faster chat model
+#   reasoningLevel: low            # optional thinking policy override for voice turns (off | minimal | low | ...)
 #   stt:
 #     provider: dashscope          # adapter id (test baseline; or "mock" for plumbing)
 #     model: paraformer-realtime-v2
@@ -772,7 +773,7 @@ channels:
 #   output:
 #     filler:
 #       enabled: true
-#       firstDelayMs: 900
+#       firstDelayMs: 500             # pre-warmed short filler starts shortly after 500 ms
 #       progressIntervalMs: 12000
 #       maxPerTurn: 3
 #     maxSpeakChars: 1200

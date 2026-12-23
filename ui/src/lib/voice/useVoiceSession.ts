@@ -208,17 +208,21 @@ export function useVoiceSession({
         return;
       }
       if (event.type === 'speech.start') {
+        const serverSpeaking = serverStateRef.current === 'speaking';
         // Local playback can outlive the server's `speaking` state (TTS sends
-        // chunks faster than realtime). Treat speech over buffered audio as a
-        // barge-in too, so the browser flushes the queue and never uploads the
-        // agent's own reply back into STT.
-        if (serverStateRef.current === 'speaking' || playbackRef.current?.isPlaying()) {
+        // chunks faster than realtime). If the server already left `speaking`,
+        // only buffered local audio remains: flush it and treat the utterance
+        // as normal speech (there is no server TTS task left to cancel).
+        if (serverSpeaking) {
           if (!bargeInSentRef.current) {
             bargeInSentRef.current = true;
             flushPlayback();
             sendClientMessage({ type: 'barge_in' });
           }
           return;
+        }
+        if (playbackRef.current?.isBusy()) {
+          flushPlayback();
         }
         if (canUploadAudio(serverStateRef.current) && !speechStartSentRef.current) {
           speechStartSentRef.current = true;
@@ -250,7 +254,7 @@ export function useVoiceSession({
         !readyRef.current ||
         mutedRef.current ||
         !canUploadAudio(serverStateRef.current) ||
-        playbackRef.current?.isPlaying()
+        playbackRef.current?.isBusy()
       ) {
         return;
       }

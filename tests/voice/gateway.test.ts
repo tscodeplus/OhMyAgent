@@ -253,6 +253,40 @@ describe('WebUIVoiceTurnRunner', () => {
     db.close();
   });
 
+  it('applies an explicit voice.reasoningLevel over a session pin', async () => {
+    const { db, projectStore, projectId } = makeProjectStore();
+    const execute = vi.fn(async () => undefined);
+    const agentService = makeAgentService({
+      execute,
+      getSessionReasoningLevel: vi.fn(() => 'high'),
+    });
+    const config = makeConfig();
+    (config.voice as Record<string, unknown>).reasoningLevel = 'low';
+    const runner = new WebUIVoiceTurnRunner({
+      agentService,
+      projectStore,
+      logger: silentLogger,
+      wsManager: { broadcast: vi.fn() } as any,
+      getConfig: () => config,
+    });
+
+    const handle = await runner.startTurn({
+      sessionId: 'sess-reasoning',
+      projectId,
+      callId: 'call-reasoning',
+      utteranceId: 'utt-1',
+      transcript: 'hello',
+      onEvent: vi.fn(),
+    });
+    await handle.done;
+
+    expect(execute).toHaveBeenCalledWith(
+      'hello',
+      expect.objectContaining({ reasoningLevel: 'low' }),
+    );
+    db.close();
+  });
+
   it('handles SessionBusyError by falling back to steer', async () => {
     const { db, projectStore, projectId } = makeProjectStore();
     const sessionId = 'sess-busy';

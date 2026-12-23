@@ -177,3 +177,15 @@ export function fadeInOut(samples: Float32Array, sampleRate: number, fadeMs = 8)
   }
   return samples;
 }
+
+/** Apply a short fade-in only (segment start); no fade-out so streamed chunks stay seamless. */
+export function fadeIn(samples: Float32Array, sampleRate: number, fadeMs = 4): Float32Array {
+  const length = samples.length;
+  if (length < 2 || fadeMs <= 0 || sampleRate <= 0) return samples;
+  const fadeLength = Math.min(Math.floor((sampleRate * fadeMs) / 1000), length);
+  if (fadeLength <= 0) return samples;
+  for (let i = 0; i < fadeLength; i++) {
+    samples[i] = (samples[i] ?? 0) * (i / fadeLength);
+  }
+  return samples;
+}

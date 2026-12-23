@@ -12,13 +12,18 @@ interface FakeSource {
 
 class FakeAudioContext {
   currentTime = 0;
-  sampleRate = 24_000;
+  sampleRate = 48_000;
   destination = {};
   sources: FakeSource[] = [];
-  createBuffer = vi.fn((_channels: number, length: number, rate: number) => ({
-    duration: length / rate,
-    getChannelData: () => ({ set: () => {} }),
-  }));
+  createBuffer = vi.fn((_channels: number, length: number, rate: number) => {
+    const data = new Float32Array(length);
+    return {
+      duration: length / rate,
+      sampleRate: rate,
+      data,
+      getChannelData: () => ({ set: (values: Float32Array) => data.set(values) }),
+    };
+  });
   createBufferSource = vi.fn(() => {
     const source: FakeSource = {
       buffer: null,
@@ -38,8 +43,10 @@ describe('VoicePlaybackQueue.isPlaying', () => {
     const context = new FakeAudioContext();
     const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
     expect(queue.isPlaying()).toBe(false);
+    expect(queue.isBusy()).toBe(false);
 
     queue.beginSegment({ segmentId: 's1', kind: 'answer', sampleRate: 24_000 });
+    expect(queue.isBusy()).toBe(true);
     // 2400 mono s16 samples = 100 ms at 24 kHz.
     queue.pushChunk(new Uint8Array(4800));
     expect(queue.isPlaying()).toBe(true);
@@ -53,6 +60,47 @@ describe('VoicePlaybackQueue.isPlaying', () => {
     expect(queue.isPlaying()).toBe(true);
     queue.flush();
     expect(queue.isPlaying()).toBe(false);
+    expect(queue.isBusy()).toBe(false);
     expect(queue.activeSourceCount).toBe(0);
   });
+
+  it('stays busy while a segment is open even between chunks, then clears on endSegment', () => {
+    const context = new FakeAudioContext();
+    const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+    queue.beginSegment({ segmentId: 's1', kind: 'answer', sampleRate: 24_000 });
+    expect(queue.isPlaying()).toBe(false);
+    expect(queue.isBusy()).toBe(true);
+    queue.endSegment('s1');
+    expect(queue.isBusy()).toBe(false);
+  });
+});
+
+it('keeps chunk boundaries seamless without fading every frame', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  queue.beginSegment({ segmentId: 's1', kind: 'answer', sampleRate: 24000 });
+
+  // Two 10 ms chunks of constant 0.5 amplitude (480 samples / 4800 bytes of PCM16).
+  const pcm = new Int16Array(480).fill(16384);
+  queue.pushChunk(new Uint8Array(pcm.buffer));
+  queue.pushChunk(new Uint8Array(pcm.buffer));
+  expect(context.sources).toHaveLength(2);
+
+  const buffers = context.sources.map(
+    (source) => (source.buffer as { data: Float32Array; sampleRate: number }).data,
+  );
+  const rates = context.sources.map(
+    (source) => (source.buffer as { data: Float32Array; sampleRate: number }).sampleRate,
+  );
+  expect(rates).toEqual([48000, 48000]);
+  // First buffer fades in only at its start; its tail is full amplitude.
+  expect(Math.abs(buffers[0]![0]!)).toBeLessThan(0.1);
+  expect(buffers[0]![buffers[0]!.length - 1]).toBeGreaterThan(0.45);
+  // Second buffer starts at full amplitude (no fade-out/fade-in dip) and is
+  // scheduled immediately after the first at the exact boundary.
+  expect(buffers[1]![0]).toBeGreaterThan(0.45);
+  const firstStart = context.sources[0]!.start.mock.calls[0]![0] as number;
+  const secondStart = context.sources[1]!.start.mock.calls[0]![0] as number;
+  const firstDuration = (context.sources[0]!.buffer as { duration: number }).duration;
+  expect(secondStart).toBeCloseTo(firstStart + firstDuration, 5);
 });

@@ -110,6 +110,40 @@ Use a real streaming provider for an actual conversation.
   binary PCM frames); provider secrets stay server-side. WebRTC/LiveKit/Pipecat
   are intentionally not part of this MVP.
 
+### Latency and audio quality tuning
+
+- **Voice model / thinking**: `voice.voiceModelRef` selects an optional
+  voice-only chat model without changing typed chat; an explicit
+  `voice.reasoningLevel` (`off | minimal | low | medium | high | xhigh | max |
+  auto`) becomes the thinking policy for spoken turns (it wins over a session
+  pin). A fast flash model with `low` thinking gives a much shorter first-token
+  latency than a slow reasoning model.
+- **Endpointing**: `voice.endpointSilenceMs` (client VAD trailing silence before
+  `speech.end`, default 500, tuned example 400) trades endpoint latency against
+  cutting off a speaker who pauses mid-sentence. STT `finish-task` after
+  `speech.end` adds the remaining ASR finalization time.
+- **Fillers**: `voice.output.filler.firstDelayMs` (default 500) controls when a
+  short "hold on" clip starts while the Agent is still thinking. Right after
+  `ready`, the server pre-synthesizes the first thinking filler in the
+  background and caches its PCM for the call, so the first filler sound starts
+  without paying another TTS WebSocket handshake/synthesis; `TtsQueue` streams
+  cached PCM directly and still serializes it with answer audio.
+- **Playback smoothing**: the browser decodes 24k PCM16LE into a continuous
+  `StreamingResampler` (phase and last sample carried across every provider
+  frame), applies only a short 4 ms fade-in at segment start, and schedules
+  chunks back-to-back with no per-chunk fade. Fading every 166 ms TTS frame
+  produced amplitude dips/robotic warbling; per-frame linear resampling reset
+  the phase at each boundary. `isBusy()` also stays true while a segment is
+  open, so brief gaps between provider bursts cannot upload the agent's own
+  tail back into STT, and local-only buffered audio is flushed without sending
+  a spurious `barge_in` after the server already left `speaking`.
+- **Telemetry**: `voice turn timing {json}` is logged when the first answer
+  audio chunk is sent (`speechEndToAsrFinalMs`, `asrFinalToTurnStartMs`,
+  `turnStartToFirstTextMs`, `turnStartToFirstAnswerAudioStartMs`,
+  `turnStartToFirstAnswerChunkMs`, `speechEndToFirstAnswerChunkMs`), and
+  `voice call ended {json}` summarizes the call. Both are single-string payloads
+  so pino/Fastify loggers expose the fields.
+
 ## Tests
 
 ```bash
@@ -122,6 +156,6 @@ pnpm lint
 Manual E2E needs a real provider key and a browser with HTTPS/localhost:
 start a call, speak a question, barge in during a long answer, exercise a tool
 call (filler + silent progress), hang up and verify the chat history. The voice
-call summary is logged (`voice call ended`) with speech/ASR/turn/audio timings
-for latency tuning; see `MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md` for the full
+call logs per-turn `voice turn timing` and the final `voice call ended`
+JSON summaries for latency tuning; see `MyDocs/REALTIME_VOICE_DIALOGUE_PLAN.md` for the full
 design and configuration defaults.

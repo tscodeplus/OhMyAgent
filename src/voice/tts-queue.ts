@@ -15,6 +15,8 @@ export interface TtsQueueItem {
   segmentId: string;
   /** Present for a coalesced answer run: text chunks arrive while the stream is live. */
   textSource?: AsyncIterable<string>;
+  /** Pre-synthesized PCM16LE audio (used for cached filler clips) to send without a provider task. */
+  pcm?: Buffer;
 }
 
 export interface TtsQueueOptions {
@@ -33,6 +35,10 @@ export interface TtsQueueOptions {
   maxBackpressureWaitMs?: number;
   onError?: (error: unknown, item: TtsQueueItem) => void;
   onIdle?: () => void;
+  /** Fired when audio.start is sent for an item. */
+  onAudioStart?: (item: TtsQueueItem) => void;
+  /** Fired once when the first binary audio chunk for an item is sent. */
+  onFirstAudioChunk?: (item: TtsQueueItem) => void;
 }
 
 interface TtsStreamLike {
@@ -117,6 +123,8 @@ export class TtsQueue {
   private readonly maxBackpressureWaitMs: number;
   private readonly onError?: (error: unknown, item: TtsQueueItem) => void;
   private readonly onIdle?: () => void;
+  private readonly onAudioStart?: (item: TtsQueueItem) => void;
+  private readonly onFirstAudioChunk?: (item: TtsQueueItem) => void;
 
   private voice?: string;
   private sampleRate: number;
@@ -143,6 +151,8 @@ export class TtsQueue {
     this.maxBackpressureWaitMs = options.maxBackpressureWaitMs ?? 30_000;
     this.onError = options.onError;
     this.onIdle = options.onIdle;
+    this.onAudioStart = options.onAudioStart;
+    this.onFirstAudioChunk = options.onFirstAudioChunk;
   }
 
   get format(): AudioFormat {
@@ -166,7 +176,7 @@ export class TtsQueue {
     );
   }
 
-  enqueue(input: { kind: VoiceAudioKind; text: string; segmentId?: string }): string {
+  enqueue(input: { kind: VoiceAudioKind; text: string; segmentId?: string; pcm?: Buffer }): string {
     const text = input.text.trim();
     const segmentId = input.segmentId ?? `seg-${input.kind}-${++this.segmentSeq}`;
     if (!text || this.disposed) return segmentId;
@@ -174,7 +184,12 @@ export class TtsQueue {
     // Any non-answer segment closes an open answer run so ordering is kept
     // (the provider finishes the answer task before the notice/filler starts).
     if (input.kind !== 'answer') this.closeAnswerSource();
-    this.queue.push({ kind: input.kind, text, segmentId });
+    this.queue.push({
+      kind: input.kind,
+      text,
+      segmentId,
+      ...(input.pcm && input.pcm.length > 0 ? { pcm: input.pcm } : {}),
+    });
     this.idleNotified = false;
     this.kick();
     return segmentId;
@@ -302,6 +317,37 @@ export class TtsQueue {
           format: this.format,
         });
         try {
+          this.onAudioStart?.(item);
+        } catch (cbErr) {
+          this.logger?.warn?.('voice TTS audio.start callback failed', cbErr);
+        }
+        let firstChunkSent = false;
+        try {
+          if (item.pcm && item.pcm.length > 0) {
+            // Cached filler clip: stream it without opening a provider task.
+            const cached = item.pcm;
+            const chunkBytes = 8000;
+            for (let offset = 0; offset < cached.length; offset += chunkBytes) {
+              if (this.disposed || gen !== this.generation) break;
+              const allowed = await this.waitForCapacity(gen);
+              if (!allowed || this.disposed || gen !== this.generation) break;
+              this.safeSendBinary(
+                cached.subarray(offset, Math.min(cached.length, offset + chunkBytes)),
+              );
+              if (!firstChunkSent) {
+                firstChunkSent = true;
+                try {
+                  this.onFirstAudioChunk?.(item);
+                } catch (cbErr) {
+                  this.logger?.warn?.('voice TTS first-audio callback failed', cbErr);
+                }
+              }
+            }
+            if (!this.disposed && gen === this.generation) {
+              this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
+            }
+            continue;
+          }
           const result = await this.provider.synthesizeStream(
             item.textSource ?? singleTextIterable(item.text),
             {
@@ -328,6 +374,14 @@ export class TtsQueue {
             const allowed = await this.waitForCapacity(gen);
             if (!allowed || this.disposed || gen !== this.generation) break;
             this.safeSendBinary(chunk);
+            if (!firstChunkSent) {
+              firstChunkSent = true;
+              try {
+                this.onFirstAudioChunk?.(item);
+              } catch (cbErr) {
+                this.logger?.warn?.('voice TTS first-audio callback failed', cbErr);
+              }
+            }
           }
           if (!this.disposed && gen === this.generation) {
             this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });

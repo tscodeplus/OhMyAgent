@@ -246,6 +246,7 @@ function makeSession(
     turnRunner: runner,
     sttProviderId: 'fake-stt',
     sttModel: 'fake-model',
+    prewarmFiller: false,
     ...depsOverrides,
   });
   sessions.push(session);
@@ -297,7 +298,7 @@ describe('voice config schema', () => {
       onHangup: 'continue',
       voiceModelRef: '',
       output: {
-        filler: { enabled: true, firstDelayMs: 900, progressIntervalMs: 12000, maxPerTurn: 3 },
+        filler: { enabled: true, firstDelayMs: 500, progressIntervalMs: 12000, maxPerTurn: 3 },
         maxSpeakChars: 1200,
         speakQuestions: true,
         speakApprovalNotice: true,
@@ -1028,5 +1029,27 @@ describe('VoiceCallSession approval consent edge cases (review fix)', () => {
     await session.handleJson({ type: 'text', text: '不同意' });
     expect(runner.steer).toHaveBeenCalledTimes(1);
     expect(runner.steer.mock.calls[0][1]).toBe('不同意');
+  });
+});
+
+describe('VoiceCallSession filler prewarm (latency optimization)', () => {
+  it('uses pre-synthesized filler PCM without starting a second provider task', async () => {
+    const { session, ttsProvider, ws, runner } = makeSession({}, { prewarmFiller: true });
+    await startCall(session);
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(1));
+    expect(ttsProvider.calls[0].text).toBe('嗯，我想一下');
+    await settle(20);
+
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    runner.emit({ type: 'turn_start' });
+    await vi.waitFor(
+      () => expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(true),
+      { timeout: 1500 },
+    );
+    await vi.waitFor(() =>
+      expect(ws.binary().map((b) => b.toString())).toContain('audio:嗯，我想一下'),
+    );
+    expect(ttsProvider.calls).toHaveLength(1);
   });
 });

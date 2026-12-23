@@ -255,8 +255,16 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     }
 
     const pinnedReasoning = this.deps.agentService.getSessionReasoningLevel?.(sessionId);
+    const voiceReasoning = config.voice?.reasoningLevel;
+    // An explicit `voice.reasoningLevel` is the operator's latency choice for
+    // spoken turns and wins over a session pin; otherwise keep the existing
+    // chat behaviour (pinned level only).
     const reasoningLevel =
-      pinnedReasoning && isThinkingPolicy(pinnedReasoning) ? pinnedReasoning : undefined;
+      voiceReasoning && isThinkingPolicy(voiceReasoning)
+        ? voiceReasoning
+        : pinnedReasoning && isThinkingPolicy(pinnedReasoning)
+          ? pinnedReasoning
+          : undefined;
 
     return {
       ...(model ? { model } : {}),

@@ -296,6 +296,23 @@ describe('TtsQueue', () => {
     ]);
   });
 
+  it('streams a pre-synthesized PCM clip without calling the provider', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    const pcm = Buffer.alloc(20_000, 7);
+    ctx.queue.enqueue({ kind: 'filler', text: '嗯，我想一下', segmentId: 'cached-1', pcm });
+    await ctx.queue.drain();
+
+    expect(provider.calls).toHaveLength(0);
+    expect(ctx.json.filter((m) => m.type === 'audio.start')).toHaveLength(1);
+    expect(ctx.json.filter((m) => m.type === 'audio.end')).toEqual([
+      { type: 'audio.end', segmentId: 'cached-1' },
+    ]);
+    // Chunked into 8 KiB frames; bytes arrive intact.
+    expect(ctx.binary.map((b) => b.length)).toEqual([8000, 8000, 4000]);
+    expect(Buffer.concat(ctx.binary).equals(pcm)).toBe(true);
+  });
+
   it('caller can update voice and sampleRate before synthesis', async () => {
     const provider = new FakeTtsProvider();
     const ctx = makeQueue(provider);

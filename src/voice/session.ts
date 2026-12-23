@@ -13,13 +13,14 @@ import type {
   StreamingSTTProvider,
   StreamingSTTSession,
 } from '../media-providers/stt/streaming.js';
-import type { TTSProvider } from '../media-providers/tts/types.js';
+import type { TTSProvider, TTSStream } from '../media-providers/tts/types.js';
 import type { VoiceConfig } from './config.js';
 import {
   VoiceOutputPolicy,
   parseVoiceQuestionOptions,
   type VoicePolicyOutput,
 } from './output-policy.js';
+import { selectFiller } from './filler.js';
 import { TtsQueue } from './tts-queue.js';
 import type {
   AudioFormat,
@@ -46,6 +47,8 @@ export interface VoiceCallSessionDeps {
   sttProviderId?: string;
   sttModel?: string;
   logger?: VoiceLogger;
+  /** Pre-synthesize the first filler clip in the background (default true). */
+  prewarmFiller?: boolean;
 }
 
 export const QUESTION_TTL_MS = 5 * 60_000;
@@ -373,6 +376,9 @@ export class VoiceCallSession {
   };
 
   private sttSession?: StreamingSTTSession;
+  private readonly fillerAudioCache = new Map<string, Buffer>();
+  private fillerPrewarmStarted = false;
+  private fillerPrewarmStream?: TTSStream;
   private currentTurn?: CurrentTurn;
   private pendingQuestion?: PendingQuestion;
   private pendingApproval?: { requestId: string };
@@ -396,6 +402,9 @@ export class VoiceCallSession {
   private turnStartTs?: number;
   private firstTextDeltaTs?: number;
   private firstAudioTs?: number;
+  private firstAnswerAudioStartTs?: number;
+  private firstAnswerChunkTs?: number;
+  private turnTimingLogged = false;
   private bargeInCount = 0;
   private fillerCount = 0;
   private errorCodes: string[] = [];
@@ -426,6 +435,21 @@ export class VoiceCallSession {
         if (!this.disposed) this.sendError('tts_error', this.copy.ttsError, true);
       },
       onIdle: () => this.handleQueueIdle(),
+      onAudioStart: (item) => {
+        if (item.kind === 'answer' && this.firstAnswerAudioStartTs === undefined) {
+          this.firstAnswerAudioStartTs = Date.now();
+        }
+      },
+      onFirstAudioChunk: (item) => {
+        const now = Date.now();
+        if (this.firstAudioTs === undefined) this.firstAudioTs = now;
+        if (item.kind === 'answer') {
+          if (this.firstAnswerChunkTs === undefined) {
+            this.firstAnswerChunkTs = now;
+            this.logTurnTiming();
+          }
+        }
+      },
     });
 
     this.policy = new VoiceOutputPolicy({
@@ -620,6 +644,57 @@ export class VoiceCallSession {
     });
     this.armMaxCallTimer();
     this.armIdleTimer();
+    if (
+      this.deps.prewarmFiller !== false &&
+      this.deps.config.output.filler.enabled &&
+      this.deps.config.output.filler.maxPerTurn > 0
+    ) {
+      // Warm the first thinking filler in the background so the first "hold on"
+      // clip plays immediately instead of paying another TTS handshake/synthesis.
+      this.trackDetached(this.prewarmFirstFiller());
+    }
+  }
+
+  private async prewarmFirstFiller(): Promise<void> {
+    if (this.fillerPrewarmStarted || this.disposed) return;
+    const text = selectFiller(this.deps.config.language, 'thinking');
+    if (!text || this.fillerAudioCache.has(text)) return;
+    const fillerText = text;
+    this.fillerPrewarmStarted = true;
+    try {
+      const sampleRate = this.deps.config.tts?.sampleRate ?? 24000;
+      async function* oneText(): AsyncIterable<string> {
+        yield fillerText;
+      }
+      const stream = await this.deps.ttsProvider.synthesizeStream(oneText(), {
+        voice: this.deps.config.tts?.voice,
+        sampleRate,
+        channels: 1,
+        format: 'pcm_s16le',
+      });
+      this.fillerPrewarmStream = stream;
+      if (this.disposed) {
+        try {
+          stream.cancel();
+        } catch {
+          // already canceled
+        }
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream.chunks) {
+        if (this.disposed) break;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (buf.length > 0) chunks.push(buf);
+      }
+      if (!this.disposed && chunks.length > 0) {
+        this.fillerAudioCache.set(text, Buffer.concat(chunks));
+      }
+    } catch (err) {
+      this.logger?.warn?.('voice filler prewarm failed', err);
+    } finally {
+      this.fillerPrewarmStream = undefined;
+    }
   }
 
   private validateCallStart(
@@ -875,6 +950,11 @@ export class VoiceCallSession {
     }
     this.clearIdleTimer();
     this.turnStartTs = Date.now();
+    this.firstTextDeltaTs = undefined;
+    this.firstAudioTs = undefined;
+    this.firstAnswerAudioStartTs = undefined;
+    this.firstAnswerChunkTs = undefined;
+    this.turnTimingLogged = false;
     this.setState('thinking');
     // Output policy starts on the dispatcher's `turn_start` tap event, not
     // here: calling onTurnStart twice (pre-start + tap) reset the sanitizer and
@@ -1144,7 +1224,8 @@ export class VoiceCallSession {
         if (!text) return;
         this.fillerCount++;
         this.setState('speaking');
-        this.ttsQueue.enqueue({ kind: 'filler', text });
+        const cached = this.fillerAudioCache.get(text);
+        this.ttsQueue.enqueue({ kind: 'filler', text, ...(cached ? { pcm: cached } : {}) });
         break;
       }
       case 'waitUser':
@@ -1152,9 +1233,6 @@ export class VoiceCallSession {
         break;
       default:
         break;
-    }
-    if (this.firstAudioTs === undefined && delta.kind !== 'waitUser') {
-      this.firstAudioTs = Date.now();
     }
   }
 
@@ -1282,6 +1360,12 @@ export class VoiceCallSession {
     } catch (err) {
       this.logger?.warn?.('voice TTS queue dispose failed', err);
     }
+    try {
+      this.fillerPrewarmStream?.cancel();
+    } catch {
+      // already canceled / completed
+    }
+    this.fillerPrewarmStream = undefined;
 
     const stt = this.sttSession;
     this.sttSession = undefined;
@@ -1329,6 +1413,40 @@ export class VoiceCallSession {
     }
   }
 
+  private logTurnTiming(): void {
+    if (this.turnTimingLogged) return;
+    this.turnTimingLogged = true;
+    const base = this.speechEndTs ?? this.turnStartTs;
+    const timing = {
+      callId: this.deps.callId,
+      sessionId: this.deps.sessionId,
+      speechEndToAsrFinalMs:
+        this.speechEndTs && this.asrFinalTs ? this.asrFinalTs - this.speechEndTs : undefined,
+      asrFinalToTurnStartMs:
+        this.asrFinalTs && this.turnStartTs ? this.turnStartTs - this.asrFinalTs : undefined,
+      turnStartToFirstTextMs:
+        this.turnStartTs && this.firstTextDeltaTs
+          ? this.firstTextDeltaTs - this.turnStartTs
+          : undefined,
+      turnStartToFirstAnswerAudioStartMs:
+        this.turnStartTs && this.firstAnswerAudioStartTs
+          ? this.firstAnswerAudioStartTs - this.turnStartTs
+          : undefined,
+      turnStartToFirstAnswerChunkMs:
+        this.turnStartTs && this.firstAnswerChunkTs
+          ? this.firstAnswerChunkTs - this.turnStartTs
+          : undefined,
+      speechEndToFirstAnswerChunkMs:
+        base && this.firstAnswerChunkTs ? this.firstAnswerChunkTs - base : undefined,
+    };
+    try {
+      // Single-string payload so pino/Fastify loggers expose the timing fields.
+      this.logger?.info?.('voice turn timing ' + JSON.stringify(timing));
+    } catch {
+      // ignore logger failure
+    }
+  }
+
   private logSummary(reason: string): void {
     const summary = {
       callId: this.deps.callId,
@@ -1340,12 +1458,14 @@ export class VoiceCallSession {
       turnStartTs: this.turnStartTs,
       firstTextDeltaTs: this.firstTextDeltaTs,
       firstAudioTs: this.firstAudioTs,
+      firstAnswerChunkTs: this.firstAnswerChunkTs,
       bargeInCount: this.bargeInCount,
       fillerCount: this.fillerCount,
       errorCodes: this.errorCodes,
     };
     try {
-      this.logger?.info?.('voice call ended', summary);
+      // Single-string payload so pino/Fastify loggers expose the summary fields.
+      this.logger?.info?.('voice call ended ' + JSON.stringify(summary));
     } catch {
       // ignore logger failure
     }

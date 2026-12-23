@@ -7,12 +7,12 @@
  * clear the queue; unstarted filler clips are dropped once an answer starts.
  */
 
-import { decodePcm16, fadeInOut, resampleLinear } from './pcm';
+import { decodePcm16, fadeIn, StreamingResampler } from './pcm';
 import { VOICE_OUTPUT_SAMPLE_RATE, type VoiceAudioSegmentKind } from './protocol';
 
-const FADE_MS = 8;
-/** Cap the scheduled-ahead horizon (10 s) so a stalled consumer cannot queue forever. */
-const MAX_QUEUED_AHEAD_SEC = 10;
+const SEGMENT_FADE_IN_MS = 4;
+/** Cap the scheduled-ahead horizon (30 s) so a stalled consumer cannot queue forever. */
+const MAX_QUEUED_AHEAD_SEC = 30;
 
 interface ActiveSegment {
   segmentId: string;
@@ -31,6 +31,8 @@ export class VoicePlaybackQueue {
   private readonly context: AudioContext;
   private readonly sources: ScheduledSource[] = [];
   private segment: ActiveSegment | null = null;
+  private resampler: StreamingResampler | null = null;
+  private segmentFirstChunk = true;
   private nextStartAt = 0;
   private answerStarted = false;
 
@@ -43,11 +45,17 @@ export class VoicePlaybackQueue {
     kind: VoiceAudioSegmentKind;
     sampleRate?: number;
   }): void {
+    const sampleRate = info.sampleRate ?? VOICE_OUTPUT_SAMPLE_RATE;
     this.segment = {
       segmentId: info.segmentId,
       kind: info.kind,
-      sampleRate: info.sampleRate ?? VOICE_OUTPUT_SAMPLE_RATE,
+      sampleRate,
     };
+    // Keep resampling phase/last sample continuous across every streamed
+    // chunk; a fresh resampler per chunk (and per-chunk fades) made streamed
+    // 166 ms TTS frames sound warbled/robotic.
+    this.resampler = new StreamingResampler(sampleRate, this.context.sampleRate);
+    this.segmentFirstChunk = true;
     if (info.kind !== 'filler') {
       this.answerStarted = true;
       this.dropUnstartedFillers();
@@ -67,12 +75,17 @@ export class VoicePlaybackQueue {
     if (decoded.length === 0) return;
 
     const sampleRate = this.context.sampleRate;
-    const samples =
-      segment.sampleRate === sampleRate
-        ? decoded.slice()
-        : resampleLinear(decoded, segment.sampleRate, sampleRate);
-    if (samples.length === 0) return;
-    fadeInOut(samples, sampleRate, FADE_MS);
+    const resampler =
+      this.resampler ?? (this.resampler = new StreamingResampler(segment.sampleRate, sampleRate));
+    const resampled = resampler.push(decoded);
+    if (resampled.length === 0) return;
+    // Fade only the very first samples of a segment; fading every chunk's
+    // edges produced an audible dip at every TTS frame boundary (8 ms in/out
+    // per 166 ms frame).
+    const samples = this.segmentFirstChunk
+      ? fadeIn(resampled, sampleRate, SEGMENT_FADE_IN_MS)
+      : resampled;
+    this.segmentFirstChunk = false;
 
     const now = this.context.currentTime;
     if (this.nextStartAt - now > MAX_QUEUED_AHEAD_SEC) return;
@@ -107,6 +120,8 @@ export class VoicePlaybackQueue {
   endSegment(segmentId?: string): void {
     if (!segmentId || !this.segment || this.segment.segmentId === segmentId) {
       this.segment = null;
+      this.resampler = null;
+      this.segmentFirstChunk = true;
     }
   }
 
@@ -128,6 +143,8 @@ export class VoicePlaybackQueue {
       }
     }
     this.segment = null;
+    this.resampler = null;
+    this.segmentFirstChunk = true;
     this.nextStartAt = now;
     this.answerStarted = false;
   }
@@ -136,6 +153,16 @@ export class VoicePlaybackQueue {
   isPlaying(): boolean {
     const now = this.context.currentTime;
     return this.sources.some((entry) => entry.endAt > now);
+  }
+
+  /**
+   * True while playback is sounding or a segment is still open (waiting for
+   * more chunks). The open-segment half is important: provider TTS bursts can
+   * leave short scheduling gaps, and uploading mic audio in such a gap could
+   * feed the speaker tail/echo back into STT.
+   */
+  isBusy(): boolean {
+    return this.segment !== null || this.isPlaying();
   }
 
   get activeSourceCount(): number {
