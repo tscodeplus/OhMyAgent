@@ -53,7 +53,7 @@ export const QUESTION_TTL_MS = 5 * 60_000;
 const STOP_INTENT_RE =
   /^(?:停(?:下|止|一下)?|别(?:说|讲)了|不要(?:说|讲)了|取消(?:掉)?|算了|stop|cancel)[吧啊呀了。.!！\s]*$/i;
 const APPROVAL_CONSENT_RE =
-  /\b(?:approve|approved|confirm|confirmed|yes|ok|okay)\b|同意|批准|允许|确认/i;
+  /^(?:(?:yes|ok|okay|confirm|confirmed|approve|approved|同意|批准|允许|确认)[吧啊呀了。.!！\s]*)$/i;
 
 const DEFAULT_INPUT_FORMAT: AudioFormat = {
   encoding: 'pcm_s16le',
@@ -385,6 +385,7 @@ export class VoiceCallSession {
   private utteranceSeq = 0;
   private systemSeq = 0;
 
+  private routeChain: Promise<void> = Promise.resolve();
   private readonly routeTasks = new Set<Promise<void>>();
   private readonly detachedTasks = new Set<Promise<void>>();
 
@@ -508,12 +509,11 @@ export class VoiceCallSession {
         const text = typeof raw.text === 'string' ? raw.text.trim() : '';
         if (!text) return;
         const utteranceId = `text-${++this.utteranceSeq}`;
-        try {
-          await this.routeTranscript(text, utteranceId, { source: 'text' });
-        } catch (err) {
-          this.logger?.error?.('voice text route failed', err);
-          this.sendError('agent_error', this.copy.agentError, true);
-        }
+        const tracked = this.handleRouteFailure(
+          this.enqueueRoute(text, utteranceId, { source: 'text' }),
+        );
+        this.routeTasks.add(tracked);
+        await tracked;
         return;
       }
       case 'call.end':
@@ -682,7 +682,7 @@ export class VoiceCallSession {
     const durationMs = this.takeUtteranceDuration();
     this.touchActivity();
     this.trackRoute(
-      this.routeTranscript(trimmed, utteranceId, {
+      this.enqueueRoute(trimmed, utteranceId, {
         source: 'stt',
         ...(durationMs !== undefined ? { durationMs } : {}),
       }),
@@ -731,8 +731,21 @@ export class VoiceCallSession {
   // Transcript routing
   // -------------------------------------------------------------------------
 
-  private trackRoute(promise: Promise<void>): void {
-    const tracked = promise.catch((err) => {
+  private enqueueRoute(
+    text: string,
+    utteranceId: string,
+    meta: { source: 'stt' | 'text'; durationMs?: number },
+  ): Promise<void> {
+    const run = this.routeChain.then(() => this.routeTranscript(text, utteranceId, meta));
+    this.routeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private handleRouteFailure(promise: Promise<void>): Promise<void> {
+    return promise.catch((err) => {
       try {
         this.logger?.error?.('voice route task failed', err);
       } catch {
@@ -742,7 +755,10 @@ export class VoiceCallSession {
         this.sendError('agent_error', this.copy.agentError, true);
       }
     });
-    this.routeTasks.add(tracked);
+  }
+
+  private trackRoute(promise: Promise<void>): void {
+    this.routeTasks.add(this.handleRouteFailure(promise));
   }
 
   private trackDetached(promise: Promise<void>): void {
@@ -860,7 +876,9 @@ export class VoiceCallSession {
     this.clearIdleTimer();
     this.turnStartTs = Date.now();
     this.setState('thinking');
-    this.policy.onTurnStart();
+    // Output policy starts on the dispatcher's `turn_start` tap event, not
+    // here: calling onTurnStart twice (pre-start + tap) reset the sanitizer and
+    // splitter mid-stream, dropping buffered clauses on a steer.
 
     const sttProvider = this.deps.sttProviderId ?? this.deps.config.stt?.provider;
     const sttModel = this.deps.sttModel ?? this.deps.config.stt?.model;
@@ -886,7 +904,12 @@ export class VoiceCallSession {
         let steered = false;
         try {
           steered = Boolean(
-            await this.deps.turnRunner.steer(this.deps.sessionId, transcript, clientMsgId),
+            await this.deps.turnRunner.steer(
+              this.deps.sessionId,
+              transcript,
+              clientMsgId,
+              this.voiceMessageMetadata(utteranceId, meta.durationMs),
+            ),
           );
         } catch (steerErr) {
           this.logger?.warn?.('voice busy fallback steer failed', steerErr);
@@ -1024,7 +1047,18 @@ export class VoiceCallSession {
     this.policy.onEvent(evt);
     if (this.disposed) return;
 
+    // `policy.onEvent('done')` flushes remaining sanitizer/splitter text into
+    // the open answer stream synchronously before we close its text source.
+    if (evt.type === 'done' || evt.type === 'aborted' || evt.type === 'error') {
+      this.ttsQueue.endAnswer();
+    }
+
     switch (evt.type) {
+      case 'turn_start': {
+        this.pendingApproval = undefined;
+        this.pendingQuestion = undefined;
+        break;
+      }
       case 'approval_required': {
         const requestId = fieldString(evt, 'requestId', 'approvalId', 'approval_id') ?? 'approval';
         this.pendingApproval = { requestId };
@@ -1094,7 +1128,7 @@ export class VoiceCallSession {
         if (this.firstTextDeltaTs === undefined) this.firstTextDeltaTs = Date.now();
         this.setState('speaking');
         this.sendJson({ type: 'caption', text, final: delta.finalChunk ?? false });
-        this.ttsQueue.enqueue({ kind: 'answer', text, segmentId: delta.segmentId });
+        this.ttsQueue.enqueueAnswer({ text, segmentId: delta.segmentId });
         break;
       }
       case 'notice': {
@@ -1137,6 +1171,7 @@ export class VoiceCallSession {
   private onTurnFinished(turnId: string): void {
     if (this.currentTurn?.turnId === turnId) this.currentTurn = undefined;
     if (this.disposed) return;
+    this.ttsQueue.endAnswer();
     this.armIdleTimer();
     if (this.pendingApproval || this.pendingQuestion) {
       this.setState('waiting_user');
@@ -1258,7 +1293,7 @@ export class VoiceCallSession {
       }
     }
 
-    if (this.deps.config.onHangup === 'abort') {
+    if (this.deps.config.onHangup === 'abort' && reason !== 'server_shutdown') {
       try {
         const active = this.currentTurn || (await this.safeIsTurnActive());
         if (active) {

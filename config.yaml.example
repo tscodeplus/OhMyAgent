@@ -760,7 +760,7 @@ channels:
 #     provider: dashscope          # adapter id (test baseline; or "mock" for plumbing)
 #     model: paraformer-realtime-v2
 #     apiKey: ${DASHSCOPE_API_KEY}
-#     region: cn-beijing           # or baseUrl; override for your endpoint
+#     region: cn-beijing           # or baseUrl: wss://<business-space-domain>/api-ws/v1/inference
 #     language: zh-CN
 #   tts:
 #     provider: dashscope

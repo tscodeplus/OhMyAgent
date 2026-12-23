@@ -131,14 +131,20 @@ class FakeTtsProvider implements TTSProvider {
       [Symbol.asyncIterator]() {
         return (async function* () {
           let full = '';
-          for await (const part of textIterable) full += part;
-          call.text = full;
-          if (cancel.mock.calls.length > 0) return;
-          yield Buffer.from(`audio:${full}`);
-          if (gate) {
-            await gate;
+          let gated = false;
+          for await (const part of textIterable) {
+            full += part;
+            call.text = full;
             if (cancel.mock.calls.length > 0) return;
-            yield Buffer.from(`audio2:${full}`);
+            if (gate && !gated) {
+              gated = true;
+              yield Buffer.from(`audio:${part}`);
+              await gate;
+              if (cancel.mock.calls.length > 0) return;
+              yield Buffer.from(`audio2:${part}`);
+            } else {
+              yield Buffer.from(`audio:${part}`);
+            }
           }
         })();
       },
@@ -180,7 +186,12 @@ class FakeTurnRunner implements VoiceTurnRunner {
   });
 
   steer = vi.fn(
-    async (_sessionId: string, _text: string, _clientMsgId?: string) => this.steerResult,
+    async (
+      _sessionId: string,
+      _text: string,
+      _clientMsgId?: string,
+      _metadata?: Record<string, unknown>,
+    ) => this.steerResult,
   );
   abort = vi.fn(async (_sessionId: string) => {
     this.active = false;
@@ -524,6 +535,11 @@ describe('VoiceCallSession routing', () => {
     await busy.session.handleJson({ type: 'text', text: '补充' });
     expect(busy.runner.startTurn).toHaveBeenCalledTimes(1);
     expect(busy.runner.steer).toHaveBeenCalledTimes(1);
+    expect(busy.runner.steer.mock.calls[0][3]).toMatchObject({
+      modality: 'voice',
+      voiceCallId: 'call-1',
+      utteranceId: 'text-1',
+    });
     expect(busy.ws.messagesOfType('turn.start')).toHaveLength(0);
     expect(busy.ws.messagesOfType('error')).toHaveLength(0);
 
@@ -564,9 +580,12 @@ describe('VoiceCallSession output & barge-in', () => {
     req.onEvent({ type: 'turn_start' });
     req.onEvent({ type: 'reasoning', data: 'internal thoughts' });
     req.onEvent({ type: 'text_delta', data: '**答案**，结束。' });
+    // A real turn ends with `done`; clauses share one streaming TTS task and
+    // `done` closes its push-fed text source.
+    req.onEvent({ type: 'done' });
 
     await vi.waitFor(() => {
-      expect(ttsProvider.calls.map((c) => c.text)).toEqual(['答案，', '结束。']);
+      expect(ttsProvider.calls.map((c) => c.text)).toEqual(['答案，结束。']);
     });
     expect(ttsProvider.calls[0].opts).toEqual({
       voice: undefined,
@@ -577,9 +596,9 @@ describe('VoiceCallSession output & barge-in', () => {
     const captions = ws.messagesOfType('caption') as Array<{ text: string }>;
     expect(captions.map((c) => c.text)).toEqual(['答案，', '结束。']);
     const starts = ws.messagesOfType('audio.start');
-    expect(starts.map((m) => m.kind)).toEqual(['answer', 'answer']);
+    expect(starts.map((m) => m.kind)).toEqual(['answer']);
     expect(ws.binary().map((b) => b.toString())).toEqual(['audio:答案，', 'audio:结束。']);
-    expect(ws.messagesOfType('audio.end')).toHaveLength(2);
+    expect(ws.messagesOfType('audio.end')).toHaveLength(1);
     const allText = captions.map((c) => c.text).join('');
     expect(allText).not.toContain('internal');
     expect(allText).not.toContain('*');
@@ -992,5 +1011,22 @@ describe('VoiceCallSession stop intent edge cases (review fixes)', () => {
     expect(runner.abort).toHaveBeenCalledTimes(1);
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
     expect(session.getState()).toBe('listening');
+  });
+});
+
+describe('VoiceCallSession approval consent edge cases (review fix)', () => {
+  it('negated consent is steered instead of being swallowed', async () => {
+    const { session, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'approval_required', approvalId: 'a-neg', risk: 'high' });
+    expect(session.getState()).toBe('waiting_user');
+
+    await session.handleJson({ type: 'text', text: '不同意' });
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(runner.steer.mock.calls[0][1]).toBe('不同意');
   });
 });

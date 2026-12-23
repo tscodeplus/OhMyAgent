@@ -256,6 +256,46 @@ describe('TtsQueue', () => {
     expect(ctx.queue.isActive()).toBe(false);
   });
 
+  it('coalesces consecutive answer clauses into one streaming provider task', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueueAnswer({ text: '你好', segmentId: 'a-1' });
+    ctx.queue.enqueueAnswer({ text: '世界', segmentId: 'a-2' });
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+
+    expect(provider.calls.map((c) => c.text)).toEqual(['你好世界']);
+    expect(ctx.json.filter((m) => m.type === 'audio.start')).toEqual([
+      {
+        type: 'audio.start',
+        segmentId: 'a-1',
+        kind: 'answer',
+        format: { encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 },
+      },
+    ]);
+    expect(ctx.json.filter((m) => m.type === 'audio.end')).toEqual([
+      { type: 'audio.end', segmentId: 'a-1' },
+    ]);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:你好世界']);
+  });
+
+  it('closes an answer run when a notice follows and starts a new run afterwards', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueueAnswer({ text: '前句', segmentId: 'a-1' });
+    ctx.queue.enqueue({ kind: 'notice', text: '提示', segmentId: 'n-1' });
+    ctx.queue.enqueueAnswer({ text: '后句', segmentId: 'a-2' });
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+
+    expect(provider.calls.map((c) => c.text)).toEqual(['前句', '提示', '后句']);
+    expect(ctx.json.filter((m) => m.type === 'audio.start').map((m) => m.kind)).toEqual([
+      'answer',
+      'notice',
+      'answer',
+    ]);
+  });
+
   it('caller can update voice and sampleRate before synthesis', async () => {
     const provider = new FakeTtsProvider();
     const ctx = makeQueue(provider);

@@ -46,6 +46,14 @@ region); add another adapter under `src/media-providers/{stt,tts}/adapters/`
 and register it in the corresponding factory to switch vendors without touching
 `src/voice/`.
 
+For Bailian/DashScope, the API-key console's **按量付费 Base URL** ends in
+`/compatible-mode/v1` — that URL is the OpenAI-compatible REST endpoint, not the
+WebSocket inference endpoint used by these streaming adapters. Set `baseUrl` to
+`wss://<your-business-space-domain>/api-ws/v1/inference` (the business-space
+dedicated domain shown in the console works and is preferred over the legacy
+`wss://dashscope.aliyuncs.com/api-ws/v1/inference` endpoint), or omit `baseUrl`
+and use `region: cn-beijing` for the legacy domain.
+
 2. Start the gateway (`pnpm dev`) and open the WebUI over HTTPS or
    `http://localhost` (browsers block microphone capture on plain remote HTTP).
 

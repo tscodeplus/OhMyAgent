@@ -186,6 +186,11 @@ export class ChatStreamHub {
     this.logger = opts.logger;
   }
 
+  /** True while a session has a live (not yet terminal) turn record. */
+  hasLiveTurn(sessionId: string): boolean {
+    return this.turns.get(sessionId)?.live === true;
+  }
+
   /**
    * Open a turn for a session, replacing (and closing) any previous record.
    * The returned handle publishes every event of the turn.

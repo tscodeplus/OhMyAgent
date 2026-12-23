@@ -208,7 +208,11 @@ export function useVoiceSession({
         return;
       }
       if (event.type === 'speech.start') {
-        if (serverStateRef.current === 'speaking') {
+        // Local playback can outlive the server's `speaking` state (TTS sends
+        // chunks faster than realtime). Treat speech over buffered audio as a
+        // barge-in too, so the browser flushes the queue and never uploads the
+        // agent's own reply back into STT.
+        if (serverStateRef.current === 'speaking' || playbackRef.current?.isPlaying()) {
           if (!bargeInSentRef.current) {
             bargeInSentRef.current = true;
             flushPlayback();
@@ -242,7 +246,12 @@ export function useVoiceSession({
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
       for (const event of events) handleVadEvent(event);
       const frames = assembler.push(resampled);
-      if (!readyRef.current || mutedRef.current || !canUploadAudio(serverStateRef.current)) {
+      if (
+        !readyRef.current ||
+        mutedRef.current ||
+        !canUploadAudio(serverStateRef.current) ||
+        playbackRef.current?.isPlaying()
+      ) {
         return;
       }
       for (const frame of frames) sendBinary(frame);

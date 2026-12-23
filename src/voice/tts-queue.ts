@@ -13,6 +13,8 @@ export interface TtsQueueItem {
   kind: VoiceAudioKind;
   text: string;
   segmentId: string;
+  /** Present for a coalesced answer run: text chunks arrive while the stream is live. */
+  textSource?: AsyncIterable<string>;
 }
 
 export interface TtsQueueOptions {
@@ -45,6 +47,57 @@ async function* singleTextIterable(text: string): AsyncIterable<string> {
   yield text;
 }
 
+/**
+ * Push-fed text source for one coalesced answer segment. The provider keeps a
+ * single streaming TTS task alive while clauses arrive from the agent; closing
+ * the source lets the provider finish the task. This avoids a new WebSocket +
+ * run-task handshake per clause.
+ */
+class PushableText implements AsyncIterable<string> {
+  private readonly items: string[] = [];
+  private waiter?: (result: IteratorResult<string>) => void;
+  private closed = false;
+
+  push(text: string): void {
+    if (this.closed || !text) return;
+    const waiter = this.waiter;
+    if (waiter) {
+      this.waiter = undefined;
+      waiter({ value: text, done: false });
+      return;
+    }
+    this.items.push(text);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const waiter = this.waiter;
+    if (waiter) {
+      this.waiter = undefined;
+      waiter({ value: undefined as unknown as string, done: true });
+    }
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<string> {
+    return {
+      next: (): Promise<IteratorResult<string>> => {
+        const item = this.items.shift();
+        if (item !== undefined) return Promise.resolve({ value: item, done: false });
+        if (this.closed)
+          return Promise.resolve({ value: undefined as unknown as string, done: true });
+        return new Promise<IteratorResult<string>>((resolve) => {
+          this.waiter = resolve;
+        });
+      },
+    };
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -68,6 +121,7 @@ export class TtsQueue {
   private voice?: string;
   private sampleRate: number;
   private queue: TtsQueueItem[] = [];
+  private answerSource?: { source: PushableText; item: TtsQueueItem };
   private active?: { item: TtsQueueItem; stream?: TtsStreamLike };
   private generation = 0;
   private pumpPromise?: Promise<void>;
@@ -104,7 +158,12 @@ export class TtsQueue {
   }
 
   isActive(): boolean {
-    return Boolean(this.active) || this.queue.length > 0 || Boolean(this.pumpPromise);
+    return (
+      Boolean(this.active) ||
+      this.queue.length > 0 ||
+      Boolean(this.pumpPromise) ||
+      Boolean(this.answerSource)
+    );
   }
 
   enqueue(input: { kind: VoiceAudioKind; text: string; segmentId?: string }): string {
@@ -112,10 +171,53 @@ export class TtsQueue {
     const segmentId = input.segmentId ?? `seg-${input.kind}-${++this.segmentSeq}`;
     if (!text || this.disposed) return segmentId;
     if (input.kind === 'answer') this.dropFillers();
+    // Any non-answer segment closes an open answer run so ordering is kept
+    // (the provider finishes the answer task before the notice/filler starts).
+    if (input.kind !== 'answer') this.closeAnswerSource();
     this.queue.push({ kind: input.kind, text, segmentId });
     this.idleNotified = false;
     this.kick();
     return segmentId;
+  }
+
+  /**
+   * Append a spoken answer clause. Consecutive clauses share one provider
+   * stream (one WebSocket/run-task) until {@link endAnswer}, a notice/filler or
+   * a flush closes the run. `segmentId` is used for the run's audio.start/end
+   * when it opens; later clauses keep their own caption text in the session.
+   */
+  enqueueAnswer(input: { text: string; segmentId?: string }): string {
+    const text = input.text.trim();
+    const segmentId = input.segmentId ?? `seg-answer-${++this.segmentSeq}`;
+    if (!text || this.disposed) return segmentId;
+    this.dropFillers();
+    if (!this.answerSource || this.answerSource.source.isClosed()) {
+      const source = new PushableText();
+      const item: TtsQueueItem = { kind: 'answer', text: '', segmentId, textSource: source };
+      this.answerSource = { source, item };
+      source.push(text);
+      this.queue.push(item);
+      this.idleNotified = false;
+      this.kick();
+      return segmentId;
+    }
+    this.answerSource.source.push(text);
+    return segmentId;
+  }
+
+  /** End the current coalesced answer run (turn done/error/aborted). */
+  endAnswer(): void {
+    const open = this.answerSource;
+    if (!open) return;
+    this.answerSource = undefined;
+    open.source.close();
+  }
+
+  private closeAnswerSource(): void {
+    const open = this.answerSource;
+    if (!open) return;
+    this.answerSource = undefined;
+    open.source.close();
   }
 
   /** Answer text arrived: drop queued fillers (and cancel a filler playout). */
@@ -139,6 +241,7 @@ export class TtsQueue {
 
   /** Barge-in / hangup: drop everything, cancel the active stream, tell the client. */
   flush(): void {
+    this.closeAnswerSource();
     const activeSegment = this.active?.item.segmentId;
     this.generation++;
     const stream = this.active?.stream;
@@ -158,6 +261,7 @@ export class TtsQueue {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.closeAnswerSource();
     this.generation++;
     const stream = this.active?.stream;
     this.active = undefined;
@@ -198,12 +302,15 @@ export class TtsQueue {
           format: this.format,
         });
         try {
-          const result = await this.provider.synthesizeStream(singleTextIterable(item.text), {
-            voice: this.voice,
-            sampleRate: this.sampleRate,
-            channels: 1,
-            format: 'pcm_s16le',
-          });
+          const result = await this.provider.synthesizeStream(
+            item.textSource ?? singleTextIterable(item.text),
+            {
+              voice: this.voice,
+              sampleRate: this.sampleRate,
+              channels: 1,
+              format: 'pcm_s16le',
+            },
+          );
           const stream = result as unknown as TtsStreamLike;
           if (this.disposed || gen !== this.generation) {
             try {
@@ -232,11 +339,19 @@ export class TtsQueue {
           } catch (cbErr) {
             this.logger?.warn?.('voice TTS error callback failed', cbErr);
           }
+          if (this.answerSource?.item === item) {
+            this.answerSource = undefined;
+            item.textSource = undefined;
+          }
           if (!this.disposed && gen === this.generation) {
             this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
           }
         } finally {
           if (this.active?.item.segmentId === item.segmentId) this.active = undefined;
+          if (this.answerSource?.item === item) {
+            this.answerSource.source.close();
+            this.answerSource = undefined;
+          }
         }
       }
     } catch (err) {

@@ -132,6 +132,12 @@ export class VoicePlaybackQueue {
     this.answerStarted = false;
   }
 
+  /** True while any scheduled audio is still sounding (or queued to sound). */
+  isPlaying(): boolean {
+    const now = this.context.currentTime;
+    return this.sources.some((entry) => entry.endAt > now);
+  }
+
   get activeSourceCount(): number {
     return this.sources.length;
   }

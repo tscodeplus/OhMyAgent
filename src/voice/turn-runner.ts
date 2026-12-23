@@ -81,9 +81,20 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       throw new Error(`Project not found: ${projectId}`);
     }
 
-    // One hub record per voice turn. `begin` is idempotent per session and the
-    // hub keeps the finished baseline for its retention window (do NOT dispose
-    // it here — the WebUI re-attaches from it).
+    // Check before touching the shared turn resources: `ChatStreamHub.begin`
+    // replaces (and cuts off) any existing record, and the registry entry would
+    // overwrite the active chat turn's sender. Throwing SessionBusyError here
+    // lets VoiceCallSession fall back to steer() without clobbering that turn.
+    if (
+      this.activeTurns.has(sessionId) ||
+      this.deps.agentService.isTurnActive?.(sessionId) ||
+      this.deps.streamHub?.hasLiveTurn?.(sessionId)
+    ) {
+      throw new SessionBusyError(sessionId);
+    }
+
+    // One hub record per voice turn. The hub keeps the finished baseline for
+    // its retention window (do NOT dispose it here — the WebUI re-attaches).
     const hubTurn = this.deps.streamHub?.begin(sessionId);
     const turnId = hubTurn?.streamId ?? randomUUID();
     const clientMsgId = randomUUID();
@@ -154,6 +165,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       publish,
       dispatcher,
       approvalSender,
+      userQuestionSender,
       clientMsgId,
       questionSessionKey,
       model,
@@ -259,6 +271,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     publish: (evt: Record<string, unknown>) => void;
     dispatcher: SSEReplyDispatcher;
     approvalSender: ReturnType<typeof createWebUIApprovalSender>;
+    userQuestionSender: UserQuestionSender;
     clientMsgId: string;
     questionSessionKey: string;
     model?: unknown;
@@ -271,6 +284,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       publish,
       dispatcher,
       approvalSender,
+      userQuestionSender,
       clientMsgId,
       questionSessionKey,
       model,
@@ -279,17 +293,17 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     } = args;
     const { sessionId } = req;
 
+    const userMessageMetadata: Record<string, unknown> = {
+      modality: 'voice',
+      voiceCallId: req.callId,
+      utteranceId: req.utteranceId,
+      ...(req.sttProvider ? { sttProvider: req.sttProvider } : {}),
+      ...(req.sttModel ? { sttModel: req.sttModel } : {}),
+      ...(typeof req.durationMs === 'number' ? { durationMs: req.durationMs } : {}),
+    };
+
     let completionStatus: 'complete' | 'error' = 'complete';
     try {
-      const userMessageMetadata: Record<string, unknown> = {
-        modality: 'voice',
-        voiceCallId: req.callId,
-        utteranceId: req.utteranceId,
-        ...(req.sttProvider ? { sttProvider: req.sttProvider } : {}),
-        ...(req.sttModel ? { sttModel: req.sttModel } : {}),
-        ...(typeof req.durationMs === 'number' ? { durationMs: req.durationMs } : {}),
-      };
-
       await this.deps.agentService.execute(req.transcript, {
         sessionId,
         chatId: `webui:${projectId}`,
@@ -312,7 +326,12 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         let steered = false;
         try {
           this.deps.agentService.rejectPendingApprovals(sessionId, 'steered');
-          steered = this.deps.agentService.steer(sessionId, req.transcript, clientMsgId);
+          steered = this.deps.agentService.steer(
+            sessionId,
+            req.transcript,
+            clientMsgId,
+            userMessageMetadata,
+          );
         } catch (steerErr) {
           this.deps.logger?.warn({ err: steerErr, sessionId }, '[voice] steer fallback failed');
         }
@@ -330,7 +349,10 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       // Clean up the per-session user question sender so the next turn starts
       // with a fresh card target.
       try {
-        this.deps.userQuestionSenderRegistry?.delete(questionSessionKey);
+        const registry = this.deps.userQuestionSenderRegistry;
+        if (registry?.get(questionSessionKey) === userQuestionSender) {
+          registry.delete(questionSessionKey);
+        }
       } catch {
         /* best-effort registry cleanup */
       }

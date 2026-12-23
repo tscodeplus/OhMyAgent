@@ -288,7 +288,11 @@ describe('WebUIVoiceTurnRunner', () => {
     await handle.done;
 
     expect(rejectPendingApprovals).toHaveBeenCalledWith(sessionId, 'steered');
-    expect(steer).toHaveBeenCalledWith(sessionId, 'follow up while running', expect.any(String));
+    expect(steer).toHaveBeenCalledWith(sessionId, 'follow up while running', expect.any(String), {
+      modality: 'voice',
+      voiceCallId: 'call-busy',
+      utteranceId: 'utt-busy',
+    });
     expect(wsManager.broadcast).toHaveBeenCalledWith({
       type: 'agent_turn_complete',
       sessionId,
