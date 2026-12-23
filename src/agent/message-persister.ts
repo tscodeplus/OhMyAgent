@@ -139,6 +139,14 @@ type TaskAnchor = {
 
 export async function persistMessages(opts: PersistMessagesOptions): Promise<void> {
   const { agent, sessionKey, runtime, messageRepository, logger, ensureSession } = opts;
+  // Voice membership rides on the turn's opening user metadata; only the final
+  // assistant row carries it so history maps one reply clip to one bubble even
+  // when a turn is split by approval/question cards.
+  const voiceTurnId =
+    typeof runtime.userMessageMetadata?.voiceTurnId === 'string' &&
+    runtime.userMessageMetadata.voiceTurnId.trim().length > 0
+      ? runtime.userMessageMetadata.voiceTurnId
+      : undefined;
 
   try {
     ensureSession(sessionKey);
@@ -607,6 +615,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
       if (toolCalls.length > 0) meta.tool_calls = toolCalls;
       if (rowTasks.length > 0) meta.tasks = rowTasks;
       if (isFinal) {
+        if (voiceTurnId) meta.voiceTurnId = voiceTurnId;
         if (batchImages.length > 0) meta.images = batchImages;
         if (batchFiles.length > 0) meta.files = batchFiles;
       }
@@ -978,6 +987,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
             const reasoning = getTurnReasoning(agent);
             if (reasoning) meta.reasoning = reasoning;
             if (mi === lastAssistantIndex) {
+              if (voiceTurnId) meta.voiceTurnId = voiceTurnId;
               if (batchImages.length > 0) meta.images = batchImages;
               if (batchFiles.length > 0) meta.files = batchFiles;
             }

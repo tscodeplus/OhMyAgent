@@ -22,6 +22,8 @@ import {
 } from './output-policy.js';
 import { selectFiller } from './filler.js';
 import { TtsQueue } from './tts-queue.js';
+import { voiceTurnKey } from './types.js';
+import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type {
   AudioFormat,
   VoiceCallState,
@@ -49,6 +51,10 @@ export interface VoiceCallSessionDeps {
   logger?: VoiceLogger;
   /** Pre-synthesize the first filler clip in the background (default true). */
   prewarmFiller?: boolean;
+  /** Optional archive writer for user/reply audio clips shown in WebUI history. */
+  audioHistory?: VoiceAudioHistoryWriter;
+  /** Notified after a history clip is saved (drives live history refresh). */
+  onAudioSaved?: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void;
 }
 
 export const QUESTION_TTL_MS = 5 * 60_000;
@@ -349,11 +355,37 @@ interface PendingQuestion {
   receivedAt: number;
 }
 
+interface CapturedInputAudio {
+  pcm16le: Buffer;
+  sampleRate: number;
+  capturedAt: number;
+}
+
+interface ReplyAudioCapture {
+  turnKey: string;
+  turnId?: string;
+  sampleRate: number;
+  chunks: Buffer[];
+  totalBytes: number;
+  saved: boolean;
+  scheduled: boolean;
+}
+
 interface CurrentTurn {
   turnId: string;
   utteranceId: string;
+  turnKey: string;
   done: Promise<void>;
 }
+
+/** Keep a short pre-roll so trimming starts slightly before VAD onset. */
+const INPUT_PREROLL_MS = 350;
+/** Extra allowed duration beyond `maxUtteranceMs` for capture safety. */
+const INPUT_CAPTURE_GRACE_MS = 2000;
+const MAX_CAPTURED_UTTERANCES = 4;
+const STALE_CAPTURED_AUDIO_MS = 60_000;
+/** Hard memory ceiling for one reply's archived PCM. */
+const MAX_REPLY_AUDIO_BYTES = 24 * 1024 * 1024;
 
 export class VoiceCallSession {
   private readonly deps: VoiceCallSessionDeps;
@@ -376,6 +408,13 @@ export class VoiceCallSession {
   };
 
   private sttSession?: StreamingSTTSession;
+  private inputPrerollChunks: Buffer[] = [];
+  private inputPrerollBytes = 0;
+  private inputRecording = false;
+  private inputUtteranceChunks: Buffer[] = [];
+  private inputUtteranceBytes = 0;
+  private capturedInputAudios: CapturedInputAudio[] = [];
+  private replyAudioCapture?: ReplyAudioCapture;
   private readonly fillerAudioCache = new Map<string, Buffer>();
   private fillerPrewarmStarted = false;
   private fillerPrewarmStream?: TTSStream;
@@ -450,6 +489,7 @@ export class VoiceCallSession {
           }
         }
       },
+      onAudioChunk: (chunk, item) => this.handleTtsAudioChunk(chunk, item),
     });
 
     this.policy = new VoiceOutputPolicy({
@@ -507,11 +547,15 @@ export class VoiceCallSession {
       case 'speech.start':
         if (!this.requireStarted()) return;
         if (this.state === 'speaking') this.handleBargeIn('speech.start');
-        if (!this.muted) this.armUtteranceTimer();
+        if (!this.muted) {
+          this.beginInputUtterance();
+          this.armUtteranceTimer();
+        }
         return;
       case 'speech.end':
         if (!this.requireStarted()) return;
         this.speechEndTs = Date.now();
+        this.finishInputUtterance();
         this.clearUtteranceTimer();
         this.forceEndUtterance();
         return;
@@ -556,6 +600,7 @@ export class VoiceCallSession {
     if (chunk.length === 0) return;
     this.touchActivity();
     this.armUtteranceTimer();
+    this.captureInputChunk(chunk);
     try {
       this.sttSession.pushPcm(chunk);
     } catch (err) {
@@ -596,6 +641,7 @@ export class VoiceCallSession {
     };
     this.ttsQueue.setSampleRate(ttsSampleRate);
     this.ttsQueue.setVoice(validation.voice ?? this.deps.config.tts?.voice);
+    this.resetInputCapture();
     this.started = true;
     this.muted = false;
     this.state = 'listening';
@@ -753,6 +799,9 @@ export class VoiceCallSession {
       typeof meta?.utteranceId === 'string' && meta.utteranceId
         ? meta.utteranceId
         : `utt-${++this.utteranceSeq}`;
+    // Consume the captured audio even for an empty final so the next utterance
+    // does not get mismatched to an older clip.
+    const audio = this.takeCapturedInputAudio();
     if (!trimmed) return;
     this.asrFinalTs = Date.now();
     this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
@@ -762,6 +811,7 @@ export class VoiceCallSession {
       this.enqueueRoute(trimmed, utteranceId, {
         source: 'stt',
         ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(audio ? { audio } : {}),
       }),
     );
   }
@@ -811,7 +861,7 @@ export class VoiceCallSession {
   private enqueueRoute(
     text: string,
     utteranceId: string,
-    meta: { source: 'stt' | 'text'; durationMs?: number },
+    meta: { source: 'stt' | 'text'; durationMs?: number; audio?: CapturedInputAudio },
   ): Promise<void> {
     const run = this.routeChain.then(() => this.routeTranscript(text, utteranceId, meta));
     this.routeChain = run.then(
@@ -852,7 +902,7 @@ export class VoiceCallSession {
   private async routeTranscript(
     text: string,
     utteranceId: string,
-    meta: { source: 'stt' | 'text'; durationMs?: number },
+    meta: { source: 'stt' | 'text'; durationMs?: number; audio?: CapturedInputAudio },
   ): Promise<void> {
     if (this.disposed) return;
     const trimmed = text.trim();
@@ -898,7 +948,8 @@ export class VoiceCallSession {
     }
 
     if (active) {
-      const clientMsgId = `voice-${this.deps.callId}-${utteranceId}`;
+      const clientMsgId = voiceTurnKey(this.deps.callId, utteranceId);
+      await this.saveHistoryAudio('user', clientMsgId, meta.audio);
       const steerMetadata = this.voiceMessageMetadata(utteranceId, meta.durationMs);
       let steered = false;
       try {
@@ -932,6 +983,7 @@ export class VoiceCallSession {
     const sttModel = this.deps.sttModel ?? this.deps.config.stt?.model;
     return {
       modality: 'voice',
+      voiceTurnId: voiceTurnKey(this.deps.callId, utteranceId),
       voiceCallId: this.deps.callId,
       utteranceId,
       ...(sttProvider ? { sttProvider } : {}),
@@ -943,13 +995,18 @@ export class VoiceCallSession {
   private async startAgentTurn(
     transcript: string,
     utteranceId: string,
-    meta: { source: 'stt' | 'text'; durationMs?: number },
+    meta: { source: 'stt' | 'text'; durationMs?: number; audio?: CapturedInputAudio },
   ): Promise<void> {
     if (this.disposed) return;
     if (this.currentTurn) {
       this.sendError('busy', 'A turn is already active', true);
       return;
     }
+    const turnKey = voiceTurnKey(this.deps.callId, utteranceId);
+    // Persist the user's clip before the turn starts so the user row's
+    // `voiceTurnId` resolves immediately when history is fetched.
+    await this.saveHistoryAudio('user', turnKey, meta.audio);
+    if (this.disposed) return;
     this.clearIdleTimer();
     this.turnStartTs = Date.now();
     this.firstTextDeltaTs = undefined;
@@ -982,7 +1039,7 @@ export class VoiceCallSession {
     } catch (err) {
       if (this.disposed) return;
       if (isSessionBusyError(err)) {
-        const clientMsgId = `voice-${this.deps.callId}-${utteranceId}`;
+        const clientMsgId = turnKey;
         let steered = false;
         try {
           steered = Boolean(
@@ -1024,7 +1081,13 @@ export class VoiceCallSession {
       return;
     }
 
-    this.currentTurn = { turnId: handle.turnId, utteranceId, done: handle.done };
+    this.currentTurn = {
+      turnId: handle.turnId,
+      utteranceId,
+      turnKey,
+      done: handle.done,
+    };
+    this.beginReplyAudioCapture(turnKey, handle.turnId);
     this.clearIdleTimer();
     this.sendJson({ type: 'turn.start', turnId: handle.turnId, utteranceId });
 
@@ -1249,9 +1312,16 @@ export class VoiceCallSession {
   }
 
   private onTurnFinished(turnId: string): void {
+    const finishedTurnKey =
+      this.currentTurn?.turnId === turnId ? this.currentTurn.turnKey : undefined;
     if (this.currentTurn?.turnId === turnId) this.currentTurn = undefined;
     if (this.disposed) return;
     this.ttsQueue.endAnswer();
+    const capture = this.replyAudioCapture;
+    if (finishedTurnKey && capture && capture.turnKey === finishedTurnKey) {
+      capture.turnId = turnId;
+      this.scheduleReplyAudioSave(capture);
+    }
     this.armIdleTimer();
     if (this.pendingApproval || this.pendingQuestion) {
       this.setState('waiting_user');
@@ -1262,6 +1332,174 @@ export class VoiceCallSession {
       return;
     }
     this.setState('listening');
+  }
+
+  // -------------------------------------------------------------------------
+  // History audio capture (user clip + spoken reply clip)
+  // -------------------------------------------------------------------------
+
+  private resetInputCapture(): void {
+    this.inputPrerollChunks = [];
+    this.inputPrerollBytes = 0;
+    this.inputRecording = false;
+    this.inputUtteranceChunks = [];
+    this.inputUtteranceBytes = 0;
+    this.capturedInputAudios = [];
+  }
+
+  private maxInputCaptureBytes(): number {
+    const sampleRate = this.inputFormat.sampleRate || 16000;
+    const ms = Math.max(0, this.deps.config.maxUtteranceMs) + INPUT_CAPTURE_GRACE_MS;
+    return Math.max(1, Math.round((ms / 1000) * sampleRate * 2));
+  }
+
+  private maxPrerollBytes(): number {
+    const sampleRate = this.inputFormat.sampleRate || 16000;
+    return Math.max(2, Math.round((INPUT_PREROLL_MS / 1000) * sampleRate * 2));
+  }
+
+  private captureInputChunk(chunk: Buffer): void {
+    if (this.inputRecording) {
+      if (this.inputUtteranceBytes >= this.maxInputCaptureBytes()) return;
+      const room = this.maxInputCaptureBytes() - this.inputUtteranceBytes;
+      const piece =
+        chunk.length <= room ? Buffer.from(chunk) : Buffer.from(chunk.subarray(0, room));
+      if (piece.length === 0) return;
+      this.inputUtteranceChunks.push(piece);
+      this.inputUtteranceBytes += piece.length;
+      return;
+    }
+    const limit = this.maxPrerollBytes();
+    this.inputPrerollChunks.push(Buffer.from(chunk));
+    this.inputPrerollBytes += chunk.length;
+    while (this.inputPrerollChunks.length > 1 && this.inputPrerollBytes > limit) {
+      const dropped = this.inputPrerollChunks.shift();
+      if (dropped) this.inputPrerollBytes -= dropped.length;
+    }
+    if (this.inputPrerollChunks.length === 1 && this.inputPrerollBytes > limit) {
+      const only = this.inputPrerollChunks[0]!;
+      const kept = only.subarray(only.length - limit);
+      this.inputPrerollChunks[0] = kept;
+      this.inputPrerollBytes = kept.length;
+    }
+  }
+
+  private beginInputUtterance(): void {
+    if (this.inputRecording) return;
+    this.inputRecording = true;
+    this.inputUtteranceChunks = this.inputPrerollChunks;
+    this.inputUtteranceBytes = this.inputPrerollBytes;
+    this.inputPrerollChunks = [];
+    this.inputPrerollBytes = 0;
+  }
+
+  private finishInputUtterance(): void {
+    if (!this.inputRecording) return;
+    this.inputRecording = false;
+    const chunks = this.inputUtteranceChunks;
+    const bytes = this.inputUtteranceBytes;
+    this.inputUtteranceChunks = [];
+    this.inputUtteranceBytes = 0;
+    if (bytes <= 0) return;
+    const pcm16le = Buffer.concat(chunks, bytes);
+    this.capturedInputAudios.push({
+      pcm16le,
+      sampleRate: this.inputFormat.sampleRate || 16000,
+      capturedAt: Date.now(),
+    });
+    while (this.capturedInputAudios.length > MAX_CAPTURED_UTTERANCES) {
+      this.capturedInputAudios.shift();
+    }
+  }
+
+  private takeCapturedInputAudio(): CapturedInputAudio | undefined {
+    if (this.inputRecording) this.finishInputUtterance();
+    const audio = this.capturedInputAudios.shift();
+    if (!audio) return undefined;
+    if (Date.now() - audio.capturedAt > STALE_CAPTURED_AUDIO_MS) return undefined;
+    return audio;
+  }
+
+  private beginReplyAudioCapture(turnKey: string, turnId?: string): void {
+    if (this.replyAudioCapture) this.finalizeReplyAudioCapture(this.replyAudioCapture);
+    this.replyAudioCapture = {
+      turnKey,
+      ...(turnId ? { turnId } : {}),
+      sampleRate: this.outputFormat.sampleRate || 24000,
+      chunks: [],
+      totalBytes: 0,
+      saved: false,
+      scheduled: false,
+    };
+  }
+
+  private handleTtsAudioChunk(chunk: Buffer, item: { kind: string }): void {
+    if (item.kind === 'filler') return;
+    const capture = this.replyAudioCapture;
+    if (!capture || capture.saved) return;
+    if (capture.totalBytes + chunk.length > MAX_REPLY_AUDIO_BYTES) return;
+    const copy = Buffer.from(chunk);
+    capture.chunks.push(copy);
+    capture.totalBytes += copy.length;
+  }
+
+  private scheduleReplyAudioSave(capture: ReplyAudioCapture): void {
+    if (capture.saved || capture.scheduled) return;
+    capture.scheduled = true;
+    this.trackDetached(
+      (async () => {
+        try {
+          await this.ttsQueue.drain();
+        } catch {
+          /* drain must not block saving what was already sent */
+        }
+        this.finalizeReplyAudioCapture(capture);
+      })(),
+    );
+  }
+
+  private finalizeReplyAudioCapture(capture: ReplyAudioCapture): void {
+    if (capture.saved) return;
+    capture.saved = true;
+    if (this.replyAudioCapture === capture) this.replyAudioCapture = undefined;
+    if (capture.totalBytes <= 0) return;
+    const pcm16le = Buffer.concat(capture.chunks, capture.totalBytes);
+    this.trackDetached(
+      this.saveHistoryAudio('assistant', capture.turnKey, {
+        pcm16le,
+        sampleRate: capture.sampleRate,
+      }),
+    );
+  }
+
+  private async saveHistoryAudio(
+    role: VoiceAudioRole,
+    turnId: string,
+    clip?: { pcm16le: Buffer; sampleRate: number },
+  ): Promise<void> {
+    const store = this.deps.audioHistory;
+    if (!store || !clip || clip.pcm16le.length < 2) return;
+    try {
+      await store.save({
+        sessionId: this.deps.sessionId,
+        turnId,
+        role,
+        pcm16le: clip.pcm16le,
+        sampleRate: clip.sampleRate,
+        channels: 1,
+      });
+      try {
+        this.deps.onAudioSaved?.({
+          sessionId: this.deps.sessionId,
+          turnId,
+          role,
+        });
+      } catch (err) {
+        this.logger?.warn?.('voice audio-saved callback failed', err);
+      }
+    } catch (err) {
+      this.logger?.warn?.('voice history audio save failed', err);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1352,6 +1590,11 @@ export class VoiceCallSession {
     this.clearMaxCallTimer();
     this.clearIdleTimer();
     this.clearUtteranceTimer();
+    // Keep whatever reply audio was actually sent before the call ended.
+    if (this.replyAudioCapture) {
+      this.finalizeReplyAudioCapture(this.replyAudioCapture);
+    }
+    this.resetInputCapture();
     try {
       this.policy.dispose();
     } catch (err) {

@@ -29,6 +29,7 @@ import { SSEReplyDispatcher } from '../app/webui/sse-dispatcher.js';
 import { createWebUIApprovalSender } from '../app/webui/approval-sender.js';
 import { createWebUIUserQuestionSender } from '../app/webui/user-question-sender.js';
 import { createSendMediaTool } from '../tools/builtins/multimodal/send-media-tool.js';
+import { voiceTurnKey } from './types.js';
 import type {
   VoiceTurnHandle,
   VoiceTurnRequest,
@@ -303,6 +304,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
 
     const userMessageMetadata: Record<string, unknown> = {
       modality: 'voice',
+      voiceTurnId: voiceTurnKey(req.callId, req.utteranceId),
       voiceCallId: req.callId,
       utteranceId: req.utteranceId,
       ...(req.sttProvider ? { sttProvider: req.sttProvider } : {}),

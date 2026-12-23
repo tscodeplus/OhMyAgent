@@ -55,7 +55,8 @@ const fillerSectionSchema = z.object({
 
 const outputSectionSchema = z.object({
   filler: fillerSectionSchema.default({}),
-  maxSpeakChars: z.coerce.number().int().positive().default(1200),
+  /** Hard cap on spoken text per reply; prompt asks for far less, this is the guard. */
+  maxSpeakChars: z.coerce.number().int().positive().default(400),
   speakQuestions: z.boolean().default(true),
   speakApprovalNotice: z.boolean().default(true),
   answerQuestionsByVoice: z.enum(['options', 'all', 'off']).default('options'),

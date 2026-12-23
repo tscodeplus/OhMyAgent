@@ -1282,6 +1282,20 @@ describe('AgentFactory cache-safety governance', () => {
     expect(reinforcementMessages.has('reinforce-s3')).toBe(false);
   });
 
+  it('injects the voice reply style into the trailing block only while turnContext.voiceMode is true', () => {
+    const registry = makeMockToolRegistry();
+    const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });
+    const turnContext = { voiceMode: true };
+
+    const agent = factory.create({ sessionId: 'voice-s1', turnContext });
+    expect(agent.state.systemPrompt).not.toContain('spoken aloud by TTS');
+    const provider = lastTransformOptions().voiceReplyProvider as () => string | undefined;
+    expect(provider()).toContain('spoken aloud by TTS');
+
+    turnContext.voiceMode = false;
+    expect(provider()).toBeUndefined();
+  });
+
   it('leaves the provider undefined for a sessionless (child-agent) build', () => {
     const registry = makeMockToolRegistry();
     const factory = createAgentFactory({ config: makeMockConfig(), toolRegistry: registry });

@@ -22,6 +22,7 @@ import { registerSessionDeleteRoutes } from './webui/session-delete-routes.js';
 import { registerChatRoutes, type ChatRouteConfig } from './webui/chat-routes.js';
 import { registerVoiceRoutes } from './webui/voice-routes.js';
 import { WebUIVoiceTurnRunner } from '../voice/turn-runner.js';
+import { voiceAudioHistory } from '../voice/audio-history.js';
 import type { VoiceService } from '../voice/service.js';
 import { registerConfigRoutes } from './webui/config-routes.js';
 import { registerJudgeRoutes } from './webui/judge-routes.js';
@@ -208,6 +209,9 @@ export async function registerWebUIRoutes(
     destroyRuntime: (sessionId) => {
       cfg.services.agentService.destroyRuntime(sessionId);
     },
+    onDeleted: (sessionId) => {
+      voiceAudioHistory.deleteSession(sessionId);
+    },
   });
 
   // Archive of both trees (project chats + IM inbox) and the batch flag write.
@@ -388,6 +392,9 @@ export async function registerWebUIRoutes(
         harnessApprovalRegistry: cfg.services.harnessApprovalRegistry,
       }),
     );
+    voiceService.setAudioSavedNotifier((event) => {
+      wsManager.broadcast({ type: 'voice_audio_ready', ...event });
+    });
   }
   registerVoiceRoutes(app, {
     voiceService,

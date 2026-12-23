@@ -192,6 +192,8 @@
     "mute": "静音",
     "unmute": "取消静音",
     "muted": "已静音",
+    "play": "播放语音",
+    "pause": "暂停播放",
     "panelTitle": "语音通话",
     "dismiss": "关闭",
     "status": {

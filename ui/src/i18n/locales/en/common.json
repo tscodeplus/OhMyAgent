@@ -192,6 +192,8 @@
     "mute": "Mute",
     "unmute": "Unmute",
     "muted": "Muted",
+    "play": "Play voice message",
+    "pause": "Pause voice message",
     "panelTitle": "Voice call",
     "dismiss": "Dismiss",
     "status": {

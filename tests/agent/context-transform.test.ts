@@ -154,6 +154,20 @@ describe('createTransformContext', () => {
     expect(result).toHaveLength(0);
   });
 
+  it('renders the voice reply style into the trailing block only when provided', async () => {
+    const voiceTransform = createTransformContext({
+      voiceReplyProvider: () => 'Speak short.',
+    });
+    const voiceResult = await voiceTransform([makeMessage('user', 1)]);
+    expect(trailingText(voiceResult)).toContain('<voice_reply>\nSpeak short.\n</voice_reply>');
+
+    const typedTransform = createTransformContext({
+      voiceReplyProvider: () => undefined,
+    });
+    const typedResult = await typedTransform([makeMessage('user', 1)]);
+    expect(trailingText(typedResult)).not.toContain('<voice_reply>');
+  });
+
   it('appends persona context as one trailing injected message', async () => {
     const transform = createTransformContext({
       maxMessages: 5,

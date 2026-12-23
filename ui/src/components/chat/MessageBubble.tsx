@@ -34,6 +34,7 @@ import { fixCjkEmphasis } from '../../utils/markdownCjk';
 import { useTranslation } from 'react-i18next';
 import { isChatMediaUrl } from '../../utils/chatMedia';
 import JobNoticeCard from './JobNoticeCard';
+import VoiceMessagePlayer from './VoiceMessagePlayer';
 
 /** Thinking levels the reasoning dictionary has labels for (anything else renders raw). */
 const REASONING_LABELS = new Set([
@@ -391,7 +392,10 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
   const hasVisibleSegments = !!visibleSegments && visibleSegments.length > 0;
   /** Nothing to put in the bubble itself (a tool-only row, once folded). */
   const renderBubble =
-    hasVisibleSegments || (message.tasks?.length ?? 0) > 0 || !!message.content.trim();
+    hasVisibleSegments ||
+    (message.tasks?.length ?? 0) > 0 ||
+    !!message.voiceAudio ||
+    !!message.content.trim();
 
   /**
    * Assistant text → markdown source for ReactMarkdown. With a work summary,
@@ -677,6 +681,12 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                 // Render segments in chronological order so tool calls appear
                 // interleaved with text rather than all at the bottom.
                 <div className="space-y-2">
+                  {message.voiceAudio && (
+                    <VoiceMessagePlayer
+                      audio={message.voiceAudio}
+                      role={message.role as 'user' | 'assistant'}
+                    />
+                  )}
                   {buildRenderNodes(visibleSegments ?? [], message.tasks).map((node) => {
                     if (node.type === 'toolGroup') {
                       return (
@@ -816,6 +826,14 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
                 // Legacy rendering: all text first, then tool cards at the bottom.
                 // Used for API-fetched history which doesn't have segments.
                 <>
+                  {message.voiceAudio && (
+                    <div className="mb-2">
+                      <VoiceMessagePlayer
+                        audio={message.voiceAudio}
+                        role={message.role as 'user' | 'assistant'}
+                      />
+                    </div>
+                  )}
                   <div className="markdown-content">
                     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={markdownComponents}>
                       {markdownSource(message.content)}
@@ -851,9 +869,16 @@ function MessageBubble({ message, readOnly }: MessageBubbleProps) {
               // strings like URLs with query params from overflowing the bubble.
               // Strip file reference markdown so raw `[filename](url)` doesn't show
               // alongside the download buttons rendered from the `files` array.
-              <div className="whitespace-pre-wrap break-words text-sm">
-                {stripFileRefs(message.content)}
-              </div>
+              <>
+                {message.voiceAudio && (
+                  <div className={message.content.trim() ? 'mb-2' : ''}>
+                    <VoiceMessagePlayer audio={message.voiceAudio} role="user" />
+                  </div>
+                )}
+                <div className="whitespace-pre-wrap break-words text-sm">
+                  {stripFileRefs(message.content)}
+                </div>
+              </>
             )}
           </div>
         )}

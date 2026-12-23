@@ -935,6 +935,8 @@ export interface TransformOptions {
   maxMessages?: number;
   /** Optional system prompt (reserved for future use). */
   systemPrompt?: string;
+  /** Per-turn voice reply-style block (voice turns only); rendered into the trailing block. */
+  voiceReplyProvider?: () => string | undefined;
   /** Memory retriever for auto-recall. Required when autoRecall is true. */
   memoryRetriever?: MemoryRetriever;
   /** When true, inject relevant memories via hybrid search (vector + FTS5). */
@@ -1872,6 +1874,25 @@ export function createTransformContext(options?: TransformOptions) {
         if (isTimeSensitiveRequest(getMessageText(lastUserMsg.content))) {
           appendTrailing('\n\n' + formatCurrentDatePrefix('minute'));
         }
+      }
+    }
+
+    // Voice turns get a strict spoken-reply style only for the current turn.
+    // It rides in the trailing block so the cached system prompt and every
+    // transcript message stay byte-identical, and a typed turn right after
+    // never inherits it.
+    if (options?.voiceReplyProvider) {
+      try {
+        const voiceReply = options.voiceReplyProvider();
+        if (voiceReply?.trim()) {
+          appendTrailing(`\n\n<voice_reply>\n${voiceReply.trim()}\n</voice_reply>`);
+          options?.logger?.debug({ sessionKey }, 'Voice reply style injected into context');
+        }
+      } catch {
+        options?.logger?.debug(
+          { sessionKey },
+          'Voice reply style injection failed — continuing without it',
+        );
       }
     }
 

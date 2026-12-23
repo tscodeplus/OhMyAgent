@@ -63,6 +63,11 @@ and use `region: cn-beijing` for the legacy domain.
    voice orb (color/motion follow connecting/listening/thinking/speaking/
    waiting/muted) with mute and hangup controls; it intentionally renders no
    transcript, caption, or text input, leaving chat cards visible underneath.
+   The persisted history for that session shows a compact voice bar above each
+   voice-turn message (both the user's recorded utterance and the assistant's
+   spoken reply): click play to replay the archived WAV, or read the transcript
+   text below it. Audio clips survive reloads/restarts as long as the session
+   exists and are removed when the session is deleted.
 
 `voice.enabled` is read live on each new call and status request, so a config
 hot reload applies when opening the next call without restarting the gateway
@@ -91,6 +96,15 @@ Use a real streaming provider for an actual conversation.
 - **One session, one turn.** Voice turns reuse the WebUI session and its
   concurrency rules: a turn already running is steered, an explicit stop word
   ("停/取消/stop/cancel") aborts it; barge-in only flushes playback.
+- **Voice prompt + speech cap.** Voice turns are tagged with
+  `userMessageMetadata.modality = 'voice'`; the turn context sets a per-turn
+  `<voice_reply>` instruction in the trailing context block (never the system
+  prompt or persisted history): answer in 1–3 short spoken sentences, lead with
+  the result, skip tool/reasoning narration and Markdown, and ask one concise
+  question when confirmation is needed. The system prompt/tools/history stay
+  byte-stable so provider prefix caching is unaffected; only the small trailing
+  block is uncached. `voice.output.maxSpeakChars` (default 400) is the hard TTS
+  safety cap and truncates at the last sentence boundary when possible.
 - **Speech output policy.** Answer text is sanitized (markdown/code/tables/URLs
   stripped, code blocks replaced by a short "code is on screen" notice), split
   into clauses for low-latency TTS, with thinking/tool/progress fillers capped
@@ -101,11 +115,19 @@ Use a real streaming provider for an actual conversation.
   are read aloud (options as A/B/C...); a spoken option label/value/letter/
   ordinal is mapped to the option and resolved through the normal question
   endpoint. Ambiguous or unmatched answers prompt again instead of guessing.
-- **Persistence.** The final user transcript is stored once with
-  `metadata.modality = 'voice'` (call/utterance id, STT provider/model,
-  duration); assistant text is persisted by the existing message persister.
-  Partial ASR, filler audio, captions and tool narration are never stored. No
-  new table or schema migration was added.
+- **Persistence + audio archive.** The final user transcript is stored once
+  with `metadata.modality = 'voice'` (call/utterance id, STT provider/model,
+  duration, and a stable `voiceTurnId`); assistant text is persisted by the
+  existing message persister, whose final row for the turn carries the same
+  `voiceTurnId`. The user's captured PCM utterance and the reply's non-filler
+  TTS PCM are written as WAV files under `data/voice-history/` (hashed session
+  and turn ids) by the voice session; history projection attaches
+  `voiceAudio { url, role, durationMs, sampleRate }` only when a row has a
+  `voiceTurnId` and the clip exists. The authenticated
+  `GET /api/voice/audio?sessionId=&turnId=&role=` route serves them (with byte
+  ranges and token-in-query for `<audio>`). Partial ASR, filler audio, captions
+  and tool narration are never stored; no new table or schema migration was
+  added (clips are cleaned up when the session is deleted).
 - **Transport.** The browser talks only to the gateway's own `/ws/voice`
   WebSocket (token auth via query, one call per session, 256 KiB payload cap,
   binary PCM frames); provider secrets stay server-side. WebRTC/LiveKit/Pipecat
@@ -133,6 +155,11 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `voice.output.filler.kinds` (`thinking`, `tool`, `progress`, `retry`, all
   default `true`); set `thinking: false` to keep tool/progress fillers while
   removing "嗯，我想一下".
+- **Spoken length**: `voice.output.maxSpeakChars` (default 400, also set in
+  `config.yaml`) caps sanitized spoken text as a last-resort guard; the voice
+  reply prompt targets roughly 100 Chinese chars / 40 English words first.
+  Truncation prefers a complete sentence ending before emitting the "long
+  reply" notice.
 - **Playback smoothing**: the browser decodes 24k PCM16LE into a continuous
   `StreamingResampler` (phase and last sample carried across every provider
   frame), applies only a short 4 ms fade-in at segment start, and schedules

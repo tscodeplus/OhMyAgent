@@ -10,6 +10,7 @@
 import type { AppConfig } from '../types.js';
 import { loadConfig } from '../config.js';
 import { VoiceService, type VoiceServiceLogger } from '../../voice/service.js';
+import { voiceAudioHistory } from '../../voice/audio-history.js';
 import type { VoiceTurnRunner } from '../../voice/types.js';
 
 export interface VoiceServicesInput {
@@ -32,6 +33,7 @@ export function createVoiceServices(input: VoiceServicesInput): VoiceServices {
   const voiceService = new VoiceService({
     getConfig,
     logger: input.logger,
+    audioHistory: voiceAudioHistory,
     ...(input.turnRunner ? { turnRunner: input.turnRunner } : {}),
   });
   return { voiceService };

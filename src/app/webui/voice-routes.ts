@@ -26,6 +26,7 @@ import {
   type VoiceServiceLogger,
 } from '../../voice/service.js';
 import type { VoiceSocketLike } from '../../voice/types.js';
+import { voiceAudioHistory } from '../../voice/audio-history.js';
 
 export const VOICE_WS_PATH = '/ws/voice';
 /** Control frames are small JSON; audio frames are ~1–2 KiB. 256 KiB is generous. */
@@ -91,6 +92,83 @@ function validateSession(
 
 export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig): void {
   const logger = cfg.logger;
+
+  // ── Historical voice clips: authenticated, token-free metadata URL ──
+  // Registered before the voice-enabled checks on purpose: past call audio
+  // stays playable in history even after voice is disabled in config.
+  app.get('/api/voice/audio', async (request, reply) => {
+    const query = (request.query ?? {}) as {
+      sessionId?: unknown;
+      turnId?: unknown;
+      role?: unknown;
+    };
+    const sessionId = typeof query.sessionId === 'string' ? query.sessionId : '';
+    const turnId = typeof query.turnId === 'string' ? query.turnId : '';
+    const role = query.role === 'user' || query.role === 'assistant' ? query.role : undefined;
+    if (!sessionId || !turnId || !role || sessionId.length > 256 || turnId.length > 512) {
+      return reply.status(400).send({ error: 'Bad Request', message: 'Invalid audio reference' });
+    }
+    const info = voiceAudioHistory.readInfo(sessionId, turnId, role);
+    if (!info) {
+      return reply.status(404).send({ error: 'Not Found', message: 'Audio clip not found' });
+    }
+    const data = voiceAudioHistory.readBytes(sessionId, turnId, role);
+    if (!data || data.length === 0) {
+      return reply.status(404).send({ error: 'Not Found', message: 'Audio clip not found' });
+    }
+    const total = data.length;
+    const baseHeaders = {
+      'Content-Type': 'audio/wav',
+      'Cache-Control': 'private, max-age=3600',
+      'Accept-Ranges': 'bytes',
+    };
+    const rangeHeader = request.headers.range;
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        return reply.status(416).header('Content-Range', `bytes */${total}`).send();
+      }
+      const startRaw = match[1] ?? '';
+      const endRaw = match[2] ?? '';
+      let start = 0;
+      let end = total - 1;
+      if (startRaw === '' && endRaw !== '') {
+        const suffix = Number.parseInt(endRaw, 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          return reply.status(416).header('Content-Range', `bytes */${total}`).send();
+        }
+        start = Math.max(0, total - suffix);
+      } else {
+        start = startRaw === '' ? 0 : Number.parseInt(startRaw, 10);
+        end = endRaw === '' ? total - 1 : Number.parseInt(endRaw, 10);
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= total ||
+          start > end
+        ) {
+          return reply.status(416).header('Content-Range', `bytes */${total}`).send();
+        }
+        end = Math.min(end, total - 1);
+      }
+      const sliced = data.subarray(start, end + 1);
+      return reply
+        .status(206)
+        .headers({
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': String(sliced.length),
+        })
+        .send(sliced);
+    }
+    return reply
+      .headers({
+        ...baseHeaders,
+        'Content-Length': String(total),
+      })
+      .send(data);
+  });
 
   // ── Status: enabled + provider-neutral capabilities, never secrets ──
   app.get('/api/voice/status', async (_request, reply) => {

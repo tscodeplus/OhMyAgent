@@ -39,6 +39,8 @@ export interface SessionDeleteHooks {
    * too, or the next reply answers from history the operator deleted.
    */
   destroyRuntime?: (sessionId: string) => void;
+  /** Remove derived artifacts (e.g. archived voice clips) after a row is gone. */
+  onDeleted?: (sessionId: string) => void;
 }
 
 export interface SkippedSession {
@@ -126,6 +128,11 @@ export function registerSessionDeleteRoutes(
         // After the rows are gone, so a failure here cannot leave a live runtime
         // pointing at a transcript that still exists.
         hooks?.destroyRuntime?.(id);
+        try {
+          hooks?.onDeleted?.(id);
+        } catch (err) {
+          request.log.warn({ err, sessionId: id }, 'batch delete: artifact cleanup failed');
+        }
       } catch (err) {
         // One bad row must not abandon the rest of the batch; surface it as a
         // skip the operator can see rather than a 500 that reads as "nothing

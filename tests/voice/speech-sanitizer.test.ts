@@ -68,6 +68,15 @@ describe('speech-sanitizer', () => {
     expect(result.notices).toEqual([{ reason: 'truncated', text: '内容比较长，我放到屏幕上了' }]);
   });
 
+  it('prefers a clean sentence end when truncating', () => {
+    const result = sanitizeForSpeech('第一句。第二句还没说完就要被截断', { maxSpeakChars: 8 });
+    expect(result.text).toBe('第一句。');
+    expect(result.truncated).toBe(true);
+
+    const quoted = sanitizeForSpeech('他说“好。”后面的内容很长', { maxSpeakChars: 8 });
+    expect(quoted.text).toBe('他说“好。”');
+  });
+
   it('uses English notices when language is en', () => {
     const result = sanitizeForSpeech('```\ncode\n```', { language: 'en' });
     expect(result.text.trim()).toBe('');

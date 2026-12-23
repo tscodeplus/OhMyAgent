@@ -212,6 +212,7 @@ describe('WebUIVoiceTurnRunner', () => {
     expect(capturedOptions.channelApprovalSender).toBeDefined();
     expect(capturedOptions.userMessageMetadata).toEqual({
       modality: 'voice',
+      voiceTurnId: `voice-${callId}-${utteranceId}`,
       voiceCallId: callId,
       utteranceId,
       sttProvider: 'mock',
@@ -324,6 +325,7 @@ describe('WebUIVoiceTurnRunner', () => {
     expect(rejectPendingApprovals).toHaveBeenCalledWith(sessionId, 'steered');
     expect(steer).toHaveBeenCalledWith(sessionId, 'follow up while running', expect.any(String), {
       modality: 'voice',
+      voiceTurnId: 'voice-call-busy-utt-busy',
       voiceCallId: 'call-busy',
       utteranceId: 'utt-busy',
     });

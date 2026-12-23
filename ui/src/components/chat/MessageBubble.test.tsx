@@ -24,6 +24,29 @@ describe('MessageBubble', () => {
     expect(screen.getByText('hello there')).toBeInTheDocument();
   });
 
+  it('renders a voice bar above the text for historical voice messages', () => {
+    const { container } = render(
+      <MessageBubble
+        message={msg({
+          id: 'u-voice',
+          role: 'user',
+          content: '你好',
+          voiceAudio: {
+            url: '/api/voice/audio?sessionId=s1&turnId=t1&role=user',
+            role: 'user',
+            durationMs: 2500,
+            sampleRate: 16000,
+          },
+        })}
+      />,
+    );
+    const bar = container.querySelector('.voice-message-bar');
+    expect(bar).not.toBeNull();
+    expect(bar).toHaveAttribute('data-role', 'user');
+    // The bar sits immediately above the user's text inside the bubble.
+    expect(bar?.parentElement?.nextElementSibling?.textContent).toContain('你好');
+  });
+
   it('renders assistant markdown rather than the raw source', () => {
     render(<MessageBubble message={msg({ id: 'a1', content: 'a **bold** claim' })} />);
     // The emphasis became an element: the literal delimiters are gone.

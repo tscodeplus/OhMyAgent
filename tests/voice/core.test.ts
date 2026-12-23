@@ -305,7 +305,7 @@ describe('voice config schema', () => {
           maxPerTurn: 3,
           kinds: { thinking: true, tool: true, progress: true, retry: true },
         },
-        maxSpeakChars: 1200,
+        maxSpeakChars: 400,
         speakQuestions: true,
         speakApprovalNotice: true,
         answerQuestionsByVoice: 'options',
@@ -524,6 +524,7 @@ describe('VoiceCallSession routing', () => {
       'voice-call-1-text-1',
       {
         modality: 'voice',
+        voiceTurnId: 'voice-call-1-text-1',
         voiceCallId: 'call-1',
         utteranceId: 'text-1',
         sttProvider: 'fake-stt',
@@ -1035,6 +1036,70 @@ describe('VoiceCallSession approval consent edge cases (review fix)', () => {
     await session.handleJson({ type: 'text', text: '不同意' });
     expect(runner.steer).toHaveBeenCalledTimes(1);
     expect(runner.steer.mock.calls[0][1]).toBe('不同意');
+  });
+});
+
+describe('VoiceCallSession history audio capture', () => {
+  it('archives the user utterance and spoken reply under the same voiceTurnId', async () => {
+    const saved: Array<{
+      sessionId: string;
+      turnId: string;
+      role: string;
+      pcm16le: Buffer;
+      sampleRate: number;
+      channels?: number;
+    }> = [];
+    const audioHistory = {
+      save: vi.fn(async (input: (typeof saved)[number]) => {
+        saved.push(input);
+      }),
+    };
+    const onAudioSaved = vi.fn();
+    const { session, sttProvider, runner, ttsProvider } = makeSession(
+      {},
+      { audioHistory, onAudioSaved },
+    );
+    await startCall(session);
+
+    await session.handleJson({ type: 'speech.start' });
+    const utterancePcm = Buffer.alloc(640, 3);
+    session.handleBinary(utterancePcm);
+    await session.handleJson({ type: 'speech.end' });
+    sttProvider.session.emitFinal('你好', 'utt-42');
+
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const userSave = saved.find((item) => item.role === 'user');
+    expect(userSave).toMatchObject({
+      sessionId: 'sess-1',
+      turnId: 'voice-call-1-utt-42',
+      role: 'user',
+      sampleRate: 16000,
+      channels: 1,
+    });
+    expect(userSave?.pcm16le.equals(utterancePcm)).toBe(true);
+
+    runner.emit({ type: 'turn_start' });
+    runner.emit({ type: 'text_delta', data: '好的。' });
+    runner.emit({ type: 'done' });
+    runner.finish();
+
+    await vi.waitFor(() => expect(saved.some((item) => item.role === 'assistant')).toBe(true));
+    const replySave = saved.find((item) => item.role === 'assistant');
+    expect(replySave).toMatchObject({
+      sessionId: 'sess-1',
+      turnId: 'voice-call-1-utt-42',
+      role: 'assistant',
+      sampleRate: 24000,
+      channels: 1,
+    });
+    expect(replySave?.pcm16le.length).toBeGreaterThan(0);
+    expect(ttsProvider.calls.length).toBeGreaterThan(0);
+    await vi.waitFor(() =>
+      expect(onAudioSaved.mock.calls.map((call) => call[0].role).sort()).toEqual([
+        'assistant',
+        'user',
+      ]),
+    );
   });
 });
 

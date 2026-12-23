@@ -543,6 +543,26 @@ html.dark .markdown-content a {
   }
 }
 
+/* ─── Historical voice message bar ───────────────────────────────────────── */
+.voice-bar-wave.is-playing .voice-bar {
+  transform-origin: center;
+  animation: voice-bar-bounce 0.9s ease-in-out infinite;
+}
+@keyframes voice-bar-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.55);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-bar-wave.is-playing .voice-bar {
+    animation: none;
+  }
+}
+
 /* ─── Voice call orb ────────────────────────────────────────────────────────
    Minimal Doubao/ChatGPT-style voice surface: only an animated orb whose color
    and motion reflect listening / thinking / speaking / waiting / muted. */

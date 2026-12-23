@@ -42,6 +42,14 @@ export interface MessageFile {
   size?: number;
 }
 
+/** Archived WAV clip for a voice-turn message (user upload or spoken reply). */
+export interface MessageVoiceAudio {
+  url: string;
+  role: 'user' | 'assistant';
+  durationMs: number;
+  sampleRate: number;
+}
+
 /**
  * A worker dispatch anchored to the message that made the call.
  *
@@ -93,6 +101,8 @@ export interface Message {
   images?: MessageImage[];
   /** Files generated or referenced by the agent (download links). */
   files?: MessageFile[];
+  /** Playable historical voice clip (voice turns only). */
+  voiceAudio?: MessageVoiceAudio;
   /** Skill name that was activated for this message (from metadata). */
   skill_activated?: string;
   /**

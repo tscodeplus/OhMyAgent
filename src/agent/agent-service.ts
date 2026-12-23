@@ -805,6 +805,7 @@ export class AgentService {
    */
   async execute(input: string, options?: AgentServiceOptions): Promise<Agent> {
     const sessionId = options?.sessionId ?? 'default';
+    const voiceMode = options?.userMessageMetadata?.modality === 'voice';
     let runtime = this.runtimes.get(sessionId);
     if (runtime?.turnActive) {
       // A second turn on a live session would overwrite the bridge and
@@ -909,6 +910,7 @@ export class AgentService {
       const turnContext: AgentTurnContext = {
         judgedSkillIds,
         preselectedToolNames,
+        voiceMode,
       };
       runtime = {
         agent: this.factory.create({
@@ -942,6 +944,7 @@ export class AgentService {
       // overwrite each turn — undefined clears the previous turn's judgment.
       runtime.turnContext.judgedSkillIds = judgedSkillIds;
       runtime.turnContext.preselectedToolNames = preselectedToolNames;
+      runtime.turnContext.voiceMode = voiceMode;
       const previousAgent = runtime.agent;
       const preservedMessages = previousAgent.state.messages;
       runtime.auditUnsubscribe?.();
@@ -967,6 +970,10 @@ export class AgentService {
       }
       this.subscribeInjectionReferences(runtime.agent, sessionId);
     }
+
+    // Keep the voice style strictly turn-scoped even when the runtime is reused
+    // without rebuilding the agent (e.g. callers that omit `channel`).
+    runtime.turnContext.voiceMode = voiceMode;
 
     // Create a fresh dispatcher and bridge for each turn (new card per message)
     runtime.bridge?.stop();
@@ -2067,6 +2074,7 @@ export class AgentService {
     // episodic provider would keep excluding everything since the *previous*
     // turn began, silently hiding the exchange just finished.
     runtime.turnContext.turnStartedAt = runtime.lastTouchedAt;
+    runtime.turnContext.voiceMode = false;
     runtime.agent
       .prompt(message)
       .catch(() => {

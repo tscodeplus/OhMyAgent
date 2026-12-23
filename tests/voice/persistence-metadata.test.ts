@@ -40,7 +40,12 @@ describe('voice user message metadata persistence', () => {
       sessionKey: 's-voice',
       runtime: {
         persistedMessageCount: 0,
-        userMessageMetadata: { modality: 'voice', voiceCallId: 'call-1', utteranceId: 'u1' },
+        userMessageMetadata: {
+          modality: 'voice',
+          voiceTurnId: 'voice-call-1-u1',
+          voiceCallId: 'call-1',
+          utteranceId: 'u1',
+        },
       } as never,
       messageRepository: repo,
       logger: logger as never,
@@ -49,9 +54,32 @@ describe('voice user message metadata persistence', () => {
     const user = rows.find((r) => r.role === 'user');
     expect(JSON.parse(String(user?.metadata))).toMatchObject({
       modality: 'voice',
+      voiceTurnId: 'voice-call-1-u1',
       voiceCallId: 'call-1',
       utteranceId: 'u1',
     });
+    const assistant = rows.find((r) => r.role === 'assistant');
+    expect(JSON.parse(String(assistant?.metadata))).toMatchObject({
+      voiceTurnId: 'voice-call-1-u1',
+    });
+  });
+
+  it('does not tag assistant rows with a voiceTurnId for typed turns', async () => {
+    const { rows, repo } = makeRepo();
+    await persistMessages({
+      agent: makeAgent([
+        { role: 'user', content: [{ type: 'text', text: '打字' }], timestamp: 1000 },
+        { role: 'assistant', content: [{ type: 'text', text: '好的' }], timestamp: 2000 },
+      ]),
+      sessionKey: 's-typed',
+      runtime: { persistedMessageCount: 0 } as never,
+      messageRepository: repo,
+      logger: logger as never,
+      ensureSession: () => {},
+    });
+    const assistant = rows.find((r) => r.role === 'assistant');
+    const meta = assistant?.metadata ? JSON.parse(String(assistant.metadata)) : {};
+    expect(meta).not.toHaveProperty('voiceTurnId');
   });
 
   it('keeps per-part metadata on steered voice messages', async () => {

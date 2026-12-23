@@ -34,6 +34,11 @@ export interface VoiceSocketLike {
   readonly bufferedAmount?: number;
 }
 
+/** Stable id joining one voice utterance to its user row and reply audio. */
+export function voiceTurnKey(callId: string, utteranceId: string): string {
+  return `voice-${callId}-${utteranceId}`;
+}
+
 export interface VoiceTurnRequest {
   sessionId: string;
   projectId: string;

@@ -127,13 +127,24 @@ export default function ChatView() {
   const { subscribe } = useWebSocket();
   useEffect(() => {
     if (!sessionId) return;
-    return subscribe('agent_turn_complete', (data: any) => {
+    const unsubscribeTurn = subscribe('agent_turn_complete', (data: any) => {
       if (data.sessionId !== sessionId) return;
       devLog('[ChatView] agent_turn_complete via WS — triggering refetch');
       // A live stream of our own handles its own done; refetching mid-stream
       // is still safe (pruning only drops bubbles the snapshot supersedes).
       triggerRefetch();
     });
+    // Voice reply audio is saved shortly after the turn's persistence (TTS may
+    // still be draining), so refetch once more to attach the historical bar.
+    const unsubscribeVoiceAudio = subscribe('voice_audio_ready', (data: any) => {
+      if (data?.sessionId !== sessionId) return;
+      devLog('[ChatView] voice_audio_ready via WS — triggering refetch');
+      triggerRefetch();
+    });
+    return () => {
+      unsubscribeTurn();
+      unsubscribeVoiceAudio();
+    };
   }, [subscribe, sessionId, triggerRefetch]);
 
   /**

@@ -38,6 +38,7 @@ import type { AgentManager } from './agent-manager.js';
 import type { ResolvedAgentConfig } from './config-types.js';
 import type { ComputerUseHost } from '../computer-use/computer-host.js';
 import { activeSkillForSession, activateSkill } from './skill-activator.js';
+import { VOICE_REPLY_PROMPT } from '../voice/reply-prompt.js';
 import { fieldText } from '../shared/coerce.js';
 import { PendingApprovalStore } from './approval-store.js';
 
@@ -526,6 +527,10 @@ export interface AgentTurnContext {
   /** Skill id (manifest id) activated for this turn — the stable identifier
    *  used for metrics and harness failure context. */
   activatedSkillId?: string;
+  /** True while the current turn's user message arrived over the voice channel.
+   *  Read lazily by the transform so the reply-style trailing block follows the
+   *  turn boundary without rebuilding the system-prompt head. */
+  voiceMode?: boolean;
   /**
    * Epoch ms at which the current turn began, stamped by AgentService at the
    * top of every turn (execute and the followUp idle-card path).
@@ -1657,6 +1662,11 @@ export function createAgentFactory(
           skillLayersProvider: compiled?.promptLayers?.length
             ? () => compiled.promptLayers.map((l) => l.content).join('\n\n')
             : undefined,
+          // Voice turns only: concise spoken-reply style, rendered per build in
+          // the trailing block so the cached head/history stay byte-stable and
+          // the next typed turn does not inherit it.
+          voiceReplyProvider: () =>
+            options?.turnContext?.voiceMode === true ? VOICE_REPLY_PROMPT : undefined,
           reinforcementProvider: sessionId
             ? () => {
                 const entry = reinforcementMessages.get(sessionId);

@@ -19,6 +19,7 @@ import { createTTSProvider } from '../media-providers/tts/factory.js';
 import type { StreamingSTTProvider } from '../media-providers/stt/streaming.js';
 import type { TTSProvider } from '../media-providers/tts/types.js';
 import { VoiceCallSession } from './session.js';
+import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type { VoiceSocketLike, VoiceTurnRunner } from './types.js';
 
 /** Why `openCall()` refused to start a call (the route maps these to errors). */
@@ -51,6 +52,10 @@ export interface VoiceServiceDeps {
    * callers/tests may also pass it directly.
    */
   turnRunner?: VoiceTurnRunner;
+  /** Archive writer for historical voice-clip playback; absent disables saving. */
+  audioHistory?: VoiceAudioHistoryWriter;
+  /** Late-bound notifier (WebSocket push) fired after each clip is saved. */
+  onAudioSaved?: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void;
 }
 
 export interface OpenVoiceCallOptions {
@@ -80,14 +85,27 @@ interface ActiveCall {
 export class VoiceService {
   private readonly calls = new Map<string, ActiveCall>();
   private turnRunner?: VoiceTurnRunner;
+  private audioSavedNotifier?: (event: {
+    sessionId: string;
+    turnId: string;
+    role: VoiceAudioRole;
+  }) => void;
 
   constructor(private readonly deps: VoiceServiceDeps) {
     this.turnRunner = deps.turnRunner;
+    this.audioSavedNotifier = deps.onAudioSaved;
   }
 
   /** Wire the WebUI turn runner after the WebUI stream hub exists. */
   setTurnRunner(turnRunner: VoiceTurnRunner): void {
     this.turnRunner = turnRunner;
+  }
+
+  /** Wire the WebSocket notifier after the WebUI WebSocketManager exists. */
+  setAudioSavedNotifier(
+    notifier: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void,
+  ): void {
+    this.audioSavedNotifier = notifier;
   }
 
   get activeCallCount(): number {
@@ -162,6 +180,14 @@ export class VoiceService {
       sttProviderId: voice.stt!.provider,
       sttModel: voice.stt!.model,
       logger: this.deps.logger,
+      ...(this.deps.audioHistory ? { audioHistory: this.deps.audioHistory } : {}),
+      onAudioSaved: (event) => {
+        try {
+          this.audioSavedNotifier?.(event);
+        } catch (err) {
+          this.deps.logger?.warn?.({ err, ...event }, '[voice] audio-saved notifier failed');
+        }
+      },
     });
 
     this.calls.set(callId, { callId, sessionId: options.sessionId, session });

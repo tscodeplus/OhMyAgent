@@ -39,6 +39,8 @@ export interface TtsQueueOptions {
   onAudioStart?: (item: TtsQueueItem) => void;
   /** Fired once when the first binary audio chunk for an item is sent. */
   onFirstAudioChunk?: (item: TtsQueueItem) => void;
+  /** Fired for every PCM chunk sent (used to archive reply audio for history). */
+  onAudioChunk?: (chunk: Buffer, item: TtsQueueItem) => void;
 }
 
 interface TtsStreamLike {
@@ -125,6 +127,7 @@ export class TtsQueue {
   private readonly onIdle?: () => void;
   private readonly onAudioStart?: (item: TtsQueueItem) => void;
   private readonly onFirstAudioChunk?: (item: TtsQueueItem) => void;
+  private readonly onAudioChunk?: (chunk: Buffer, item: TtsQueueItem) => void;
 
   private voice?: string;
   private sampleRate: number;
@@ -153,6 +156,7 @@ export class TtsQueue {
     this.onIdle = options.onIdle;
     this.onAudioStart = options.onAudioStart;
     this.onFirstAudioChunk = options.onFirstAudioChunk;
+    this.onAudioChunk = options.onAudioChunk;
   }
 
   get format(): AudioFormat {
@@ -331,9 +335,12 @@ export class TtsQueue {
               if (this.disposed || gen !== this.generation) break;
               const allowed = await this.waitForCapacity(gen);
               if (!allowed || this.disposed || gen !== this.generation) break;
-              this.safeSendBinary(
-                cached.subarray(offset, Math.min(cached.length, offset + chunkBytes)),
+              const cachedChunk = cached.subarray(
+                offset,
+                Math.min(cached.length, offset + chunkBytes),
               );
+              this.safeSendBinary(cachedChunk);
+              this.notifyAudioChunk(cachedChunk, item);
               if (!firstChunkSent) {
                 firstChunkSent = true;
                 try {
@@ -374,6 +381,7 @@ export class TtsQueue {
             const allowed = await this.waitForCapacity(gen);
             if (!allowed || this.disposed || gen !== this.generation) break;
             this.safeSendBinary(chunk);
+            this.notifyAudioChunk(chunk, item);
             if (!firstChunkSent) {
               firstChunkSent = true;
               try {
@@ -467,6 +475,14 @@ export class TtsQueue {
       this.sendBinary(chunk);
     } catch (err) {
       this.logger?.warn?.('voice TTS binary send failed', err);
+    }
+  }
+
+  private notifyAudioChunk(chunk: Buffer, item: TtsQueueItem): void {
+    try {
+      this.onAudioChunk?.(chunk, item);
+    } catch (err) {
+      this.logger?.warn?.('voice TTS audio chunk callback failed', err);
     }
   }
 }

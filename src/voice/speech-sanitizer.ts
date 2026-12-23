@@ -80,6 +80,35 @@ function isPartialSpecialTag(remainder: string): boolean {
   return false;
 }
 
+const SENTENCE_TERMINATORS = '。！？!?…';
+const CLOSING_PUNCTUATION = '”’"\')）]】》';
+
+/**
+ * Index just past the last complete sentence inside `text`.
+ *
+ * Used when truncating at `maxSpeakChars`: stopping after a sentence is much
+ * friendlier to listen to than cutting off mid-clause. Trailing closing quotes
+ * and brackets stay with the sentence. A bare English period only counts at a
+ * boundary (end of slice or followed by whitespace), so decimals like `3.14`
+ * are not mistaken for sentence ends.
+ */
+function lastSentenceBoundary(text: string): number {
+  let boundary = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    let hit = SENTENCE_TERMINATORS.includes(ch);
+    if (!hit && ch === '.' && (i + 1 >= text.length || /\s/.test(text[i + 1]!))) {
+      hit = true;
+    }
+    if (!hit) continue;
+    let end = i + 1;
+    while (end < text.length && CLOSING_PUNCTUATION.includes(text[end]!)) end++;
+    boundary = end;
+    i = end - 1;
+  }
+  return boundary;
+}
+
 function isClosingFence(line: string, fenceChar: string, fenceLen: number): boolean {
   const match = CLOSING_FENCE_RE.exec(line);
   if (!match) return false;
@@ -158,8 +187,15 @@ export class SpeechSanitizer {
       const remaining = this.maxSpeakChars - this.spokenChars;
       if (chunk.length > remaining) {
         if (remaining > 0) {
-          parts.push({ type: 'text', text: chunk.slice(0, remaining) });
-          this.spokenChars += remaining;
+          const allowed = chunk.slice(0, remaining);
+          // Prefer a clean sentence end within the budget; fall back to the
+          // hard character cut when the chunk has no sentence boundary yet.
+          const boundary = lastSentenceBoundary(allowed);
+          const cut = boundary > 0 ? boundary : allowed.length;
+          if (cut > 0) {
+            parts.push({ type: 'text', text: chunk.slice(0, cut) });
+            this.spokenChars += cut;
+          }
         }
         this.truncated = true;
         if (!this.truncationNoticeEmitted) {

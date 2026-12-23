@@ -13,6 +13,7 @@ import type { FooterConfig } from '../types.js';
 import { stripXmlTag } from '../../shared/text-extract.js';
 import { refreshDownloadUrl } from '../../shared/download-token.js';
 import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../../shared/chat-media.js';
+import { voiceAudioHistory } from '../../voice/audio-history.js';
 
 /** Refresh /dl/ tokens in place; see refreshPersistedDownloadUrls below. */
 export function refreshPersistedDownloadUrls(
@@ -432,6 +433,18 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
         // level the gateway picked for it long after the fact.
         reasoning: meta.reasoning as { policy: string; level: string } | undefined,
       };
+    }
+
+    // Historical voice clip: only rows carrying a voiceTurnId can have one;
+    // existence + duration are resolved from the archived WAV so old messages
+    // without audio stay ordinary text bubbles.
+    const voiceTurnId =
+      typeof meta?.voiceTurnId === 'string' && meta.voiceTurnId.length > 0
+        ? meta.voiceTurnId
+        : undefined;
+    if (voiceTurnId && (m.role === 'user' || m.role === 'assistant')) {
+      const audio = voiceAudioHistory.readInfo(m.session_id, voiceTurnId, m.role);
+      if (audio) result.voiceAudio = audio;
     }
 
     return result;
