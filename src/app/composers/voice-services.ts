@@ -31,6 +31,7 @@ export interface VoiceServices {
 export function createVoiceServices(input: VoiceServicesInput): VoiceServices {
   const getConfig = input.getConfig ?? (() => loadConfig());
   const voiceService = new VoiceService({
+    initialConfig: input.config,
     getConfig,
     logger: input.logger,
     audioHistory: voiceAudioHistory,

@@ -222,7 +222,17 @@
       "agent_error": "处理消息时出错",
       "provider_error": "语音服务暂时不可用",
       "busy": "当前会话正在通话中"
-    }
+    },
+    "pushToTalk": "按住说话",
+    "pushToTalkOn": "按住说话已开启",
+    "pushToTalkOff": "自动语音检测",
+    "holdToTalk": "按住说话",
+    "releaseToSend": "松开发送",
+    "foregroundWarning": "通话期间请保持此页面在前台",
+    "audioInterrupted": "音频已暂停，点击恢复",
+    "resumeAudio": "恢复音频",
+    "reconnect": "重新连接",
+    "audioPausedTitle": "音频中断"
   },
   "project": {
     "defaultName": "默认空间",

@@ -189,18 +189,19 @@ Use a real streaming provider for an actual conversation.
   heard, so unmute/exit by voice require an unmuted mic). Exit ends the call
   with `call.end` reason `voice_command`. Matching is strict and
   whole-utterance, so normal speech like "取消订单" or "停车场在哪" is unaffected.
-- **Local VAD-gated uplink.** The browser keeps only a short pre-roll ring of
-  16k PCM frames (`voice.uplinkPrerollMs`, default 320 ms) and uploads
-  **nothing during silence**. When local VAD reports speech onset it sends
-  `speech.start`, then the pre-roll plus live speech frames, and stops on
-  `speech.end`; the Agent still runs exactly one turn per ASR final. The
-  pre-roll is kept locally while the agent is playing audio / server state is
-  still `speaking`. On barge-in the client sends `barge_in` + `speech.start`
-  immediately (in that order) and flushes the pre-roll plus live frames without
-  waiting for the server's `listening` state, so the first part of an
-  interrupting utterance is not dropped; this also keeps the gateway's capture
-  pre-roll + archive clip continuous without billing silent audio. Set
-  `uplinkPrerollMs: 0` to disable it.
+- **Uplink mode (server VAD is implemented and configured by default here).**
+  With `voice.vad.location: server` and `voice.uplinkMode: continuous`, the
+  browser uploads every unmuted 16k PCM frame while the call is active (needed
+  for quiet speech and server-side barge-in detection). The gateway runs
+  Silero v6 in a shared worker and owns `speech.start`/`speech.end`, pre-roll,
+  endpointing and one Agent turn per ASR final. With `vad.location: client` or
+  `uplinkMode: gated` the legacy browser RMS gate remains: a short local
+  pre-roll ring (`voice.uplinkPrerollMs`, default 320 ms) uploads **nothing
+  during silence**, sends `speech.start` at local onset, flushes pre-roll + live
+  frames, and stops on `speech.end`. Client-side fast barge-in is preserved only
+  in client mode; in server mode authoritative VAD confirms a barge-in with the
+  stricter `bargeInThreshold`/`bargeInMinSpeechMs` settings. PTT (`ptt.start` /
+  `ptt.end`) is accepted in both modes.
 - **Voice prompt + speech cap.** Voice turns are tagged with
   `userMessageMetadata.modality = 'voice'`; the turn context sets a per-turn
   `<voice_reply>` instruction in the trailing context block (never the system
@@ -292,13 +293,221 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `voice call ended {json}` summarizes the call. Both are single-string payloads
   so pino/Fastify loggers expose the fields.
 
+## Server-side Silero VAD, target isolation, hold-to-talk and PWA lifecycle (implemented)
+
+> **Status: implemented (2026-12-23) and deployed for Windows + Termux testing.**
+> Client RMS VAD/gated uplink remains available as the configured fallback.
+
+### 1. Server VAD runtime
+
+- **Runtime:** Termux uses the native `onnxruntime` package (`pkg install onnxruntime`)
+  plus a small N-API C++ addon (`native/silero-vad/silero_addon.cpp`, built by
+  `scripts/build-silero-addon.sh`, linked against `libonnxruntime.so`). Windows,
+  non-Termux hosts and a native failure fall back automatically to
+  `onnxruntime-web` single-thread WASM in the same worker.
+- **Model:** `assets/voice/silero_vad_v6.onnx` (~2.3 MB, with `assets/voice/NOTICE.md`).
+  Input is 512 samples at 16 kHz with the Silero 64-sample previous-frame
+  context (`576` floats), state `[2,1,128]`, scalar `sr`.
+- **Shared worker:** `src/voice/vad/worker.ts` loads ONE engine/session per
+  process and creates only per-call hidden state, PCM leftover, context and
+  detector state. The worker is prewarmed at startup when voice + server VAD
+  are enabled; crash/error handling rejects pending requests, and the session
+  degrades to the in-process engine (`inProcess` shared engine) instead of
+  taking the call down.
+- **Config (`config.yaml`):**
+  ```yaml
+  voice:
+    uplinkMode: continuous        # continuous | gated
+    uplinkPrerollMs: 320
+    vad:
+      location: server            # server | client
+      provider: silero
+      model: silero_vad_v6.onnx
+      threshold: 0.5
+      exitThreshold: 0.35
+      minSpeechMs: 120
+      endpointSilenceMs: 300
+      prerollMs: 320
+      bargeInThreshold: 0.65
+      bargeInMinSpeechMs: 350
+      maxSpeechMs: 60000
+  ```
+  `voice.vad.location` defaults to `client` in the schema so old configs stay
+  inert; `config.yaml.example` documents both modes. `ready` now advertises
+  `vadLocation`, `uplinkMode`, `ptt` and `isolation`; `speech.start`/`speech.end`
+  are returned as authoritative server events (client hints are ignored in
+  server mode).
+- **Pre-roll & STT:** server keeps a ring of pre-roll PCM, starts an STT
+  utterance on authoritative onset (flushing pre-roll), streams live frames to
+  STT while the utterance/PTT is open, and commits the endpoint once. A client
+  `speech.start`/`speech.end` can no longer create a duplicate turn in server
+  mode.
+- **Termux measurement** (native worker, 1.84 s clip + 1 s silence, 88 frames):
+  backend `native`, avg **0.36 ms/frame**, worker RSS ~**105 MB**, onset at
+  256 ms and endpoint at 2016 ms on the clip; total VAD processing ~76 ms.
+
+### 2. Metrics, replay evaluation and real quiet/noise tests
+
+- `src/voice/metrics.ts` collects counters (calls, VAD starts/ends, false
+  starts, barge-ins, false barge-ins, PTT, retries/fallbacks, errors) and
+  histograms (speech-end→ASR-final, final→turn, turn→first-text/audio/chunk,
+  VAD inference, semantic wait) with P50/P95. Calls log structured
+  `voice turn timing`, `voice call ended` (including VAD/isolation stats) and
+  `voice metrics`; `GET /api/voice/metrics` exposes the process snapshot.
+- Replay CLI: `pnpm exec tsx scripts/eval-voice-vad.ts --max-clips 3 [--backend native|wasm] [--out file]`
+  measures normal, -20/-30/-40 dB quiet speech and a mixed background-human
+  case, comparing Silero v6 and TEN VAD on local `*-user.wav` clips (no
+  recordings leave the machine). Windows + Termux runs confirmed quiet speech
+  is detected down to -40 dB and background human speech is detected by BOTH
+  detectors (Silero cannot identify the target speaker; see isolation below).
+  Example Windows results (clip 1): normal Silero speech ratio ~0.51 / mean
+  prob ~0.53, quiet -30 dB ~0.41/0.44, quiet -40 dB ~0.36/0.37, background
+  human ~0.52/0.52; TEN VAD was ~0.86 ms/frame on Windows and ~0.17–0.37 ms on
+  Termux (Silero native ~0.27–0.32 ms/frame on Termux). On Termux, quiet
+  -20/-30/-40 dB remained detectable (speech ratio ~0.19–0.22 vs 0.30 normal
+  on the 1.7 s sample) while background human speech stayed ~0.30.
+- **TEN VAD comparison:** `ten-vad-lib@1.0.0` (dev dependency) is loaded in
+  Node by `scripts/eval-voice-vad.ts`; it is a useful lightweight comparison
+  but Silero v6 native remains the production VAD. TEN's 7B turn detector was
+  not installed (too heavy for Termux); its semantic-turn idea is approximated
+  by the lightweight detector below.
+
+### 3. Target-speaker isolation + push-to-talk fallback
+
+- `voice.isolation` (schema/example; enabled + `provider: alkove`,
+  `location: server` in the deployed configs) runs **Alkove Focus + Cue**
+  (`alkove@0.6.4`, Apache-2.0) on the gateway BEFORE VAD and STT. The vendored
+  assets live under `assets/voice/alkove/` (focus/cue/timbre `.alk` + engine
+  WASM, ~5.4 MB; `NOTICE`/`LICENSE` included), so production never calls
+  Hugging Face. Termux uses the SDK's WASM engine (no native Android package
+  exists); desktop may use a native addon when available. If models fail to
+  load, the call logs `isolation_unavailable` and proceeds with raw PCM.
+- Isolation is push-based (`src/voice/isolation/alkove.ts`): raw PCM chunks go
+  in, processed PCM16 chunks come out in order; `VoiceCallSession` feeds the
+  isolated stream to both server VAD and STT and falls back to raw audio on
+  stream failure. Termux test on the same 1.84 s clip produced 47 output chunks
+  with identical byte count in ~**798 ms** (WASM; Windows ~1.26 s including
+  first-load) — usable for a single call but materially heavier than VAD, so
+  it remains optional and PTT is the low-cost noisy-room fallback.
+- **PTT:** server protocol accepts `ptt.start`/`ptt.end`; the UI adds a
+  hold-to-talk toggle and accessible hold button (pointer/touch + Space/Enter).
+  While held, PTT is authoritative (not gated by local VAD/state), streams
+  pre-roll + live frames, barges in if speaking, and finalizes on release;
+  VAD transitions are ignored while PTT is held and the detector resets after
+  release. It works in both server and client VAD modes. Muting abandons an
+  in-flight utterance without emitting a final.
+
+### 4. Semantic endpoint / interruption policy
+
+- `src/voice/turn-detector.ts` implements a deterministic lightweight policy
+  (no extra model/remote call): incomplete trailing connectors/trailing
+  punctuation/short fragments delay the STT endpoint up to
+  `turnDetection.maxEndpointSilenceMs` (default 1500 ms) while allowing new
+  speech to cancel the wait; terminal punctuation/question particles and
+  control commands finalize immediately. Pure backchannels (`嗯`, `好的`, `ok`,
+  ...) are never accepted as barge-ins; server VAD uses stricter
+  `bargeInThreshold`/`bargeInMinSpeechMs` (350 ms) while speaking; a
+  backchannel final arriving within `falseInterruptionTimeoutMs` of a barge-in
+  is ignored as `falseBargeIns` instead of steering/starting a turn; explicit
+  stop commands still abort. Changing a turn's connection while waiting
+  preserves the open utterance.
+- Config: `voice.turnDetection.{semantic, maxEndpointSilenceMs,
+  minSpeechChars, minSpeechWords, interruptionMinDurationMs,
+  interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
+
+### 5. Latency and reliability
+
+- **Runtime warm-up:** `AgentService.prewarm()` runs on `call.start` when
+  `voice.latency.prewarmRuntime` is true: waits bounded MCP ready, loads cold
+  history/compression seed (no user row, no turn) and builds the runtime;
+  `execute()` awaits an in-flight prewarm and reuses the warmed history/tools.
+- **ASR partial prefetch:** each stable ASR partial (≥5 chars, 400 ms throttle)
+  calls `AgentService.prefetch()` to warm the same grouped memory-recall cache
+  the turn's transform reads, without starting a speculative turn; guarded so
+  no duplicates/visible side effects. Config: `voice.latency.prefetchOnPartial`.
+- **Filler prewarm:** on `call.start` the session synthesizes one cached clip
+  per enabled filler key (thinking, tool_search/tool_shell/tool_screen/
+  tool_generic, progress, retry), so the first filler of each category avoids
+  a TTS handshake; failures fall back to live synthesis. Config:
+  `voice.latency.prewarmFillers`.
+- **Provider fallback/retry:** `src/voice/provider-fallback.ts` wraps streaming
+  STT (open retry once → optional `sttFallback`; runtime error reconnects once
+  with a bounded replay queue, buffers audio while reopening) and TTS (retry
+  once before first audio → optional `ttsFallback`; replays recorded clauses;
+  never repeats already-yielded audio after a mid-stream error). Metrics count
+  `asrRetries`/`asrFallbacks`/`ttsRetries`/`ttsFallbacks`.
+- **Admission limits:** `src/voice/rate-limit.ts` enforces per-IP connection
+  attempt windows, per-IP accepted-call windows and `maxConcurrentCalls`
+  before `/ws/voice` upgrade/open; rejects with 429/503. Config:
+  `voice.rateLimit.*`.
+
+### 6. Safari / iPhone PWA lifecycle
+
+- Server VAD removes the client WASM/model burden, but iOS WebAudio/WebSocket
+  limits remain. The hook now listens for `AudioContext` `statechange`
+  (`interrupted`/`suspended`), exposes `audioInterrupted` + `resumeAudio()`,
+  listens for `visibilitychange` (foreground warning; auto-resume/wake-lock on
+  return), requests a Screen Wake Lock best-effort, releases it on teardown,
+  tracks uploaded bytes, and treats unexpected socket close as recoverable
+  `connection_lost` with a **Reconnect** action (`reconnect()`); `pagehide`/
+  `beforeunload` still tear down and send `call.end`. UI surfaces warn that
+  the page must stay foreground; iOS lock/background does not promise a live
+  call. Real-device iPhone testing remains an operator step over HTTPS/WSS
+  (Tailscale/Cloudflare); the build is deployed for that test.
+
+### 7. Item 8 evaluation (S2S / LiveKit / transport replacement)
+
+Provider fallback + per-IP/global limits above complete the reliability item.
+S2S dual-brain mode and LiveKit/Pipecat/WebRTC/SIP transport replacement were
+re-evaluated against the project constraints and remain **intentionally
+deferred**: the cascade path now has server VAD, isolation, PTT, semantic
+endpoints, warmup/prefetch and fallback on a single WebSocket PCM transport;
+adding S2S needs a provider capability spike (tool calling/cancel/async tool
+result support) and a separate adapter, and LiveKit/Pipecat brings an extra
+service that only pays off for public weak-mobile/telephony/large-room needs.
+Revisit when production metrics show the cascade ceiling is the bottleneck.
+
+### 8. Deployment and verification
+
+- **Termux:** `scripts/deploy-termux.sh` now runs
+  `pkg install -y onnxruntime` and `scripts/build-silero-addon.sh` before the
+  TypeScript build (native addon built at
+  `native/silero-vad/build/silero_addon.node`; if compilation is unavailable
+  the call falls back to WASM). Deployed config sets `vad.location: server`,
+  `uplinkMode: continuous`, `isolation.enabled: true (alkove, server)`,
+  semantic/PWA/prewarm/fallback/rate-limit defaults. Verified after deploy:
+  `/api/health` OK, `/api/voice/status` reports server/continuous/PTT/isolation,
+  native worker test detects speech start/end with 0 native frames errors.
+- **Windows:** local gateway restarted from the new worktree build; config has
+  the same server VAD + Alkove isolation settings; WASM/no-native fallback is
+  verified by tests/API status.
+- Commands: `pnpm exec vitest run tests/voice` (195+ server/voice tests incl.
+  server VAD, PTT, semantic detector, fallback, rate limit, metrics, native/WASM
+  worker, Alkove isolation), `pnpm -C ui exec vitest run src/lib/voice
+  src/components/voice`, `pnpm typecheck`, `pnpm typecheck:tests`, `pnpm lint`
+  and `pnpm format:check`.
+
+Framework references: LiveKit Agents turn detection/tuning and noise & echo
+cancellation docs (`docs.livekit.io/agents/logic/turns/`,
+`docs.livekit.io/transport/media/noise-cancellation`), Pipecat speech input /
+turn detection and audio filters (`docs.pipecat.ai/pipecat/learn/speech-input`,
+`docs.pipecat.ai/api-reference/server/services/audio-filters`), Alkove
+(`github.com/alkove-ai/alkove`, `alkove.ai/docs`), and TEN VAD / TEN Turn
+Detection (`github.com/TEN-framework/ten-vad`,
+`github.com/TEN-framework/ten-turn-detection`).
+
 ## Tests
 
 ```bash
-pnpm exec vitest run tests/voice          # voice pipeline + gateway/server
-pnpm -C ui exec vitest run src/lib/voice  # pure frontend audio/protocol/VAD
+pnpm exec vitest run tests/voice          # server/voice pipeline, VAD, PTT, isolation, fallback, rate limit
+pnpm -C ui exec vitest run src/lib/voice src/components/voice  # frontend protocol/hook/audio/UI
 pnpm typecheck
+pnpm typecheck:tests
 pnpm lint
+pnpm format:check
+
+# Replay evaluation (uses local recordings; override --clips for any WAV dir)
+pnpm exec tsx scripts/eval-voice-vad.ts --max-clips 3 --out /tmp/vad-eval.json
 ```
 
 Manual E2E needs a real provider key and a browser with HTTPS/localhost:

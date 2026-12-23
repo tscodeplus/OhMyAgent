@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, MessageSquare, Mic, MicOff, PhoneOff, X } from 'lucide-react';
+import { AlertCircle, Hand, MessageSquare, Mic, MicOff, PhoneOff, RotateCw, X } from 'lucide-react';
 import type { VoiceSessionStatus } from '../../lib/voice/useVoiceSession';
 import type { VoiceServerState } from '../../lib/voice/protocol';
 import VoiceOrb, { resolveVoiceOrbState } from './VoiceOrb';
@@ -24,13 +24,15 @@ interface ErrorNoticeProps {
   code: string;
   text: string;
   onDismiss: () => void;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 /**
  * Compact inline notice blending with the composer surfaces: a neutral card
  * matching the "switch to chat" pill, with a small red exclamation accent.
  */
-function ErrorNotice({ code, text, onDismiss }: ErrorNoticeProps) {
+function ErrorNotice({ code, text, onDismiss, actionLabel, onAction }: ErrorNoticeProps) {
   const { t } = useTranslation('common');
   const informational = code === 'insecure_context';
   return (
@@ -45,6 +47,16 @@ function ErrorNotice({ code, text, onDismiss }: ErrorNoticeProps) {
         }`}
       />
       <span className="min-w-0 flex-1 self-center break-words">{text}</span>
+      {actionLabel && onAction ? (
+        <button
+          type="button"
+          onClick={onAction}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-neutral-300 bg-white px-2.5 text-[11px] font-medium text-neutral-700 transition-colors hover:bg-neutral-100 dark:border-neutral-600 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+        >
+          <RotateCw size={12} aria-hidden="true" />
+          {actionLabel}
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={onDismiss}
@@ -67,6 +79,15 @@ interface VoiceCallSurfaceProps {
   onHangup: () => void;
   onDismissError: () => void;
   onBackToChat: () => void;
+  audioInterrupted?: boolean;
+  backgroundInterrupted?: boolean;
+  pushToTalk?: boolean;
+  pttActive?: boolean;
+  onResumeAudio?: () => void;
+  onReconnect?: () => void;
+  onTogglePttMode?: () => void;
+  onPttStart?: () => void;
+  onPttEnd?: () => void;
 }
 
 /**
@@ -85,6 +106,15 @@ export default function VoiceCallSurface({
   onHangup,
   onDismissError,
   onBackToChat,
+  audioInterrupted = false,
+  backgroundInterrupted = false,
+  pushToTalk = false,
+  pttActive = false,
+  onResumeAudio,
+  onReconnect,
+  onTogglePttMode,
+  onPttStart,
+  onPttEnd,
 }: VoiceCallSurfaceProps) {
   const { t } = useTranslation('common');
   const active = status !== 'idle';
@@ -96,6 +126,11 @@ export default function VoiceCallSurface({
         defaultValue: error.message || t('voice.errors.unknown'),
       })
     : '';
+  const canReconnect =
+    Boolean(error) &&
+    Boolean(onReconnect) &&
+    (error?.code === 'connection_lost' || error?.code === 'connection_failed');
+  const reconnectLabel = t('voice.reconnect');
 
   const muteButton = (
     <button
@@ -143,25 +178,67 @@ export default function VoiceCallSurface({
             {active && muted ? ` · ${t('voice.muted')}` : ''}
           </span>
         </span>
-        <button
-          type="button"
-          onClick={onBackToChat}
-          aria-label={t('voice.backToChat')}
-          title={t('voice.backToChat')}
-          className="pointer-events-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
-        >
-          <MessageSquare size={12} className="shrink-0" aria-hidden="true" />
-          <span className="hidden whitespace-nowrap min-[360px]:inline">
-            {t('voice.backToChat')}
-          </span>
-          <span className="whitespace-nowrap min-[360px]:hidden">{t('voice.chatShort')}</span>
-        </button>
+        <div className="pointer-events-auto flex min-w-0 items-center gap-1">
+          {active && onTogglePttMode ? (
+            <button
+              type="button"
+              onClick={onTogglePttMode}
+              aria-label={pushToTalk ? t('voice.pushToTalkOn') : t('voice.pushToTalk')}
+              aria-pressed={pushToTalk}
+              title={pushToTalk ? t('voice.pushToTalkOn') : t('voice.pushToTalk')}
+              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+                pushToTalk
+                  ? 'border-amber-400 bg-amber-100 text-amber-900 dark:border-amber-500 dark:bg-amber-500/20 dark:text-amber-200'
+                  : 'border-neutral-200 bg-neutral-50 text-neutral-600 hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700'
+              }`}
+            >
+              <Hand size={12} className="shrink-0" aria-hidden="true" />
+              <span className="hidden whitespace-nowrap sm:inline">
+                {pushToTalk ? t('voice.pushToTalkOn') : t('voice.pushToTalk')}
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onBackToChat}
+            aria-label={t('voice.backToChat')}
+            title={t('voice.backToChat')}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
+          >
+            <MessageSquare size={12} className="shrink-0" aria-hidden="true" />
+            <span className="hidden whitespace-nowrap min-[360px]:inline">
+              {t('voice.backToChat')}
+            </span>
+            <span className="whitespace-nowrap min-[360px]:hidden">{t('voice.chatShort')}</span>
+          </button>
+        </div>
       </div>
 
       <span className="sr-only" aria-live="polite">
         {statusLabel}
         {active && muted ? ` · ${t('voice.muted')}` : ''}
       </span>
+
+      {!error && active && (audioInterrupted || backgroundInterrupted) ? (
+        <div
+          role="status"
+          className="absolute left-1/2 top-8 z-20 flex -translate-x-1/2 items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] leading-4 text-amber-900 shadow-sm dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-100"
+        >
+          <AlertCircle size={13} className="shrink-0" aria-hidden="true" />
+          <span className="whitespace-nowrap">
+            {audioInterrupted ? t('voice.audioInterrupted') : t('voice.foregroundWarning')}
+          </span>
+          {audioInterrupted && onResumeAudio ? (
+            <button
+              type="button"
+              onClick={onResumeAudio}
+              className="rounded-full border border-amber-300 bg-white/70 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-white dark:border-amber-400/50 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              {t('voice.resumeAudio')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {error ? (
         active ? (
@@ -174,7 +251,12 @@ export default function VoiceCallSurface({
               label={statusLabel}
             />
             <div className="flex min-w-0 max-w-[20rem] flex-1 flex-col gap-2">
-              <ErrorNotice code={error.code} text={errorText} onDismiss={onDismissError} />
+              <ErrorNotice
+                code={error.code}
+                text={errorText}
+                onDismiss={onDismissError}
+                {...(canReconnect ? { actionLabel: reconnectLabel, onAction: onReconnect } : {})}
+              />
               <div className="flex items-center gap-1.5">
                 {muteButton}
                 {hangupButton}
@@ -190,19 +272,63 @@ export default function VoiceCallSurface({
               muted={muted}
               label={statusLabel}
             />
-            <ErrorNotice code={error.code} text={errorText} onDismiss={onDismissError} />
+            <ErrorNotice
+              code={error.code}
+              text={errorText}
+              onDismiss={onDismissError}
+              {...(canReconnect ? { actionLabel: reconnectLabel, onAction: onReconnect } : {})}
+            />
           </div>
         )
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center gap-3 px-3 sm:gap-5">
           {active && muteButton}
-          <VoiceOrb
-            compact
-            status={status}
-            voiceState={voiceState}
-            muted={muted}
-            label={statusLabel}
-          />
+          {active && pushToTalk ? (
+            <button
+              type="button"
+              aria-label={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
+              title={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
+              onPointerDown={(event) => {
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+                onPttStart?.();
+              }}
+              onPointerUp={() => onPttEnd?.()}
+              onPointerCancel={() => onPttEnd?.()}
+              onPointerLeave={() => onPttEnd?.()}
+              onKeyDown={(event) => {
+                if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
+                  event.preventDefault();
+                  onPttStart?.();
+                }
+              }}
+              onKeyUp={(event) => {
+                if (event.key === ' ' || event.key === 'Enter') {
+                  event.preventDefault();
+                  onPttEnd?.();
+                }
+              }}
+              onContextMenu={(event) => event.preventDefault()}
+              className={`inline-flex touch-none select-none items-center justify-center rounded-full p-1 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+                pttActive ? 'bg-amber-200 dark:bg-amber-500/30' : ''
+              }`}
+            >
+              <VoiceOrb
+                compact
+                status={status}
+                voiceState={voiceState}
+                muted={muted}
+                label={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
+              />
+            </button>
+          ) : (
+            <VoiceOrb
+              compact
+              status={status}
+              voiceState={voiceState}
+              muted={muted}
+              label={statusLabel}
+            />
+          )}
           {active && hangupButton}
         </div>
       )}
@@ -225,6 +351,23 @@ export function VoiceCallSurfaceHost() {
       onHangup={ui.hangUp}
       onDismissError={voice.dismissError}
       onBackToChat={ui.backToChat}
+      audioInterrupted={voice.audioInterrupted}
+      backgroundInterrupted={voice.backgroundInterrupted}
+      pushToTalk={voice.pushToTalk}
+      pttActive={voice.pttActive}
+      onResumeAudio={() => {
+        voice.resumeAudio().catch(() => {
+          /* still needs a user gesture */
+        });
+      }}
+      onReconnect={() => {
+        voice.reconnect().catch(() => {
+          /* surface error already set */
+        });
+      }}
+      onTogglePttMode={() => voice.setPushToTalk(!voice.pushToTalk)}
+      onPttStart={voice.pttStart}
+      onPttEnd={voice.pttEnd}
     />
   );
 }

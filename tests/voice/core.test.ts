@@ -365,6 +365,10 @@ describe('VoiceCallSession protocol', () => {
         state: 'listening',
         inputFormat: INPUT_FORMAT,
         outputFormat: OUTPUT_FORMAT,
+        vadLocation: 'client',
+        uplinkMode: 'gated',
+        ptt: true,
+        isolation: 'off',
       },
     ]);
     expect(session.getState()).toBe('listening');
@@ -1191,7 +1195,10 @@ describe('VoiceCallSession filler kinds', () => {
     );
     await startCall(session);
     await settle(20);
-    expect(ttsProvider.calls).toHaveLength(0);
+    // Thinking prewarm is disabled, but the other filler categories are
+    // prewarmed (one phrase per key: 4 tool keys + progress + retry).
+    expect(ttsProvider.calls).toHaveLength(6);
+    expect(ttsProvider.calls.some((c) => c.text.includes('想一下'))).toBe(false);
 
     await session.handleJson({ type: 'text', text: '查一下' });
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
@@ -1212,8 +1219,10 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
   it('uses pre-synthesized filler PCM without starting a second provider task', async () => {
     const { session, ttsProvider, ws, runner } = makeSession({}, { prewarmFiller: true });
     await startCall(session);
-    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(1));
+    // One prewarmed clip per filler key: thinking + 4 tool keys + progress + retry = 7.
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(7));
     expect(ttsProvider.calls[0].text).toBe('嗯，我想一下');
+    const prewarmedCallCount = ttsProvider.calls.length;
     await settle(20);
 
     await session.handleJson({ type: 'text', text: '开始' });
@@ -1226,6 +1235,6 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
     await vi.waitFor(() =>
       expect(ws.binary().map((b) => b.toString())).toContain('audio:嗯，我想一下'),
     );
-    expect(ttsProvider.calls).toHaveLength(1);
+    expect(ttsProvider.calls).toHaveLength(prewarmedCallCount);
   });
 });

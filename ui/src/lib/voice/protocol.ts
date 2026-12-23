@@ -32,11 +32,17 @@ export interface CallStartMessage {
   voice?: string;
 }
 
+export type VoiceVadLocation = 'server' | 'client';
+export type VoiceUplinkMode = 'continuous' | 'gated';
+export type VoiceIsolationMode = 'off' | 'client' | 'server';
+
 export type ClientVoiceMessage =
   | CallStartMessage
   | { type: 'speech.start' }
   | { type: 'speech.end' }
   | { type: 'barge_in' }
+  | { type: 'ptt.start' }
+  | { type: 'ptt.end' }
   | { type: 'text'; text: string }
   | { type: 'mute'; muted: boolean }
   | { type: 'call.end' };
@@ -48,9 +54,26 @@ export type ServerVoiceMessage =
       state?: VoiceServerState;
       inputFormat?: PcmAudioFormat;
       outputFormat?: PcmAudioFormat;
+      vadLocation?: VoiceVadLocation;
+      uplinkMode?: VoiceUplinkMode;
+      ptt?: boolean;
+      isolation?: VoiceIsolationMode;
     }
   | { type: 'state'; state: VoiceServerState }
   | { type: 'mute'; muted: boolean }
+  | {
+      type: 'speech.start';
+      source?: 'server-vad' | 'ptt' | 'client';
+      timeMs?: number;
+      probability?: number;
+    }
+  | {
+      type: 'speech.end';
+      source?: 'server-vad' | 'ptt' | 'client';
+      timeMs?: number;
+      probability?: number;
+      reason?: string;
+    }
   | { type: 'asr.partial'; text: string }
   | { type: 'asr.final'; text: string; utteranceId?: string }
   | { type: 'turn.start'; turnId?: string; utteranceId?: string }
@@ -161,6 +184,22 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+function asVadLocation(value: unknown): VoiceVadLocation | undefined {
+  return value === 'server' || value === 'client' ? value : undefined;
+}
+
+function asUplinkMode(value: unknown): VoiceUplinkMode | undefined {
+  return value === 'continuous' || value === 'gated' ? value : undefined;
+}
+
+function asIsolationMode(value: unknown): VoiceIsolationMode | undefined {
+  return value === 'off' || value === 'client' || value === 'server' ? value : undefined;
+}
+
+function asSpeechSource(value: unknown): 'server-vad' | 'ptt' | 'client' | undefined {
+  return value === 'server-vad' || value === 'ptt' || value === 'client' ? value : undefined;
+}
+
 /**
  * Parse one JSON text frame from the voice gateway. Unknown or malformed
  * messages return null so forward-compatible fields/types never break a call.
@@ -179,12 +218,19 @@ export function parseServerVoiceMessage(raw: string): ServerVoiceMessage | null 
       const state = asServerState(parsed.state);
       const inputFormat = readFormat(parsed.inputFormat);
       const outputFormat = readFormat(parsed.outputFormat);
+      const vadLocation = asVadLocation(parsed.vadLocation);
+      const uplinkMode = asUplinkMode(parsed.uplinkMode);
+      const isolation = asIsolationMode(parsed.isolation);
       return {
         type: 'ready',
         ...(optionalString(parsed.callId) ? { callId: optionalString(parsed.callId) } : {}),
         ...(state ? { state } : {}),
         ...(inputFormat ? { inputFormat } : {}),
         ...(outputFormat ? { outputFormat } : {}),
+        ...(vadLocation ? { vadLocation } : {}),
+        ...(uplinkMode ? { uplinkMode } : {}),
+        ...(typeof parsed.ptt === 'boolean' ? { ptt: parsed.ptt } : {}),
+        ...(isolation ? { isolation } : {}),
       };
     }
     case 'state': {
@@ -193,6 +239,26 @@ export function parseServerVoiceMessage(raw: string): ServerVoiceMessage | null 
     }
     case 'mute':
       return typeof parsed.muted === 'boolean' ? { type: 'mute', muted: parsed.muted } : null;
+    case 'speech.start': {
+      const source = asSpeechSource(parsed.source);
+      return {
+        type: 'speech.start',
+        ...(source ? { source } : {}),
+        ...(typeof parsed.timeMs === 'number' ? { timeMs: parsed.timeMs } : {}),
+        ...(typeof parsed.probability === 'number' ? { probability: parsed.probability } : {}),
+      };
+    }
+    case 'speech.end': {
+      const source = asSpeechSource(parsed.source);
+      const reason = optionalString(parsed.reason);
+      return {
+        type: 'speech.end',
+        ...(source ? { source } : {}),
+        ...(typeof parsed.timeMs === 'number' ? { timeMs: parsed.timeMs } : {}),
+        ...(typeof parsed.probability === 'number' ? { probability: parsed.probability } : {}),
+        ...(reason ? { reason } : {}),
+      };
+    }
     case 'asr.partial':
       return typeof parsed.text === 'string' ? { type: 'asr.partial', text: parsed.text } : null;
     case 'asr.final': {

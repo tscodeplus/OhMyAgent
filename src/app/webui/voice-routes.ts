@@ -27,6 +27,8 @@ import {
 } from '../../voice/service.js';
 import type { VoiceSocketLike } from '../../voice/types.js';
 import { voiceAudioHistory } from '../../voice/audio-history.js';
+import { normalizeClientIp, VoiceRateLimiter } from '../../voice/rate-limit.js';
+import { voiceMetrics } from '../../voice/metrics.js';
 
 export const VOICE_WS_PATH = '/ws/voice';
 /** Control frames are small JSON; audio frames are ~1–2 KiB. 256 KiB is generous. */
@@ -92,6 +94,7 @@ function validateSession(
 
 export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig): void {
   const logger = cfg.logger;
+  const rateLimiter = new VoiceRateLimiter();
 
   // ── Historical voice clips: authenticated, token-free metadata URL ──
   // Registered before the voice-enabled checks on purpose: past call audio
@@ -189,11 +192,27 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         endpointSilenceMs: voice?.endpointSilenceMs ?? 500,
         minSpeechMs: voice?.minSpeechMs ?? 200,
         uplinkPrerollMs: voice?.uplinkPrerollMs ?? 320,
+        vadLocation: voice?.vad?.location ?? 'client',
+        uplinkMode:
+          voice?.vad?.location === 'server' ? (voice?.uplinkMode ?? 'continuous') : 'gated',
+        ptt: true,
+        isolation: voice?.isolation?.enabled ? voice.isolation.location : 'off',
+        prewarmRuntime: voice?.latency?.prewarmRuntime ?? true,
+        prefetchOnPartial: voice?.latency?.prefetchOnPartial ?? true,
         speakQuestions: voice?.output?.speakQuestions ?? true,
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
         sttConfigured: Boolean(voice?.stt?.provider),
         ttsConfigured: Boolean(voice?.tts?.provider),
       },
+    });
+  });
+
+  // ── Voice observability: counters + latency/VAD histograms, no secrets ──
+  app.get('/api/voice/metrics', async (_request, reply) => {
+    const snapshot = cfg.voiceService?.getMetricsSnapshot() ?? voiceMetrics.snapshot();
+    return reply.send({
+      ...snapshot,
+      activeCalls: cfg.voiceService?.activeCallCount ?? 0,
     });
   });
 
@@ -215,6 +234,21 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
       return;
     }
     if (url.pathname !== VOICE_WS_PATH) return;
+
+    const clientIp = normalizeClientIp(request.socket?.remoteAddress);
+    const liveVoice = cfg.getConfig().voice;
+    const limits = liveVoice?.rateLimit ?? {
+      maxConcurrentCalls: 8,
+      maxAttemptsPerIp: 30,
+      attemptWindowSec: 60,
+      maxCallsPerIp: 20,
+      callWindowSec: 600,
+    };
+    const attemptDecision = rateLimiter.consumeAttempt(clientIp, limits);
+    if (!attemptDecision.allowed) {
+      rejectUpgrade(socket, 429, 'Too Many Requests', 'rate_limited');
+      return;
+    }
 
     const token = url.searchParams.get('token') || '';
     if (!verifyToken(token)) {
@@ -261,11 +295,24 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
       rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
       return;
     }
+    const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
+    if (!callDecision.allowed) {
+      rejectUpgrade(
+        socket,
+        callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
+        callDecision.reason === 'max_concurrent_calls'
+          ? 'Service Unavailable'
+          : 'Too Many Requests',
+        callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
+      );
+      return;
+    }
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       let call: VoiceCallHandle;
       try {
         call = voiceService.openCall(ws as unknown as VoiceSocketLike, { projectId, sessionId });
+        rateLimiter.recordCall(clientIp, limits);
       } catch (err) {
         const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
         const message = err instanceof Error ? err.message : String(err);

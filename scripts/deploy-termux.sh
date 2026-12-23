@@ -1184,6 +1184,20 @@ else
   echo "  better-sqlite3 built OK"
 fi
 
+# Step 4b: Build the Termux-native Silero VAD addon (falls back to WASM if
+# the system onnxruntime package/compiler is unavailable).
+echo "[4b/7] Building Silero native VAD addon..."
+pkg install -y onnxruntime >/dev/null 2>&1 || true
+if [ -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
+  if bash scripts/build-silero-addon.sh; then
+    echo "  native Silero addon built OK"
+  else
+    echo "  native Silero addon build failed (optional; WASM fallback will be used)"
+  fi
+else
+  echo "  onnxruntime dev headers unavailable (optional; WASM fallback will be used)"
+fi
+
 # Step 6: Compile TypeScript + copy locales + copy extension resources
 echo "[5/7] Compiling TypeScript..."
 # tsc on this codebase needs >1GB old-space; Node's default heap on the device

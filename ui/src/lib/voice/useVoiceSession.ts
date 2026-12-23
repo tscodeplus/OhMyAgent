@@ -44,6 +44,10 @@ export interface UseVoiceSessionParams {
   minSpeechMs?: number;
   /** Silence pre-roll kept locally and uploaded when speech starts. */
   uplinkPrerollMs?: number;
+  /** Status hints before the server's authoritative `ready` frame arrives. */
+  vadLocation?: 'server' | 'client';
+  uplinkMode?: 'continuous' | 'gated';
+  ptt?: boolean;
 }
 
 function canUploadAudio(state: VoiceServerState | null): boolean {
@@ -58,11 +62,26 @@ export interface VoiceSessionController {
   asrPartial: string;
   asrFinal: string;
   error: VoiceSessionError | null;
+  /** Safari/iOS AudioContext was interrupted or suspended during a call. */
+  audioInterrupted: boolean;
+  /** The page went to background/lock; voice calls need foreground + visible page. */
+  backgroundInterrupted: boolean;
+  /** Bytes of live input PCM uploaded in this call (diagnostic). */
+  uploadedBytes: number;
+  /** User preference for hold-to-talk mode. */
+  pushToTalk: boolean;
+  /** PTT button is currently held / stream is open. */
+  pttActive: boolean;
   start: () => Promise<void>;
   hangup: () => void;
   toggleMute: () => void;
   sendText: (text: string) => boolean;
   dismissError: () => void;
+  resumeAudio: () => Promise<void>;
+  reconnect: () => Promise<void>;
+  setPushToTalk: (enabled: boolean) => void;
+  pttStart: () => void;
+  pttEnd: () => void;
 }
 
 export function useVoiceSession({
@@ -71,6 +90,8 @@ export function useVoiceSession({
   endpointSilenceMs,
   minSpeechMs,
   uplinkPrerollMs,
+  vadLocation,
+  uplinkMode,
 }: UseVoiceSessionParams): VoiceSessionController {
   const [status, setStatus] = useState<VoiceSessionStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceServerState | null>(null);
@@ -79,6 +100,11 @@ export function useVoiceSession({
   const [asrPartial, setAsrPartial] = useState('');
   const [asrFinal, setAsrFinal] = useState('');
   const [error, setError] = useState<VoiceSessionError | null>(null);
+  const [audioInterrupted, setAudioInterrupted] = useState(false);
+  const [backgroundInterrupted, setBackgroundInterrupted] = useState(false);
+  const [uploadedBytes, setUploadedBytes] = useState(0);
+  const [pushToTalk, setPushToTalkState] = useState(false);
+  const [pttActive, setPttActiveState] = useState(false);
 
   const mountedRef = useRef(true);
   const statusRef = useRef<VoiceSessionStatus>('idle');
@@ -95,6 +121,15 @@ export function useVoiceSession({
   const mutedRef = useRef(false);
   const speechStartSentRef = useRef(false);
   const bargeInSentRef = useRef(false);
+  const serverVadRef = useRef(false);
+  const uplinkModeRef = useRef<'continuous' | 'gated'>('gated');
+  const pushToTalkRef = useRef(false);
+  const pttActiveRef = useRef(false);
+  const audioInterruptedRef = useRef(false);
+  const uploadedBytesRef = useRef(0);
+  const lastUploadedBytesUiAtRef = useRef(0);
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
+  const contextStateHandlerRef = useRef<(() => void) | null>(null);
   const errorRef = useRef<VoiceSessionError | null>(null);
   const callTargetRef = useRef<string | null>(null);
   const teardownRef = useRef<(sendEnd: boolean) => void>(() => {});
@@ -166,12 +201,40 @@ export function useVoiceSession({
       speechStartSentRef.current = false;
       bargeInSentRef.current = false;
       mutedRef.current = false;
+      serverVadRef.current = false;
+      uplinkModeRef.current = 'gated';
+      pushToTalkRef.current = false;
+      pttActiveRef.current = false;
+      audioInterruptedRef.current = false;
+      uploadedBytesRef.current = 0;
+      lastUploadedBytesUiAtRef.current = 0;
+      const wakeLock = wakeLockRef.current;
+      wakeLockRef.current = null;
+      if (wakeLock?.release) {
+        wakeLock.release().catch(() => {
+          /* wake lock already gone */
+        });
+      }
+      const stateHandler = contextStateHandlerRef.current;
+      contextStateHandlerRef.current = null;
+      if (context && stateHandler) {
+        try {
+          context.removeEventListener('statechange', stateHandler);
+        } catch {
+          /* context already closed */
+        }
+      }
 
       if (mountedRef.current) {
         setMuted(false);
         setCaption('');
         setAsrPartial('');
         setAsrFinal('');
+        setAudioInterrupted(false);
+        setBackgroundInterrupted(false);
+        setUploadedBytes(0);
+        setPushToTalkState(false);
+        setPttActiveState(false);
       }
       applyVoiceState(null);
       applyStatus('idle');
@@ -194,6 +257,12 @@ export function useVoiceSession({
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
       ws.send(frame);
+      uploadedBytesRef.current += frame.byteLength;
+      const now = Date.now();
+      if (mountedRef.current && now - lastUploadedBytesUiAtRef.current >= 1000) {
+        lastUploadedBytesUiAtRef.current = now;
+        setUploadedBytes(uploadedBytesRef.current);
+      }
     } catch {
       /* close handler cleans up */
     }
@@ -240,6 +309,89 @@ export function useVoiceSession({
     sendClientMessage({ type: 'speech.end' });
   }, [sendClientMessage]);
 
+  const pttEnd = useCallback(() => {
+    if (!pttActiveRef.current) return;
+    pttActiveRef.current = false;
+    if (mountedRef.current) setPttActiveState(false);
+    uplinkGateRef.current?.endUtterance();
+    sendClientMessage({ type: 'ptt.end' });
+  }, [sendClientMessage]);
+
+  const pttStart = useCallback(() => {
+    if (
+      statusRef.current !== 'active' ||
+      !readyRef.current ||
+      mutedRef.current ||
+      !pushToTalkRef.current ||
+      pttActiveRef.current
+    ) {
+      return;
+    }
+    pttActiveRef.current = true;
+    if (mountedRef.current) setPttActiveState(true);
+    speechStartSentRef.current = false;
+    bargeInSentRef.current = false;
+    const gate = uplinkGateRef.current;
+    const preroll = gate?.beginUtterance() ?? [];
+    sendClientMessage({ type: 'ptt.start' });
+    for (const frame of preroll) sendBinary(frame);
+  }, [sendBinary, sendClientMessage]);
+
+  const setPushToTalk = useCallback(
+    (enabled: boolean) => {
+      if (pushToTalkRef.current === enabled) return;
+      if (!enabled) {
+        pttEnd();
+        uplinkGateRef.current?.endUtterance();
+      }
+      pushToTalkRef.current = enabled;
+      if (mountedRef.current) setPushToTalkState(enabled);
+    },
+    [pttEnd],
+  );
+
+  const resumeAudio = useCallback(async () => {
+    const context = contextRef.current;
+    if (!context || statusRef.current === 'idle') return;
+    try {
+      if (context.state !== 'running') await context.resume();
+      if (context.state === 'running') {
+        audioInterruptedRef.current = false;
+        if (mountedRef.current) setAudioInterrupted(false);
+      } else {
+        audioInterruptedRef.current = true;
+        if (mountedRef.current) setAudioInterrupted(true);
+      }
+    } catch {
+      audioInterruptedRef.current = true;
+      if (mountedRef.current) setAudioInterrupted(true);
+    }
+  }, []);
+
+  const requestWakeLock = useCallback(() => {
+    if (typeof navigator === 'undefined') return;
+    const wakeLock = (
+      navigator as unknown as {
+        wakeLock?: { request?: (type: string) => Promise<{ release?: () => Promise<void> }> };
+      }
+    ).wakeLock;
+    if (!wakeLock?.request) return;
+    wakeLock
+      .request('screen')
+      .then((lock) => {
+        if (statusRef.current === 'idle') {
+          lock.release?.().catch(() => {
+            /* already released */
+          });
+          return;
+        }
+        wakeLockRef.current = lock;
+      })
+      .catch(() => {
+        /* unsupported or denied: foreground warning still covers this */
+      });
+  }, []);
+
   const flushPlayback = useCallback(() => {
     playbackRef.current?.flush();
     if (mountedRef.current) setCaption('');
@@ -247,6 +399,9 @@ export function useVoiceSession({
 
   const handleVadEvent = useCallback(
     (event: VadEvent) => {
+      // Server VAD and PTT are authoritative; the local RMS detector must not
+      // open a duplicate client-gated utterance.
+      if (serverVadRef.current || pushToTalkRef.current) return;
       if (mutedRef.current) {
         if (event.type === 'speech.end' && speechStartSentRef.current) {
           stopUplink();
@@ -310,12 +465,29 @@ export function useVoiceSession({
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
       const frames = assembler.push(resampled);
       if (gate && !mutedRef.current) {
-        const sendNow = canSendAudioNow();
-        for (const frame of frames) {
-          if (gate.acceptFrame(frame, sendNow)) sendBinary(frame);
+        if (serverVadRef.current && !pushToTalkRef.current) {
+          // Continuous authoritative server VAD: upload every unmuted frame,
+          // including during thinking/playback/speaking (barge-in detection).
+          if (readyRef.current) {
+            for (const frame of frames) sendBinary(frame);
+          }
+        } else if (pushToTalkRef.current) {
+          if (pttActiveRef.current && readyRef.current) {
+            for (const frame of frames) sendBinary(frame);
+          } else {
+            // Keep the pre-roll ring ready for the next PTT hold.
+            for (const frame of frames) gate.acceptFrame(frame, false);
+          }
+        } else {
+          const sendNow = canSendAudioNow();
+          for (const frame of frames) {
+            if (gate.acceptFrame(frame, sendNow)) sendBinary(frame);
+          }
         }
       }
-      for (const event of events) handleVadEvent(event);
+      if (!serverVadRef.current && !pushToTalkRef.current) {
+        for (const event of events) handleVadEvent(event);
+      }
     },
     [canSendAudioNow, handleVadEvent, sendBinary],
   );
@@ -325,18 +497,44 @@ export function useVoiceSession({
       switch (message.type) {
         case 'ready':
           readyRef.current = true;
+          serverVadRef.current = message.vadLocation === 'server';
+          uplinkModeRef.current =
+            message.uplinkMode ??
+            (serverVadRef.current && (uplinkMode === undefined || uplinkMode === 'continuous')
+              ? 'continuous'
+              : 'gated');
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
-          if (canUploadAudio(serverStateRef.current) && vadRef.current?.isSpeaking) {
+          if (pushToTalkRef.current) {
+            requestWakeLock();
+          } else {
+            requestWakeLock();
+          }
+          if (
+            !serverVadRef.current &&
+            !pushToTalkRef.current &&
+            canUploadAudio(serverStateRef.current) &&
+            vadRef.current?.isSpeaking
+          ) {
             startUplink();
           }
           return;
         case 'state':
           applyVoiceState(message.state);
           if (message.state !== 'speaking') bargeInSentRef.current = false;
-          if (canUploadAudio(message.state) && vadRef.current?.isSpeaking) {
+          if (
+            !serverVadRef.current &&
+            !pushToTalkRef.current &&
+            canUploadAudio(message.state) &&
+            vadRef.current?.isSpeaking
+          ) {
             startUplink();
           }
+          return;
+        case 'speech.start':
+        case 'speech.end':
+          // Server VAD boundaries are authoritative; the local UI follows the
+          // state events and does not open/close uplink here.
           return;
         case 'mute': {
           // Server-initiated mute state (e.g. spoken "静音" command).
@@ -347,6 +545,11 @@ export function useVoiceSession({
           if (nextMuted && speechStartSentRef.current) {
             speechStartSentRef.current = false;
             sendClientMessage({ type: 'speech.end' });
+          }
+          if (nextMuted && pttActiveRef.current) {
+            pttActiveRef.current = false;
+            if (mountedRef.current) setPttActiveState(false);
+            sendClientMessage({ type: 'ptt.end' });
           }
           uplinkGateRef.current?.reset();
           vadRef.current?.reset();
@@ -398,7 +601,16 @@ export function useVoiceSession({
           return;
       }
     },
-    [applyError, applyStatus, applyVoiceState, sendClientMessage, startUplink, teardown],
+    [
+      applyError,
+      applyStatus,
+      applyVoiceState,
+      requestWakeLock,
+      sendClientMessage,
+      startUplink,
+      teardown,
+      uplinkMode,
+    ],
   );
 
   const handleSocketData = useCallback(
@@ -454,12 +666,22 @@ export function useVoiceSession({
     applyStatus('starting');
     applyError(null);
     mutedRef.current = false;
+    pttActiveRef.current = false;
+    audioInterruptedRef.current = false;
+    uploadedBytesRef.current = 0;
+    lastUploadedBytesUiAtRef.current = 0;
+    serverVadRef.current = vadLocation === 'server';
+    uplinkModeRef.current = uplinkMode ?? (vadLocation === 'server' ? 'continuous' : 'gated');
     callTargetRef.current = `${projectId}:${sessionId}`;
     if (mountedRef.current) {
       setMuted(false);
       setCaption('');
       setAsrPartial('');
       setAsrFinal('');
+      setAudioInterrupted(false);
+      setBackgroundInterrupted(false);
+      setUploadedBytes(0);
+      setPttActiveState(false);
     }
 
     let context: AudioContext | null = null;
@@ -492,6 +714,24 @@ export function useVoiceSession({
 
       contextRef.current = context;
       captureRef.current = capture;
+      const activeContext = context;
+      const handleContextState = () => {
+        if (statusRef.current === 'idle') return;
+        const state = activeContext.state as AudioContextState | 'interrupted';
+        if (state === 'running') {
+          if (audioInterruptedRef.current) {
+            audioInterruptedRef.current = false;
+            if (mountedRef.current) setAudioInterrupted(false);
+          }
+          return;
+        }
+        if (state === 'interrupted' || state === 'suspended') {
+          audioInterruptedRef.current = true;
+          if (mountedRef.current) setAudioInterrupted(true);
+        }
+      };
+      context.addEventListener('statechange', handleContextState);
+      contextStateHandlerRef.current = handleContextState;
       playbackRef.current = new VoicePlaybackQueue(context);
       resamplerRef.current = new StreamingResampler(context.sampleRate, VOICE_INPUT_SAMPLE_RATE);
       assemblerRef.current = new PcmFrameAssembler(VOICE_FRAME_SAMPLES);
@@ -533,7 +773,7 @@ export function useVoiceSession({
         const wasLive = statusRef.current === 'active' || statusRef.current === 'starting';
         teardown(false);
         if (wasLive && !errorRef.current) {
-          applyError({ code: 'connection_lost', recoverable: false });
+          applyError({ code: 'connection_lost', recoverable: true });
         }
       };
     } catch (err) {
@@ -553,6 +793,16 @@ export function useVoiceSession({
       uplinkGateRef.current = null;
       readyRef.current = false;
       wsRef.current = null;
+      serverVadRef.current = false;
+      uplinkModeRef.current = 'gated';
+      pttActiveRef.current = false;
+      audioInterruptedRef.current = false;
+      contextStateHandlerRef.current = null;
+      if (mountedRef.current) {
+        setAudioInterrupted(false);
+        setBackgroundInterrupted(false);
+        setPttActiveState(false);
+      }
       applyVoiceState(null);
       applyStatus('idle');
       applyError(
@@ -571,11 +821,19 @@ export function useVoiceSession({
     endpointSilenceMs,
     minSpeechMs,
     uplinkPrerollMs,
+    vadLocation,
+    uplinkMode,
     applyError,
     applyStatus,
     applyVoiceState,
     teardown,
   ]);
+
+  const reconnect = useCallback(async () => {
+    if (statusRef.current !== 'idle') return;
+    applyError(null);
+    await start();
+  }, [applyError, start]);
 
   const hangup = useCallback(() => {
     teardown(true);
@@ -588,6 +846,10 @@ export function useVoiceSession({
     if (mountedRef.current) setMuted(next);
     if (next && speechStartSentRef.current) {
       stopUplink();
+    }
+    if (next && pttActiveRef.current) {
+      pttActiveRef.current = false;
+      if (mountedRef.current) setPttActiveState(false);
     }
     bargeInSentRef.current = false;
     uplinkGateRef.current?.reset();
@@ -611,6 +873,26 @@ export function useVoiceSession({
   const dismissError = useCallback(() => {
     applyError(null);
   }, [applyError]);
+
+  // Safari/PWA lifecycle: backgrounded pages may suspend AudioContext/WS, so
+  // surface the foreground requirement, resume audio on return and re-request
+  // the screen wake lock. It never promises a background call.
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (statusRef.current === 'idle') return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        if (mountedRef.current) setBackgroundInterrupted(true);
+        return;
+      }
+      if (mountedRef.current) setBackgroundInterrupted(false);
+      resumeAudio().catch(() => {
+        /* resume requires a later user gesture */
+      });
+      requestWakeLock();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [resumeAudio, requestWakeLock]);
 
   // Page unload cannot wait for React cleanup: best-effort `call.end` + close.
   useEffect(() => {
@@ -651,10 +933,20 @@ export function useVoiceSession({
     asrPartial,
     asrFinal,
     error,
+    audioInterrupted,
+    backgroundInterrupted,
+    uploadedBytes,
+    pushToTalk,
+    pttActive,
     start,
     hangup,
     toggleMute,
     sendText,
     dismissError,
+    resumeAudio,
+    reconnect,
+    setPushToTalk,
+    pttStart,
+    pttEnd,
   };
 }

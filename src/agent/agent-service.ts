@@ -501,6 +501,9 @@ export class AgentService {
    */
   private runtimeInvalidationPending = false;
 
+  /** Sessions whose voice prewarm is currently building the cold runtime. */
+  private prewarmInFlight = new Map<string, Promise<void>>();
+
   private runtimes = new Map<
     string,
     {
@@ -800,12 +803,129 @@ export class AgentService {
   }
 
   /**
+   * Warm a cold session after `call.start`: wait for MCP ready, load history,
+   * and build the runtime so the first spoken turn pays less cold-start cost.
+   * Fire-and-forget safe: never persists a user row, never starts a turn, and
+   * never throws into a caller.
+   */
+  prewarm(sessionId: string, options?: Partial<AgentServiceOptions>): Promise<void> {
+    if (!sessionId) return Promise.resolve();
+    const inflight = this.prewarmInFlight.get(sessionId);
+    if (inflight) return inflight;
+    const existing = this.runtimes.get(sessionId);
+    if (existing && !existing.turnActive) {
+      existing.lastTouchedAt = Date.now();
+      return this.waitForMcpReady().catch(() => undefined);
+    }
+    const task = this.runPrewarm(sessionId, options)
+      .catch((err) => {
+        this.persistence?.logger.debug(
+          { err, sessionId },
+          'Voice runtime prewarm failed — continuing',
+        );
+      })
+      .finally(() => {
+        if (this.prewarmInFlight.get(sessionId) === task) this.prewarmInFlight.delete(sessionId);
+      });
+    this.prewarmInFlight.set(sessionId, task);
+    return task;
+  }
+
+  private async runPrewarm(
+    sessionId: string,
+    options?: Partial<AgentServiceOptions>,
+  ): Promise<void> {
+    await this.waitForMcpReady().catch((err: unknown) => {
+      this.getServices?.()?.logger?.warn({ err }, 'voice prewarm MCP wait failed — continuing');
+    });
+    const existing = this.runtimes.get(sessionId);
+    if (existing) {
+      if (!existing.turnActive) existing.lastTouchedAt = Date.now();
+      return;
+    }
+    const agentIdFromSession = this.sessionAgentMap.get(sessionId);
+    const opts: AgentServiceOptions = {
+      sessionId,
+      channel: 'webui',
+      ...(options ?? {}),
+      ...(!options?.chatId && options?.projectId ? { chatId: `webui:${options.projectId}` } : {}),
+    };
+    const { historyMessages, compressionSummarySeed } = this.loadColdHistory({
+      sessionId,
+      agentIdFromSession,
+      options: opts,
+    });
+    const turnContext: AgentTurnContext = { voiceMode: true };
+    const agent = this.factory.create({
+      ...opts,
+      message: '',
+      agentId: agentIdFromSession ?? opts.agentId,
+      turnContext,
+      historyMessages,
+      compressionSummarySeed,
+      maxRetries: this.maxRetries,
+    });
+    const runtime = {
+      agent,
+      bridge: null,
+      persistedMessageCount: historyMessages?.length ?? 0,
+      turnContext,
+      channel: opts.channel,
+      lastTouchedAt: Date.now(),
+      turnActive: false,
+    };
+    this.runtimes.set(sessionId, runtime);
+    this.enforceRuntimeBudget(sessionId);
+    this.persistence?.logger.debug(
+      { sessionId, loaded: historyMessages?.length ?? 0 },
+      'Voice runtime prewarmed',
+    );
+  }
+
+  /**
+   * ASR partial prefetch: warm the same grouped memory recall cache the next
+   * turn's transform will read, moving embedding/retrieval off the final's
+   * critical path. Failures are swallowed — this is a hint, not a turn.
+   */
+  async prefetch(sessionId: string, text: string): Promise<void> {
+    const query = text.replace(/\s+/g, ' ').trim();
+    if (!sessionId || query.length < 5) return;
+    const services = this.getServices?.();
+    const retriever = services?.memoryRetriever as
+      | {
+          retrieveGrouped(options: {
+            query: string;
+            agentId: string;
+            topK?: number;
+            scopeKey?: string;
+          }): Promise<unknown>;
+        }
+      | undefined;
+    if (!retriever || typeof retriever.retrieveGrouped !== 'function') return;
+    const agentId =
+      this.sessionAgentMap.get(sessionId) ??
+      (services?.agentManager?.getDefault('webui') as { id?: string } | undefined)?.id ??
+      'default';
+    try {
+      await retriever.retrieveGrouped({ query, agentId, topK: 5, scopeKey: sessionId });
+    } catch (err) {
+      this.persistence?.logger.debug({ err, sessionId }, 'Voice ASR prefetch failed — continuing');
+    }
+  }
+
+  /**
    * Execute a prompt — reuses the existing Agent for conversation continuity.
    * Creates a new Agent only on the first call or when the session changes.
    */
   async execute(input: string, options?: AgentServiceOptions): Promise<Agent> {
     const sessionId = options?.sessionId ?? 'default';
     const voiceMode = options?.userMessageMetadata?.modality === 'voice';
+    const inflightPrewarm = this.prewarmInFlight.get(sessionId);
+    if (inflightPrewarm) {
+      // A call.start prewarm may be populating the cold runtime; wait for it
+      // so execute reuses the warmed history/tools instead of racing it.
+      await inflightPrewarm.catch(() => undefined);
+    }
     let runtime = this.runtimes.get(sessionId);
     if (runtime?.turnActive) {
       // A second turn on a live session would overwrite the bridge and

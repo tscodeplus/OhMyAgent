@@ -100,4 +100,47 @@ describe('VoiceCallSurface', () => {
     expect(icon?.getAttribute('class')).toContain('text-red-500');
     expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
   });
+
+  it('renders push-to-talk hold, audio interruption and reconnect affordances', () => {
+    const onTogglePttMode = vi.fn();
+    const onPttStart = vi.fn();
+    const onPttEnd = vi.fn();
+    const onResumeAudio = vi.fn();
+    const onReconnect = vi.fn();
+    const { rerender } = renderSurface({
+      pushToTalk: true,
+      pttActive: false,
+      audioInterrupted: true,
+      onTogglePttMode,
+      onPttStart,
+      onPttEnd,
+      onResumeAudio,
+      onReconnect,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Push-to-talk on' }));
+    expect(onTogglePttMode).toHaveBeenCalledTimes(1);
+    const hold = screen.getByRole('button', { name: 'Hold to talk' });
+    fireEvent.pointerDown(hold, { pointerId: 1 });
+    expect(onPttStart).toHaveBeenCalledTimes(1);
+    fireEvent.pointerUp(hold, { pointerId: 1 });
+    expect(onPttEnd).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Resume audio' }));
+    expect(onResumeAudio).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VoiceCallSurface
+        status="idle"
+        voiceState={null}
+        muted={false}
+        error={{ code: 'connection_lost' }}
+        onToggleMute={vi.fn()}
+        onHangup={vi.fn()}
+        onDismissError={vi.fn()}
+        onBackToChat={vi.fn()}
+        onReconnect={onReconnect}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+  });
 });

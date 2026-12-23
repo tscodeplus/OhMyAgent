@@ -81,14 +81,91 @@ const outputSectionSchema = z.object({
   voiceApproval: z.boolean().default(false),
 });
 
+/**
+ * Server-side Silero VAD tuning. Thresholds/min durations are calibrated from
+ * recorded replay sets (see `scripts/eval-voice-vad.ts`). Location defaults to
+ * `client` so an existing config without `vad:` keeps the old RMS gate; a
+ * deployment opts into server VAD with `vad.location: server`.
+ */
+const vadSectionSchema = z
+  .object({
+    location: z.enum(['server', 'client']).default('client'),
+    provider: z.string().min(1).default('silero'),
+    model: z.string().min(1).default('silero_vad_v6.onnx'),
+    /** Optional absolute/override path for the ONNX model asset. */
+    modelPath: z.string().optional(),
+    threshold: z.coerce.number().min(0).max(1).default(0.5),
+    exitThreshold: z.coerce.number().min(0).max(1).default(0.35),
+    minSpeechMs: z.coerce.number().int().nonnegative().default(120),
+    endpointSilenceMs: z.coerce.number().int().positive().default(300),
+    prerollMs: z.coerce.number().int().nonnegative().default(320),
+    bargeInThreshold: z.coerce.number().min(0).max(1).default(0.65),
+    bargeInMinSpeechMs: z.coerce.number().int().nonnegative().default(350),
+    maxSpeechMs: z.coerce.number().int().positive().default(60000),
+  })
+  .default({});
+
+/**
+ * Semantic endpoint and interruption policy. The semantic layer only delays an
+ * acoustic endpoint when the latest ASR partial clearly looks unfinished; it
+ * never turns a short backchannel into a real barge-in.
+ */
+const turnDetectionSectionSchema = z
+  .object({
+    semantic: z.boolean().default(true),
+    /** Upper bound for waiting on an unfinished sentence before forcing endpoint. */
+    maxEndpointSilenceMs: z.coerce.number().int().positive().default(1500),
+    minSpeechChars: z.coerce.number().int().nonnegative().default(2),
+    minSpeechWords: z.coerce.number().int().nonnegative().default(1),
+    interruptionMinDurationMs: z.coerce.number().int().nonnegative().default(350),
+    interruptionMinChars: z.coerce.number().int().nonnegative().default(2),
+    falseInterruptionTimeoutMs: z.coerce.number().int().positive().default(1200),
+  })
+  .default({});
+
+/** Optional target-speaker isolation layer (Alkove Focus) before VAD/STT. */
+const isolationSectionSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    provider: z.string().min(1).default('alkove'),
+    /** `client` runs the near-mic model in the browser; `server` runs it on the gateway. */
+    location: z.enum(['client', 'server']).default('client'),
+    strength: z.coerce.number().min(0).max(1).default(0.5),
+    /** Keep `any` so new SDK/voiceprint options can be passed through config. */
+    options: z.record(z.string(), z.unknown()).default({}),
+  })
+  .default({});
+
+/** Per-IP / global call admission limits (checked before opening a call). */
+const rateLimitSectionSchema = z
+  .object({
+    maxConcurrentCalls: z.coerce.number().int().positive().default(8),
+    maxAttemptsPerIp: z.coerce.number().int().positive().default(30),
+    attemptWindowSec: z.coerce.number().int().positive().default(60),
+    maxCallsPerIp: z.coerce.number().int().positive().default(20),
+    callWindowSec: z.coerce.number().int().positive().default(600),
+  })
+  .default({});
+
+/** Runtime warming/prefetch switches for latency-sensitive voice turns. */
+const latencySectionSchema = z
+  .object({
+    prewarmRuntime: z.boolean().default(true),
+    prefetchOnPartial: z.boolean().default(true),
+    prewarmFillers: z.boolean().default(true),
+  })
+  .default({});
+
 export const voiceSectionSchema = z.object({
   enabled: z.boolean().default(false),
   mode: z.enum(['cascade']).default('cascade'),
   language: z.string().default('zh-CN'),
   endpointSilenceMs: z.coerce.number().int().positive().default(500),
   minSpeechMs: z.coerce.number().int().nonnegative().default(200),
-  /** Client-side pre-roll kept in memory and uploaded when speech starts. */
+  /** Pre-roll kept for utterance start (client buffer in client mode, server ring in server mode). */
   uplinkPrerollMs: z.coerce.number().int().nonnegative().default(320),
+  /** `continuous` uploads all unmuted audio in server VAD mode; `gated` keeps local RMS gating. */
+  uplinkMode: z.enum(['continuous', 'gated']).default('continuous'),
   maxUtteranceMs: z.coerce.number().int().positive().default(60000),
   idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
   maxCallSeconds: z.coerce.number().int().positive().default(1800),
@@ -97,10 +174,24 @@ export const voiceSectionSchema = z.object({
   /** Optional thinking policy override for voice turns (e.g. 'low'/'off' for faster first token). */
   reasoningLevel: z.enum(THINKING_POLICIES).optional(),
   stt: sttSectionSchema.optional(),
+  /** Optional backup provider tried once after the primary STT fails. */
+  sttFallback: sttSectionSchema.optional(),
   tts: ttsSectionSchema.optional(),
+  /** Optional backup provider tried once after the primary TTS fails. */
+  ttsFallback: ttsSectionSchema.optional(),
+  vad: vadSectionSchema,
+  turnDetection: turnDetectionSectionSchema,
+  isolation: isolationSectionSchema,
+  rateLimit: rateLimitSectionSchema,
+  latency: latencySectionSchema,
   realtimeTimeouts: realtimeTimeoutsSchema,
   output: outputSectionSchema.default({}),
 });
 
 export type VoiceConfig = z.infer<typeof voiceSectionSchema>;
+export type VadConfig = z.infer<typeof vadSectionSchema>;
+export type TurnDetectionConfig = z.infer<typeof turnDetectionSectionSchema>;
+export type IsolationConfig = z.infer<typeof isolationSectionSchema>;
+export type VoiceRateLimitConfig = z.infer<typeof rateLimitSectionSchema>;
+export type VoiceLatencyConfig = z.infer<typeof latencySectionSchema>;
 export type FillerKindConfig = z.infer<typeof fillerKindsSchema>;

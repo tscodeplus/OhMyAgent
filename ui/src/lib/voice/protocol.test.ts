@@ -136,6 +136,52 @@ describe('parseServerVoiceMessage', () => {
     });
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'ready' }))).toEqual({ type: 'ready' });
   });
+
+  it('parses server-VAD ready capabilities and authoritative speech events', () => {
+    expect(
+      parseServerVoiceMessage(
+        JSON.stringify({
+          type: 'ready',
+          vadLocation: 'server',
+          uplinkMode: 'continuous',
+          ptt: true,
+          isolation: 'server',
+        }),
+      ),
+    ).toEqual({
+      type: 'ready',
+      vadLocation: 'server',
+      uplinkMode: 'continuous',
+      ptt: true,
+      isolation: 'server',
+    });
+    expect(
+      parseServerVoiceMessage(
+        JSON.stringify({
+          type: 'speech.start',
+          source: 'server-vad',
+          timeMs: 128,
+          probability: 0.9,
+        }),
+      ),
+    ).toEqual({ type: 'speech.start', source: 'server-vad', timeMs: 128, probability: 0.9 });
+    expect(
+      parseServerVoiceMessage(
+        JSON.stringify({ type: 'speech.end', source: 'ptt', reason: 'muted' }),
+      ),
+    ).toEqual({ type: 'speech.end', source: 'ptt', reason: 'muted' });
+    // Invalid capability values are dropped rather than breaking forward compatibility.
+    expect(
+      parseServerVoiceMessage(
+        JSON.stringify({
+          type: 'ready',
+          vadLocation: 'cloud',
+          uplinkMode: 'magic',
+          isolation: 'x',
+        }),
+      ),
+    ).toEqual({ type: 'ready' });
+  });
 });
 
 describe('binaryPcmBytes', () => {

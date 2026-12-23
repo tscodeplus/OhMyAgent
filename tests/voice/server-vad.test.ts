@@ -1,0 +1,372 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { voiceSectionSchema } from '../../src/voice/config.js';
+import { VoiceCallSession } from '../../src/voice/session.js';
+import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
+import type {
+  StreamingSTTCallbacks,
+  StreamingSTTOptions,
+  StreamingSTTProvider,
+  StreamingSTTSession,
+} from '../../src/media-providers/stt/streaming.js';
+import type {
+  TTSProvider,
+  TTSStream,
+  TTSStreamOptions,
+} from '../../src/media-providers/tts/types.js';
+import type {
+  VoiceSocketLike,
+  VoiceTurnHandle,
+  VoiceTurnRequest,
+  VoiceTurnRunner,
+  VoiceTurnTapEvent,
+} from '../../src/voice/types.js';
+import type { ServerVadSession, VadTransition } from '../../src/voice/vad/index.js';
+
+const INPUT = { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 };
+const OUTPUT = { encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 };
+const sessions: VoiceCallSession[] = [];
+
+class FakeWs implements VoiceSocketLike {
+  sent: Array<string | Buffer> = [];
+  bufferedAmount = 0;
+  close(): void {}
+  send(data: string | Buffer) {
+    this.sent.push(data);
+  }
+  json(): Array<Record<string, unknown>> {
+    return this.sent
+      .filter((s): s is string => typeof s === 'string')
+      .map((s) => JSON.parse(s) as Record<string, unknown>);
+  }
+  ofType(type: string) {
+    return this.json().filter((m) => m.type === type);
+  }
+}
+
+class FakeVad implements ServerVadSession {
+  transitions: VadTransition[] = [];
+  modes: string[] = [];
+  resets = 0;
+  closed = 0;
+  queue(transition: VadTransition) {
+    this.transitions.push(transition);
+  }
+  async pushPcm(_frame: Buffer): Promise<VadTransition[]> {
+    return this.transitions.splice(0);
+  }
+  setMode(mode: 'normal' | 'bargeIn') {
+    this.modes.push(mode);
+  }
+  reset() {
+    this.resets++;
+  }
+  close() {
+    this.closed++;
+  }
+}
+
+class FakeSttSession implements StreamingSTTSession {
+  cb?: StreamingSTTCallbacks;
+  pushed: Buffer[] = [];
+  endCalls = 0;
+  cancelCalls = 0;
+  close = vi.fn(async () => {});
+  pushPcm(frame: Buffer) {
+    this.pushed.push(Buffer.from(frame));
+  }
+  endUtterance() {
+    this.endCalls++;
+  }
+  cancelUtterance() {
+    this.cancelCalls++;
+  }
+  partial(text: string) {
+    this.cb?.onPartial?.(text);
+  }
+  final(text: string, utteranceId = 'utt-x') {
+    this.cb?.onFinal?.(text, { utteranceId });
+  }
+}
+
+class FakeStt implements StreamingSTTProvider {
+  id = 'fake-stt';
+  session = new FakeSttSession();
+  async open(_opts: StreamingSTTOptions, cb: StreamingSTTCallbacks) {
+    this.session.cb = cb;
+    return this.session;
+  }
+}
+
+class FakeTts implements TTSProvider {
+  id = 'fake-tts';
+  calls: string[] = [];
+  async synthesizeStream(text: AsyncIterable<string>, _opts: TTSStreamOptions): Promise<TTSStream> {
+    this.calls.push('start');
+    const chunks = (async function* () {
+      for await (const part of text) yield Buffer.from(`audio:${part}`);
+    })();
+    return { chunks, cancel: vi.fn() };
+  }
+}
+
+class FakeRunner implements VoiceTurnRunner {
+  active = false;
+  requests: VoiceTurnRequest[] = [];
+  prewarm = vi.fn(async () => {});
+  prefetch = vi.fn(async () => {});
+  steer = vi.fn(async () => true);
+  abort = vi.fn(async () => {});
+  isTurnActive = vi.fn(async () => this.active);
+  resolveUserQuestion = vi.fn(async () => true);
+  startTurn = vi.fn(async (req: VoiceTurnRequest): Promise<VoiceTurnHandle> => {
+    this.active = true;
+    this.requests.push(req);
+    return { turnId: `turn-${this.requests.length}`, done: new Promise<void>(() => {}) };
+  });
+  emit(evt: VoiceTurnTapEvent) {
+    this.requests[this.requests.length - 1]?.onEvent(evt);
+  }
+}
+
+function makeCall(configOverrides: Record<string, unknown> = {}) {
+  const config = voiceSectionSchema.parse({
+    enabled: true,
+    stt: { provider: 'fake-stt', model: 'm' },
+    tts: { provider: 'fake-tts', model: 'm' },
+    vad: { location: 'server' },
+    turnDetection: { maxEndpointSilenceMs: 500 },
+    latency: { prewarmRuntime: true, prefetchOnPartial: true, prewarmFillers: false },
+    ...configOverrides,
+  });
+  const ws = new FakeWs();
+  const vad = new FakeVad();
+  const stt = new FakeStt();
+  const tts = new FakeTts();
+  const runner = new FakeRunner();
+  const metrics = new VoiceMetricsCollector();
+  const session = new VoiceCallSession({
+    callId: 'call-v',
+    projectId: 'proj',
+    sessionId: 'sess',
+    ws,
+    config,
+    sttProvider: stt,
+    ttsProvider: tts,
+    turnRunner: runner,
+    sttProviderId: 'fake-stt',
+    sttModel: 'm',
+    prewarmFiller: false,
+    vadSession: vad,
+    metrics,
+  });
+  sessions.push(session);
+  return { session, ws, vad, stt, tts, runner, metrics, config };
+}
+
+async function start(session: VoiceCallSession): Promise<void> {
+  await session.handleJson({
+    type: 'call.start',
+    protocol: 1,
+    mode: 'cascade',
+    inputFormat: INPUT,
+    outputFormat: OUTPUT,
+  });
+}
+
+const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+afterEach(async () => {
+  for (const s of sessions) await s.dispose('cleanup');
+  sessions.length = 0;
+});
+
+describe('server VAD mode', () => {
+  it('advertises server/continuous ready, warms runtime, and ignores client speech hints', async () => {
+    const { session, ws, vad, stt, runner } = makeCall();
+    await start(session);
+    expect(ws.ofType('ready')[0]).toMatchObject({
+      vadLocation: 'server',
+      uplinkMode: 'continuous',
+      ptt: true,
+      isolation: 'off',
+    });
+    await tick();
+    expect(runner.prewarm).toHaveBeenCalledTimes(1);
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.pushed).toHaveLength(0);
+
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 128,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(ws.ofType('speech.start')).toHaveLength(1);
+    expect(ws.ofType('speech.start')[0]).toMatchObject({ source: 'server-vad' });
+    // Pre-roll ring + onset frame were flushed to STT once.
+    expect(stt.session.pushed).toHaveLength(2);
+
+    await session.handleJson({ type: 'speech.end' });
+    expect(stt.session.endCalls).toBe(0); // client hint ignored in server mode
+  });
+
+  it('routes one turn after server speech.end + STT final and supports semantic wait', async () => {
+    const { session, ws, vad, stt, runner } = makeCall();
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.partial('我想查一下然后');
+    expect(ws.ofType('asr.partial')).toHaveLength(1);
+    expect(runner.prefetch).toHaveBeenCalledWith('sess', '我想查一下然后');
+
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 800,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    // Incomplete trailing connector delays the STT endpoint finalization.
+    expect(stt.session.endCalls).toBe(0);
+    await tick(240);
+    expect(stt.session.endCalls).toBe(1);
+
+    stt.session.final('我想查一下然后帮我看看天气');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    expect(runner.requests[0]?.transcript).toBe('我想查一下然后帮我看看天气');
+    expect(ws.ofType('asr.final')).toHaveLength(1);
+  });
+
+  it('supports push-to-talk start/end in server mode and mutes cancel pending speech', async () => {
+    const { session, ws, vad, stt, runner, metrics } = makeCall();
+    await start(session);
+    await session.handleJson({ type: 'ptt.start' });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.pushed).toHaveLength(1);
+    expect(ws.ofType('speech.start').at(-1)).toMatchObject({ source: 'ptt' });
+    await session.handleJson({ type: 'ptt.end' });
+    expect(stt.session.endCalls).toBe(1);
+    expect(ws.ofType('speech.end').at(-1)).toMatchObject({ source: 'ptt' });
+    expect(vad.modes).toContain('normal');
+    stt.session.final('你好');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    expect(metrics.snapshot().counters.pttUtterances).toBe(1);
+
+    await session.handleJson({ type: 'ptt.start' });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    await session.handleJson({ type: 'mute', muted: true });
+    await tick();
+    expect(stt.session.cancelCalls).toBe(1);
+    // Client button state is authoritative, so mute is not echoed to the client;
+    // further audio while muted must not reach STT/VAD.
+    const pushedBefore = stt.session.pushed.length;
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.pushed).toHaveLength(pushedBefore);
+  });
+
+  it('does not let a pure backchannel barge-in steer the active turn', async () => {
+    const { session, ws, vad, stt, runner } = makeCall();
+    await start(session);
+    // Start a turn normally.
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 400,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.final('查天气');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    runner.active = true;
+    runner.emit({ type: 'turn_start' });
+    runner.emit({ type: 'text_delta', delta: '好的。' });
+    await tick();
+    expect(session.getState()).toBe('speaking');
+
+    // Server-side barge-in: the stricter VAD transition triggers flush.
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 900,
+      probability: 0.9,
+      mode: 'bargeIn',
+      reason: 'barge_in_confirmed',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(ws.ofType('audio.flush').length).toBeGreaterThan(0);
+    expect(ws.ofType('speech.start').at(-1)).toMatchObject({ source: 'server-vad' });
+
+    // Pure backchannel final within the false-interruption window is ignored.
+    stt.session.final('嗯');
+    await tick(30);
+    expect(runner.requests).toHaveLength(1);
+    expect(runner.steer).not.toHaveBeenCalled();
+  });
+});
+
+describe('server VAD fallback and metrics', () => {
+  it('falls back to client VAD when the server VAD factory fails', async () => {
+    const ws = new FakeWs();
+    const stt = new FakeStt();
+    const tts = new FakeTts();
+    const runner = new FakeRunner();
+    const metrics = new VoiceMetricsCollector();
+    const session = new VoiceCallSession({
+      callId: 'call-f',
+      projectId: 'p',
+      sessionId: 's',
+      ws,
+      config: voiceSectionSchema.parse({
+        enabled: true,
+        stt: { provider: 'fake-stt', model: 'm' },
+        tts: { provider: 'fake-tts', model: 'm' },
+        vad: { location: 'server' },
+      }),
+      sttProvider: stt,
+      ttsProvider: tts,
+      turnRunner: runner,
+      prewarmFiller: false,
+      vadSessionFactory: async () => {
+        throw new Error('onnx unavailable');
+      },
+      metrics,
+    });
+    sessions.push(session);
+    await start(session);
+    expect(ws.ofType('ready')[0]).toMatchObject({
+      vadLocation: 'client',
+      uplinkMode: 'gated',
+    });
+    expect(metrics.snapshot().errors.vad_unavailable).toBe(1);
+    await tick();
+  });
+});

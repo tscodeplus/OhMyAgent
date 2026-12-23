@@ -70,6 +70,9 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
     endpointSilenceMs?: number;
     minSpeechMs?: number;
     uplinkPrerollMs?: number;
+    vadLocation?: 'server' | 'client';
+    uplinkMode?: 'continuous' | 'gated';
+    ptt?: boolean;
   }>({});
   const [surfaceOpen, setSurfaceOpen] = useState(false);
   const voice = useVoiceSession({ projectId, sessionId, ...vad });
@@ -82,6 +85,9 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
         endpointSilenceMs?: number;
         minSpeechMs?: number;
         uplinkPrerollMs?: number;
+        vadLocation?: 'server' | 'client';
+        uplinkMode?: 'continuous' | 'gated';
+        ptt?: boolean;
       };
     }>('/api/voice/status')
       .then((data) => {
@@ -98,6 +104,13 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
           ...(typeof caps?.uplinkPrerollMs === 'number' && caps.uplinkPrerollMs >= 0
             ? { uplinkPrerollMs: caps.uplinkPrerollMs }
             : {}),
+          ...(caps?.vadLocation === 'server' || caps?.vadLocation === 'client'
+            ? { vadLocation: caps.vadLocation }
+            : {}),
+          ...(caps?.uplinkMode === 'continuous' || caps?.uplinkMode === 'gated'
+            ? { uplinkMode: caps.uplinkMode }
+            : {}),
+          ...(typeof caps?.ptt === 'boolean' ? { ptt: caps.ptt } : {}),
         });
       })
       .catch(() => {

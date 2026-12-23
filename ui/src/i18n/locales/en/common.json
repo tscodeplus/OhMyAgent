@@ -222,7 +222,17 @@
       "agent_error": "Error while handling the message",
       "provider_error": "Voice service is temporarily unavailable",
       "busy": "A call is already active for this session"
-    }
+    },
+    "pushToTalk": "Push to talk",
+    "pushToTalkOn": "Push-to-talk on",
+    "pushToTalkOff": "Voice activity",
+    "holdToTalk": "Hold to talk",
+    "releaseToSend": "Release to send",
+    "foregroundWarning": "Keep this page in the foreground during a call",
+    "audioInterrupted": "Audio paused — tap to resume",
+    "resumeAudio": "Resume audio",
+    "reconnect": "Reconnect",
+    "audioPausedTitle": "Audio interrupted"
   },
   "project": {
     "defaultName": "Default Space",

@@ -755,6 +755,42 @@ channels:
 #   endpointSilenceMs: 400          # trailing silence before speech.end
 #   minSpeechMs: 200                # onset confirmation before speech.start
 #   uplinkPrerollMs: 320            # local pre-roll flushed on speech onset (no silent upload)
+#   uplinkMode: continuous          # server VAD: continuous unmuted upload (quiet speech); gated = local RMS
+#   vad:
+#     location: server              # server | client (client keeps the legacy RMS gate)
+#     provider: silero              # silero (Termux native onnxruntime, WASM fallback)
+#     model: silero_vad_v6.onnx
+#     threshold: 0.5
+#     exitThreshold: 0.35
+#     minSpeechMs: 120
+#     endpointSilenceMs: 300
+#     prerollMs: 320
+#     bargeInThreshold: 0.65
+#     bargeInMinSpeechMs: 350
+#     maxSpeechMs: 60000
+#   turnDetection:
+#     semantic: true                # delay acoustic endpoint while ASR partial looks unfinished
+#     maxEndpointSilenceMs: 1500
+#     minSpeechChars: 2
+#     minSpeechWords: 1
+#     interruptionMinDurationMs: 350
+#     interruptionMinChars: 2
+#     falseInterruptionTimeoutMs: 1200
+#   isolation:
+#     enabled: false                # Alkove Focus target-speaker isolation before VAD/STT (Apache-2.0)
+#     provider: alkove
+#     location: server              # server runs vendored models; off/fallback uses raw PCM
+#     strength: 0.5
+#   latency:
+#     prewarmRuntime: true          # MCP + cold history/runtime warm-up on call.start
+#     prefetchOnPartial: true       # grouped memory recall warm-up from ASR partials
+#     prewarmFillers: true          # pre-synthesize one filler per category
+#   rateLimit:
+#     maxConcurrentCalls: 8
+#     maxAttemptsPerIp: 30
+#     attemptWindowSec: 60
+#     maxCallsPerIp: 20
+#     callWindowSec: 600
 #   maxCallSeconds: 1800
 #   onHangup: continue             # continue | abort
 #   voiceModelRef: ''              # optional voice-only model ref, e.g. a faster chat model
@@ -795,6 +831,16 @@ channels:
 #   #   region: cn-beijing
 #   #   languageType: Chinese        # optional: Auto | Chinese | English | ...
 #   #   sampleRate: 24000
+#   # Optional backup providers (tried once after primary fails):
+#   # sttFallback:
+#   #   provider: qwen
+#   #   model: qwen3-asr-flash-realtime
+#   #   apiKey: ${DASHSCOPE_API_KEY}
+#   # ttsFallback:
+#   #   provider: qwen
+#   #   model: qwen3-tts-flash-realtime
+#   #   voice: Cherry
+#   #   apiKey: ${DASHSCOPE_API_KEY}
 #   output:
 #     filler:
 #       enabled: true

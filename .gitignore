@@ -28,3 +28,6 @@ skills/skills-lock.json
 skills/.pi/
 skills/phone-use/
 .dev-log
+
+# Native Silero VAD addon build output (built per host, not committed)
+/native/silero-vad/build/

@@ -20,10 +20,18 @@ import {
   parseVoiceQuestionOptions,
   type VoicePolicyOutput,
 } from './output-policy.js';
-import { selectFiller } from './filler.js';
+import { selectFiller, type FillerKey } from './filler.js';
 import { classifyVoiceControlIntent } from './control-commands.js';
 import { TtsQueue } from './tts-queue.js';
 import { voiceTurnKey } from './types.js';
+import type { ServerVadSession, VadTransition, VadWorkerStats } from './vad/index.js';
+import type {
+  AudioIsolationProvider,
+  AudioIsolationSession,
+  AudioIsolationStats,
+} from './isolation/index.js';
+import { voiceMetrics, type VoiceMetricsCollector } from './metrics.js';
+import { evaluateEndpoint, isBackchannel } from './turn-detector.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type {
   AudioFormat,
@@ -56,6 +64,14 @@ export interface VoiceCallSessionDeps {
   audioHistory?: VoiceAudioHistoryWriter;
   /** Notified after a history clip is saved (drives live history refresh). */
   onAudioSaved?: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void;
+  /** Server-side Silero VAD session; absent means client RMS VAD mode. */
+  vadSession?: ServerVadSession;
+  /** Late-created per-call VAD session (shared worker client owns the ONNX session). */
+  vadSessionFactory?: () => Promise<ServerVadSession>;
+  /** Optional target-speaker isolation provider (Alkove Focus). */
+  isolationProvider?: AudioIsolationProvider;
+  /** Metrics collector; defaults to the process-wide collector. */
+  metrics?: VoiceMetricsCollector;
 }
 
 export const QUESTION_TTL_MS = 5 * 60_000;
@@ -429,6 +445,33 @@ export class VoiceCallSession {
   private pendingQuestion?: PendingQuestion;
   private pendingApproval?: { requestId: string };
 
+  // Server VAD / semantic endpoint / PTT state
+  private readonly metrics: VoiceMetricsCollector;
+  private vadSession?: ServerVadSession;
+  private isolationSession?: AudioIsolationSession;
+  private isolationStats?: AudioIsolationStats;
+  private serverVadActive = false;
+  private serverSttOpen = false;
+  private pttActive = false;
+  private latestSttPartial = '';
+  private lastPrefetchText = '';
+  private lastPrefetchAt = 0;
+  private semanticEndpointTimer?: ReturnType<typeof setTimeout>;
+  private semanticWaitStartedAt?: number;
+  private vadChain: Promise<void> = Promise.resolve();
+  private vadTransitions = {
+    starts: 0,
+    ends: 0,
+    bargeIns: 0,
+    semanticWaits: 0,
+    semanticMaxWaits: 0,
+  };
+  private vadStats?: VadWorkerStats;
+  private prefetchCount = 0;
+  private pttCount = 0;
+  private lastBargeInAt = 0;
+  private bargeInDuringTurn = false;
+
   private startTimer?: ReturnType<typeof setTimeout>;
   private maxCallTimer?: ReturnType<typeof setTimeout>;
   private idleTimer?: ReturnType<typeof setTimeout>;
@@ -459,6 +502,8 @@ export class VoiceCallSession {
     this.deps = deps;
     this.logger = deps.logger;
     this.copy = sessionCopy(deps.config.language);
+    this.metrics = deps.metrics ?? voiceMetrics;
+    this.vadSession = deps.vadSession;
     this.callStartedAt = Date.now();
 
     const sampleRate = deps.config.tts?.sampleRate ?? 24000;
@@ -553,7 +598,13 @@ export class VoiceCallSession {
         return;
       case 'speech.start':
         if (!this.requireStarted()) return;
+        if (this.serverVadActive) {
+          // In server-VAD mode the gateway owns onset/endpointing; the legacy
+          // client hint is accepted but never opens a second STT utterance.
+          return;
+        }
         if (this.state === 'speaking') this.handleBargeIn('speech.start');
+        this.clearSemanticEndpointTimer();
         if (!this.muted) {
           this.beginInputUtterance();
           this.armUtteranceTimer();
@@ -561,10 +612,17 @@ export class VoiceCallSession {
         return;
       case 'speech.end':
         if (!this.requireStarted()) return;
+        if (this.serverVadActive) return;
         this.speechEndTs = Date.now();
-        this.finishInputUtterance();
-        this.clearUtteranceTimer();
-        this.forceEndUtterance();
+        this.scheduleClientSpeechEnd();
+        return;
+      case 'ptt.start':
+        if (!this.requireStarted()) return;
+        this.startPushToTalk();
+        return;
+      case 'ptt.end':
+        if (!this.requireStarted()) return;
+        this.endPushToTalk();
         return;
       case 'barge_in':
         if (this.disposed) return;
@@ -607,14 +665,51 @@ export class VoiceCallSession {
     const chunk = Buffer.isBuffer(frame) ? frame : Buffer.from(frame);
     if (chunk.length === 0) return;
     this.touchActivity();
+    if (this.isolationSession) {
+      try {
+        const maybe = this.isolationSession.pushPcm(chunk);
+        if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+          (maybe as Promise<void>).catch((err) => {
+            this.logger?.warn?.('voice isolation push failed', err);
+            this.processIncomingAudio(chunk);
+          });
+        }
+      } catch (err) {
+        this.logger?.warn?.('voice isolation push threw', err);
+        this.processIncomingAudio(chunk);
+      }
+      return;
+    }
+    this.processIncomingAudio(chunk);
+  }
+
+  /** Feed one (raw or isolated) PCM16LE chunk into server VAD / STT capture. */
+  private processIncomingAudio(chunk: Buffer): void {
+    if (this.disposed || !this.started || this.muted) return;
+    if (!this.sttSession || chunk.length === 0) return;
+    if (this.isolationSession) this.metrics.inc('isolationBlocks');
+    if (this.serverVadActive) {
+      // Keep every frame in the pre-roll ring until the server VAD reports an
+      // onset; utterance frames are captured by beginInputUtterance(). Once an
+      // utterance (or PTT) is open, live frames also stream to STT.
+      this.captureInputChunk(chunk);
+      if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
+      if (!this.vadSession) return;
+      const vad = this.vadSession;
+      this.vadChain = this.vadChain
+        .then(async () => {
+          const transitions = await vad.pushPcm(chunk);
+          for (const transition of transitions) this.handleVadTransition(transition);
+        })
+        .catch((err) => {
+          this.logger?.warn?.('voice server VAD push failed', err);
+          this.metrics.recordError('vad_error');
+        });
+      return;
+    }
     this.armUtteranceTimer();
     this.captureInputChunk(chunk);
-    try {
-      this.sttSession.pushPcm(chunk);
-    } catch (err) {
-      this.logger?.warn?.('voice STT pushPcm failed', err);
-      this.sendError('asr_error', this.copy.asrError, true);
-    }
+    this.pushSttChunk(chunk);
   }
 
   async dispose(reason: string): Promise<void> {
@@ -649,10 +744,47 @@ export class VoiceCallSession {
     };
     this.ttsQueue.setSampleRate(ttsSampleRate);
     this.ttsQueue.setVoice(validation.voice ?? this.deps.config.tts?.voice);
+    if (!this.vadSession && this.deps.vadSessionFactory) {
+      try {
+        this.vadSession = await this.deps.vadSessionFactory();
+      } catch (err) {
+        this.logger?.warn?.('voice server VAD unavailable; falling back to client VAD', err);
+        this.metrics.recordError('vad_unavailable');
+      }
+    }
+    if (this.deps.isolationProvider) {
+      try {
+        this.isolationSession = await this.deps.isolationProvider.createSession({
+          sampleRate: this.inputFormat.sampleRate || 16000,
+          language: this.deps.config.language,
+          onAudio: (pcm) => {
+            if (!this.disposed && !this.muted) this.processIncomingAudio(pcm);
+          },
+          ...(this.logger ? { logger: this.logger } : {}),
+        });
+      } catch (err) {
+        this.logger?.warn?.('voice target-speaker isolation unavailable; using raw PCM', err);
+        this.metrics.recordError('isolation_unavailable');
+        this.isolationSession = undefined;
+      }
+    }
     this.resetInputCapture();
     this.started = true;
     this.muted = false;
     this.state = 'listening';
+    this.serverVadActive = Boolean(this.vadSession);
+    this.serverSttOpen = false;
+    this.pttActive = false;
+    this.latestSttPartial = '';
+    this.metrics.inc('callsStarted');
+    if (this.vadSession) {
+      try {
+        await this.vadSession.reset?.();
+        await this.vadSession.setMode?.('normal');
+      } catch (err) {
+        this.logger?.warn?.('voice server VAD reset failed', err);
+      }
+    }
 
     const callbacks: StreamingSTTCallbacks = {
       onPartial: (text) => this.onSttPartial(text),
@@ -689,36 +821,67 @@ export class VoiceCallSession {
       return;
     }
     this.sttSession = session;
+    const vadLocation: 'server' | 'client' = this.serverVadActive ? 'server' : 'client';
+    const uplinkMode: 'continuous' | 'gated' =
+      this.serverVadActive && this.deps.config.uplinkMode === 'continuous' ? 'continuous' : 'gated';
     this.sendJson({
       type: 'ready',
       callId: this.deps.callId,
       state: this.state,
       inputFormat: this.inputFormat,
       outputFormat: this.outputFormat,
+      vadLocation,
+      uplinkMode,
+      ptt: true,
+      isolation: this.isolationSession ? 'server' : 'off',
     });
     this.armMaxCallTimer();
     this.armIdleTimer();
+    if (this.deps.config.latency?.prewarmRuntime !== false && this.deps.turnRunner.prewarm) {
+      this.trackDetached(
+        Promise.resolve(
+          this.deps.turnRunner.prewarm(this.deps.sessionId, { projectId: this.deps.projectId }),
+        ).catch((err) => this.logger?.warn?.('voice runtime prewarm failed', err)),
+      );
+    }
     if (
       this.deps.prewarmFiller !== false &&
       this.deps.config.output.filler.enabled &&
       this.deps.config.output.filler.maxPerTurn > 0 &&
-      this.deps.config.output.filler.kinds?.thinking !== false
+      this.deps.config.latency?.prewarmFillers !== false
     ) {
-      // Warm the first thinking filler in the background so the first "hold on"
-      // clip plays immediately instead of paying another TTS handshake/synthesis.
-      this.trackDetached(this.prewarmFirstFiller());
+      // Warm one cached clip per filler category in the background so the
+      // first thinking/tool/progress/retry filler does not pay a TTS handshake.
+      this.trackDetached(this.prewarmFillers());
     }
   }
 
-  private async prewarmFirstFiller(): Promise<void> {
+  private async prewarmFillers(): Promise<void> {
     if (this.fillerPrewarmStarted || this.disposed) return;
-    if (this.deps.config.output.filler.kinds?.thinking === false) return;
-    const text = selectFiller(this.deps.config.language, 'thinking');
-    if (!text || this.fillerAudioCache.has(text)) return;
-    const fillerText = text;
     this.fillerPrewarmStarted = true;
+    const lang = this.deps.config.language;
+    const kinds = this.deps.config.output.filler.kinds;
+    const keys: FillerKey[] = [];
+    if (kinds?.thinking !== false) keys.push('thinking');
+    if (kinds?.tool !== false) {
+      keys.push('tool_search', 'tool_shell', 'tool_screen', 'tool_generic');
+    }
+    if (kinds?.progress !== false) keys.push('progress');
+    if (kinds?.retry !== false) keys.push('retry');
+    const sampleRate = this.deps.config.tts?.sampleRate ?? 24000;
+    for (const key of keys) {
+      if (this.disposed) return;
+      // One cached phrase per filler key (thinking/tool_*/progress/retry):
+      // enough to cover every category without opening a dozen TTS sockets
+      // on every call. Extra phrases still synthesize live on first use.
+      const text = selectFiller(lang, key);
+      if (!text || this.fillerAudioCache.has(text)) continue;
+      await this.prewarmOneFiller(text, sampleRate);
+    }
+  }
+
+  private async prewarmOneFiller(fillerText: string, sampleRate: number): Promise<void> {
     try {
-      const sampleRate = this.deps.config.tts?.sampleRate ?? 24000;
       async function* oneText(): AsyncIterable<string> {
         yield fillerText;
       }
@@ -744,10 +907,10 @@ export class VoiceCallSession {
         if (buf.length > 0) chunks.push(buf);
       }
       if (!this.disposed && chunks.length > 0) {
-        this.fillerAudioCache.set(text, Buffer.concat(chunks));
+        this.fillerAudioCache.set(fillerText, Buffer.concat(chunks));
       }
     } catch (err) {
-      this.logger?.warn?.('voice filler prewarm failed', err);
+      this.logger?.warn?.('voice filler prewarm failed', { fillerText, err });
     } finally {
       this.fillerPrewarmStream = undefined;
     }
@@ -796,12 +959,39 @@ export class VoiceCallSession {
     if (this.disposed || !this.started) return;
     if (typeof text !== 'string') return;
     this.touchActivity();
+    this.latestSttPartial = text;
+    this.metrics.inc('asrPartials');
+    this.maybePrefetch(text);
     this.sendJson({ type: 'asr.partial', text });
+  }
+
+  private maybePrefetch(text: string): void {
+    if (this.deps.config.latency?.prefetchOnPartial === false) return;
+    if (!this.deps.turnRunner.prefetch || this.currentTurn) return;
+    if (this.pendingQuestion || this.pendingApproval) return;
+    const trimmed = text.trim();
+    if (trimmed.length < 5) return;
+    if (trimmed === this.lastPrefetchText) return;
+    const now = Date.now();
+    if (now - this.lastPrefetchAt < 400) return;
+    this.lastPrefetchText = trimmed;
+    this.lastPrefetchAt = now;
+    this.prefetchCount++;
+    try {
+      const maybe = this.deps.turnRunner.prefetch(this.deps.sessionId, trimmed);
+      Promise.resolve(maybe).catch((err) => {
+        this.logger?.debug?.('voice partial prefetch failed', err);
+      });
+    } catch (err) {
+      this.logger?.debug?.('voice partial prefetch threw', err);
+    }
   }
 
   private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
     if (this.disposed || !this.started) return;
     this.clearUtteranceTimer();
+    this.clearSemanticEndpointTimer();
+    this.serverSttOpen = false;
     const trimmed = (text ?? '').trim();
     const utteranceId =
       typeof meta?.utteranceId === 'string' && meta.utteranceId
@@ -810,7 +1000,12 @@ export class VoiceCallSession {
     // Consume the captured audio even for an empty final so the next utterance
     // does not get mismatched to an older clip.
     const audio = this.takeCapturedInputAudio();
-    if (!trimmed) return;
+    this.latestSttPartial = '';
+    this.lastPrefetchText = '';
+    if (!trimmed) {
+      if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
+      return;
+    }
     this.asrFinalTs = Date.now();
     this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
     const durationMs = this.takeUtteranceDuration();
@@ -827,7 +1022,253 @@ export class VoiceCallSession {
   private onSttError(err: unknown): void {
     if (this.disposed) return;
     this.logger?.warn?.('voice STT error', err);
+    this.metrics.recordError('asr_error');
     this.sendError('asr_error', this.copy.asrError, true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Server VAD / PTT / semantic endpoint
+  // -------------------------------------------------------------------------
+
+  private handleVadTransition(transition: VadTransition): void {
+    if (this.disposed || !this.started) return;
+    // PTT is authoritative while held; VAD is reset on release.
+    if (this.pttActive) return;
+    if (transition.type === 'speech.start') {
+      this.vadTransitions.starts++;
+      this.metrics.inc('vadSpeechStarts');
+      this.touchActivity();
+      const alreadyOpen = this.serverSttOpen || this.pttActive;
+      if (this.state === 'speaking' && !this.pttActive) {
+        this.vadTransitions.bargeIns++;
+        this.handleBargeIn('server_vad');
+      }
+      if (this.muted) return;
+      if (!alreadyOpen) {
+        this.beginServerUtterance('server-vad', transition);
+      } else {
+        this.clearSemanticEndpointTimer();
+        this.emitSpeechStart('server-vad', transition);
+      }
+      if (this.serverSttOpen) this.armUtteranceTimer();
+      return;
+    }
+    if (transition.type === 'speech.end') {
+      this.vadTransitions.ends++;
+      this.metrics.inc('vadSpeechEnds');
+      this.speechEndTs = Date.now();
+      this.emitSpeechEnd(
+        'server-vad',
+        transition.timeMs,
+        transition.probability,
+        transition.reason,
+      );
+      if (this.pttActive) return;
+      this.maybeFinalizeServerUtterance(transition);
+    }
+  }
+
+  private beginServerUtterance(source: 'server-vad' | 'ptt', transition?: VadTransition): void {
+    if (!this.sttSession || this.disposed || this.muted) return;
+    if (!this.serverSttOpen) {
+      this.latestSttPartial = '';
+      this.lastPrefetchText = '';
+      const initial = this.beginInputUtterance();
+      this.serverSttOpen = true;
+      this.armUtteranceTimer();
+      for (const chunk of initial) this.pushSttChunk(chunk);
+    }
+    if (transition) {
+      this.emitSpeechStart(source, transition);
+    } else {
+      this.emitSpeechStart(source);
+    }
+  }
+
+  private pushSttChunk(chunk: Buffer): void {
+    if (!this.sttSession || this.disposed) return;
+    try {
+      this.sttSession.pushPcm(chunk);
+    } catch (err) {
+      this.logger?.warn?.('voice STT pushPcm failed', err);
+      this.metrics.recordError('asr_push_failed');
+      this.sendError('asr_error', this.copy.asrError, true);
+    }
+  }
+
+  private emitSpeechStart(
+    source: 'server-vad' | 'ptt' | 'client',
+    transition?: VadTransition,
+  ): void {
+    this.sendJson({
+      type: 'speech.start',
+      source,
+      ...(transition ? { timeMs: transition.timeMs, probability: transition.probability } : {}),
+    });
+  }
+
+  private emitSpeechEnd(
+    source: 'server-vad' | 'ptt' | 'client',
+    timeMs?: number,
+    probability?: number,
+    reason?: string,
+  ): void {
+    this.sendJson({
+      type: 'speech.end',
+      source,
+      ...(typeof timeMs === 'number' ? { timeMs } : {}),
+      ...(typeof probability === 'number' ? { probability } : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  private maybeFinalizeServerUtterance(transition: VadTransition): void {
+    if (!this.serverSttOpen) return;
+    const cfg = this.deps.config;
+    const decision = evaluateEndpoint({
+      text: this.latestSttPartial,
+      silenceMs: cfg.vad.endpointSilenceMs,
+      config: cfg.turnDetection,
+      language: cfg.language,
+      immediate: Boolean(this.pendingQuestion || this.pendingApproval),
+    });
+    if (decision.action === 'finalize') {
+      this.finalizeServerUtterance(
+        decision.reason === 'max_wait' ? 'semantic_max_wait' : (transition.reason ?? 'vad_end'),
+      );
+      return;
+    }
+    this.scheduleSemanticWait();
+  }
+
+  private scheduleClientSpeechEnd(): void {
+    if (this.disposed) return;
+    const cfg = this.deps.config;
+    const decision = evaluateEndpoint({
+      text: this.latestSttPartial,
+      silenceMs: cfg.endpointSilenceMs,
+      config: cfg.turnDetection,
+      language: cfg.language,
+      immediate: Boolean(this.pendingQuestion || this.pendingApproval),
+    });
+    if (decision.action === 'finalize') {
+      this.finalizeClientUtterance();
+      return;
+    }
+    this.scheduleSemanticWait();
+  }
+
+  private scheduleSemanticWait(): void {
+    this.clearSemanticEndpointTimer();
+    const cfg = this.deps.config;
+    const acousticMs = this.serverVadActive ? cfg.vad.endpointSilenceMs : cfg.endpointSilenceMs;
+    const remaining = Math.max(1, cfg.turnDetection.maxEndpointSilenceMs - acousticMs);
+    this.vadTransitions.semanticWaits++;
+    this.semanticWaitStartedAt = Date.now();
+    this.semanticEndpointTimer = setTimeout(() => {
+      this.semanticEndpointTimer = undefined;
+      if (this.disposed) return;
+      this.vadTransitions.semanticMaxWaits++;
+      const waited = this.semanticWaitStartedAt
+        ? Date.now() - this.semanticWaitStartedAt
+        : remaining;
+      this.metrics.observe('semanticEndpointWaitMs', waited);
+      this.semanticWaitStartedAt = undefined;
+      if (this.serverVadActive) this.finalizeServerUtterance('semantic_max_wait');
+      else this.finalizeClientUtterance();
+    }, remaining);
+    this.semanticEndpointTimer.unref?.();
+  }
+
+  private clearSemanticEndpointTimer(): void {
+    if (this.semanticEndpointTimer) {
+      clearTimeout(this.semanticEndpointTimer);
+      this.semanticEndpointTimer = undefined;
+    }
+    this.semanticWaitStartedAt = undefined;
+  }
+
+  private finalizeServerUtterance(reason: string): void {
+    if (!this.serverSttOpen) return;
+    this.clearSemanticEndpointTimer();
+    this.serverSttOpen = false;
+    this.finishInputUtterance();
+    this.clearUtteranceTimer();
+    try {
+      this.sttSession?.endUtterance();
+    } catch (err) {
+      this.logger?.warn?.('voice STT endUtterance failed', err);
+      this.metrics.recordError('asr_end_failed');
+      this.sendError('asr_error', this.copy.asrError, true);
+    }
+    this.logger?.debug?.('voice server utterance finalized', { reason });
+  }
+
+  private finalizeClientUtterance(): void {
+    this.clearSemanticEndpointTimer();
+    this.finishInputUtterance();
+    this.clearUtteranceTimer();
+    this.forceEndUtterance();
+  }
+
+  private startPushToTalk(): void {
+    if (this.disposed || !this.started || this.muted || this.pttActive) return;
+    this.pttActive = true;
+    this.pttCount++;
+    this.metrics.inc('pttUtterances');
+    this.touchActivity();
+    if (this.state === 'speaking') this.handleBargeIn('ptt');
+    this.clearSemanticEndpointTimer();
+    if (this.serverVadActive) {
+      if (!this.serverSttOpen) this.beginServerUtterance('ptt');
+    } else {
+      this.latestSttPartial = '';
+      this.lastPrefetchText = '';
+      this.beginInputUtterance();
+      this.armUtteranceTimer();
+      this.emitSpeechStart('ptt');
+    }
+    this.armUtteranceTimer();
+  }
+
+  private endPushToTalk(): void {
+    if (!this.pttActive) return;
+    this.pttActive = false;
+    this.speechEndTs = Date.now();
+    if (this.serverVadActive) {
+      this.finalizeServerUtterance('ptt');
+      this.emitSpeechEnd('ptt');
+      const vad = this.vadSession;
+      if (vad) {
+        const reset = async (): Promise<void> => {
+          try {
+            await vad.reset?.();
+            await vad.setMode?.('normal');
+          } catch (err) {
+            this.logger?.warn?.('voice server VAD reset after PTT failed', err);
+          }
+        };
+        this.vadChain = this.vadChain.then(reset).catch(() => undefined);
+      }
+      return;
+    }
+    this.finalizeClientUtterance();
+    this.emitSpeechEnd('ptt');
+  }
+
+  private setVadMode(mode: 'normal' | 'bargeIn'): void {
+    const vad = this.vadSession;
+    if (!vad) return;
+    try {
+      const maybe = vad.setMode(mode);
+      if (maybe && typeof (maybe as Promise<void>).catch === 'function') {
+        (maybe as Promise<void>).catch((err) => {
+          this.logger?.warn?.('voice VAD setMode failed', err);
+        });
+      }
+    } catch (err) {
+      this.logger?.warn?.('voice VAD setMode failed', err);
+    }
   }
 
   private forceEndUtterance(): void {
@@ -847,6 +1288,9 @@ export class VoiceCallSession {
   private handleBargeIn(trigger: string): void {
     if (this.disposed) return;
     this.bargeInCount++;
+    this.lastBargeInAt = Date.now();
+    this.bargeInDuringTurn = Boolean(this.currentTurn);
+    this.metrics.inc('bargeIns');
     this.logger?.debug?.('voice barge-in', { trigger });
     this.policy.onBargeIn();
     this.ttsQueue.flush();
@@ -860,11 +1304,40 @@ export class VoiceCallSession {
     if (this.started && !this.disposed) {
       this.sendJson({ type: 'state', state: next });
     }
+    if (this.serverVadActive) {
+      this.setVadMode(next === 'speaking' ? 'bargeIn' : 'normal');
+    }
   }
 
   private setMutedState(next: boolean, notifyClient: boolean): void {
     const changed = this.muted !== next;
     this.muted = next;
+    if (next && changed && this.started && !this.disposed) {
+      // Muting abandons any in-flight utterance without emitting a final.
+      this.clearSemanticEndpointTimer();
+      const hadUtterance = this.serverSttOpen || this.pttActive || this.inputRecording;
+      this.pttActive = false;
+      this.serverSttOpen = false;
+      if (hadUtterance) {
+        try {
+          this.sttSession?.cancelUtterance();
+        } catch (err) {
+          this.logger?.warn?.('voice STT cancel on mute failed', err);
+        }
+        this.clearUtteranceTimer();
+        this.resetInputCapture();
+        this.emitSpeechEnd('server-vad', undefined, undefined, 'muted');
+        if (this.vadSession) {
+          const vad = this.vadSession;
+          this.vadChain = this.vadChain
+            .then(async () => {
+              await vad.reset?.();
+              await vad.setMode?.('normal');
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
     if (notifyClient && this.started && !this.disposed && changed) {
       this.sendJson({ type: 'mute', muted: next });
     }
@@ -924,6 +1397,13 @@ export class VoiceCallSession {
     const trimmed = text.trim();
     if (!trimmed) return;
     this.touchActivity();
+
+    if (this.activeOrPendingBargeIn() && isBackchannel(trimmed, this.deps.config.language)) {
+      this.bargeInDuringTurn = false;
+      this.metrics.inc('falseBargeIns');
+      this.logger?.debug?.('voice ignored backchannel during active turn', { utteranceId });
+      return;
+    }
 
     const control = classifyVoiceControlIntent(trimmed);
     if (control === 'exit') {
@@ -1002,11 +1482,18 @@ export class VoiceCallSession {
         this.sendError('busy', 'Unable to steer the active turn', true);
         return;
       }
+      this.bargeInDuringTurn = false;
       if (this.state === 'listening') this.setState('thinking');
       return;
     }
 
     await this.startAgentTurn(trimmed, utteranceId, meta);
+  }
+
+  private activeOrPendingBargeIn(): boolean {
+    if (!this.bargeInDuringTurn || !this.currentTurn) return false;
+    const windowMs = this.deps.config.turnDetection.falseInterruptionTimeoutMs;
+    return this.lastBargeInAt > 0 && Date.now() - this.lastBargeInAt <= windowMs;
   }
 
   private voiceMessageMetadata(utteranceId: string, durationMs?: number): Record<string, unknown> {
@@ -1345,7 +1832,10 @@ export class VoiceCallSession {
   private onTurnFinished(turnId: string): void {
     const finishedTurnKey =
       this.currentTurn?.turnId === turnId ? this.currentTurn.turnKey : undefined;
-    if (this.currentTurn?.turnId === turnId) this.currentTurn = undefined;
+    if (this.currentTurn?.turnId === turnId) {
+      this.currentTurn = undefined;
+      this.bargeInDuringTurn = false;
+    }
     if (this.disposed) return;
     this.ttsQueue.endAnswer();
     const capture = this.replyAudioCapture;
@@ -1415,13 +1905,15 @@ export class VoiceCallSession {
     }
   }
 
-  private beginInputUtterance(): void {
-    if (this.inputRecording) return;
+  private beginInputUtterance(): Buffer[] {
+    if (this.inputRecording) return [];
     this.inputRecording = true;
-    this.inputUtteranceChunks = this.inputPrerollChunks;
+    const initial = this.inputPrerollChunks;
+    this.inputUtteranceChunks = initial;
     this.inputUtteranceBytes = this.inputPrerollBytes;
     this.inputPrerollChunks = [];
     this.inputPrerollBytes = 0;
+    return initial;
   }
 
   private finishInputUtterance(): void {
@@ -1621,6 +2113,7 @@ export class VoiceCallSession {
     this.clearMaxCallTimer();
     this.clearIdleTimer();
     this.clearUtteranceTimer();
+    this.clearSemanticEndpointTimer();
     // Keep whatever reply audio was actually sent before the call ended.
     if (this.replyAudioCapture) {
       this.finalizeReplyAudioCapture(this.replyAudioCapture);
@@ -1643,6 +2136,21 @@ export class VoiceCallSession {
     }
     this.fillerPrewarmStream = undefined;
 
+    const isolation = this.isolationSession;
+    this.isolationSession = undefined;
+    if (isolation) {
+      try {
+        this.isolationStats = isolation.getStats?.();
+      } catch (err) {
+        this.logger?.warn?.('voice isolation stats failed', err);
+      }
+      try {
+        await isolation.close();
+      } catch (err) {
+        this.logger?.warn?.('voice isolation close failed', err);
+      }
+    }
+
     const stt = this.sttSession;
     this.sttSession = undefined;
     if (stt) {
@@ -1650,6 +2158,21 @@ export class VoiceCallSession {
         await stt.close();
       } catch (err) {
         this.logger?.warn?.('voice STT close failed', err);
+      }
+    }
+
+    const vad = this.vadSession;
+    if (vad) {
+      try {
+        const stats = await Promise.resolve(vad.getStats?.());
+        if (stats) this.vadStats = stats;
+      } catch (err) {
+        this.logger?.warn?.('voice VAD stats failed', err);
+      }
+      try {
+        await Promise.resolve(vad.close?.());
+      } catch (err) {
+        this.logger?.warn?.('voice VAD close failed', err);
       }
     }
 
@@ -1715,6 +2238,23 @@ export class VoiceCallSession {
       speechEndToFirstAnswerChunkMs:
         base && this.firstAnswerChunkTs ? this.firstAnswerChunkTs - base : undefined,
     };
+    const observe = (
+      key: Parameters<VoiceMetricsCollector['observe']>[0],
+      value: number | undefined,
+    ): void => {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        this.metrics.observe(key, value);
+      }
+    };
+    observe('speechEndToAsrFinalMs', timing.speechEndToAsrFinalMs);
+    observe('asrFinalToTurnStartMs', timing.asrFinalToTurnStartMs);
+    observe('turnStartToFirstTextMs', timing.turnStartToFirstTextMs);
+    observe('turnStartToFirstAnswerAudioStartMs', timing.turnStartToFirstAnswerAudioStartMs);
+    observe('turnStartToFirstAnswerChunkMs', timing.turnStartToFirstAnswerChunkMs);
+    observe('speechEndToFirstAnswerChunkMs', timing.speechEndToFirstAnswerChunkMs);
+    if (this.vadStats) {
+      observe('vadFrameInferenceMs', this.vadStats.avgInferenceMs);
+    }
     try {
       // Single-string payload so pino/Fastify loggers expose the timing fields.
       this.logger?.info?.('voice turn timing ' + JSON.stringify(timing));
@@ -1738,10 +2278,19 @@ export class VoiceCallSession {
       bargeInCount: this.bargeInCount,
       fillerCount: this.fillerCount,
       errorCodes: this.errorCodes,
+      vadLocation: this.vadSession ? 'server' : 'client',
+      vadTransitions: this.vadTransitions,
+      prefetchCount: this.prefetchCount,
+      pttCount: this.pttCount,
+      vadStats: this.vadStats,
+      isolationStats: this.isolationStats,
     };
+    this.metrics.inc('callsEnded');
+    if (this.errorCodes.length > 0) this.metrics.inc('callsFailed');
     try {
       // Single-string payload so pino/Fastify loggers expose the summary fields.
       this.logger?.info?.('voice call ended ' + JSON.stringify(summary));
+      this.logger?.info?.('voice metrics ' + JSON.stringify(this.metrics.snapshot()));
     } catch {
       // ignore logger failure
     }
@@ -1772,6 +2321,7 @@ export class VoiceCallSession {
   private sendError(code: string, message: string, recoverable: boolean): void {
     this.errorCodes.push(code);
     if (this.errorCodes.length > 20) this.errorCodes.shift();
+    this.metrics.recordError(code);
     this.sendJson({ type: 'error', code, message, recoverable });
   }
 }

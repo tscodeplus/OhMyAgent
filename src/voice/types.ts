@@ -71,6 +71,10 @@ export interface VoiceTurnRunner {
     requestId: string,
     answer: string,
   ): boolean | Promise<boolean>;
+  /** Background runtime/MCP/history warm-up after a voice call opens. */
+  prewarm?(sessionId: string, opts?: { projectId?: string }): void | Promise<void>;
+  /** ASR partial prefetch (memory recall/embedding warm-up) before final. */
+  prefetch?(sessionId: string, text: string): void | Promise<void>;
 }
 
 export interface VoiceUserQuestionOption {
@@ -120,6 +124,15 @@ export interface VoiceServerMuteMessage {
   muted: boolean;
 }
 
+/** Manual push-to-talk boundaries (server-side authoritative in PTT mode). */
+export interface VoicePttStartMessage {
+  type: 'ptt.start';
+}
+
+export interface VoicePttEndMessage {
+  type: 'ptt.end';
+}
+
 export interface VoiceCallEndMessage {
   type: 'call.end';
 }
@@ -131,6 +144,8 @@ export type VoiceClientMessage =
   | VoiceBargeInMessage
   | VoiceTextMessage
   | VoiceMuteMessage
+  | VoicePttStartMessage
+  | VoicePttEndMessage
   | VoiceCallEndMessage;
 
 // ---------------------------------------------------------------------------
@@ -143,11 +158,35 @@ export interface VoiceReadyMessage {
   state: VoiceCallState;
   inputFormat: AudioFormat;
   outputFormat: AudioFormat;
+  /** Which side owns endpointing for this call. */
+  vadLocation: 'server' | 'client';
+  /** Whether the client should upload continuously (server VAD) or gate locally. */
+  uplinkMode: 'continuous' | 'gated';
+  /** Push-to-talk is always accepted; exposed for UI feature gating. */
+  ptt: boolean;
+  /** Optional target-speaker isolation capability (`off` | `client` | `server`). */
+  isolation?: 'off' | 'client' | 'server';
 }
 
 export interface VoiceStateMessage {
   type: 'state';
   state: VoiceCallState;
+}
+
+/** Authoritative server-side VAD boundaries (also sent as hints in client mode). */
+export interface VoiceSpeechStartMessage {
+  type: 'speech.start';
+  source?: 'server-vad' | 'ptt' | 'client';
+  timeMs?: number;
+  probability?: number;
+}
+
+export interface VoiceSpeechEndMessage {
+  type: 'speech.end';
+  source?: 'server-vad' | 'ptt' | 'client';
+  timeMs?: number;
+  probability?: number;
+  reason?: string;
 }
 
 export interface VoiceAsrPartialMessage {
@@ -208,6 +247,8 @@ export type VoiceServerMessage =
   | VoiceReadyMessage
   | VoiceStateMessage
   | VoiceServerMuteMessage
+  | VoiceSpeechStartMessage
+  | VoiceSpeechEndMessage
   | VoiceAsrPartialMessage
   | VoiceAsrFinalMessage
   | VoiceTurnStartMessage

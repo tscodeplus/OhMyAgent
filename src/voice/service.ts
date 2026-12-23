@@ -21,6 +21,14 @@ import type { TTSProvider } from '../media-providers/tts/types.js';
 import { VoiceCallSession } from './session.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type { VoiceSocketLike, VoiceTurnRunner } from './types.js';
+import { voiceMetrics, type VoiceMetricsCollector, type VoiceMetricsSnapshot } from './metrics.js';
+import { createResilientSTTProvider, createResilientTTSProvider } from './provider-fallback.js';
+import {
+  createServerVadWorkerClient,
+  type ServerVadSession,
+  type ServerVadWorkerClient,
+} from './vad/index.js';
+import { AlkoveIsolationProvider } from './isolation/index.js';
 
 /** Why `openCall()` refused to start a call (the route maps these to errors). */
 export type VoiceServiceErrorCode =
@@ -43,6 +51,8 @@ export class VoiceServiceError extends Error {
 export type VoiceServiceLogger = Logger | FastifyBaseLogger;
 
 export interface VoiceServiceDeps {
+  /** Boot config snapshot (used only for inert startup prewarm decisions). */
+  initialConfig?: AppConfig;
   /** Live app config (read on every openCall / status). */
   getConfig: () => AppConfig;
   logger?: VoiceServiceLogger;
@@ -56,6 +66,10 @@ export interface VoiceServiceDeps {
   audioHistory?: VoiceAudioHistoryWriter;
   /** Late-bound notifier (WebSocket push) fired after each clip is saved. */
   onAudioSaved?: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void;
+  /** Metrics collector; defaults to the process-wide collector. */
+  metrics?: VoiceMetricsCollector;
+  /** Injected shared VAD worker client (tests or custom hosts). */
+  vadWorker?: ServerVadWorkerClient;
 }
 
 export interface OpenVoiceCallOptions {
@@ -90,10 +104,70 @@ export class VoiceService {
     turnId: string;
     role: VoiceAudioRole;
   }) => void;
+  private readonly metrics: VoiceMetricsCollector;
+  private vadWorker?: ServerVadWorkerClient;
+  private vadPrewarmStarted = false;
+  private isolationProvider?: AlkoveIsolationProvider;
 
   constructor(private readonly deps: VoiceServiceDeps) {
     this.turnRunner = deps.turnRunner;
     this.audioSavedNotifier = deps.onAudioSaved;
+    this.metrics = deps.metrics ?? voiceMetrics;
+    this.vadWorker = deps.vadWorker;
+    // Prewarm the shared Silero worker at boot only when voice + server VAD
+    // are enabled; disabled configs stay completely inert.
+    try {
+      // Use the boot snapshot, not getConfig(): the live getter may invoke
+      // loadConfig() and startup prewarm must not add an extra boot read.
+      const voice = this.deps.initialConfig?.voice;
+      if (voice?.enabled && voice.vad.location === 'server' && voice.vad.provider === 'silero') {
+        const worker = this.getVadWorker(voice);
+        this.vadPrewarmStarted = true;
+        Promise.resolve(worker.prewarm?.()).catch((err) => {
+          this.deps.logger?.warn({ err }, '[voice] VAD worker prewarm failed');
+        });
+      }
+      if (
+        voice?.enabled &&
+        voice.isolation.enabled &&
+        voice.isolation.location === 'server' &&
+        voice.isolation.provider === 'alkove'
+      ) {
+        const provider = this.getIsolationProvider();
+        Promise.resolve(provider.prewarm?.()).catch((err) => {
+          this.deps.logger?.warn({ err }, '[voice] isolation provider prewarm failed');
+        });
+      }
+    } catch (err) {
+      this.deps.logger?.debug?.({ err }, '[voice] VAD prewarm skipped');
+    }
+  }
+
+  getMetricsSnapshot(): VoiceMetricsSnapshot {
+    return this.metrics.snapshot();
+  }
+
+  private getVadWorker(voice?: VoiceConfig): ServerVadWorkerClient {
+    if (this.vadWorker) return this.vadWorker;
+    const logger = this.deps.logger;
+    const vadLogger = logger
+      ? {
+          debug: (message: string, ...args: unknown[]) =>
+            logger.debug?.({ args }, `[voice-vad] ${message}`),
+          info: (message: string, ...args: unknown[]) =>
+            logger.info?.({ args }, `[voice-vad] ${message}`),
+          warn: (message: string, ...args: unknown[]) =>
+            logger.warn?.({ args }, `[voice-vad] ${message}`),
+          error: (message: string, ...args: unknown[]) =>
+            logger.error?.({ args }, `[voice-vad] ${message}`),
+        }
+      : undefined;
+    const configured = voice ?? this.deps.getConfig().voice;
+    this.vadWorker = createServerVadWorkerClient({
+      ...(configured?.vad.modelPath ? { modelPath: configured.vad.modelPath } : {}),
+      ...(vadLogger ? { logger: vadLogger } : {}),
+    });
+    return this.vadWorker;
   }
 
   /** Wire the WebUI turn runner after the WebUI stream hub exists. */
@@ -150,6 +224,8 @@ export class VoiceService {
 
     let sttProvider: StreamingSTTProvider;
     let ttsProvider: TTSProvider;
+    let sttFallback: StreamingSTTProvider | undefined;
+    let ttsFallback: TTSProvider | undefined;
     try {
       sttProvider = createStreamingSTTProvider(voice.stt!.provider, voice.stt!);
     } catch (err) {
@@ -157,6 +233,16 @@ export class VoiceService {
         'provider_unavailable',
         `Voice STT provider '${voice.stt!.provider}' is unavailable: ${errorMessage(err)}`,
       );
+    }
+    if (voice.sttFallback) {
+      try {
+        sttFallback = createStreamingSTTProvider(voice.sttFallback.provider, voice.sttFallback);
+      } catch (err) {
+        this.deps.logger?.warn(
+          { err },
+          '[voice] STT fallback provider unavailable — using primary only',
+        );
+      }
     }
     try {
       ttsProvider = createTTSProvider(voice.tts!.provider, voice.tts!);
@@ -166,6 +252,41 @@ export class VoiceService {
         `Voice TTS provider '${voice.tts!.provider}' is unavailable: ${errorMessage(err)}`,
       );
     }
+    if (voice.ttsFallback) {
+      try {
+        ttsFallback = createTTSProvider(voice.ttsFallback.provider, voice.ttsFallback);
+      } catch (err) {
+        this.deps.logger?.warn(
+          { err },
+          '[voice] TTS fallback provider unavailable — using primary only',
+        );
+      }
+    }
+    const resilientStt = createResilientSTTProvider(sttProvider, {
+      ...(sttFallback ? { fallback: sttFallback } : {}),
+      logger: this.deps.logger,
+      metrics: this.metrics,
+    });
+    const resilientTts = createResilientTTSProvider(ttsProvider, {
+      ...(ttsFallback ? { fallback: ttsFallback } : {}),
+      logger: this.deps.logger,
+      metrics: this.metrics,
+    });
+
+    const useServerVad = voice.vad.location === 'server' && voice.vad.provider === 'silero';
+    const vadWorker = useServerVad ? this.getVadWorker(voice) : undefined;
+    const useServerIsolation =
+      voice.isolation.enabled &&
+      voice.isolation.location === 'server' &&
+      voice.isolation.provider === 'alkove';
+    const isolationProvider = useServerIsolation ? this.getIsolationProvider() : undefined;
+    const vadSessionFactory = vadWorker
+      ? async (): Promise<ServerVadSession> =>
+          vadWorker.createSession({
+            config: voice.vad,
+            ...(voice.vad.modelPath ? { modelPath: voice.vad.modelPath } : {}),
+          })
+      : undefined;
 
     const callId = randomUUID();
     const session = new VoiceCallSession({
@@ -174,12 +295,15 @@ export class VoiceService {
       sessionId: options.sessionId,
       ws,
       config: voice,
-      sttProvider,
-      ttsProvider,
+      sttProvider: resilientStt,
+      ttsProvider: resilientTts,
       turnRunner,
       sttProviderId: voice.stt!.provider,
       sttModel: voice.stt!.model,
       logger: this.deps.logger,
+      metrics: this.metrics,
+      ...(vadSessionFactory ? { vadSessionFactory } : {}),
+      ...(isolationProvider ? { isolationProvider } : {}),
       ...(this.deps.audioHistory ? { audioHistory: this.deps.audioHistory } : {}),
       onAudioSaved: (event) => {
         try {
@@ -211,6 +335,14 @@ export class VoiceService {
     };
   }
 
+  private getIsolationProvider(): AlkoveIsolationProvider {
+    if (this.isolationProvider) return this.isolationProvider;
+    this.isolationProvider = new AlkoveIsolationProvider({
+      ...(this.deps.logger ? { logger: this.deps.logger } : {}),
+    });
+    return this.isolationProvider;
+  }
+
   /** Dispose every active call (gateway shutdown). Idempotent and non-throwing. */
   async closeAll(): Promise<void> {
     const active = [...this.calls.values()];
@@ -227,6 +359,25 @@ export class VoiceService {
         }
       }),
     );
+    const worker = this.vadWorker;
+    this.vadWorker = undefined;
+    this.vadPrewarmStarted = false;
+    if (worker) {
+      try {
+        await worker.dispose?.();
+      } catch (err) {
+        this.deps.logger?.warn({ err }, '[voice] Failed to dispose VAD worker');
+      }
+    }
+    const isolation = this.isolationProvider;
+    this.isolationProvider = undefined;
+    if (isolation) {
+      try {
+        await isolation.dispose?.();
+      } catch (err) {
+        this.deps.logger?.warn({ err }, '[voice] Failed to dispose isolation provider');
+      }
+    }
   }
 
   private validateConfig(voice: VoiceConfig): void {

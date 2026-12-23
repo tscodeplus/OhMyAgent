@@ -218,6 +218,22 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     return this.deps.agentService.resolveUserQuestion(requestId, answer);
   }
 
+  prewarm(sessionId: string, opts?: { projectId?: string }): Promise<void> {
+    const projectId = opts?.projectId;
+    const project = projectId ? this.deps.projectStore.getById(projectId) : undefined;
+    const config = this.deps.getConfig();
+    const overrides = project ? this.resolveTurnOverrides(sessionId, project, config) : {};
+    return this.deps.agentService.prewarm(sessionId, {
+      ...(projectId ? { projectId } : {}),
+      ...overrides,
+      channel: 'webui',
+    });
+  }
+
+  prefetch(sessionId: string, text: string): Promise<void> {
+    return this.deps.agentService.prefetch(sessionId, text);
+  }
+
   private resolveAgentName(project: ProjectRow): string | undefined {
     if (!this.deps.agentManager) return undefined;
     return (
