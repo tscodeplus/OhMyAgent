@@ -873,6 +873,9 @@ export class VoiceCallSession {
               sampleRate: this.inputFormat.sampleRate || 16000,
               language: this.deps.config.language,
               strength: this.deps.config.isolation.strength,
+              quietBypass: this.deps.config.isolation.quietBypass,
+              quietBypassThresholdDbfs: this.deps.config.isolation.quietBypassThresholdDbfs,
+              quietBypassHangoverMs: this.deps.config.isolation.quietBypassHangoverMs,
               options: this.deps.config.isolation.options,
               onAudio: (pcm: Buffer) => {
                 if (!this.disposed && !this.muted) this.processIncomingAudio(pcm);

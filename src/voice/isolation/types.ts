@@ -18,6 +18,15 @@ export interface AudioIsolationSessionOptions {
    */
   strength?: number;
   /**
+   * Forward clearly quiet/silent frames without running provider inference.
+   * Conservative defaults are resolved by the provider when omitted.
+   */
+  quietBypass?: boolean;
+  /** RMS/peak threshold in dBFS below which a frame is considered quiet. */
+  quietBypassThresholdDbfs?: number;
+  /** Quiet audio kept on the model after speech before bypass resumes. */
+  quietBypassHangoverMs?: number;
+  /**
    * Provider-specific passthrough options (e.g. Alkove `focus`/`cue` settings).
    * Providers filter known keys and must not let these override the capture
    * rate or core focus behavior; unknown keys are ignored.
@@ -41,6 +50,9 @@ export interface AudioIsolationStats {
   bytesIn: number;
   bytesOut: number;
   degraded: boolean;
+  /** Frames forwarded raw without inference by the quiet bypass (optional). */
+  bypassedFrames?: number;
+  bypassedBytes?: number;
 }
 
 export interface AudioIsolationProvider {

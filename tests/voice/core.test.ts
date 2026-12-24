@@ -1511,6 +1511,9 @@ describe('VoiceCallSession call.start lifecycle cleanup', () => {
           location: 'server',
           provider: 'alkove',
           strength: 0.75,
+          quietBypass: false,
+          quietBypassThresholdDbfs: -48,
+          quietBypassHangoverMs: 160,
           options: { model: 'm1', noiseGate: true },
         },
       },
@@ -1523,6 +1526,9 @@ describe('VoiceCallSession call.start lifecycle cleanup', () => {
       sampleRate: 16000,
       language: 'zh-CN',
       strength: 0.75,
+      quietBypass: false,
+      quietBypassThresholdDbfs: -48,
+      quietBypassHangoverMs: 160,
       options: { model: 'm1', noiseGate: true },
     });
     expect(ws.messagesOfType('ready')[0]?.isolation).toBe('server');

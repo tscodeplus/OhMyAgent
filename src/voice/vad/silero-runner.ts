@@ -25,10 +25,30 @@ interface NativeAddon {
   destroyEngine?(engine: unknown): void;
 }
 
+interface OnnxNodeModule {
+  Tensor: new (type: string, data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+  InferenceSession: {
+    create(
+      modelPath: string,
+      options?: Record<string, unknown>,
+    ): Promise<{
+      run(feeds: Record<string, unknown>): Promise<Record<string, { data: unknown }>>;
+      release?: () => Promise<void> | void;
+    }>;
+  };
+}
+
+/** Test seam for the optional native runtimes; production uses the defaults below. */
+export interface SileroRuntimeLoaders {
+  loadNativeAddon?: (logger?: VadLogger) => NativeAddon | null;
+  importOnnxRuntimeNode?: () => Promise<unknown>;
+}
+
 export interface SileroEngineOptions {
   modelPath: string;
   forceBackend?: 'native' | 'wasm';
   logger?: VadLogger;
+  loaders?: SileroRuntimeLoaders;
 }
 
 function loadNativeAddon(logger?: VadLogger): NativeAddon | null {
@@ -38,13 +58,95 @@ function loadNativeAddon(logger?: VadLogger): NativeAddon | null {
     const require = createRequire(import.meta.url);
     const loaded = require(addonPath) as Partial<NativeAddon>;
     if (typeof loaded.createEngine !== 'function' || typeof loaded.runFrame !== 'function') {
-      logger?.warn?.('native Silero VAD addon is missing exports — using WASM', { addonPath });
+      logger?.warn?.('native Silero VAD addon is missing exports — skipping addon', { addonPath });
       return null;
     }
     return loaded as NativeAddon;
   } catch (err) {
-    logger?.warn?.('native Silero VAD addon unavailable — using WASM', {
+    logger?.warn?.('native Silero VAD addon unavailable — skipping addon', {
       addonPath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+async function importOnnxRuntimeNode(): Promise<unknown> {
+  // Non-literal specifier keeps this optional dependency out of tsc resolution
+  // and bundler static analysis; it is resolved only when installed at runtime.
+  const moduleId = 'onnxruntime-node';
+  return import(moduleId);
+}
+
+function nodeModuleCandidate(imported: unknown): OnnxNodeModule | undefined {
+  const raw = imported as { default?: Record<string, unknown> } & Record<string, unknown>;
+  const candidate = raw?.InferenceSession ? raw : raw?.default;
+  if (
+    !candidate ||
+    typeof candidate.Tensor !== 'function' ||
+    typeof (candidate.InferenceSession as { create?: unknown } | undefined)?.create !== 'function'
+  ) {
+    return undefined;
+  }
+  return candidate as unknown as OnnxNodeModule;
+}
+
+async function createOnnxNodeEngine(
+  modelPath: string,
+  logger?: VadLogger,
+  importModule: () => Promise<unknown> = importOnnxRuntimeNode,
+): Promise<SileroEngine | null> {
+  let ort: OnnxNodeModule;
+  try {
+    const imported = await importModule();
+    const candidate = nodeModuleCandidate(imported);
+    if (!candidate) {
+      logger?.warn?.('optional onnxruntime-node missing exports — using WASM');
+      return null;
+    }
+    ort = candidate;
+  } catch (err) {
+    logger?.debug?.('optional onnxruntime-node unavailable — using WASM', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+  try {
+    const session = await ort.InferenceSession.create(modelPath, {
+      executionProviders: ['cpu'],
+      intraOpNumThreads: 1,
+      interOpNumThreads: 1,
+      graphOptimizationLevel: 'all',
+    });
+    return {
+      backend: 'native',
+      async runFrame(input, state, sampleRate) {
+        const inputTensor = new ort.Tensor('float32', input, [1, input.length]);
+        const stateTensor = new ort.Tensor('float32', state, [2, 1, 128]);
+        const srTensor = new ort.Tensor(
+          'int64',
+          BigInt64Array.from([BigInt(Math.trunc(sampleRate || 16000))]),
+          [],
+        );
+        const output = await session.run({ input: inputTensor, state: stateTensor, sr: srTensor });
+        const raw = output.output?.data as unknown;
+        const prob = raw && typeof raw === 'object' ? Number((raw as ArrayLike<number>)[0]) : 0;
+        const nextState = output.stateN?.data as unknown;
+        if (nextState && typeof nextState === 'object') {
+          state.set(nextState as unknown as ArrayLike<number>);
+        }
+        return Number.isFinite(prob) ? Math.max(0, Math.min(1, prob)) : 0;
+      },
+      async close() {
+        try {
+          await session.release?.();
+        } catch {
+          /* already closed */
+        }
+      },
+    };
+  } catch (err) {
+    logger?.warn?.('onnxruntime-node Silero VAD engine init failed — using WASM', {
       error: err instanceof Error ? err.message : String(err),
     });
     return null;
@@ -106,9 +208,11 @@ async function createWasmEngine(modelPath: string): Promise<SileroEngine> {
 }
 
 export async function createSileroEngine(options: SileroEngineOptions): Promise<SileroEngine> {
-  const { modelPath, forceBackend, logger } = options;
+  const { modelPath, forceBackend, logger, loaders } = options;
   if (forceBackend !== 'wasm') {
-    const addon = loadNativeAddon(logger);
+    // Termux/native addon stays first-class and is preferred over the optional
+    // onnxruntime-node package on every platform.
+    const addon = (loaders?.loadNativeAddon ?? loadNativeAddon)(logger);
     if (addon) {
       try {
         const engine = addon.createEngine(modelPath);
@@ -128,11 +232,17 @@ export async function createSileroEngine(options: SileroEngineOptions): Promise<
           },
         };
       } catch (err) {
-        logger?.warn?.('native Silero VAD engine init failed — using WASM', {
+        logger?.warn?.('native Silero VAD engine init failed — trying next backend', {
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
+    const nodeEngine = await createOnnxNodeEngine(
+      modelPath,
+      logger,
+      loaders?.importOnnxRuntimeNode,
+    );
+    if (nodeEngine) return nodeEngine;
   }
   return createWasmEngine(modelPath);
 }

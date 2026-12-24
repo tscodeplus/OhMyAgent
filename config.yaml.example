@@ -758,7 +758,7 @@ channels:
 #   uplinkMode: continuous          # server VAD requires continuous upload; gated = local RMS (server + gated is rejected)
 #   vad:
 #     location: server              # server | client (client keeps the legacy RMS gate; server requires uplinkMode: continuous)
-#     provider: silero              # silero (Termux native onnxruntime, WASM fallback)
+#     provider: silero              # silero (Termux native onnxruntime; optional onnxruntime-node on Windows/desktop; WASM fallback)
 #     model: silero_vad_v6.onnx
 #     threshold: 0.5
 #     exitThreshold: 0.35
@@ -785,6 +785,9 @@ channels:
 #     provider: alkove
 #     location: server              # server runs vendored models; off/fallback uses raw PCM
 #     strength: 0.5
+#     quietBypass: true             # skip inference for clearly quiet/silent frames (raw PCM passthrough)
+#     quietBypassThresholdDbfs: -55 # conservative RMS/peak threshold; quiet speech stays above
+#     quietBypassHangoverMs: 400    # keep trailing quiet on the model before bypass resumes
 #   latency:
 #     prewarmRuntime: true          # MCP + cold history/runtime warm-up on call.start
 #     prefetchOnPartial: true       # grouped memory recall warm-up from ASR partials

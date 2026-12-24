@@ -17,6 +17,34 @@ describe('voice config schema', () => {
     expect(parsed.turnDetection.evalSampleLimit).toBe(200);
     expect(parsed.turnDetection.evalSampleMaxChars).toBe(240);
     expect(parsed.isolation.strength).toBe(0.5);
+    // Quiet isolation bypass defaults are conservative: very low threshold and
+    // a trailing hangover before inference is skipped.
+    expect(parsed.isolation.quietBypass).toBe(true);
+    expect(parsed.isolation.quietBypassThresholdDbfs).toBe(-55);
+    expect(parsed.isolation.quietBypassHangoverMs).toBe(400);
+  });
+
+  it('accepts quiet isolation bypass overrides and rejects out-of-range values', () => {
+    const parsed = voiceSectionSchema.parse({
+      isolation: {
+        quietBypass: false,
+        quietBypassThresholdDbfs: -45,
+        quietBypassHangoverMs: 150,
+      },
+    });
+    expect(parsed.isolation.quietBypass).toBe(false);
+    expect(parsed.isolation.quietBypassThresholdDbfs).toBe(-45);
+    expect(parsed.isolation.quietBypassHangoverMs).toBe(150);
+
+    expect(
+      voiceSectionSchema.safeParse({ isolation: { quietBypassThresholdDbfs: 5 } }).success,
+    ).toBe(false);
+    expect(
+      voiceSectionSchema.safeParse({ isolation: { quietBypassThresholdDbfs: -101 } }).success,
+    ).toBe(false);
+    expect(
+      voiceSectionSchema.safeParse({ isolation: { quietBypassHangoverMs: -1 } }).success,
+    ).toBe(false);
   });
 
   it('accepts server VAD with continuous uplink (explicit or defaulted)', () => {

@@ -1,6 +1,7 @@
 /**
  * Provider-neutral server-side VAD contract (Silero v6 via native ONNX Runtime
- * on Termux, onnxruntime-web WASM as the portable fallback).
+ * on Termux, optional onnxruntime-node on desktop, onnxruntime-web WASM as the
+ * portable fallback).
  */
 
 export type VadLocation = 'server' | 'client';

@@ -143,6 +143,12 @@ const isolationSectionSchema = z
     /** `client` runs the near-mic model in the browser; `server` runs it on the gateway. */
     location: z.enum(['client', 'server']).default('client'),
     strength: z.coerce.number().min(0).max(1).default(0.5),
+    /** Skip Alkove inference for clearly quiet/silent frames (raw PCM passthrough). */
+    quietBypass: z.boolean().default(true),
+    /** Conservative dBFS threshold; normal/quiet speech stays above this. */
+    quietBypassThresholdDbfs: z.coerce.number().min(-100).max(0).default(-55),
+    /** Silence kept on the model after any non-quiet frame before bypass resumes. */
+    quietBypassHangoverMs: z.coerce.number().int().nonnegative().default(400),
     /** Keep `any` so new SDK/voiceprint options can be passed through config. */
     options: z.record(z.string(), z.unknown()).default({}),
   })
