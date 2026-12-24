@@ -194,6 +194,7 @@
     "muted": "Muted",
     "play": "Play voice message",
     "pause": "Pause voice message",
+    "seek": "Seek voice message",
     "panelTitle": "Voice call",
     "backToChat": "Switch to chat",
     "chatShort": "Chat",

@@ -1,5 +1,5 @@
-import { beforeAll, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import i18n from '../../i18n/config';
 import VoiceMessagePlayer, { formatVoiceTime, resolveVoiceAudioUrl } from './VoiceMessagePlayer';
 
@@ -43,5 +43,45 @@ describe('VoiceMessagePlayer', () => {
     const audio = container.querySelector('audio');
     expect(audio?.getAttribute('src')).toContain('token=tok-2');
     localStorage.removeItem('ohmyagent_token');
+  });
+
+  it('seeks by dragging the waveform and shows a vertical drag cursor', () => {
+    const { container } = render(
+      <VoiceMessagePlayer
+        role="assistant"
+        audio={{
+          url: '/api/voice/audio?sessionId=s&turnId=t&role=assistant',
+          role: 'assistant',
+          durationMs: 4000,
+          sampleRate: 16000,
+        }}
+      />,
+    );
+    const slider = screen.getByRole('slider', { name: 'Seek voice message' });
+    vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 200,
+      bottom: 24,
+      width: 200,
+      height: 24,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const audioEl = container.querySelector('audio') as HTMLAudioElement;
+
+    fireEvent.pointerDown(slider, { clientX: 50, pointerId: 1, pointerType: 'mouse', button: 0 });
+    expect(screen.getByTestId('voice-drag-cursor')).toHaveStyle({ left: '25%' });
+    expect(slider).toHaveAttribute('aria-valuetext', '0:01 / 0:04');
+
+    fireEvent.pointerMove(slider, { clientX: 150, pointerId: 1, pointerType: 'mouse' });
+    expect(screen.getByTestId('voice-drag-cursor')).toHaveStyle({ left: '75%' });
+    expect(slider).toHaveAttribute('aria-valuetext', '0:03 / 0:04');
+    expect(audioEl.currentTime).toBeCloseTo(3, 1);
+
+    fireEvent.pointerUp(slider, { clientX: 150, pointerId: 1, pointerType: 'mouse' });
+    expect(screen.queryByTestId('voice-drag-cursor')).not.toBeInTheDocument();
+    expect(audioEl.currentTime).toBeCloseTo(3, 1);
   });
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pause, Play } from 'lucide-react';
 import type { MessageVoiceAudio } from '../../types/session';
@@ -11,6 +12,10 @@ import { getToken } from '../../utils/api';
  * pill with play/pause and duration. Audio URLs come from the API token-free;
  * the WebUI token rides in the query string because `<audio>` cannot set an
  * Authorization header (same pattern as `/api/files/serve` images).
+ *
+ * The waveform doubles as a seek track: dragging it with a mouse or finger
+ * scrubs the position and shows a vertical cursor at the drag point (no native
+ * range input / scrollbar).
  */
 
 const WAVEFORM_HEIGHTS = [
@@ -63,19 +68,25 @@ interface VoiceMessagePlayerProps {
 export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerProps) {
   const { t } = useTranslation('common');
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
   const [duration, setDuration] = useState(
     audio.durationMs && audio.durationMs > 0 ? audio.durationMs / 1000 : 0,
   );
 
   useEffect(() => {
+    draggingRef.current = false;
+    setDragRatio(null);
     setPlaying(false);
     setCurrent(0);
     setDuration(audio.durationMs && audio.durationMs > 0 ? audio.durationMs / 1000 : 0);
   }, [audio.url, audio.durationMs]);
 
   const progress = duration > 0 ? Math.max(0, Math.min(1, current / duration)) : 0;
+  const shownProgress = dragRatio ?? progress;
   const src = resolveVoiceAudioUrl(audio.url);
   const label = playing ? t('voice.pause') : t('voice.play');
 
@@ -99,6 +110,91 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
     }
   };
 
+  const seekToRatio = (ratio: number) => {
+    const el = audioRef.current;
+    const total = duration > 0 ? duration : el && Number.isFinite(el.duration) ? el.duration : 0;
+    if (total <= 0) return;
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const time = clamped * total;
+    if (el) {
+      try {
+        el.currentTime = time;
+      } catch {
+        // Some test doubles expose currentTime as read-only; the visual state
+        // still tracks the drag position.
+      }
+    }
+    setCurrent(time);
+  };
+
+  const ratioFromClientX = (clientX: number): number => {
+    const track = trackRef.current;
+    if (!track) return 0;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const ratio = ratioFromClientX(e.clientX);
+    draggingRef.current = true;
+    setDragRatio(ratio);
+    seekToRatio(ratio);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Synthetic events in tests have no active pointer to capture.
+    }
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    const ratio = ratioFromClientX(e.clientX);
+    setDragRatio(ratio);
+    seekToRatio(ratio);
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    const ratio = ratioFromClientX(e.clientX);
+    setDragRatio(null);
+    seekToRatio(ratio);
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release failures from synthetic pointers.
+    }
+  };
+
+  const handlePointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragRatio(null);
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore release failures from synthetic pointers.
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (duration <= 0) return;
+    let next = progress;
+    if (e.key === 'ArrowRight') next = progress + 0.05;
+    else if (e.key === 'ArrowLeft') next = progress - 0.05;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = 1;
+    else return;
+    e.preventDefault();
+    seekToRatio(next);
+  };
+
   return (
     <div
       data-role={role}
@@ -117,16 +213,38 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
           <Play size={12} fill="currentColor" className="translate-x-[1px]" />
         )}
       </button>
-      <div className="relative h-6 min-w-[96px] flex-1 overflow-hidden" aria-hidden="true">
-        <div className="absolute inset-0 opacity-35">
+      <div
+        ref={trackRef}
+        role="slider"
+        tabIndex={0}
+        aria-label={t('voice.seek')}
+        aria-valuemin={0}
+        aria-valuemax={Math.round(duration)}
+        aria-valuenow={Math.round(Math.min(current, duration))}
+        aria-valuetext={`${formatVoiceTime(current)} / ${formatVoiceTime(duration)}`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onKeyDown={handleKeyDown}
+        className="relative h-6 min-w-[96px] flex-1 cursor-pointer touch-none select-none overflow-hidden rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
+      >
+        <div className="pointer-events-none absolute inset-0 opacity-35">
           <Waveform playing={false} />
         </div>
         <div
-          className="absolute inset-0"
-          style={{ clipPath: `inset(0 ${Math.round((1 - progress) * 100)}% 0 0)` }}
+          className="pointer-events-none absolute inset-0"
+          style={{ clipPath: `inset(0 ${Math.round((1 - shownProgress) * 100)}% 0 0)` }}
         >
           <Waveform playing={playing} active />
         </div>
+        {dragRatio !== null && (
+          <span
+            data-testid="voice-drag-cursor"
+            className="pointer-events-none absolute top-0 bottom-0 w-[1.5px] -translate-x-1/2 rounded-full bg-blue-500 dark:bg-blue-400"
+            style={{ left: `${dragRatio * 100}%` }}
+          />
+        )}
       </div>
       <span className="shrink-0 tabular-nums text-[11px] leading-none text-neutral-400 dark:text-neutral-500">
         {formatVoiceTime(duration)}
@@ -142,7 +260,7 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
         }}
         onTimeUpdate={(e) => {
           const el = e.currentTarget;
-          setCurrent(el.currentTime);
+          if (!draggingRef.current) setCurrent(el.currentTime);
           if (Number.isFinite(el.duration) && el.duration > 0) setDuration(el.duration);
         }}
         onPlay={() => setPlaying(true)}
