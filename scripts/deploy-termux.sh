@@ -1186,11 +1186,13 @@ fi
 
 # Step 4b: Build the Termux-native Silero VAD addon (falls back to WASM if
 # the system onnxruntime package/compiler is unavailable).
-echo "[4b/7] Building Silero native VAD addon..."
-pkg install -y onnxruntime >/dev/null 2>&1 || true
+echo "[4b/7] Checking Silero native VAD addon..."
+if [ ! -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
+  pkg install -y onnxruntime >/dev/null 2>&1 || true
+fi
 if [ -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
   if bash scripts/build-silero-addon.sh; then
-    echo "  native Silero addon built OK"
+    echo "  native Silero addon ready"
   else
     echo "  native Silero addon build failed (optional; WASM fallback will be used)"
   fi
