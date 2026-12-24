@@ -526,9 +526,15 @@ export class TtsQueue {
 
   private async waitForCapacity(gen: number): Promise<boolean> {
     let waited = 0;
+    // Bursty local engines must not be paused by client playback high-water:
+    // pausing provider reads stalls their whole-utterance synthesis and
+    // guarantees a multi-second gap on resume (underrun crackle on iOS PWA).
+    // For them, ignore playbackPaused and rely on socket bufferedAmount flow
+    // control; steady cloud providers keep the original playback-pause gate.
+    const honorPlaybackPaused = this.provider.deliveryProfile !== 'burst';
     for (;;) {
       if (this.disposed || gen !== this.generation) return false;
-      if (this.playbackPaused) {
+      if (this.playbackPaused && honorPlaybackPaused) {
         // An abandoned/paused client must not stall the provider stream
         // forever: paused time counts against the same backpressure budget.
         if (waited >= this.maxBackpressureWaitMs) {

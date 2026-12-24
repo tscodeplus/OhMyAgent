@@ -622,6 +622,11 @@ export function createResilientTTSProvider(
   ];
   return {
     id: candidates.map((c) => c.id).join('+'),
+    // Forward the primary's delivery profile so the playback queue applies
+    // burst/jitter handling to the wrapped local engine. A fallback to a
+    // steady cloud provider only happens on a pre-audio handshake failure;
+    // the burst prebuffer is then a harmless short buffer.
+    deliveryProfile: primary.deliveryProfile,
     async synthesizeStream(text, opts) {
       return new ResilientTtsStream(candidates, text, opts, options);
     },

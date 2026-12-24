@@ -21,6 +21,14 @@ export interface TTSStream {
 
 export interface TTSProvider {
   id: string;
+  /**
+   * Delivery/streaming profile. `'steady'` (default) streams low-latency
+   * incremental frames (cloud realtime providers). `'burst'` describes
+   * on-device engines that synthesize a whole utterance before sending a
+   * large chunk, with blind generation gaps between clauses; the voice queue
+   * applies a startup jitter prebuffer and socket-only backpressure for them.
+   */
+  readonly deliveryProfile?: 'steady' | 'burst';
   synthesizeStream(text: AsyncIterable<string>, opts: TTSStreamOptions): Promise<TTSStream>;
 }
 

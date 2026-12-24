@@ -42,6 +42,10 @@ interface SherpaLocalTTSDeps {
 
 export class SherpaLocalTTSProvider implements TTSProvider {
   readonly id = 'sherpa-local';
+  // Whole-utterance on-device synthesis delivered as large chunks with blind
+  // gaps between clauses; the playback queue jitter-buffers and avoids
+  // pause-stalling this source (see TtsQueue burst handling).
+  readonly deliveryProfile = 'burst' as const;
 
   constructor(private readonly config: TTSProviderConfig) {}
 
