@@ -12,6 +12,7 @@ import {
   QwenRealtimeSTTProvider,
   validateQwenRealtimeSTTConfig,
 } from './adapters/qwen-realtime.js';
+import { SherpaLocalSTTProvider, validateSherpaLocalSTTConfig } from './adapters/sherpa-local.js';
 import type {
   StreamingSTTCallbacks,
   StreamingSTTOptions,
@@ -46,6 +47,13 @@ const providers = new Map<string, StreamingSTTProviderRegistration>([
     {
       create: (config) => new QwenRealtimeSTTProvider(config),
       validate: validateQwenRealtimeSTTConfig,
+    },
+  ],
+  [
+    'sherpa-local',
+    {
+      create: (config) => new SherpaLocalSTTProvider(config),
+      validate: validateSherpaLocalSTTConfig,
     },
   ],
   ['mock', { create: () => new MockStreamingSTTProvider(), validate: () => undefined }],

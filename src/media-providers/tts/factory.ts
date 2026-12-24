@@ -12,6 +12,7 @@ import {
   QwenRealtimeTTSProvider,
   validateQwenRealtimeTTSConfig,
 } from './adapters/qwen-realtime.js';
+import { SherpaLocalTTSProvider, validateSherpaLocalTTSConfig } from './adapters/sherpa-local.js';
 import type { TTSProvider, TTSProviderConfig, TTSStream, TTSStreamOptions } from './types.js';
 
 interface TTSProviderRegistration {
@@ -40,6 +41,13 @@ const providers = new Map<string, TTSProviderRegistration>([
     {
       create: (config) => new QwenRealtimeTTSProvider(config),
       validate: validateQwenRealtimeTTSConfig,
+    },
+  ],
+  [
+    'sherpa-local',
+    {
+      create: (config) => new SherpaLocalTTSProvider(config),
+      validate: validateSherpaLocalTTSConfig,
     },
   ],
   ['mock', { create: () => new MockTTSProvider(), validate: () => undefined }],

@@ -1,0 +1,5 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# svlogd sink for the sherpa-voice service. Install to
+# $PREFIX/var/service/sherpa-voice/log/run and chmod +x. Logs land in
+# /data/data/com.termux/files/home/voice-bench/logs/current.
+exec svlogd -tt /data/data/com.termux/files/home/voice-bench/logs/

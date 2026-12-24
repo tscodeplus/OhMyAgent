@@ -1,0 +1,14 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# runit service for the sherpa-onnx local voice sidecar (MeloTTS TTS +
+# SenseVoice ASR). Install to $PREFIX/var/service/sherpa-voice/run and chmod +x.
+# Manage with:
+#   SVDIR=$PREFIX/var/service sv {status,up,down,restart} sherpa-voice
+termux-wake-lock >/dev/null 2>&1 || true
+export PREFIX=/data/data/com.termux/files/usr
+export LD_LIBRARY_PATH=/data/data/com.termux/files/home/voice-bench/shim:/data/data/com.termux/files/home/voice-bench/lib/sherpa-v1/sherpa-onnx-v1.13.8-android-aarch64-termux-shared/lib:/data/data/com.termux/files/usr/lib
+export SHERPA_PORT=8788
+export SHERPA_THREADS=4
+export SHERPA_MELO_DIR=/data/data/com.termux/files/home/voice-bench/models-dl/melo/vits-melo-tts-zh_en
+export SHERPA_SENSEVOICE_DIR=/data/data/com.termux/files/home/voice-bench/models/sense-voice
+mkdir -p /data/data/com.termux/files/home/voice-bench/logs
+exec /data/data/com.termux/files/home/voice-bench/bin/sherpa-voice-sidecar 2>&1
