@@ -687,6 +687,28 @@ function main() {
     .reduce((sum, f) => sum + fs.statSync(path.join(SERVER_DIST, f)).size, 0);
   log(`  server-dist staged: ${(serverDistBytes / 1048576).toFixed(1)} MB (source maps + .d.ts removed)`);
 
+  // 6d. Voice model assets. Root `pnpm build` runs scripts/copy-voice-assets.js
+  // to copy assets/voice into dist/assets/voice; copyPrunedServerDist above
+  // carries them into server-dist. Refuse to package a sidecar whose VAD or
+  // isolation models are missing instead of silently degrading at runtime.
+  const VOICE_ASSET_DIR = path.join(SERVER_DIST, 'assets', 'voice');
+  const REQUIRED_VOICE_ASSETS = [
+    'silero_vad_v6.onnx',
+    path.join('alkove', 'alkove-engine.wasm'),
+    path.join('alkove', 'alkove-focus-1.alk'),
+    path.join('alkove', 'alkove-cue-1.alk'),
+    path.join('alkove', 'alkove-timbre-1.alk'),
+  ];
+  const missingVoiceAssets = REQUIRED_VOICE_ASSETS.filter(
+    (rel) => !fs.existsSync(path.join(VOICE_ASSET_DIR, rel)),
+  );
+  if (missingVoiceAssets.length > 0) {
+    log(`  ✗ voice assets missing from server-dist/assets/voice: ${missingVoiceAssets.join(', ')}`);
+    log('    (run `pnpm build` at the repo root first — scripts/copy-voice-assets.js stages assets/voice into dist/)');
+    process.exit(1);
+  }
+  log(`  ✓ voice assets staged (${REQUIRED_VOICE_ASSETS.length} required files under server-dist/assets/voice)`);
+
   // 7. Report stats
   const count = fs.readdirSync(STAGING_NM).length;
   log('');
@@ -694,4 +716,8 @@ function main() {
   log('');
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = { copyPrunedServerDist };

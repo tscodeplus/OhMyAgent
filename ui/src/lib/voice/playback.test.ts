@@ -104,3 +104,55 @@ it('keeps chunk boundaries seamless without fading every frame', () => {
   const firstDuration = (context.sources[0]!.buffer as { duration: number }).duration;
   expect(secondStart).toBeCloseTo(firstStart + firstDuration, 5);
 });
+
+it('schedules long replies beyond 30 seconds without silently dropping chunks', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  queue.beginSegment({ segmentId: 'long', kind: 'answer', sampleRate: 24_000 });
+  // 40 chunks of 1 s each (24 kHz mono PCM16 = 48 000 bytes/s).
+  const oneSecond = new Uint8Array(48_000);
+  const chunkCount = 40;
+  for (let i = 0; i < chunkCount; i++) queue.pushChunk(oneSecond);
+
+  expect(context.createBufferSource).toHaveBeenCalledTimes(chunkCount);
+  expect(queue.activeSourceCount).toBe(chunkCount);
+  const starts = context.sources.map((source) => source.start.mock.calls[0]![0] as number);
+  for (let i = 1; i < chunkCount; i++) {
+    expect(starts[i]).toBeGreaterThanOrEqual(starts[i - 1]!);
+  }
+  expect(starts[chunkCount - 1]!).toBeGreaterThan(30);
+});
+
+it('signals playback backpressure at the high-water mark and resumes after draining', () => {
+  const context = new FakeAudioContext();
+  const states: boolean[] = [];
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext, {
+    onBackpressure: (paused) => states.push(paused),
+  });
+  queue.beginSegment({ segmentId: 'long', kind: 'answer', sampleRate: 24_000 });
+  const oneSecond = new Uint8Array(48_000);
+
+  queue.pushChunk(oneSecond);
+  expect(queue.isBackpressured).toBe(false);
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  expect(queue.isBackpressured).toBe(true);
+  expect(states).toEqual([true]);
+
+  // As playback drains below the low-water mark, resume the server pump.
+  context.currentTime = 2.6;
+  const last = context.sources[context.sources.length - 1]!;
+  last.onended?.();
+  expect(queue.isBackpressured).toBe(false);
+  expect(states).toEqual([true, false]);
+
+  // Flush while backpressured must also release the pause (barge-in/hangup).
+  context.currentTime = 0;
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  expect(queue.isBackpressured).toBe(true);
+  queue.flush();
+  expect(queue.isBackpressured).toBe(false);
+  expect(states).toEqual([true, false, true, false]);
+});

@@ -10,6 +10,8 @@ import {
   type ServerVadOptions,
   type SileroEngine,
 } from '../../src/voice/vad/index.js';
+import { RemoteVadSession } from '../../src/voice/vad/worker-client.js';
+import type { ServerVadWorkerClientImpl } from '../../src/voice/vad/worker-client.js';
 import path from 'node:path';
 
 const options: ServerVadOptions = {
@@ -112,6 +114,29 @@ describe('SileroFrameProcessor framing and context', () => {
     expect(stats.frames).toBe(3);
     expect(stats.backend).toBe('wasm');
   });
+
+  it('closes an embedded session once, releases inference state and leaves the shared engine open', async () => {
+    const engine = fakeEngine(0.8);
+    const closeSpy = vi.fn(async () => {});
+    engine.close = closeSpy;
+    const onClose = vi.fn();
+    const session = new EmbeddedVadSession(engine, options, onClose);
+    expect(await session.pushPcm(Buffer.alloc(VAD_FRAME_BYTES))).toEqual([]);
+    expect(engine.inputs).toHaveLength(1);
+
+    session.close();
+    session.close();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledWith(session);
+    expect(session.isClosed).toBe(true);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    // A closed session rejects further work without touching the engine.
+    expect(await session.pushPcm(Buffer.alloc(VAD_FRAME_BYTES))).toEqual([]);
+    session.setMode('bargeIn');
+    session.reset();
+    expect(engine.inputs).toHaveLength(1);
+  });
 });
 
 describe('Silero ONNX engine + worker client', () => {
@@ -135,7 +160,51 @@ describe('Silero ONNX engine + worker client', () => {
     expect(stats?.frames).toBeGreaterThanOrEqual(4);
     expect(stats?.backend).toBe('wasm');
     await session.close();
+    // A closed session must not keep contributing stats through the client.
+    const afterClose = await client.getStats?.();
+    expect(afterClose?.frames).toBe(0);
+    expect(afterClose?.backend).toBe('wasm');
+
+    // Repeated create/close cycles leave no tracked embedded sessions behind.
+    for (let i = 0; i < 3; i++) {
+      const next = await client.createSession({ config: options });
+      await next.pushPcm(Buffer.alloc(VAD_FRAME_BYTES * 2));
+      await next.close();
+    }
+    expect((await client.getStats?.())?.frames).toBe(0);
     await client.dispose();
+  });
+
+  it('closes the embedded fallback session when a remote session closes', async () => {
+    const engine: SileroEngine = {
+      backend: 'wasm',
+      async runFrame() {
+        return 0;
+      },
+      async close() {},
+    };
+    const onClose = vi.fn();
+    const embedded = new EmbeddedVadSession(engine, options, onClose);
+    const requestForSession = vi.fn(async () => {
+      throw new Error('worker gone');
+    });
+    const switchToEmbedded = vi.fn(async () => embedded);
+    const client = {
+      requestForSession,
+      switchToEmbedded,
+      getStats: async () => ({}),
+    } as unknown as ServerVadWorkerClientImpl;
+    const remote = new RemoteVadSession(client, 'vad-1', options, 'silero_vad_v6.onnx');
+
+    await remote.pushPcm(Buffer.alloc(VAD_FRAME_BYTES));
+    expect(switchToEmbedded).toHaveBeenCalledTimes(1);
+    await remote.close();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledWith(embedded);
+    expect(embedded.isClosed).toBe(true);
+
+    await remote.pushPcm(Buffer.alloc(VAD_FRAME_BYTES));
+    expect(requestForSession).toHaveBeenCalledTimes(1);
   });
 
   it('worker_threads client shares one worker and processes silence', async () => {
@@ -148,6 +217,16 @@ describe('Silero ONNX engine + worker client', () => {
     expect(stats?.backend).toBe('wasm');
     expect(stats?.frames).toBeGreaterThanOrEqual(4);
     await session.close();
+    await client.dispose();
+  }, 20_000);
+
+  it('prewarm warms the embedded fallback when the worker is unavailable', async () => {
+    const client = createServerVadWorkerClient({ forceBackend: 'wasm' });
+    await client.prewarm?.();
+    // In tsx/vitest the worker script is absent, so prewarm must load the
+    // in-process engine up front instead of leaving it for the first call.
+    const stats = await client.getStats?.();
+    expect(stats?.backend).toBe('wasm');
     await client.dispose();
   }, 20_000);
 });

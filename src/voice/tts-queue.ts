@@ -137,6 +137,8 @@ export class TtsQueue {
   private generation = 0;
   private pumpPromise?: Promise<void>;
   private disposed = false;
+  /** Client playback lookahead hit its high-water mark: stop sending PCM. */
+  private playbackPaused = false;
   private idleNotified = true;
   private segmentSeq = 0;
 
@@ -171,6 +173,11 @@ export class TtsQueue {
     if (sampleRate && sampleRate > 0) this.sampleRate = sampleRate;
   }
 
+  /** Pause/resume PCM output based on browser playback lookahead. */
+  setPlaybackPaused(paused: boolean): void {
+    this.playbackPaused = paused;
+  }
+
   isActive(): boolean {
     return (
       Boolean(this.active) ||
@@ -184,10 +191,22 @@ export class TtsQueue {
     const text = input.text.trim();
     const segmentId = input.segmentId ?? `seg-${input.kind}-${++this.segmentSeq}`;
     if (!text || this.disposed) return segmentId;
-    if (input.kind === 'answer') this.dropFillers();
-    // Any non-answer segment closes an open answer run so ordering is kept
-    // (the provider finishes the answer task before the notice/filler starts).
-    if (input.kind !== 'answer') this.closeAnswerSource();
+    if (input.kind === 'filler') {
+      // Fillers are only meaningful before answer audio starts. Dropping a
+      // late filler keeps an open streaming answer run intact; closing its
+      // text source here would cut the answer TTS task short mid-answer.
+      if (this.hasActiveAnswer()) {
+        this.logger?.debug?.('voice TTS dropping filler during answer', { segmentId });
+        return segmentId;
+      }
+    } else if (input.kind === 'answer') {
+      this.dropFillers();
+    } else {
+      // A notice closes an open answer run so ordering is kept (the provider
+      // finishes the answer task before the notice starts, and later answer
+      // clauses open a fresh run).
+      this.closeAnswerSource();
+    }
     this.queue.push({
       kind: input.kind,
       text,
@@ -197,6 +216,15 @@ export class TtsQueue {
     this.idleNotified = false;
     this.kick();
     return segmentId;
+  }
+
+  /** True while an answer run is open (streaming or queued/active). */
+  private hasActiveAnswer(): boolean {
+    return (
+      Boolean(this.answerSource) ||
+      this.active?.item.kind === 'answer' ||
+      this.queue.some((item) => item.kind === 'answer')
+    );
   }
 
   /**
@@ -266,6 +294,7 @@ export class TtsQueue {
     const stream = this.active?.stream;
     this.active = undefined;
     this.queue = [];
+    this.playbackPaused = false;
     try {
       stream?.cancel();
     } catch (err) {
@@ -280,6 +309,7 @@ export class TtsQueue {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.playbackPaused = false;
     this.closeAnswerSource();
     this.generation++;
     const stream = this.active?.stream;
@@ -447,6 +477,11 @@ export class TtsQueue {
   private async waitForCapacity(gen: number): Promise<boolean> {
     let waited = 0;
     for (;;) {
+      if (this.disposed || gen !== this.generation) return false;
+      while (this.playbackPaused) {
+        if (this.disposed || gen !== this.generation) return false;
+        await sleep(this.pollIntervalMs);
+      }
       if (this.disposed || gen !== this.generation) return false;
       const buffered = this.getBufferedAmount?.() ?? 0;
       if (buffered <= this.highWaterBytes) return true;

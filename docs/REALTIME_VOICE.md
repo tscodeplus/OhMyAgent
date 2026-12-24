@@ -36,7 +36,6 @@ voice:
     sampleRate: 24000
   output:
     answerQuestionsByVoice: options
-    voiceApproval: false
 ```
 
 `provider` is an adapter id resolved by the provider registry; model, voice,
@@ -81,12 +80,17 @@ voice:
   The WebSocket session stays open across utterances (Qwen supports repeated
   committed utterances on one session), so there is no reconnect handshake per
   utterance; `session.finish` is only used when ending a session, and a fresh
-  connection opens lazily only after a provider error or cancel.
+  connection opens lazily only after a provider error or cancel. `open()`
+  resolves once the WebSocket is open and `session.update` is sent (audio is
+  buffered until `session.updated`); an error/close before `session.updated` is
+  reported as a fatal initial handshake failure (no reconnect).
 - The `qwen` TTS adapter uses `mode: "commit"`, sends one
   `input_text_buffer.append` + `input_text_buffer.commit` per text clause, and
   streams `response.audio.delta` base64 PCM into the existing TTS queue until
-  `session.finish` → `session.finished`. `voice` is required by Qwen TTS;
-  `languageType` maps to `language_type` (`Auto` by default).
+  `session.finish` → `session.finished`. `voice` may be set in config or
+  supplied by the client's `call.start` frame (if neither is present, synthesis
+  fails with a clear provider error); `languageType` maps to `language_type`
+  (`Auto` by default).
 - `baseUrl` may be the full `/api-ws/v1/realtime` URL, a business-space domain
   root, or the native `/api-ws/v1/inference` URL (the adapter swaps the path to
   `/realtime`); `region` defaults to `cn-beijing`, with `ap-southeast-1` for
@@ -130,17 +134,19 @@ and use `region: cn-beijing` for the legacy domain.
 
 `voice.enabled` is read live on each new call and status request, so a config
 hot reload applies when opening the next call without restarting the gateway
-(reload the WebUI page to refresh the voice button visibility). With no
-`voice:` section the subsystem is inert: no provider connection is created and
-`/ws/voice` refuses upgrades.
+(reload the WebUI page to refresh the voice button visibility). `/api/voice/status`
+reports `enabled: true` only when `voice.enabled` is true and both an STT and a
+TTS provider are configured; a missing provider keeps the call button hidden
+instead of failing on open. With no `voice:` section the subsystem is inert: no
+provider connection is created and `/ws/voice` refuses upgrades.
 
-### Two-layer timeouts for realtime speech-to-speech providers
+### Realtime speech-to-speech timeout guard (reserved)
 
 Realtime speech-to-speech APIs (OpenAI Realtime, Gemini Live, Doubao realtime,
 …) keep one long-lived provider session per call and synthesize a response
 turn internally. The provider-neutral `RealtimeTimeoutGuard`
 (`src/voice/realtime/timeouts.ts`) implements the usual two timeout layers and
-is safe to wire into every such adapter:
+is ready to wire into such an adapter:
 
 - **Session layer (outer):** `connectMs` bounds WebSocket open + session ready;
   `idleMs` closes a connected session after no user/provider activity (reset
@@ -152,13 +158,15 @@ is safe to wire into every such adapter:
   entire response turn even if audio chunks keep arriving; `cancelResponse()` /
   `endResponse()` clear both. Stale turn ids are ignored.
 
-Defaults live in `voice.realtimeTimeouts` (connectMs 10s, idleMs 120s,
-maxSessionMs 30min, firstResponseMs 8s, responseMs 30s; `0` or explicit
-`undefined` disables a timer). The guard itself never touches the socket: the
-adapter maps its callbacks to `close()` / `response.cancel` and logs or reports
-the timeout reason. The cascade session keeps its own equivalent call-level
-watchdogs (`start_timeout`, `idleTimeoutSec`, `maxCallSeconds`,
-provider open/finish timeouts and the new deferred `audio.start`).
+This guard is not exposed through `config.yaml`: there is no
+`voice.realtimeTimeouts` config section. Its defaults are code constants
+(`DEFAULT_REALTIME_TIMEOUTS`: connectMs 10s, idleMs 120s, maxSessionMs 30min,
+firstResponseMs 8s, responseMs 30s; `0` or explicit `undefined` disables a
+timer). The guard itself never touches the socket: the adapter maps its
+callbacks to `close()` / `response.cancel` and logs or reports the timeout
+reason. The cascade session keeps its own equivalent call-level watchdogs
+(`start_timeout`, `idleTimeoutSec`, `maxCallSeconds`, provider open/finish
+timeouts and the new deferred `audio.start`).
 
 ### Local plumbing test without credentials
 
@@ -192,15 +200,18 @@ Use a real streaming provider for an actual conversation.
 - **Uplink mode (server VAD is implemented and configured by default here).**
   With `voice.vad.location: server` and `voice.uplinkMode: continuous`, the
   browser uploads every unmuted 16k PCM frame while the call is active (needed
-  for quiet speech and server-side barge-in detection). The gateway runs
-  Silero v6 in a shared worker and owns `speech.start`/`speech.end`, pre-roll,
-  endpointing and one Agent turn per ASR final. With `vad.location: client` or
-  `uplinkMode: gated` the legacy browser RMS gate remains: a short local
-  pre-roll ring (`voice.uplinkPrerollMs`, default 320 ms) uploads **nothing
-  during silence**, sends `speech.start` at local onset, flushes pre-roll + live
-  frames, and stops on `speech.end`. Client-side fast barge-in is preserved only
-  in client mode; in server mode authoritative VAD confirms a barge-in with the
-  stricter `bargeInThreshold`/`bargeInMinSpeechMs` settings. PTT (`ptt.start` /
+  for quiet speech and server-side barge-in detection). Server VAD therefore
+  **requires** `uplinkMode: continuous`; the config schema rejects
+  `vad.location: server` combined with `uplinkMode: gated` rather than silently
+  degrading. With `vad.location: client` the legacy browser RMS gate remains
+  (status always reports `gated` for client VAD): a short local pre-roll ring
+  (`voice.uplinkPrerollMs`, default 320 ms) uploads **nothing during silence**,
+  sends `speech.start` at local onset, flushes pre-roll + live frames, and stops
+  on `speech.end`. The gateway runs Silero v6 in a shared worker and owns
+  `speech.start`/`speech.end`, pre-roll, endpointing and one Agent turn per ASR
+  final in server mode. Client-side fast barge-in is preserved only in client
+  mode; in server mode authoritative VAD confirms a barge-in with the stricter
+  `bargeInThreshold`/`bargeInMinSpeechMs` settings. PTT (`ptt.start` /
   `ptt.end`) is accepted in both modes.
 - **Voice prompt + speech cap.** Voice turns are tagged with
   `userMessageMetadata.modality = 'voice'`; the turn context sets a per-turn
@@ -333,7 +344,9 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
       maxSpeechMs: 60000
   ```
   `voice.vad.location` defaults to `client` in the schema so old configs stay
-  inert; `config.yaml.example` documents both modes. `ready` now advertises
+  inert; `config.yaml.example` documents both modes. When `vad.location: server`
+  is selected, `uplinkMode: continuous` is required (server + gated fails config
+  validation). `ready` now advertises
   `vadLocation`, `uplinkMode`, `ptt` and `isolation`; `speech.start`/`speech.end`
   are returned as authoritative server events (client hints are ignored in
   server mode).

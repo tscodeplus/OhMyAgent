@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import type {
-  StreamingSTTCallbacks,
-  StreamingSTTOptions,
-  StreamingSTTProvider,
-  StreamingSTTSession,
+import {
+  markInitialSttError,
+  type StreamingSTTCallbacks,
+  type StreamingSTTOptions,
+  type StreamingSTTProvider,
+  type StreamingSTTSession,
 } from '../../src/media-providers/stt/streaming.js';
 import type {
   TTSProvider,
@@ -80,6 +81,30 @@ describe('resilient STT provider', () => {
     await session.close();
   });
 
+  it('forwards initial handshake errors without reconnecting (Qwen open-before-ack contract)', async () => {
+    const sessions: TestSttSession[] = [];
+    const wrappedCallbacks: StreamingSTTCallbacks[] = [];
+    const primary = fakeSttProvider(async (cb) => {
+      const s: TestSttSession = { ...fakeSttSession(), cb };
+      sessions.push(s);
+      wrappedCallbacks.push(cb);
+      return s;
+    });
+    const provider = createResilientSTTProvider(primary, { retryDelayMs: 0 });
+    const onError = vi.fn();
+    await provider.open(sttOpts, { onFinal: vi.fn(), onError });
+    expect(primary.open).toHaveBeenCalledTimes(1);
+
+    const initial = markInitialSttError(new Error('InvalidApiKey: bad key'));
+    wrappedCallbacks[0]!.onError?.(initial);
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(onError.mock.calls[0]![0]).toBe(initial);
+    await sleepMs(20);
+    // Fatal handshake error must not trigger the reconnect/fallback loop.
+    expect(primary.open).toHaveBeenCalledTimes(1);
+    expect(sessions).toHaveLength(1);
+  });
+
   it('reconnects on runtime provider error and replays queued audio', async () => {
     const sessions: TestSttSession[] = [];
     let callbacks!: StreamingSTTCallbacks;
@@ -104,7 +129,173 @@ describe('resilient STT provider', () => {
     expect(second.ended).toBe(1);
     await session.close();
   });
+
+  it('notifies onError once per outage and recovers after the reconnect budget is exhausted', async () => {
+    const sessions: TestSttSession[] = [];
+    const wrappedCallbacks: StreamingSTTCallbacks[] = [];
+    const outcomes: Array<'ok' | 'fail'> = ['ok', 'fail', 'fail', 'ok'];
+    const primary: StreamingSTTProvider = {
+      id: 'p',
+      open: vi.fn(async (_opts, cb) => {
+        const outcome = outcomes.shift() ?? 'ok';
+        if (outcome === 'fail') throw new Error('provider still down');
+        wrappedCallbacks.push(cb);
+        const s: TestSttSession = { ...fakeSttSession(), cb };
+        sessions.push(s);
+        return s;
+      }),
+    };
+    const provider = createResilientSTTProvider(primary, { retryDelayMs: 0 });
+    const onError = vi.fn();
+    const session = await provider.open(sttOpts, { onFinal: vi.fn(), onError });
+    expect(primary.open).toHaveBeenCalledTimes(1);
+
+    wrappedCallbacks[0]!.onError?.(new Error('socket lost'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(primary.open).toHaveBeenCalledTimes(2);
+
+    // Lazy attempts triggered by audio spend the remaining budget, then fail...
+    session.pushPcm(Buffer.from('first'));
+    await vi.waitFor(() => expect(primary.open).toHaveBeenCalledTimes(3));
+    // ...and a later audio/endUtterance still recovers even with budget 0.
+    session.pushPcm(Buffer.from('second'));
+    await vi.waitFor(() => expect(primary.open).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(sessions).toHaveLength(2));
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    const recovered = sessions[1]!;
+    await vi.waitFor(() => expect(recovered.pushed).toHaveLength(2));
+    expect(recovered.pushed.map((b) => b.toString())).toEqual(['first', 'second']);
+    session.pushPcm(Buffer.from('third'));
+    session.endUtterance();
+    await vi.waitFor(() =>
+      expect(recovered.pushed.map((b) => b.toString())).toEqual(['first', 'second', 'third']),
+    );
+    expect(recovered.ended).toBe(1);
+    await session.close();
+  });
+
+  it('recovers after a reconnect open failure on the next utterance end', async () => {
+    const sessions: TestSttSession[] = [];
+    const wrappedCallbacks: StreamingSTTCallbacks[] = [];
+    const outcomes: Array<'ok' | 'fail' | 'ok'> = ['ok', 'fail', 'ok'];
+    const primary: StreamingSTTProvider = {
+      id: 'p',
+      open: vi.fn(async (_opts, cb) => {
+        const outcome = outcomes.shift() ?? 'ok';
+        if (outcome === 'fail') throw new Error('reopen failed');
+        wrappedCallbacks.push(cb);
+        const s: TestSttSession = { ...fakeSttSession(), cb };
+        sessions.push(s);
+        return s;
+      }),
+    };
+    const provider = createResilientSTTProvider(primary, { retryDelayMs: 0 });
+    const onError = vi.fn();
+    const session = await provider.open(sttOpts, { onFinal: vi.fn(), onError });
+
+    wrappedCallbacks[0]!.onError?.(new Error('socket lost'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    expect(primary.open).toHaveBeenCalledTimes(2);
+    await sleepMs(30);
+    // No background retries without audio/endUtterance stimulus.
+    expect(primary.open).toHaveBeenCalledTimes(2);
+    expect(sessions).toHaveLength(1);
+
+    // endUtterance alone must trigger recovery even though no new audio arrives.
+    session.endUtterance();
+    await vi.waitFor(() => expect(sessions).toHaveLength(2));
+    await vi.waitFor(() => expect(primary.open).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(sessions[1]!.ended).toBe(1));
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(sessions[1]!.pushed).toEqual([]);
+    await session.close();
+  });
+
+  it('coalesces concurrent reopens and ignores stale runtime errors', async () => {
+    const sessions: TestSttSession[] = [];
+    const wrappedCallbacks: StreamingSTTCallbacks[] = [];
+    let openCalls = 0;
+    let releaseReopen!: () => void;
+    const reopenGate = new Promise<void>((resolve) => {
+      releaseReopen = resolve;
+    });
+    const primary: StreamingSTTProvider = {
+      id: 'p',
+      open: vi.fn(async (_opts, cb) => {
+        openCalls++;
+        if (openCalls === 2) await reopenGate;
+        wrappedCallbacks.push(cb);
+        const s: TestSttSession = { ...fakeSttSession(), cb };
+        sessions.push(s);
+        return s;
+      }),
+    };
+    const provider = createResilientSTTProvider(primary, { retryDelayMs: 0 });
+    const onError = vi.fn();
+    const session = await provider.open(sttOpts, { onFinal: vi.fn(), onError });
+    const firstCallbacks = wrappedCallbacks[0]!;
+
+    firstCallbacks.onError?.(new Error('socket lost'));
+    firstCallbacks.onError?.(new Error('socket lost again'));
+    for (let i = 0; i < 5; i++) session.pushPcm(Buffer.from([i]));
+    await vi.waitFor(() => expect(primary.open).toHaveBeenCalledTimes(2));
+    await sleepMs(20);
+    expect(primary.open).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+
+    releaseReopen();
+    await vi.waitFor(() => expect(sessions).toHaveLength(2));
+    const recovered = sessions[1]!;
+    await vi.waitFor(() => expect(recovered.pushed).toHaveLength(5));
+    expect(recovered.pushed.map((b) => b[0])).toEqual([0, 1, 2, 3, 4]);
+
+    // Late errors from the retired provider session cannot open another socket.
+    firstCallbacks.onError?.(new Error('late error'));
+    session.pushPcm(Buffer.from([9]));
+    await sleepMs(20);
+    expect(primary.open).toHaveBeenCalledTimes(2);
+    expect(recovered.pushed.map((b) => b[0])).toEqual([0, 1, 2, 3, 4, 9]);
+    await session.close();
+  });
+
+  it('resets the reconnect budget after a successful reconnect', async () => {
+    const sessions: TestSttSession[] = [];
+    const wrappedCallbacks: StreamingSTTCallbacks[] = [];
+    const outcomes: Array<'ok' | 'fail'> = ['ok', 'fail', 'ok', 'ok'];
+    const primary: StreamingSTTProvider = {
+      id: 'p',
+      open: vi.fn(async (_opts, cb) => {
+        const outcome = outcomes.shift() ?? 'ok';
+        if (outcome === 'fail') throw new Error('reopen failed');
+        wrappedCallbacks.push(cb);
+        const s: TestSttSession = { ...fakeSttSession(), cb };
+        sessions.push(s);
+        return s;
+      }),
+    };
+    const provider = createResilientSTTProvider(primary, { retryDelayMs: 0 });
+    const onError = vi.fn();
+    const session = await provider.open(sttOpts, { onFinal: vi.fn(), onError });
+
+    wrappedCallbacks[0]!.onError?.(new Error('first outage'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+    session.pushPcm(Buffer.from('recover'));
+    await vi.waitFor(() => expect(sessions).toHaveLength(2));
+    expect(primary.open).toHaveBeenCalledTimes(3);
+
+    // A fresh outage after recovery gets a budgeted immediate attempt again.
+    wrappedCallbacks[1]!.onError?.(new Error('second outage'));
+    await vi.waitFor(() => expect(primary.open).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(sessions).toHaveLength(3));
+    expect(onError).toHaveBeenCalledTimes(1);
+    await session.close();
+  });
 });
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function fakeTtsProvider(
   build: (text: AsyncIterable<string>) => TTSStream,

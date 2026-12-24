@@ -11,8 +11,15 @@ import { decodePcm16, fadeIn, StreamingResampler } from './pcm';
 import { VOICE_OUTPUT_SAMPLE_RATE, type VoiceAudioSegmentKind } from './protocol';
 
 const SEGMENT_FADE_IN_MS = 4;
-/** Cap the scheduled-ahead horizon (30 s) so a stalled consumer cannot queue forever. */
-const MAX_QUEUED_AHEAD_SEC = 30;
+/** Pause server TTS once ahead-of-playback scheduling exceeds this. */
+const HIGH_WATER_AHEAD_SEC = 2;
+/** Resume server TTS once buffered playback falls below this. */
+const LOW_WATER_AHEAD_SEC = 0.5;
+
+export interface VoicePlaybackQueueOptions {
+  /** Called when playback lookahead crosses the high/low water marks. */
+  onBackpressure?: (paused: boolean) => void;
+}
 
 interface ActiveSegment {
   segmentId: string;
@@ -30,14 +37,17 @@ interface ScheduledSource {
 export class VoicePlaybackQueue {
   private readonly context: AudioContext;
   private readonly sources: ScheduledSource[] = [];
+  private readonly onBackpressure?: (paused: boolean) => void;
   private segment: ActiveSegment | null = null;
   private resampler: StreamingResampler | null = null;
   private segmentFirstChunk = true;
   private nextStartAt = 0;
   private answerStarted = false;
+  private backpressured = false;
 
-  constructor(context: AudioContext) {
+  constructor(context: AudioContext, options: VoicePlaybackQueueOptions = {}) {
     this.context = context;
+    this.onBackpressure = options.onBackpressure;
   }
 
   beginSegment(info: {
@@ -88,8 +98,8 @@ export class VoicePlaybackQueue {
     this.segmentFirstChunk = false;
 
     const now = this.context.currentTime;
-    if (this.nextStartAt - now > MAX_QUEUED_AHEAD_SEC) return;
-
+    // Schedule every chunk of the current reply: silently returning here would
+    // truncate long answers (>30 s) instead of playing them back.
     const buffer = this.context.createBuffer(1, samples.length, sampleRate);
     buffer.getChannelData(0).set(samples);
 
@@ -115,6 +125,7 @@ export class VoicePlaybackQueue {
     node.start(startAt);
     this.sources.push(entry);
     this.nextStartAt = entry.endAt;
+    this.updateBackpressure();
   }
 
   endSegment(segmentId?: string): void {
@@ -147,6 +158,30 @@ export class VoicePlaybackQueue {
     this.segmentFirstChunk = true;
     this.nextStartAt = now;
     this.answerStarted = false;
+    this.setBackpressured(false);
+  }
+
+  get isBackpressured(): boolean {
+    return this.backpressured;
+  }
+
+  private updateBackpressure(): void {
+    const ahead = Math.max(0, this.nextStartAt - this.context.currentTime);
+    if (!this.backpressured && ahead >= HIGH_WATER_AHEAD_SEC) {
+      this.setBackpressured(true);
+    } else if (this.backpressured && ahead <= LOW_WATER_AHEAD_SEC) {
+      this.setBackpressured(false);
+    }
+  }
+
+  private setBackpressured(paused: boolean): void {
+    if (this.backpressured === paused) return;
+    this.backpressured = paused;
+    try {
+      this.onBackpressure?.(paused);
+    } catch {
+      /* transport closed or callback faulty: playback still drains locally */
+    }
   }
 
   /** True while any scheduled audio is still sounding (or queued to sound). */
@@ -175,6 +210,7 @@ export class VoicePlaybackQueue {
     if (this.sources.length === 0) {
       this.nextStartAt = this.context.currentTime;
     }
+    this.updateBackpressure();
   }
 
   /**
@@ -205,5 +241,6 @@ export class VoicePlaybackQueue {
       if (entry.endAt > next) next = entry.endAt;
     }
     this.nextStartAt = next;
+    this.updateBackpressure();
   }
 }

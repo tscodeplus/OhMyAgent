@@ -14,8 +14,11 @@ import type { Logger } from 'pino';
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppConfig } from '../app/types.js';
 import type { VoiceConfig } from './config.js';
-import { createStreamingSTTProvider } from '../media-providers/stt/streaming-factory.js';
-import { createTTSProvider } from '../media-providers/tts/factory.js';
+import {
+  createStreamingSTTProvider,
+  validateStreamingSTTConfig,
+} from '../media-providers/stt/streaming-factory.js';
+import { createTTSProvider, validateTTSConfig } from '../media-providers/tts/factory.js';
 import type { StreamingSTTProvider } from '../media-providers/stt/streaming.js';
 import type { TTSProvider } from '../media-providers/tts/types.js';
 import { VoiceCallSession } from './session.js';
@@ -227,6 +230,9 @@ export class VoiceService {
     let sttFallback: StreamingSTTProvider | undefined;
     let ttsFallback: TTSProvider | undefined;
     try {
+      // Validate credentials/model/endpoint eagerly so a misconfigured provider
+      // fails here instead of at the first connect/synthesize after `ready`.
+      validateStreamingSTTConfig(voice.stt!.provider, voice.stt!);
       sttProvider = createStreamingSTTProvider(voice.stt!.provider, voice.stt!);
     } catch (err) {
       throw new VoiceServiceError(
@@ -236,6 +242,7 @@ export class VoiceService {
     }
     if (voice.sttFallback) {
       try {
+        validateStreamingSTTConfig(voice.sttFallback.provider, voice.sttFallback);
         sttFallback = createStreamingSTTProvider(voice.sttFallback.provider, voice.sttFallback);
       } catch (err) {
         this.deps.logger?.warn(
@@ -245,6 +252,7 @@ export class VoiceService {
       }
     }
     try {
+      validateTTSConfig(voice.tts!.provider, voice.tts!);
       ttsProvider = createTTSProvider(voice.tts!.provider, voice.tts!);
     } catch (err) {
       throw new VoiceServiceError(
@@ -254,6 +262,7 @@ export class VoiceService {
     }
     if (voice.ttsFallback) {
       try {
+        validateTTSConfig(voice.ttsFallback.provider, voice.ttsFallback);
         ttsFallback = createTTSProvider(voice.ttsFallback.provider, voice.ttsFallback);
       } catch (err) {
         this.deps.logger?.warn(

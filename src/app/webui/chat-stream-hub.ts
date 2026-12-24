@@ -152,6 +152,12 @@ export interface ChatStreamTurn {
    * re-attaching follower). Returns its detach function.
    */
   subscribe: (subscriber: ChatStreamSubscriber) => () => void;
+  /**
+   * Discard an unused turn record immediately (no retention tail). Used when
+   * the caller discovered another turn already owns the session before this
+   * record ever served an event.
+   */
+  discard: () => void;
 }
 
 /**
@@ -222,6 +228,7 @@ export class ChatStreamHub {
       streamId: state.streamId,
       publish: (event) => this.publish(state, event),
       subscribe: (subscriber) => this.addSubscriber(state, subscriber),
+      discard: () => this.drop(state),
     };
   }
 
@@ -425,6 +432,7 @@ export class ChatStreamHub {
   }
 
   private drop(state: TurnState): void {
+    state.live = false;
     if (state.expireTimer) clearTimeout(state.expireTimer);
     for (const entry of [...state.subscribers]) {
       try {

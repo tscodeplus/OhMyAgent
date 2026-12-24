@@ -23,7 +23,11 @@ import { resolveModelRef } from '../agent/model-resolver.js';
 import { isThinkingPolicy } from '../agent/reasoning-levels.js';
 import type { AppConfig, FooterConfig } from '../app/types.js';
 import type { ProjectStore, ProjectRow } from '../app/webui/project-store.js';
-import type { ChatStreamEvent, ChatStreamHub } from '../app/webui/chat-stream-hub.js';
+import type {
+  ChatStreamEvent,
+  ChatStreamHub,
+  ChatStreamTurn,
+} from '../app/webui/chat-stream-hub.js';
 import type { WebSocketManager } from '../app/webui/websocket.js';
 import { SSEReplyDispatcher } from '../app/webui/sse-dispatcher.js';
 import { createWebUIApprovalSender } from '../app/webui/approval-sender.js';
@@ -163,6 +167,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     const done = this.runTurn({
       req,
       projectId,
+      hubTurn,
       publish,
       dispatcher,
       approvalSender,
@@ -195,12 +200,24 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     clientMsgId?: string,
     metadata?: Record<string, unknown>,
   ): boolean {
+    // Voice only steers a turn it owns (started by this runner and still
+    // tracked). A turn started by typed WebUI / cron / another channel has no
+    // voice tap, so steering it would silently lose every event and reply
+    // audio — refuse instead and let the voice session surface the busy state.
+    if (!this.ownsActiveTurn(sessionId)) return false;
     // Mirror the WebUI /chat/steer route: drop pending approvals before the
     // message lands in the steering queue so the loop finds it on resume.
     this.deps.agentService.rejectPendingApprovals(sessionId, 'steered');
     return metadata
       ? this.deps.agentService.steer(sessionId, text, clientMsgId, metadata)
       : this.deps.agentService.steer(sessionId, text, clientMsgId);
+  }
+
+  private ownsActiveTurn(sessionId: string): boolean {
+    if (this.activeTurns.has(sessionId)) return true;
+    // No tracked voice turn: if an Agent turn is active it belongs to another
+    // channel. When nothing is active, let steer() report that to the caller.
+    return !this.deps.agentService.isTurnActive?.(sessionId);
   }
 
   async abort(sessionId: string): Promise<void> {
@@ -293,6 +310,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
   private async runTurn(args: {
     req: VoiceTurnRequest;
     projectId: string;
+    hubTurn?: ChatStreamTurn;
     publish: (evt: Record<string, unknown>) => void;
     dispatcher: SSEReplyDispatcher;
     approvalSender: ReturnType<typeof createWebUIApprovalSender>;
@@ -306,6 +324,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     const {
       req,
       projectId,
+      hubTurn,
       publish,
       dispatcher,
       approvalSender,
@@ -348,16 +367,13 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     } catch (err) {
       if (err instanceof SessionBusyError) {
         // Race with another turn that started between the caller's check and
-        // execute(): deliver as a steer instead of losing the utterance.
+        // execute(): this voice turn never ran, so close its unused hub record
+        // immediately — a live-but-empty record would block every later voice
+        // turn on this session until the retention window expired.
+        hubTurn?.discard();
         let steered = false;
         try {
-          this.deps.agentService.rejectPendingApprovals(sessionId, 'steered');
-          steered = this.deps.agentService.steer(
-            sessionId,
-            req.transcript,
-            clientMsgId,
-            userMessageMetadata,
-          );
+          steered = this.steer(sessionId, req.transcript, clientMsgId, userMessageMetadata);
         } catch (steerErr) {
           this.deps.logger?.warn({ err: steerErr, sessionId }, '[voice] steer fallback failed');
         }

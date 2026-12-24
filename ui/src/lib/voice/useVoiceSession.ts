@@ -13,6 +13,7 @@ import { MicrophoneCapture, VoiceCaptureError } from './audio-capture';
 import { PcmFrameAssembler, StreamingResampler } from './pcm';
 import { VoicePlaybackQueue } from './playback';
 import {
+  VOICE_FRAME_MS,
   VOICE_FRAME_SAMPLES,
   VOICE_INPUT_SAMPLE_RATE,
   VOICE_OUTPUT_SAMPLE_RATE,
@@ -26,6 +27,23 @@ import {
 } from './protocol';
 import { VoiceActivityDetector, type VadEvent } from './vad';
 import { DEFAULT_UPLINK_PREROLL_MS, VoiceUplinkGate, prerollFrameCount } from './uplink';
+
+/** Keep up to 15 s of speech captured while the gateway is still starting. */
+const MAX_PRE_READY_FRAMES = Math.max(1, Math.ceil(15_000 / VOICE_FRAME_MS));
+/** Silence inserted between utterances merged before `ready` (320 ms). */
+const PRE_READY_UTTERANCE_GAP_FRAMES = 8;
+
+interface PendingClientUtterance {
+  frames: ArrayBuffer[];
+  ended: boolean;
+}
+
+function appendPreReadyFrames(target: ArrayBuffer[], frames: readonly ArrayBuffer[]): void {
+  for (const frame of frames) {
+    target.push(frame);
+    if (target.length > MAX_PRE_READY_FRAMES) target.shift();
+  }
+}
 
 export type VoiceSessionStatus = 'idle' | 'starting' | 'active';
 
@@ -46,6 +64,10 @@ export interface UseVoiceSessionParams {
   uplinkPrerollMs?: number;
   /** Status hints before the server's authoritative `ready` frame arrives. */
   vadLocation?: 'server' | 'client';
+  /**
+   * Kept for callers/tests that still pass the status hint; the server's
+   * `ready` frame is authoritative (server VAD ⇒ continuous, client ⇒ gated).
+   */
   uplinkMode?: 'continuous' | 'gated';
   ptt?: boolean;
 }
@@ -91,7 +113,6 @@ export function useVoiceSession({
   minSpeechMs,
   uplinkPrerollMs,
   vadLocation,
-  uplinkMode,
 }: UseVoiceSessionParams): VoiceSessionController {
   const [status, setStatus] = useState<VoiceSessionStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceServerState | null>(null);
@@ -109,6 +130,9 @@ export function useVoiceSession({
   const mountedRef = useRef(true);
   const statusRef = useRef<VoiceSessionStatus>('idle');
   const wsRef = useRef<WebSocket | null>(null);
+  const startSeqRef = useRef(0);
+  const preReadyFramesRef = useRef<ArrayBuffer[]>([]);
+  const pendingClientUtteranceRef = useRef<PendingClientUtterance | null>(null);
   const captureRef = useRef<MicrophoneCapture | null>(null);
   const contextRef = useRef<AudioContext | null>(null);
   const playbackRef = useRef<VoicePlaybackQueue | null>(null);
@@ -122,7 +146,6 @@ export function useVoiceSession({
   const speechStartSentRef = useRef(false);
   const bargeInSentRef = useRef(false);
   const serverVadRef = useRef(false);
-  const uplinkModeRef = useRef<'continuous' | 'gated'>('gated');
   const pushToTalkRef = useRef(false);
   const pttActiveRef = useRef(false);
   const audioInterruptedRef = useRef(false);
@@ -154,6 +177,9 @@ export function useVoiceSession({
   /** Stop every resource this call owns; safe to call when already idle. */
   const teardown = useCallback(
     (sendEnd: boolean) => {
+      startSeqRef.current += 1;
+      preReadyFramesRef.current = [];
+      pendingClientUtteranceRef.current = null;
       const ws = wsRef.current;
       wsRef.current = null;
       if (ws) {
@@ -202,7 +228,6 @@ export function useVoiceSession({
       bargeInSentRef.current = false;
       mutedRef.current = false;
       serverVadRef.current = false;
-      uplinkModeRef.current = 'gated';
       pushToTalkRef.current = false;
       pttActiveRef.current = false;
       audioInterruptedRef.current = false;
@@ -409,6 +434,32 @@ export function useVoiceSession({
         return;
       }
       if (event.type === 'speech.start') {
+        if (!readyRef.current) {
+          // Keep the whole utterance locally until `ready`; only the short
+          // pre-roll ring would otherwise lose the first syllables when the
+          // user starts speaking before the gateway/ASR connection is ready.
+          // If a second utterance starts pre-ready, merge it into the same
+          // buffered utterance with a short silence gap: ready replay sends
+          // one speech.start/end, avoiding server-side finalization races.
+          const preroll = uplinkGateRef.current?.beginUtterance() ?? [];
+          const pending = pendingClientUtteranceRef.current;
+          if (pending) {
+            appendPreReadyFrames(
+              pending.frames,
+              Array.from(
+                { length: PRE_READY_UTTERANCE_GAP_FRAMES },
+                () => new ArrayBuffer(VOICE_FRAME_SAMPLES * 2),
+              ),
+            );
+            appendPreReadyFrames(pending.frames, preroll);
+            pending.ended = false;
+          } else {
+            const frames: ArrayBuffer[] = [];
+            appendPreReadyFrames(frames, preroll);
+            pendingClientUtteranceRef.current = { frames, ended: false };
+          }
+          return;
+        }
         const serverSpeaking = serverStateRef.current === 'speaking';
         // Local playback can outlive the server's `speaking` state (TTS sends
         // chunks faster than realtime). If the server already left `speaking`,
@@ -436,6 +487,12 @@ export function useVoiceSession({
         return;
       }
       bargeInSentRef.current = false;
+      if (!readyRef.current) {
+        const pending = pendingClientUtteranceRef.current;
+        if (pending) pending.ended = true;
+        uplinkGateRef.current?.endUtterance();
+        return;
+      }
       if (speechStartSentRef.current) {
         stopUplink();
       } else {
@@ -465,6 +522,13 @@ export function useVoiceSession({
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
       const frames = assembler.push(resampled);
       if (gate && !mutedRef.current) {
+        if (!readyRef.current && frames.length > 0) {
+          const preReady = preReadyFramesRef.current;
+          for (const frame of frames) {
+            preReady.push(frame);
+            if (preReady.length > MAX_PRE_READY_FRAMES) preReady.shift();
+          }
+        }
         if (serverVadRef.current && !pushToTalkRef.current) {
           // Continuous authoritative server VAD: upload every unmuted frame,
           // including during thinking/playback/speaking (barge-in detection).
@@ -481,7 +545,12 @@ export function useVoiceSession({
         } else {
           const sendNow = canSendAudioNow();
           for (const frame of frames) {
-            if (gate.acceptFrame(frame, sendNow)) sendBinary(frame);
+            const shouldSend = gate.acceptFrame(frame, sendNow);
+            if (!readyRef.current) {
+              const pending = pendingClientUtteranceRef.current;
+              if (pending && !pending.ended) appendPreReadyFrames(pending.frames, [frame]);
+            }
+            if (shouldSend) sendBinary(frame);
           }
         }
       }
@@ -498,11 +567,6 @@ export function useVoiceSession({
         case 'ready':
           readyRef.current = true;
           serverVadRef.current = message.vadLocation === 'server';
-          uplinkModeRef.current =
-            message.uplinkMode ??
-            (serverVadRef.current && (uplinkMode === undefined || uplinkMode === 'continuous')
-              ? 'continuous'
-              : 'gated');
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
           if (pushToTalkRef.current) {
@@ -510,7 +574,29 @@ export function useVoiceSession({
           } else {
             requestWakeLock();
           }
-          if (
+          const preReady = preReadyFramesRef.current;
+          const pendingUtterance = pendingClientUtteranceRef.current;
+          preReadyFramesRef.current = [];
+          pendingClientUtteranceRef.current = null;
+          if (serverVadRef.current) {
+            // Replay everything captured during startup into the authoritative
+            // server VAD so speech begun before `ready` is not lost.
+            uplinkGateRef.current?.reset();
+            speechStartSentRef.current = false;
+            for (const frame of preReady) sendBinary(frame);
+          } else if (pendingUtterance && !pushToTalkRef.current) {
+            // Client-VAD audio completed or still in progress before the ready
+            // frame: replay it as one utterance (merged with silence gaps if
+            // several spoken bursts were captured pre-ready).
+            speechStartSentRef.current = true;
+            sendClientMessage({ type: 'speech.start' });
+            for (const frame of pendingUtterance.frames) sendBinary(frame);
+            if (pendingUtterance.ended) {
+              sendClientMessage({ type: 'speech.end' });
+              speechStartSentRef.current = false;
+              uplinkGateRef.current?.endUtterance();
+            }
+          } else if (
             !serverVadRef.current &&
             !pushToTalkRef.current &&
             canUploadAudio(serverStateRef.current) &&
@@ -606,10 +692,10 @@ export function useVoiceSession({
       applyStatus,
       applyVoiceState,
       requestWakeLock,
+      sendBinary,
       sendClientMessage,
       startUplink,
       teardown,
-      uplinkMode,
     ],
   );
 
@@ -665,13 +751,18 @@ export function useVoiceSession({
 
     applyStatus('starting');
     applyError(null);
+    const startSeq = ++startSeqRef.current;
     mutedRef.current = false;
     pttActiveRef.current = false;
     audioInterruptedRef.current = false;
     uploadedBytesRef.current = 0;
     lastUploadedBytesUiAtRef.current = 0;
+    readyRef.current = false;
+    speechStartSentRef.current = false;
+    bargeInSentRef.current = false;
+    preReadyFramesRef.current = [];
+    pendingClientUtteranceRef.current = null;
     serverVadRef.current = vadLocation === 'server';
-    uplinkModeRef.current = uplinkMode ?? (vadLocation === 'server' ? 'continuous' : 'gated');
     callTargetRef.current = `${projectId}:${sessionId}`;
     if (mountedRef.current) {
       setMuted(false);
@@ -684,36 +775,59 @@ export function useVoiceSession({
       setPttActiveState(false);
     }
 
+    const isCurrentCall = (): boolean =>
+      mountedRef.current && startSeqRef.current === startSeq && statusRef.current !== 'idle';
+
     let context: AudioContext | null = null;
     let capture: MicrophoneCapture | null = null;
     try {
+      // Open the gateway socket before waiting on microphone permission and
+      // AudioWorklet startup so ASR/provider connections overlap browser setup.
+      const socket = new WebSocket(buildVoiceWsUrl({ token, projectId, sessionId }));
+      socket.binaryType = 'arraybuffer';
+      wsRef.current = socket;
+      socket.onopen = () => {
+        if (wsRef.current !== socket) return;
+        try {
+          socket.send(JSON.stringify(buildCallStartMessage()));
+        } catch {
+          try {
+            socket.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      };
+      socket.onmessage = (event: MessageEvent) => {
+        if (wsRef.current !== socket) return;
+        socketDataRef.current(event.data);
+      };
+      socket.onerror = () => {
+        /* onclose follows and tears the call down */
+      };
+      socket.onclose = () => {
+        if (wsRef.current !== socket) return;
+        const wasLive = statusRef.current === 'active' || statusRef.current === 'starting';
+        teardown(false);
+        if (wasLive && !errorRef.current) {
+          applyError({ code: 'connection_lost', recoverable: true });
+        }
+      };
+
       context = new AudioCtor();
+      contextRef.current = context;
       try {
         await context.resume();
       } catch {
         /* resume may reject without activation; capture still runs once allowed */
       }
-      if (!mountedRef.current || currentStatus() !== 'starting') {
+      if (!isCurrentCall() || wsRef.current !== socket) {
         context.close().catch(() => {
           /* already closed */
         });
         return;
       }
 
-      capture = new MicrophoneCapture();
-      await capture.start(context, (samples, sampleRate) => {
-        captureSamplesRef.current(samples, sampleRate);
-      });
-      if (!mountedRef.current || currentStatus() !== 'starting') {
-        capture.stop();
-        context.close().catch(() => {
-          /* already closed */
-        });
-        return;
-      }
-
-      contextRef.current = context;
-      captureRef.current = capture;
       const activeContext = context;
       const handleContextState = () => {
         if (statusRef.current === 'idle') return;
@@ -732,7 +846,12 @@ export function useVoiceSession({
       };
       context.addEventListener('statechange', handleContextState);
       contextStateHandlerRef.current = handleContextState;
-      playbackRef.current = new VoicePlaybackQueue(context);
+      playbackRef.current = new VoicePlaybackQueue(context, {
+        // Browser scheduling can run far ahead of audible playback when the
+        // gateway streams TTS faster than realtime. Pause/resume the server's
+        // TTS pump around a small lookahead instead of dropping audio.
+        onBackpressure: (paused) => sendClientMessage({ type: 'playback.state', paused }),
+      });
       resamplerRef.current = new StreamingResampler(context.sampleRate, VOICE_INPUT_SAMPLE_RATE);
       assemblerRef.current = new PcmFrameAssembler(VOICE_FRAME_SAMPLES);
       vadRef.current = new VoiceActivityDetector({
@@ -742,78 +861,44 @@ export function useVoiceSession({
       uplinkGateRef.current = new VoiceUplinkGate(
         prerollFrameCount(uplinkPrerollMs ?? DEFAULT_UPLINK_PREROLL_MS),
       );
-      readyRef.current = false;
-      speechStartSentRef.current = false;
-      bargeInSentRef.current = false;
 
-      const ws = new WebSocket(buildVoiceWsUrl({ token, projectId, sessionId }));
-      ws.binaryType = 'arraybuffer';
-      wsRef.current = ws;
-      ws.onopen = () => {
-        if (wsRef.current !== ws) return;
-        try {
-          ws.send(JSON.stringify(buildCallStartMessage()));
-        } catch {
-          try {
-            ws.close();
-          } catch {
+      capture = new MicrophoneCapture();
+      captureRef.current = capture;
+      await capture.start(context, (samples, sampleRate) => {
+        captureSamplesRef.current(samples, sampleRate);
+      });
+      if (!isCurrentCall() || wsRef.current !== socket) {
+        capture.stop();
+        if (contextRef.current === context) {
+          contextRef.current = null;
+          context.close().catch(() => {
             /* already closed */
-          }
+          });
         }
-      };
-      ws.onmessage = (event: MessageEvent) => {
-        if (wsRef.current !== ws) return;
-        socketDataRef.current(event.data);
-      };
-      ws.onerror = () => {
-        /* onclose follows and tears the call down */
-      };
-      ws.onclose = () => {
-        if (wsRef.current !== ws) return;
-        const wasLive = statusRef.current === 'active' || statusRef.current === 'starting';
-        teardown(false);
-        if (wasLive && !errorRef.current) {
-          applyError({ code: 'connection_lost', recoverable: true });
-        }
-      };
+        return;
+      }
     } catch (err) {
-      playbackRef.current?.flush();
-      playbackRef.current = null;
-      capture?.stop();
-      captureRef.current = null;
-      if (context) {
-        context.close().catch(() => {
-          /* already closed */
-        });
+      if (startSeqRef.current === startSeq) {
+        teardown(false);
+        applyError(
+          err instanceof VoiceCaptureError
+            ? { code: err.code, message: err.message, recoverable: false }
+            : {
+                code: 'connection_failed',
+                ...(err instanceof Error && err.message ? { message: err.message } : {}),
+                recoverable: false,
+              },
+        );
+      } else {
+        // An onclose/session change already tore this startup down.
+        capture?.stop();
+        if (context && contextRef.current === context) {
+          contextRef.current = null;
+          context.close().catch(() => {
+            /* already closed */
+          });
+        }
       }
-      contextRef.current = null;
-      resamplerRef.current = null;
-      assemblerRef.current = null;
-      vadRef.current = null;
-      uplinkGateRef.current = null;
-      readyRef.current = false;
-      wsRef.current = null;
-      serverVadRef.current = false;
-      uplinkModeRef.current = 'gated';
-      pttActiveRef.current = false;
-      audioInterruptedRef.current = false;
-      contextStateHandlerRef.current = null;
-      if (mountedRef.current) {
-        setAudioInterrupted(false);
-        setBackgroundInterrupted(false);
-        setPttActiveState(false);
-      }
-      applyVoiceState(null);
-      applyStatus('idle');
-      applyError(
-        err instanceof VoiceCaptureError
-          ? { code: err.code, message: err.message, recoverable: false }
-          : {
-              code: 'connection_failed',
-              ...(err instanceof Error && err.message ? { message: err.message } : {}),
-              recoverable: false,
-            },
-      );
     }
   }, [
     projectId,
@@ -822,10 +907,9 @@ export function useVoiceSession({
     minSpeechMs,
     uplinkPrerollMs,
     vadLocation,
-    uplinkMode,
     applyError,
     applyStatus,
-    applyVoiceState,
+    sendClientMessage,
     teardown,
   ]);
 

@@ -521,6 +521,27 @@ class DashScopeTTSTask implements TTSStream {
 }
 
 // ---------------------------------------------------------------------------
+// Config validation (eagerly checked by the voice gateway before opening a call)
+// ---------------------------------------------------------------------------
+
+export function validateDashScopeCosyVoiceTTSConfig(config: TTSProviderConfig): void {
+  const apiKey = asNonEmptyString(config.apiKey);
+  if (!apiKey) throw new Error('DashScope TTS requires an apiKey');
+  const model = asNonEmptyString(config.model);
+  if (!model) throw new Error('DashScope TTS requires a model');
+  const configuredSampleRate: unknown = config.sampleRate;
+  if (
+    configuredSampleRate !== undefined &&
+    configuredSampleRate !== null &&
+    configuredSampleRate !== '' &&
+    readPositiveNumber(configuredSampleRate) === undefined
+  ) {
+    throw new Error('DashScope TTS requires a positive sampleRate');
+  }
+  resolveEndpoint(config);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 

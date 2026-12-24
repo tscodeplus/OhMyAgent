@@ -8,11 +8,12 @@
  * spoken words): the text is already on screen and the queue reports the error.
  */
 
-import type {
-  StreamingSTTCallbacks,
-  StreamingSTTOptions,
-  StreamingSTTProvider,
-  StreamingSTTSession,
+import {
+  isInitialSttError,
+  type StreamingSTTCallbacks,
+  type StreamingSTTOptions,
+  type StreamingSTTProvider,
+  type StreamingSTTSession,
 } from '../media-providers/stt/streaming.js';
 import type { TTSProvider, TTSStream, TTSStreamOptions } from '../media-providers/tts/types.js';
 import type { VoiceMetricsCollector } from './metrics.js';
@@ -20,6 +21,10 @@ import type { VoiceLogger } from './types.js';
 
 const RETRY_DELAY_MS = 120;
 const MAX_RECONNECT_AUDIO_BYTES = 5 * 1024 * 1024;
+const INITIAL_RECONNECT_BUDGET = 2;
+const MIN_RECONNECT_BACKOFF_MS = 10;
+const MAX_RECONNECT_BACKOFF_MS = 4_000;
+const MAX_AUTO_RECONNECT_FAILURES = 4;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -30,6 +35,10 @@ function sleep(ms: number): Promise<void> {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function errorFrom(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
 }
 
 export interface ProviderResilienceOptions {
@@ -57,7 +66,9 @@ interface TtsCandidate {
  * - initial open: primary attempt 1, primary retry, then optional fallback;
  * - runtime provider error: reopen current provider once (which itself falls
  *   back on a second failure), queueing PCM captured during reconnect;
- * - exhausted budget: forwards `onError` to the call session.
+ * - exhausted budget / failed reopen: forwards `onError` once per outage and
+ *   keeps buffering audio; later audio/endUtterance triggers bounded,
+ *   coalesced, backoff-spaced recovery attempts until a session opens again.
  */
 export function createResilientSTTProvider(
   primary: StreamingSTTProvider,
@@ -88,7 +99,12 @@ class ResilientSttSession implements StreamingSTTSession {
   private activeIndex = 0;
   private closed = false;
   private reconnecting = false;
-  private reconnectBudget = 2;
+  private reconnectBudget = INITIAL_RECONNECT_BUDGET;
+  private reconnectFailures = 0;
+  private nextReconnectAt = 0;
+  private outageNotified = false;
+  private pendingRuntimeError?: Error;
+  private reconnectTimer?: NodeJS.Timeout;
   private generation = 0;
   private pending: Buffer[] = [];
   private pendingBytes = 0;
@@ -128,7 +144,20 @@ class ResilientSttSession implements StreamingSTTSession {
       },
       onError: (err) => {
         if (this.closed || gen !== this.generation) return;
-        void this.handleRuntimeError(err, index);
+        const error = errorFrom(err);
+        // Providers that resolve `open()` before their first session ack
+        // surface initial auth/config errors here. They are fatal handshake
+        // failures, not runtime outages: forward once for the caller to close
+        // the call instead of entering the reconnect loop.
+        if (isInitialSttError(error)) {
+          this.callbacks.onError?.(error);
+          return;
+        }
+        if (this.reconnecting) {
+          this.pendingRuntimeError ??= error;
+          return;
+        }
+        this.runReconnect(this.handleRuntimeError(error, index));
       },
     };
     try {
@@ -168,14 +197,27 @@ class ResilientSttSession implements StreamingSTTSession {
     }
   }
 
+  private runReconnect(task: Promise<void>): void {
+    void task.catch((err: unknown) => {
+      this.options.logger?.warn?.('voice STT reconnect task failed', {
+        err: errorMessage(err),
+      });
+    });
+  }
+
   private async handleRuntimeError(err: unknown, fromIndex: number): Promise<void> {
     if (this.closed || this.reconnecting) return;
+    const error = errorFrom(err);
     this.reconnecting = true;
+    // Invalidate callbacks from the session being replaced so late socket
+    // events cannot trigger duplicate reconnects.
+    this.generation++;
     this.options.logger?.warn?.('voice STT runtime error; reconnecting', {
       provider: this.candidates[fromIndex]?.id,
-      err: errorMessage(err),
+      err: errorMessage(error),
     });
     this.options.metrics?.recordError('stt_runtime_error');
+    let deferredError: Error | undefined;
     try {
       const old = this.active;
       this.active = undefined;
@@ -184,25 +226,151 @@ class ResilientSttSession implements StreamingSTTSession {
       } catch {
         /* old socket already gone */
       }
+      if (this.closed) return;
       if (this.reconnectBudget <= 0) {
-        this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+        this.registerReconnectFailure(error);
         return;
       }
       this.reconnectBudget--;
-      try {
-        // If the failure came from the primary, retry it once (openCandidate
-        // falls back on failure); if from fallback, try fallback once.
-        const nextAttempt = fromIndex === 0 ? 1 : 0;
-        if (this.delayMs > 0 && nextAttempt > 0) await sleep(this.delayMs);
-        this.active = await this.openCandidate(this.activeIndex, nextAttempt);
-        this.flushPending();
-      } catch (reconnectErr) {
-        this.callbacks.onError?.(
-          reconnectErr instanceof Error ? reconnectErr : new Error(String(reconnectErr)),
-        );
-      }
+      // If the failure came from the primary, retry it once (openCandidate
+      // falls back on failure); if from fallback, try fallback once.
+      const nextAttempt = fromIndex === 0 ? 1 : 0;
+      deferredError = await this.attemptOpen(nextAttempt);
     } finally {
-      this.reconnecting = false;
+      this.finishReconnectAttempt(deferredError);
+    }
+  }
+
+  private finishReconnectAttempt(deferredError: Error | undefined): void {
+    this.reconnecting = false;
+    if (this.closed) {
+      this.pendingRuntimeError = undefined;
+      return;
+    }
+    const nextError = deferredError ?? this.pendingRuntimeError;
+    this.pendingRuntimeError = undefined;
+    if (nextError) {
+      this.runReconnect(this.handleRuntimeError(nextError, this.activeIndex));
+      return;
+    }
+    if (this.active) {
+      // Audio pushed in the tiny window between activation and clearing the
+      // reconnecting flag must still reach the new session.
+      const flushError = this.flushPending();
+      if (flushError) {
+        this.runReconnect(this.handleRuntimeError(flushError, this.activeIndex));
+      }
+      return;
+    }
+    this.schedulePendingReconnect();
+  }
+
+  /**
+   * One bounded reopen attempt. Returns an error only when the new session
+   * opened but replaying buffered audio failed immediately, so the caller can
+   * retire it and try again without nesting reconnects.
+   */
+  private async attemptOpen(nextAttempt: number): Promise<Error | undefined> {
+    if (this.closed) return undefined;
+    if (this.delayMs > 0 && nextAttempt > 0) await sleep(this.delayMs);
+    if (this.closed) return undefined;
+    let session: StreamingSTTSession;
+    try {
+      session = await this.openCandidate(this.activeIndex, nextAttempt);
+    } catch (reconnectErr) {
+      if (!this.closed) this.registerReconnectFailure(reconnectErr);
+      return undefined;
+    }
+    if (this.closed) {
+      try {
+        await session.close();
+      } catch {
+        /* closed while opening */
+      }
+      return undefined;
+    }
+    return this.activateSession(session);
+  }
+
+  private activateSession(session: StreamingSTTSession): Error | undefined {
+    this.active = session;
+    this.reconnectBudget = INITIAL_RECONNECT_BUDGET;
+    this.reconnectFailures = 0;
+    this.nextReconnectAt = 0;
+    this.outageNotified = false;
+    this.clearReconnectTimer();
+    return this.flushPending();
+  }
+
+  private registerReconnectFailure(errLike: unknown): void {
+    if (this.closed) return;
+    const err = errorFrom(errLike);
+    this.active = undefined;
+    this.reconnectFailures++;
+    const base = this.delayMs > 0 ? this.delayMs : MIN_RECONNECT_BACKOFF_MS;
+    const backoff = Math.min(
+      MAX_RECONNECT_BACKOFF_MS,
+      base * 2 ** Math.min(this.reconnectFailures - 1, 8),
+    );
+    this.nextReconnectAt = Date.now() + backoff;
+    if (this.outageNotified) return;
+    this.outageNotified = true;
+    try {
+      this.callbacks.onError?.(err);
+    } catch (callbackErr) {
+      this.options.logger?.warn?.('voice STT onError callback failed', {
+        err: errorMessage(callbackErr),
+      });
+    }
+  }
+
+  private async lazyReconnect(): Promise<void> {
+    if (this.closed || this.active || this.reconnecting) return;
+    this.reconnecting = true;
+    let deferredError: Error | undefined;
+    try {
+      if (this.reconnectBudget > 0) this.reconnectBudget--;
+      const nextAttempt = this.activeIndex === 0 ? 1 : 0;
+      deferredError = await this.attemptOpen(nextAttempt);
+    } finally {
+      this.finishReconnectAttempt(deferredError);
+    }
+  }
+
+  private maybeReconnect(): void {
+    if (this.closed || this.active || this.reconnecting) return;
+    if (this.reconnectTimer) return;
+    const wait = Math.max(0, this.nextReconnectAt - Date.now());
+    if (wait > 0) {
+      this.scheduleReconnectTimer(wait);
+      return;
+    }
+    this.runReconnect(this.lazyReconnect());
+  }
+
+  private schedulePendingReconnect(): void {
+    if (this.closed || this.active || this.reconnecting) return;
+    if (this.pendingBytes === 0 && !this.endPending) return;
+    if (this.reconnectFailures >= MAX_AUTO_RECONNECT_FAILURES) return;
+    if (this.reconnectTimer) return;
+    const wait = Math.max(0, this.nextReconnectAt - Date.now());
+    this.scheduleReconnectTimer(wait);
+  }
+
+  private scheduleReconnectTimer(waitMs: number): void {
+    if (this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closed || this.active || this.reconnecting) return;
+      this.runReconnect(this.lazyReconnect());
+    }, waitMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
     }
   }
 
@@ -213,36 +381,43 @@ class ResilientSttSession implements StreamingSTTSession {
         this.pending.push(Buffer.from(frame));
         this.pendingBytes += frame.length;
       }
+      this.maybeReconnect();
       return;
     }
     try {
       this.active.pushPcm(frame);
     } catch (err) {
-      void this.handleRuntimeError(err, this.activeIndex);
+      this.runReconnect(this.handleRuntimeError(err, this.activeIndex));
     }
   }
 
-  private flushPending(): void {
-    if (!this.active || this.replaying) return;
+  private flushPending(): Error | undefined {
+    if (!this.active || this.replaying) return undefined;
     this.replaying = true;
     try {
       const frames = this.pending;
       this.pending = [];
       this.pendingBytes = 0;
-      for (const frame of frames) {
+      for (let i = 0; i < frames.length; i++) {
         try {
-          this.active.pushPcm(frame);
+          this.active.pushPcm(frames[i]!);
         } catch (err) {
-          this.pending.unshift(frame);
-          this.pendingBytes += frame.length;
-          void this.handleRuntimeError(err, this.activeIndex);
-          return;
+          const remaining = frames.slice(i);
+          this.pending = remaining;
+          this.pendingBytes = remaining.reduce((sum, frame) => sum + frame.length, 0);
+          return errorFrom(err);
         }
       }
       if (this.endPending) {
         this.endPending = false;
-        this.active.endUtterance();
+        try {
+          this.active.endUtterance();
+        } catch (err) {
+          this.endPending = true;
+          return errorFrom(err);
+        }
       }
+      return undefined;
     } finally {
       this.replaying = false;
     }
@@ -252,13 +427,14 @@ class ResilientSttSession implements StreamingSTTSession {
     if (this.closed) return;
     if (!this.active || this.reconnecting) {
       this.endPending = true;
+      this.maybeReconnect();
       return;
     }
     try {
       this.active.endUtterance();
     } catch (err) {
       this.endPending = true;
-      void this.handleRuntimeError(err, this.activeIndex);
+      this.runReconnect(this.handleRuntimeError(err, this.activeIndex));
     }
   }
 
@@ -266,6 +442,7 @@ class ResilientSttSession implements StreamingSTTSession {
     this.pending = [];
     this.pendingBytes = 0;
     this.endPending = false;
+    this.clearReconnectTimer();
     try {
       this.active?.cancelUtterance();
     } catch {
@@ -275,8 +452,11 @@ class ResilientSttSession implements StreamingSTTSession {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.pendingRuntimeError = undefined;
+    this.clearReconnectTimer();
     this.pending = [];
     this.pendingBytes = 0;
+    this.endPending = false;
     const session = this.active;
     this.active = undefined;
     try {

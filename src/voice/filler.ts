@@ -162,6 +162,9 @@ export class FillerScheduler {
   onPhase(phase: string | undefined, toolName?: string): void {
     if (!this.turnActive) return;
     if (phase === 'tool') {
+      // Once answer text has started, no filler or progress may interrupt it
+      // (e.g. a tool call after partial answer text in the same turn).
+      if (this.answerStarted) return;
       const key = classifyToolFiller(toolName);
       this.requestFirst(key, 'tool');
       this.startProgress();
@@ -173,8 +176,9 @@ export class FillerScheduler {
   onToolStart(toolName?: string): void {
     if (!this.turnActive) return;
     this.activeTools++;
+    if (this.answerStarted) return;
     const key = classifyToolFiller(toolName);
-    if (!this.answerStarted) this.requestFirst(key, 'tool');
+    this.requestFirst(key, 'tool');
     this.startProgress();
   }
 
@@ -193,7 +197,7 @@ export class FillerScheduler {
 
   /** One-time retry filler for `stream_retry`. */
   onRetry(): void {
-    if (!this.turnActive || this.retrySpoken) return;
+    if (!this.turnActive || this.retrySpoken || this.answerStarted) return;
     if (!this.isKindEnabled('retry')) return;
     if (this.emit('retry', 'retry')) {
       this.retrySpoken = true;
@@ -259,7 +263,7 @@ export class FillerScheduler {
     if (this.count >= this.maxPerTurn) return;
     this.firstTimer = setTimeout(() => {
       this.firstTimer = undefined;
-      if (!this.turnActive || this.paused || this.firstDelivered) return;
+      if (!this.turnActive || this.paused || this.firstDelivered || this.answerStarted) return;
       if (this.count >= this.maxPerTurn) return;
       this.firstDelivered = true;
       this.firstEmittedThisTurn = true;
@@ -269,11 +273,11 @@ export class FillerScheduler {
   }
 
   private startProgress(): void {
-    if (!this.enabled || this.paused || !this.turnActive) return;
+    if (!this.enabled || this.paused || !this.turnActive || this.answerStarted) return;
     if (!this.isKindEnabled('progress')) return;
     if (this.progressTimer) return;
     this.progressTimer = setInterval(() => {
-      if (!this.turnActive || this.paused) return;
+      if (!this.turnActive || this.paused || this.answerStarted) return;
       if (this.count >= this.maxPerTurn) {
         this.stopProgress();
         return;
@@ -306,7 +310,7 @@ export class FillerScheduler {
   }
 
   private emit(key: FillerKey, reason: FillerReason): boolean {
-    if (!this.enabled || this.paused || !this.turnActive) return false;
+    if (!this.enabled || this.paused || !this.turnActive || this.answerStarted) return false;
     if (!this.isKindEnabled(key)) return false;
     if (this.count >= this.maxPerTurn) return false;
     const text = selectFiller(this.language, key, this.used);

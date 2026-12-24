@@ -45,6 +45,7 @@ export type ClientVoiceMessage =
   | { type: 'ptt.end' }
   | { type: 'text'; text: string }
   | { type: 'mute'; muted: boolean }
+  | { type: 'playback.state'; paused: boolean }
   | { type: 'call.end' };
 
 export type ServerVoiceMessage =

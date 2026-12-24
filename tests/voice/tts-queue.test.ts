@@ -236,6 +236,21 @@ describe('TtsQueue', () => {
     expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'bp-1' });
   });
 
+  it('pauses and resumes PCM output on client playback backpressure without dropping audio', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.setPlaybackPaused(true);
+    ctx.queue.enqueue({ kind: 'answer', text: '长回复', segmentId: 'flow-1' });
+    await vi.waitFor(() => expect(provider.calls).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(ctx.binary).toHaveLength(0);
+
+    ctx.queue.setPlaybackPaused(false);
+    await ctx.queue.drain();
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:长回复']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'flow-1' });
+  });
+
   it('cancels and flushes a segment when bufferedAmount exceeds maxBytes', async () => {
     const provider = new FakeTtsProvider();
     const ctx = makeQueue(provider, {
@@ -340,5 +355,43 @@ describe('TtsQueue', () => {
     expect(ctx.json.find((m) => m.type === 'audio.start')).toMatchObject({
       format: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
     });
+  });
+
+  it('drops a filler enqueued mid-answer without closing the open answer source', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueueAnswer({ text: '前半句', segmentId: 'a-1' });
+    ctx.queue.enqueue({ kind: 'filler', text: '我查一下', segmentId: 'f-1' });
+    ctx.queue.enqueueAnswer({ text: '后半句', segmentId: 'a-2' });
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+
+    // The answer clauses stay in one streaming TTS task; the filler never
+    // starts and no audio.flush cuts the answer run.
+    expect(provider.calls.map((c) => c.text)).toEqual(['前半句后半句']);
+    expect(ctx.json.filter((m) => m.type === 'audio.start').map((m) => m.segmentId)).toEqual([
+      'a-1',
+    ]);
+    expect(ctx.json.filter((m) => m.type === 'audio.end').map((m) => m.segmentId)).toEqual(['a-1']);
+    expect(ctx.json.some((m) => m.type === 'audio.flush')).toBe(false);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:前半句后半句']);
+  });
+
+  it('drops a filler while an answer segment is actively playing', async () => {
+    const provider = new FakeTtsProvider();
+    const gate = deferred();
+    provider.activeGate = gate;
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueue({ kind: 'answer', text: '答案', segmentId: 'a-1' });
+    await vi.waitFor(() => {
+      expect(ctx.binary).toHaveLength(1);
+    });
+    ctx.queue.enqueue({ kind: 'filler', text: '我查一下', segmentId: 'f-1' });
+    gate.resolve();
+    await ctx.queue.drain();
+
+    expect(provider.calls.map((c) => c.text)).toEqual(['答案']);
+    expect(ctx.json.some((m) => m.type === 'audio.start' && m.kind === 'filler')).toBe(false);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'a-1' });
   });
 });

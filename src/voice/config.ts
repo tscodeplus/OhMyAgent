@@ -55,22 +55,6 @@ const fillerSectionSchema = z.object({
   kinds: fillerKindsSchema.default({}),
 });
 
-/**
- * Two-layer timeouts for realtime speech-to-speech provider sessions
- * (OpenAI Realtime, Gemini Live, Doubao realtime, ...). 0 disables a timeout.
- * Session layer: connect / idle / hard max duration.
- * Response layer: first response audio / max response duration.
- */
-const realtimeTimeoutsSchema = z
-  .object({
-    connectMs: z.coerce.number().int().nonnegative().default(10000),
-    idleMs: z.coerce.number().int().nonnegative().default(120000),
-    maxSessionMs: z.coerce.number().int().nonnegative().default(1800000),
-    firstResponseMs: z.coerce.number().int().nonnegative().default(8000),
-    responseMs: z.coerce.number().int().nonnegative().default(30000),
-  })
-  .default({});
-
 const outputSectionSchema = z.object({
   filler: fillerSectionSchema.default({}),
   /** Hard cap on spoken text per reply; prompt asks for far less, this is the guard. */
@@ -78,7 +62,6 @@ const outputSectionSchema = z.object({
   speakQuestions: z.boolean().default(true),
   speakApprovalNotice: z.boolean().default(true),
   answerQuestionsByVoice: z.enum(['options', 'all', 'off']).default('options'),
-  voiceApproval: z.boolean().default(false),
 });
 
 /**
@@ -156,37 +139,51 @@ const latencySectionSchema = z
   })
   .default({});
 
-export const voiceSectionSchema = z.object({
-  enabled: z.boolean().default(false),
-  mode: z.enum(['cascade']).default('cascade'),
-  language: z.string().default('zh-CN'),
-  endpointSilenceMs: z.coerce.number().int().positive().default(500),
-  minSpeechMs: z.coerce.number().int().nonnegative().default(200),
-  /** Pre-roll kept for utterance start (client buffer in client mode, server ring in server mode). */
-  uplinkPrerollMs: z.coerce.number().int().nonnegative().default(320),
-  /** `continuous` uploads all unmuted audio in server VAD mode; `gated` keeps local RMS gating. */
-  uplinkMode: z.enum(['continuous', 'gated']).default('continuous'),
-  maxUtteranceMs: z.coerce.number().int().positive().default(60000),
-  idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
-  maxCallSeconds: z.coerce.number().int().positive().default(1800),
-  onHangup: z.enum(['continue', 'abort']).default('continue'),
-  voiceModelRef: z.string().default(''),
-  /** Optional thinking policy override for voice turns (e.g. 'low'/'off' for faster first token). */
-  reasoningLevel: z.enum(THINKING_POLICIES).optional(),
-  stt: sttSectionSchema.optional(),
-  /** Optional backup provider tried once after the primary STT fails. */
-  sttFallback: sttSectionSchema.optional(),
-  tts: ttsSectionSchema.optional(),
-  /** Optional backup provider tried once after the primary TTS fails. */
-  ttsFallback: ttsSectionSchema.optional(),
-  vad: vadSectionSchema,
-  turnDetection: turnDetectionSectionSchema,
-  isolation: isolationSectionSchema,
-  rateLimit: rateLimitSectionSchema,
-  latency: latencySectionSchema,
-  realtimeTimeouts: realtimeTimeoutsSchema,
-  output: outputSectionSchema.default({}),
-});
+export const voiceSectionSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    mode: z.enum(['cascade']).default('cascade'),
+    language: z.string().default('zh-CN'),
+    endpointSilenceMs: z.coerce.number().int().positive().default(500),
+    minSpeechMs: z.coerce.number().int().nonnegative().default(200),
+    /** Pre-roll kept for utterance start (client buffer in client mode, server ring in server mode). */
+    uplinkPrerollMs: z.coerce.number().int().nonnegative().default(320),
+    /**
+     * `continuous` uploads all unmuted audio in server VAD mode; `gated` keeps
+     * local RMS gating. Server VAD requires `continuous` (validated below).
+     */
+    uplinkMode: z.enum(['continuous', 'gated']).default('continuous'),
+    maxUtteranceMs: z.coerce.number().int().positive().default(60000),
+    idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
+    maxCallSeconds: z.coerce.number().int().positive().default(1800),
+    onHangup: z.enum(['continue', 'abort']).default('continue'),
+    voiceModelRef: z.string().default(''),
+    /** Optional thinking policy override for voice turns (e.g. 'low'/'off' for faster first token). */
+    reasoningLevel: z.enum(THINKING_POLICIES).optional(),
+    stt: sttSectionSchema.optional(),
+    /** Optional backup provider tried once after the primary STT fails. */
+    sttFallback: sttSectionSchema.optional(),
+    tts: ttsSectionSchema.optional(),
+    /** Optional backup provider tried once after the primary TTS fails. */
+    ttsFallback: ttsSectionSchema.optional(),
+    vad: vadSectionSchema,
+    turnDetection: turnDetectionSectionSchema,
+    isolation: isolationSectionSchema,
+    rateLimit: rateLimitSectionSchema,
+    latency: latencySectionSchema,
+    output: outputSectionSchema.default({}),
+  })
+  .superRefine((value, ctx) => {
+    if (value.vad.location === 'server' && value.uplinkMode === 'gated') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['uplinkMode'],
+        message:
+          'voice.uplinkMode "gated" is incompatible with voice.vad.location "server": ' +
+          'server VAD requires continuous audio upload (use voice.uplinkMode: continuous).',
+      });
+    }
+  });
 
 export type VoiceConfig = z.infer<typeof voiceSectionSchema>;
 export type VadConfig = z.infer<typeof vadSectionSchema>;

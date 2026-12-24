@@ -20,6 +20,23 @@ export interface StreamingSTTCallbacks {
   onOpen?(): void;
 }
 
+// Some adapters (e.g. Qwen Realtime) resolve `open()` once the WebSocket is
+// open and session.update is sent so call startup does not wait for a provider
+// round-trip. Errors still arriving before the provider acknowledges the first
+// session update are initial handshake failures, not recoverable runtime
+// outages: the resilient wrapper must not reconnect them and the voice session
+// must terminate the call with a non-recoverable error.
+const initialSttErrors = new WeakSet<Error>();
+
+export function markInitialSttError(err: Error): Error {
+  initialSttErrors.add(err);
+  return err;
+}
+
+export function isInitialSttError(err: unknown): boolean {
+  return err instanceof Error && initialSttErrors.has(err);
+}
+
 export interface StreamingSTTSession {
   /** Push raw PCM16LE audio. Frames are expected to be 50–100 ms. */
   pushPcm(frame: Buffer): void;

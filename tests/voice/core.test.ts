@@ -7,11 +7,12 @@ import {
   VoiceCallSession,
   type VoiceCallSessionDeps,
 } from '../../src/voice/session.js';
-import type {
-  StreamingSTTCallbacks,
-  StreamingSTTOptions,
-  StreamingSTTProvider,
-  StreamingSTTSession,
+import {
+  markInitialSttError,
+  type StreamingSTTCallbacks,
+  type StreamingSTTOptions,
+  type StreamingSTTProvider,
+  type StreamingSTTSession,
 } from '../../src/media-providers/stt/streaming.js';
 import type {
   TTSProvider,
@@ -25,6 +26,12 @@ import type {
   VoiceTurnRunner,
   VoiceTurnTapEvent,
 } from '../../src/voice/types.js';
+import type { ServerVadSession } from '../../src/voice/vad/index.js';
+import type {
+  AudioIsolationProvider,
+  AudioIsolationSession,
+  AudioIsolationSessionOptions,
+} from '../../src/voice/isolation/index.js';
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -270,6 +277,40 @@ function settle(ms = 15): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeFakeVad() {
+  return {
+    pushPcm: vi.fn(async () => []),
+    reset: vi.fn(async () => {}),
+    setMode: vi.fn(async (_mode: 'normal' | 'bargeIn') => {}),
+    close: vi.fn(async () => {}),
+  };
+}
+
+function makeFakeIsolation() {
+  return {
+    pushPcm: vi.fn(),
+    close: vi.fn(async () => {}),
+    getStats: vi.fn(() => ({
+      provider: 'fake-isolation',
+      framesIn: 0,
+      framesOut: 0,
+      bytesIn: 0,
+      bytesOut: 0,
+      degraded: false,
+    })),
+  };
+}
+
 afterEach(async () => {
   vi.useRealTimers();
   for (const session of sessions) {
@@ -298,13 +339,6 @@ describe('voice config schema', () => {
       maxCallSeconds: 1800,
       onHangup: 'continue',
       voiceModelRef: '',
-      realtimeTimeouts: {
-        connectMs: 10000,
-        idleMs: 120000,
-        maxSessionMs: 1800000,
-        firstResponseMs: 8000,
-        responseMs: 30000,
-      },
       output: {
         filler: {
           enabled: true,
@@ -317,7 +351,6 @@ describe('voice config schema', () => {
         speakQuestions: true,
         speakApprovalNotice: true,
         answerQuestionsByVoice: 'options',
-        voiceApproval: false,
       },
     });
     expect(parsed.stt).toBeUndefined();
@@ -374,30 +407,65 @@ describe('VoiceCallSession protocol', () => {
     expect(session.getState()).toBe('listening');
   });
 
-  it('rejects invalid call.start without opening STT', async () => {
-    const { session, ws, sttProvider } = makeSession();
-    await session.handleJson({
+  it('accepts playback.state flow control and rejects malformed fields', async () => {
+    const { session, ws } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'playback.state', paused: true });
+    await session.handleJson({ type: 'playback.state', paused: false });
+    await session.handleJson({ type: 'playback.state', paused: 'yes' });
+    expect(ws.messagesOfType('error')).toEqual([
+      {
+        type: 'error',
+        code: 'invalid_message',
+        message: 'playback.state requires a boolean paused field',
+        recoverable: true,
+      },
+    ]);
+  });
+
+  it('rejects invalid call.start without opening STT and disposes the call', async () => {
+    const badProtocol = makeSession();
+    await badProtocol.session.handleJson({
       type: 'call.start',
       protocol: 2,
       mode: 'cascade',
       inputFormat: INPUT_FORMAT,
       outputFormat: OUTPUT_FORMAT,
     });
-    const error = ws.messagesOfType('error')[0];
+    const error = badProtocol.ws.messagesOfType('error')[0];
     expect(error?.code).toBe('invalid_message');
     expect(error?.recoverable).toBe(false);
-    expect(sttProvider.openCalls).toHaveLength(0);
-    expect(ws.messagesOfType('ready')).toHaveLength(0);
+    expect(badProtocol.sttProvider.openCalls).toHaveLength(0);
+    expect(badProtocol.ws.messagesOfType('ready')).toHaveLength(0);
+    expect(badProtocol.ws.messagesOfType('call.end')).toEqual([
+      { type: 'call.end', reason: 'invalid_call_start' },
+    ]);
+    expect(badProtocol.ws.closed).toBeDefined();
+    // Disposed: a later call.start cannot reuse the session or hold the slot.
+    await badProtocol.session.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: INPUT_FORMAT,
+      outputFormat: OUTPUT_FORMAT,
+    });
+    expect(badProtocol.ws.messagesOfType('error')).toHaveLength(1);
+    expect(badProtocol.sttProvider.openCalls).toHaveLength(0);
 
-    await session.handleJson({
+    const badMode = makeSession();
+    await badMode.session.handleJson({
       type: 'call.start',
       protocol: 1,
       mode: 'realtime',
       inputFormat: INPUT_FORMAT,
       outputFormat: OUTPUT_FORMAT,
     });
-    expect(ws.messagesOfType('error')).toHaveLength(2);
-    expect(sttProvider.openCalls).toHaveLength(0);
+    expect(badMode.ws.messagesOfType('error')[0]).toMatchObject({
+      code: 'invalid_message',
+      recoverable: false,
+    });
+    expect(badMode.ws.messagesOfType('call.end')[0]?.reason).toBe('invalid_call_start');
+    expect(badMode.sttProvider.openCalls).toHaveLength(0);
   });
 
   it('sends an error if STT open fails and disposes the call', async () => {
@@ -1030,17 +1098,20 @@ describe('VoiceCallSession voice control commands', () => {
   });
 
   it('hangs up by spoken exit command without starting an agent turn', async () => {
-    const { session, ws, runner, sttProvider } = makeSession();
-    await startCall(session);
-    await session.handleJson({ type: 'speech.start' });
-    sttProvider.session.emitFinal('退出', 'utt-exit');
-    await vi.waitFor(() =>
-      expect(ws.messagesOfType('call.end')).toEqual([
-        { type: 'call.end', reason: 'voice_command' },
-      ]),
-    );
-    expect(runner.startTurn).not.toHaveBeenCalled();
-    expect(runner.steer).not.toHaveBeenCalled();
+    for (const phrase of ['退出', '退下吧']) {
+      const { session, ws, runner, sttProvider } = makeSession();
+      await startCall(session);
+      await session.handleJson({ type: 'speech.start' });
+      sttProvider.session.emitFinal(phrase, 'utt-exit');
+      await vi.waitFor(() =>
+        expect(ws.messagesOfType('call.end')).toEqual([
+          { type: 'call.end', reason: 'voice_command' },
+        ]),
+      );
+      expect(runner.startTurn).not.toHaveBeenCalled();
+      expect(runner.steer).not.toHaveBeenCalled();
+      await session.dispose('cleanup');
+    }
   });
 
   it('keeps 取消 as stop-intent and lets exit win while a question is pending', async () => {
@@ -1236,5 +1307,385 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
       expect(ws.binary().map((b) => b.toString())).toContain('audio:嗯，我想一下'),
     );
     expect(ttsProvider.calls).toHaveLength(prewarmedCallCount);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// call.start lifecycle cleanup (review fixes)
+// ---------------------------------------------------------------------------
+
+describe('VoiceCallSession call.start lifecycle cleanup', () => {
+  it('closes a VAD session created while the socket was disposing', async () => {
+    const gate = deferred<ServerVadSession>();
+    const vad = makeFakeVad();
+    const factory = vi.fn(() => gate.promise);
+    const { session, ws, sttProvider } = makeSession(
+      { vad: { location: 'server' } },
+      { vadSessionFactory: factory },
+    );
+
+    const startPromise = startCall(session);
+    await vi.waitFor(() => expect(factory).toHaveBeenCalledTimes(1));
+    await session.dispose('client_hangup');
+    gate.resolve(vad as unknown as ServerVadSession);
+    await startPromise;
+
+    expect(vad.close).toHaveBeenCalledTimes(1);
+    // STT now opens eagerly in parallel with VAD/isolation setup; the late
+    // session must be closed instead of leaked.
+    expect(sttProvider.openCalls).toHaveLength(1);
+    await vi.waitFor(() => expect(sttProvider.session.close).toHaveBeenCalledTimes(1));
+    expect(ws.messagesOfType('ready')).toHaveLength(0);
+    expect(ws.messagesOfType('call.end')[0]?.reason).toBe('client_hangup');
+  });
+
+  it('closes a VAD session and an isolation session created while disposing', async () => {
+    const isolationGate = deferred<AudioIsolationSession>();
+    const vad = makeFakeVad();
+    const isolation = makeFakeIsolation();
+    const createSession = vi.fn(() => isolationGate.promise);
+    const isolationProvider = {
+      id: 'fake-isolation',
+      createSession,
+    } as unknown as AudioIsolationProvider;
+    const { session, ws, sttProvider } = makeSession(
+      { vad: { location: 'server' }, isolation: { enabled: true, location: 'server' } },
+      {
+        vadSessionFactory: async () => vad as unknown as ServerVadSession,
+        isolationProvider,
+      },
+    );
+
+    const startPromise = startCall(session);
+    await vi.waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
+    await session.dispose('client_hangup');
+    isolationGate.resolve(isolation as unknown as AudioIsolationSession);
+    await startPromise;
+
+    expect(vad.close).toHaveBeenCalledTimes(1);
+    expect(isolation.close).toHaveBeenCalledTimes(1);
+    expect(sttProvider.openCalls).toHaveLength(1);
+    await vi.waitFor(() => expect(sttProvider.session.close).toHaveBeenCalledTimes(1));
+    expect(ws.messagesOfType('ready')).toHaveLength(0);
+  });
+
+  it('does not open STT when disposed during the VAD reset await', async () => {
+    const resetGate = deferred<void>();
+    const vad = {
+      ...makeFakeVad(),
+      reset: vi.fn(() => resetGate.promise),
+    };
+    const { session, ws, sttProvider } = makeSession(
+      { vad: { location: 'server' } },
+      { vadSession: vad as unknown as ServerVadSession },
+    );
+
+    const startPromise = startCall(session);
+    await vi.waitFor(() => expect(vad.reset).toHaveBeenCalledTimes(1));
+    await session.dispose('client_hangup');
+    resetGate.resolve(undefined);
+    await startPromise;
+
+    expect(sttProvider.openCalls).toHaveLength(1);
+    await vi.waitFor(() => expect(sttProvider.session.close).toHaveBeenCalledTimes(1));
+    expect(ws.messagesOfType('ready')).toHaveLength(0);
+    expect(vad.setMode).not.toHaveBeenCalled();
+    expect(vad.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes isolation strength and options from config to createSession', async () => {
+    const isolation = makeFakeIsolation();
+    const createSession = vi.fn(
+      async (_opts: AudioIsolationSessionOptions) => isolation as unknown as AudioIsolationSession,
+    );
+    const isolationProvider = {
+      id: 'fake-isolation',
+      createSession,
+    } as unknown as AudioIsolationProvider;
+    const { session, ws } = makeSession(
+      {
+        isolation: {
+          enabled: true,
+          location: 'server',
+          provider: 'alkove',
+          strength: 0.75,
+          options: { model: 'm1', noiseGate: true },
+        },
+      },
+      { isolationProvider },
+    );
+
+    await startCall(session);
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(createSession.mock.calls[0][0]).toMatchObject({
+      sampleRate: 16000,
+      language: 'zh-CN',
+      strength: 0.75,
+      options: { model: 'm1', noiseGate: true },
+    });
+    expect(ws.messagesOfType('ready')[0]?.isolation).toBe('server');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-channel steer refusal / state restoration (review fixes)
+// ---------------------------------------------------------------------------
+
+describe('VoiceCallSession cross-channel steer refusal', () => {
+  it('surfaces busy, restores listening and re-arms the idle timer when steer is refused', async () => {
+    vi.useFakeTimers();
+    const { session, ws, runner } = makeSession({ idleTimeoutSec: 1 });
+    await startCall(session);
+    runner.active = true;
+    runner.steerResult = false;
+
+    await session.handleJson({ type: 'text', text: '补充一下' });
+
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    // The audible busy notice transitions to speaking while it plays.
+    expect(session.getState()).toBe('speaking');
+    expect(
+      ws
+        .messagesOfType('caption')
+        .some((m) => m.text === '当前有其他任务正在进行，请等它完成后再试，或者直接打字。'),
+    ).toBe(true);
+    expect(
+      ws.messagesOfType('error').some((m) => m.code === 'busy' && m.recoverable === true),
+    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ws.messagesOfType('call.end')[0]?.reason).toBe('idle_timeout');
+  });
+
+  it('restores listening/idle timer when SessionBusy fallback steer is refused', async () => {
+    vi.useFakeTimers();
+    const { session, ws, runner } = makeSession({ idleTimeoutSec: 1 });
+    await startCall(session);
+    runner.active = false;
+    runner.steerResult = false;
+    runner.startTurnError = Object.assign(new Error('Session busy'), {
+      name: 'SessionBusyError',
+    });
+
+    await session.handleJson({ type: 'text', text: '补充一下' });
+
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(session.getState()).toBe('speaking');
+    expect(
+      ws
+        .messagesOfType('caption')
+        .some((m) => m.text === '当前有其他任务正在进行，请等它完成后再试，或者直接打字。'),
+    ).toBe(true);
+    expect(ws.messagesOfType('error').some((m) => m.code === 'busy')).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ws.messagesOfType('call.end')[0]?.reason).toBe('idle_timeout');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Barge-in / backchannel ordering & interruption thresholds (review fixes)
+// ---------------------------------------------------------------------------
+
+describe('VoiceCallSession barge-in ordering', () => {
+  it('answers a pending question with a backchannel-like label during a barge-in', async () => {
+    const { session, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({
+      type: 'user_question',
+      requestId: 'q-backchannel',
+      question: '确认吗？',
+      options: [{ label: '好的', value: 'yes' }],
+    });
+    await session.handleJson({ type: 'barge_in' });
+
+    await session.handleJson({ type: 'text', text: '好的' });
+
+    expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-backchannel', 'yes');
+    expect(runner.steer).not.toHaveBeenCalled();
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    runner.finish();
+  });
+
+  it('keeps stop intent winning during a pending approval and barge-in', async () => {
+    const { session, runner, sttProvider } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitFinal('开始', 'utt-start');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'approval_required', approvalId: 'a-stop', risk: 'high' });
+    await session.handleJson({ type: 'barge_in' });
+
+    await session.handleJson({ type: 'text', text: '取消' });
+
+    expect(runner.abort).toHaveBeenCalledTimes(1);
+    expect(runner.steer).not.toHaveBeenCalled();
+    expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
+  });
+
+  it('treats approval backchannels as reminder-only and never steers or rejects approval', async () => {
+    const { session, ws, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'approval_required', approvalId: 'a-backchannel', risk: 'high' });
+    const captionsBefore = ws.messagesOfType('caption').length;
+
+    await session.handleJson({ type: 'text', text: '好的' });
+    await session.handleJson({ type: 'text', text: '可以' });
+
+    expect(runner.steer).not.toHaveBeenCalled();
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(ws.messagesOfType('caption').length).toBeGreaterThanOrEqual(captionsBefore + 2);
+    runner.finish();
+  });
+
+  it('tracks barge-in during the TTS tail after the turn finished and drops backchannels', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    expect(session.getState()).toBe('speaking');
+
+    // The agent turn finishes while the TTS tail still plays.
+    runner.finish();
+    await settle(20);
+    expect(session.getState()).toBe('speaking');
+
+    await session.handleJson({ type: 'barge_in' });
+    expect(session.getState()).toBe('listening');
+    await session.handleJson({ type: 'text', text: '嗯' });
+    await settle(30);
+
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(runner.steer).not.toHaveBeenCalled();
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
+  it('clears the barge-in window once a valid new turn starts so later backchannels are not dropped', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    runner.finish();
+    await settle(20);
+
+    // Barge-in during the TTS tail, then a real new utterance.
+    await session.handleJson({ type: 'barge_in' });
+    await session.handleJson({ type: 'text', text: '帮我查一下明天的天气' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(2));
+    expect(session.getState()).toBe('thinking');
+
+    // A backchannel right after the new turn started must be treated as normal
+    // in-turn input (steered), not discarded against the previous barge-in.
+    await session.handleJson({ type: 'text', text: '嗯' });
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(runner.steer.mock.calls[0]![1]).toBe('嗯');
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
+  it('makes a refused cross-channel steer audibly announce the busy state', async () => {
+    const { session, ws, runner } = makeSession();
+    await startCall(session);
+    runner.active = true;
+    runner.steerResult = false;
+
+    await session.handleJson({ type: 'text', text: '补充一下' });
+    await settle(10);
+
+    expect(
+      ws.messagesOfType('error').some((m) => m.code === 'busy' && m.recoverable === true),
+    ).toBe(true);
+    // The busy explanation is enqueued as a spoken notice (not silent UI-only).
+    expect(
+      ws
+        .messagesOfType('caption')
+        .some((m) => m.text === '当前有其他任务正在进行，请等它完成后再试，或者直接打字。'),
+    ).toBe(true);
+    expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'notice')).toBe(true);
+    expect(session.getState()).not.toBe('speaking');
+  });
+
+  it('sends a non-recoverable error and disposes the call on initial STT handshake failure', async () => {
+    const { session, ws, sttProvider } = makeSession();
+    await startCall(session);
+    sttProvider.session.emitError(markInitialSttError(new Error('InvalidApiKey: bad key')));
+    await settle(20);
+
+    expect(ws.messagesOfType('error')).toContainEqual({
+      type: 'error',
+      code: 'asr_error',
+      message: 'InvalidApiKey: bad key',
+      recoverable: false,
+    });
+    expect(ws.messagesOfType('call.end')[0]?.reason).toBe('stt_open_failed');
+    expect(ws.closed).toBeDefined();
+  });
+
+  it('applies interruptionMinDurationMs / interruptionMinChars thresholds to barge-in final transcripts', async () => {
+    const bargeFinal = async (
+      config: Record<string, unknown>,
+      text: string,
+    ): Promise<ReturnType<typeof makeSession>> => {
+      const ctx = makeSession(config);
+      await startCall(ctx.session);
+      await ctx.session.handleJson({ type: 'text', text: '开始' });
+      await vi.waitFor(() => expect(ctx.runner.requests).toHaveLength(1));
+      const req = ctx.runner.requests[0];
+      ctx.ttsProvider.setGate();
+      req.onEvent({ type: 'turn_start' });
+      req.onEvent({ type: 'text_delta', data: '回答。' });
+      await vi.waitFor(() => expect(ctx.ws.binary().length).toBeGreaterThan(0));
+      await ctx.session.handleJson({ type: 'speech.start' });
+      await settle(5);
+      ctx.sttProvider.session.emitFinal(text, 'utt-barge');
+      await settle(30);
+      return ctx;
+    };
+
+    const tooShortDuration = await bargeFinal(
+      { turnDetection: { interruptionMinDurationMs: 1000 } },
+      '等一下',
+    );
+    expect(tooShortDuration.runner.steer).not.toHaveBeenCalled();
+    expect(tooShortDuration.runner.startTurn).toHaveBeenCalledTimes(1);
+    tooShortDuration.ttsProvider.gateResolve?.();
+    await settle();
+
+    const tooFewChars = await bargeFinal(
+      { turnDetection: { interruptionMinDurationMs: 0, interruptionMinChars: 5 } },
+      '等一下',
+    );
+    expect(tooFewChars.runner.steer).not.toHaveBeenCalled();
+    tooFewChars.ttsProvider.gateResolve?.();
+    await settle();
+
+    const accepted = await bargeFinal(
+      { turnDetection: { interruptionMinDurationMs: 0, interruptionMinChars: 2 } },
+      '等一下',
+    );
+    expect(accepted.runner.steer).toHaveBeenCalledTimes(1);
+    expect(accepted.runner.steer.mock.calls[0][1]).toBe('等一下');
+    accepted.ttsProvider.gateResolve?.();
+    await settle();
   });
 });

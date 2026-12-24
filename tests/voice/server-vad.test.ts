@@ -282,6 +282,63 @@ describe('server VAD mode', () => {
     expect(stt.session.pushed).toHaveLength(pushedBefore);
   });
 
+  it('uses configured vad.prerollMs for the server pre-roll ring', async () => {
+    const { session, vad, stt } = makeCall({ vad: { location: 'server', prerollMs: 80 } });
+    await start(session);
+    // 5 frames x 1280 bytes (40 ms each) buffered before onset.
+    for (let i = 0; i < 5; i += 1) session.handleBinary(Buffer.alloc(1280, i + 1));
+    await tick();
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 200,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280, 9));
+    await tick();
+    // 80 ms pre-roll at 16 kHz PCM16 = 2560 bytes = the newest 2 frames
+    // (latest frame + onset frame).
+    expect(stt.session.pushed).toHaveLength(2);
+    expect(stt.session.pushed.reduce((total, frame) => total + frame.length, 0)).toBe(2560);
+    expect(stt.session.pushed.at(-1)?.[0]).toBe(9);
+  });
+
+  it('advertises continuous uplink for server VAD even if config carries gated', async () => {
+    const parsed = voiceSectionSchema.parse({
+      enabled: true,
+      stt: { provider: 'fake-stt', model: 'm' },
+      tts: { provider: 'fake-tts', model: 'm' },
+      vad: { location: 'server' },
+      latency: { prewarmFillers: false },
+    });
+    const config = { ...parsed, uplinkMode: 'gated' as const };
+    const ws = new FakeWs();
+    const vad = new FakeVad();
+    const stt = new FakeStt();
+    const tts = new FakeTts();
+    const runner = new FakeRunner();
+    const session = new VoiceCallSession({
+      callId: 'call-gated',
+      projectId: 'proj',
+      sessionId: 'sess',
+      ws,
+      config,
+      sttProvider: stt,
+      ttsProvider: tts,
+      turnRunner: runner,
+      prewarmFiller: false,
+      vadSession: vad,
+    });
+    sessions.push(session);
+
+    await start(session);
+    expect(ws.ofType('ready')[0]).toMatchObject({
+      vadLocation: 'server',
+      uplinkMode: 'continuous',
+    });
+  });
+
   it('does not let a pure backchannel barge-in steer the active turn', async () => {
     const { session, ws, vad, stt, runner } = makeCall();
     await start(session);

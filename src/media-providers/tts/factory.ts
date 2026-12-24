@@ -4,27 +4,64 @@
 // `src/voice/` resolves providers by id through this registry and never imports
 // a concrete vendor adapter. Add new providers here by id.
 
-import { DashScopeCosyVoiceTTSProvider } from './adapters/dashscope-cosyvoice.js';
-import { QwenRealtimeTTSProvider } from './adapters/qwen-realtime.js';
+import {
+  DashScopeCosyVoiceTTSProvider,
+  validateDashScopeCosyVoiceTTSConfig,
+} from './adapters/dashscope-cosyvoice.js';
+import {
+  QwenRealtimeTTSProvider,
+  validateQwenRealtimeTTSConfig,
+} from './adapters/qwen-realtime.js';
 import type { TTSProvider, TTSProviderConfig, TTSStream, TTSStreamOptions } from './types.js';
 
-type TTSProviderCreator = (config: TTSProviderConfig) => TTSProvider;
+interface TTSProviderRegistration {
+  create(config: TTSProviderConfig): TTSProvider;
+  /** Eager config check so a misconfigured provider fails at call open. */
+  validate(config: TTSProviderConfig): void;
+}
 
-const providers = new Map<string, TTSProviderCreator>([
-  ['dashscope', (config) => new DashScopeCosyVoiceTTSProvider(config)],
-  ['qwen', (config) => new QwenRealtimeTTSProvider(config)],
-  ['qwen-realtime', (config) => new QwenRealtimeTTSProvider(config)],
-  ['mock', () => new MockTTSProvider()],
+const providers = new Map<string, TTSProviderRegistration>([
+  [
+    'dashscope',
+    {
+      create: (config) => new DashScopeCosyVoiceTTSProvider(config),
+      validate: validateDashScopeCosyVoiceTTSConfig,
+    },
+  ],
+  [
+    'qwen',
+    {
+      create: (config) => new QwenRealtimeTTSProvider(config),
+      validate: validateQwenRealtimeTTSConfig,
+    },
+  ],
+  [
+    'qwen-realtime',
+    {
+      create: (config) => new QwenRealtimeTTSProvider(config),
+      validate: validateQwenRealtimeTTSConfig,
+    },
+  ],
+  ['mock', { create: () => new MockTTSProvider(), validate: () => undefined }],
 ]);
 
-export function createTTSProvider(providerId: string, config: TTSProviderConfig): TTSProvider {
-  const creator = providers.get(providerId);
-  if (!creator) {
+function getRegistration(providerId: string): TTSProviderRegistration {
+  const registration = providers.get(providerId);
+  if (!registration) {
     throw new Error(
       `Unknown TTS provider "${providerId}". Available: ${listTTSProviders().join(', ')}`,
     );
   }
-  return creator(config);
+  return registration;
+}
+
+export function createTTSProvider(providerId: string, config: TTSProviderConfig): TTSProvider {
+  return getRegistration(providerId).create(config);
+}
+
+/** Validate provider credentials/model/voice eagerly without opening a connection. */
+export function validateTTSConfig(providerId: string, config: TTSProviderConfig): void {
+  getRegistration(providerId).validate(config);
 }
 
 export function listTTSProviders(): string[] {

@@ -62,7 +62,25 @@ function rejectUpgrade(socket: UpgradeSocket, status: number, reason: string, co
   } catch {
     /* socket already gone */
   }
-  socket.destroy();
+  try {
+    socket.destroy();
+  } catch {
+    /* already destroyed */
+  }
+}
+
+/** Logging must never throw out of a rejection/error path. */
+function safeWarn(
+  logger: VoiceServiceLogger | undefined,
+  err: unknown,
+  message: string,
+  context: Record<string, unknown> = {},
+): void {
+  try {
+    logger?.warn({ err, ...context }, message);
+  } catch {
+    /* logger fault must not take the listener down */
+  }
 }
 
 function toBuffer(data: unknown): Buffer {
@@ -175,8 +193,18 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
 
   // ── Status: enabled + provider-neutral capabilities, never secrets ──
   app.get('/api/voice/status', async (_request, reply) => {
-    const voice = cfg.getConfig().voice;
-    const enabled = voice?.enabled === true;
+    let voice: AppConfig['voice'];
+    try {
+      voice = cfg.getConfig()?.voice;
+    } catch (err) {
+      safeWarn(logger, err, '[voice] Failed to read live config for status');
+      voice = undefined;
+    }
+    const sttConfigured = Boolean(voice?.stt?.provider);
+    const ttsConfigured = Boolean(voice?.tts?.provider);
+    // A call cannot open without both providers, so the WebUI button follows
+    // actual callability rather than only the `enabled` flag.
+    const enabled = voice?.enabled === true && sttConfigured && ttsConfigured;
     return reply.send({
       enabled,
       capabilities: {
@@ -201,8 +229,8 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         prefetchOnPartial: voice?.latency?.prefetchOnPartial ?? true,
         speakQuestions: voice?.output?.speakQuestions ?? true,
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
-        sttConfigured: Boolean(voice?.stt?.provider),
-        ttsConfigured: Boolean(voice?.tts?.provider),
+        sttConfigured,
+        ttsConfigured,
       },
     });
   });
@@ -223,115 +251,134 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     perMessageDeflate: false,
   });
 
+  // This is a raw EventEmitter callback (not a Fastify route): anything thrown
+  // here would escape to uncaughtException and shut the gateway down. Config
+  // reads and synchronous SQLite lookups can throw, so wrap the whole path.
   app.server.on('upgrade', (request, socket, head) => {
-    // A malformed Host/URL would throw inside the upgrade listener and take the
-    // whole gateway down (top-level uncaughtException exits) — guard first.
-    let url: URL;
     try {
-      url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
-    } catch {
-      socket.destroy();
-      return;
-    }
-    if (url.pathname !== VOICE_WS_PATH) return;
-
-    const clientIp = normalizeClientIp(request.socket?.remoteAddress);
-    const liveVoice = cfg.getConfig().voice;
-    const limits = liveVoice?.rateLimit ?? {
-      maxConcurrentCalls: 8,
-      maxAttemptsPerIp: 30,
-      attemptWindowSec: 60,
-      maxCallsPerIp: 20,
-      callWindowSec: 600,
-    };
-    const attemptDecision = rateLimiter.consumeAttempt(clientIp, limits);
-    if (!attemptDecision.allowed) {
-      rejectUpgrade(socket, 429, 'Too Many Requests', 'rate_limited');
-      return;
-    }
-
-    const token = url.searchParams.get('token') || '';
-    if (!verifyToken(token)) {
-      rejectUpgrade(socket, 401, 'Unauthorized', 'unauthorized');
-      return;
-    }
-
-    const voice = cfg.getConfig().voice;
-    if (!voice?.enabled) {
-      rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_disabled');
-      return;
-    }
-    const voiceService = cfg.voiceService;
-    if (!voiceService) {
-      rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_unavailable');
-      return;
-    }
-
-    const projectId = url.searchParams.get('projectId') || '';
-    const sessionId = url.searchParams.get('sessionId') || '';
-    if (!projectId || !sessionId) {
-      rejectUpgrade(socket, 400, 'Bad Request', 'missing_project_or_session');
-      return;
-    }
-
-    if (!cfg.projectStore.getById(projectId)) {
-      rejectUpgrade(socket, 404, 'Not Found', 'project_not_found');
-      return;
-    }
-    const sessionState = validateSession(cfg.db, sessionId, projectId);
-    if (sessionState === 'missing') {
-      rejectUpgrade(socket, 404, 'Not Found', 'session_not_found');
-      return;
-    }
-    if (sessionState === 'mismatch') {
-      rejectUpgrade(socket, 403, 'Forbidden', 'session_project_mismatch');
-      return;
-    }
-    if (sessionState === 'unavailable') {
-      rejectUpgrade(socket, 503, 'Service Unavailable', 'session_lookup_failed');
-      return;
-    }
-    if (voiceService.hasActiveCallForSession(sessionId)) {
-      rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
-      return;
-    }
-    const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
-    if (!callDecision.allowed) {
-      rejectUpgrade(
-        socket,
-        callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
-        callDecision.reason === 'max_concurrent_calls'
-          ? 'Service Unavailable'
-          : 'Too Many Requests',
-        callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
-      );
-      return;
-    }
-
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      let call: VoiceCallHandle;
+      // A malformed Host/URL would throw inside the upgrade listener — guard first.
+      let url: URL;
       try {
-        call = voiceService.openCall(ws as unknown as VoiceSocketLike, { projectId, sessionId });
-        rateLimiter.recordCall(clientIp, limits);
-      } catch (err) {
-        const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
-        const message = err instanceof Error ? err.message : String(err);
-        logger?.warn({ err, projectId, sessionId }, '[voice] Failed to open call');
-        try {
-          ws.send(JSON.stringify({ type: 'error', code, message, recoverable: false }));
-        } catch {
-          /* socket already gone */
-        }
-        try {
-          ws.close(1011, code);
-        } catch {
-          /* already closed */
-        }
+        url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+      } catch {
+        socket.destroy();
+        return;
+      }
+      if (url.pathname !== VOICE_WS_PATH) return;
+
+      const clientIp = normalizeClientIp(request.socket?.remoteAddress);
+      const liveVoice = cfg.getConfig().voice;
+      const limits = liveVoice?.rateLimit ?? {
+        maxConcurrentCalls: 8,
+        maxAttemptsPerIp: 30,
+        attemptWindowSec: 60,
+        maxCallsPerIp: 20,
+        callWindowSec: 600,
+      };
+      const attemptDecision = rateLimiter.consumeAttempt(clientIp, limits);
+      if (!attemptDecision.allowed) {
+        rejectUpgrade(socket, 429, 'Too Many Requests', 'rate_limited');
         return;
       }
 
-      wireVoiceSocket(ws, call, logger);
-    });
+      const token = url.searchParams.get('token') || '';
+      if (!verifyToken(token)) {
+        rejectUpgrade(socket, 401, 'Unauthorized', 'unauthorized');
+        return;
+      }
+
+      const voice = cfg.getConfig().voice;
+      if (!voice?.enabled) {
+        rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_disabled');
+        return;
+      }
+      const voiceService = cfg.voiceService;
+      if (!voiceService) {
+        rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_unavailable');
+        return;
+      }
+
+      const projectId = url.searchParams.get('projectId') || '';
+      const sessionId = url.searchParams.get('sessionId') || '';
+      if (!projectId || !sessionId) {
+        rejectUpgrade(socket, 400, 'Bad Request', 'missing_project_or_session');
+        return;
+      }
+
+      if (!cfg.projectStore.getById(projectId)) {
+        rejectUpgrade(socket, 404, 'Not Found', 'project_not_found');
+        return;
+      }
+      const sessionState = validateSession(cfg.db, sessionId, projectId);
+      if (sessionState === 'missing') {
+        rejectUpgrade(socket, 404, 'Not Found', 'session_not_found');
+        return;
+      }
+      if (sessionState === 'mismatch') {
+        rejectUpgrade(socket, 403, 'Forbidden', 'session_project_mismatch');
+        return;
+      }
+      if (sessionState === 'unavailable') {
+        rejectUpgrade(socket, 503, 'Service Unavailable', 'session_lookup_failed');
+        return;
+      }
+      if (voiceService.hasActiveCallForSession(sessionId)) {
+        rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
+        return;
+      }
+      const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
+      if (!callDecision.allowed) {
+        rejectUpgrade(
+          socket,
+          callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
+          callDecision.reason === 'max_concurrent_calls'
+            ? 'Service Unavailable'
+            : 'Too Many Requests',
+          callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
+        );
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        try {
+          let call: VoiceCallHandle;
+          try {
+            call = voiceService.openCall(ws as unknown as VoiceSocketLike, {
+              projectId,
+              sessionId,
+            });
+            rateLimiter.recordCall(clientIp, limits);
+          } catch (err) {
+            const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
+            const message = err instanceof Error ? err.message : String(err);
+            safeWarn(logger, err, '[voice] Failed to open call', { projectId, sessionId });
+            try {
+              ws.send(JSON.stringify({ type: 'error', code, message, recoverable: false }));
+            } catch {
+              /* socket already gone */
+            }
+            try {
+              ws.close(1011, code);
+            } catch {
+              /* already closed */
+            }
+            return;
+          }
+
+          wireVoiceSocket(ws, call, logger);
+        } catch (err) {
+          safeWarn(logger, err, '[voice] Upgrade callback failed', { projectId, sessionId });
+          try {
+            ws.close(1011, 'internal_error');
+          } catch {
+            /* already closed */
+          }
+        }
+      });
+    } catch (err) {
+      safeWarn(logger, err, '[voice] /ws/voice upgrade handler failed');
+      rejectUpgrade(socket, 500, 'Internal Server Error', 'internal_error');
+    }
   });
 
   app.addHook('onClose', async () => {

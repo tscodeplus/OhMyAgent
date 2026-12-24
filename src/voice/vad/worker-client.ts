@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -73,7 +74,14 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       this.worker = undefined;
       this.rejectAllPending(new Error('VAD worker restarted'));
     }
-    const worker = new Worker(workerScriptUrl());
+    const scriptUrl = workerScriptUrl();
+    if (!existsSync(fileURLToPath(scriptUrl))) {
+      // tsx dev runs from src/ where only worker.ts exists. Avoid spawning a
+      // worker that deterministically fails with ERR_MODULE_NOT_FOUND and an
+      // extra error/exit round-trip before the in-process fallback starts.
+      throw new Error(`VAD worker script not found: ${fileURLToPath(scriptUrl)}`);
+    }
+    const worker = new Worker(scriptUrl);
     this.worker = worker;
     this.initModelPath = modelPath;
     worker.on('message', (msg: { id?: number; ok?: boolean; result?: unknown; error?: string }) => {
@@ -151,14 +159,20 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
     }
   }
 
+  private trackEmbeddedSession(engine: SileroEngine, config: ServerVadOptions): EmbeddedVadSession {
+    const session = new EmbeddedVadSession(engine, config, (closed) => {
+      this.embeddedSessions.delete(closed);
+    });
+    this.embeddedSessions.add(session);
+    return session;
+  }
+
   async createEmbeddedSession(
     config: ServerVadOptions,
     modelPath: string,
   ): Promise<ServerVadSession> {
     const engine = await this.ensureEmbeddedEngine(modelPath);
-    const session = new EmbeddedVadSession(engine, config);
-    this.embeddedSessions.add(session);
-    return session;
+    return this.trackEmbeddedSession(engine, config);
   }
 
   async createSession(opts: {
@@ -195,12 +209,11 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
   }
 
   async prewarm(): Promise<void> {
+    const modelPath = resolveVadModelPath(this.options.modelPath);
     if (this.options.inProcess) {
-      const modelPath = resolveVadModelPath(this.options.modelPath);
       await this.ensureEmbeddedEngine(modelPath);
       return;
     }
-    const modelPath = resolveVadModelPath(this.options.modelPath);
     try {
       await this.spawnWorker(modelPath);
     } catch (err) {
@@ -208,6 +221,17 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
         error: errorMessage(err),
       });
       this.workerDisabled = true;
+      // Warm the in-process Silero engine at boot too. Without this the first
+      // voice call pays the ONNX/WASM model load (often >1s) after the user
+      // clicks the call button, even though the worker prewarm already failed
+      // deterministically (e.g. tsx dev without worker.js).
+      try {
+        await this.ensureEmbeddedEngine(modelPath);
+      } catch (fallbackErr) {
+        this.logger?.warn?.('Voice VAD in-process prewarm failed', {
+          error: errorMessage(fallbackErr),
+        });
+      }
     }
   }
 
@@ -256,6 +280,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
         /* already terminated */
       }
     }
+    for (const session of [...this.embeddedSessions]) session.close();
     this.embeddedSessions.clear();
     const engine = this.embeddedEngine;
     this.embeddedEngine = undefined;
@@ -272,9 +297,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
   // Used by RemoteVadSession on worker failure.
   async switchToEmbedded(config: ServerVadOptions, modelPath: string): Promise<EmbeddedVadSession> {
     const engine = await this.ensureEmbeddedEngine(modelPath);
-    const session = new EmbeddedVadSession(engine, config);
-    this.embeddedSessions.add(session);
-    return session;
+    return this.trackEmbeddedSession(engine, config);
   }
 
   requestForSession(type: string, payload: Record<string, unknown>): Promise<unknown> {
@@ -305,6 +328,10 @@ class RemoteVadSession implements ServerVadSession {
         // Preserve the current detector mode where possible; a crash loses the
         // in-flight utterance's state, which is acceptable for degraded mode.
         const session = await this.client.switchToEmbedded(this.config, this.modelPath);
+        if (this.closed) {
+          session.close();
+          return session;
+        }
         this.embedded = session;
         return session;
       })();
@@ -363,7 +390,21 @@ class RemoteVadSession implements ServerVadSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    if (this.embedded) return;
+    if (this.embedded) {
+      this.embedded.close();
+      this.embedded = undefined;
+      return;
+    }
+    if (this.switching) {
+      try {
+        const session = await this.switching;
+        session.close();
+        if (this.embedded === session) this.embedded = undefined;
+      } catch {
+        /* fallback creation failed; nothing to close */
+      }
+      return;
+    }
     try {
       await this.client.requestForSession('close', { callId: this.callId });
     } catch {

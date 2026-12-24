@@ -400,6 +400,9 @@ class QwenRealtimeTTSTask implements TTSStream {
   private pushAudio(chunk: Buffer): void {
     if (this.canceled || this.failed || this.completed) return;
     this.queue.push(chunk);
+    // Audio arriving after session.finish proves synthesis is still making
+    // progress; refresh the completion watchdog like dashscope-cosyvoice.
+    if (this.finishSent) this.armFinishTimer();
   }
 
   private handleSessionFinished(): void {
@@ -521,6 +524,29 @@ class QwenRealtimeTTSTask implements TTSStream {
     this.clearStartTimer();
     this.clearFinishTimer();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Config validation (eagerly checked by the voice gateway before opening a call)
+// ---------------------------------------------------------------------------
+
+export function validateQwenRealtimeTTSConfig(config: TTSProviderConfig): void {
+  const apiKey = asNonEmptyString(config.apiKey);
+  if (!apiKey) throw new Error('Qwen realtime TTS requires an apiKey');
+  const model = asNonEmptyString(config.model);
+  if (!model) throw new Error('Qwen realtime TTS requires a model');
+  // `voice` is optional in config: the WebSocket call.start frame may supply
+  // it (and the task constructor validates the effective voice at synthesis).
+  const configuredSampleRate: unknown = config.sampleRate;
+  if (
+    configuredSampleRate !== undefined &&
+    configuredSampleRate !== null &&
+    configuredSampleRate !== '' &&
+    readPositiveNumber(configuredSampleRate) === undefined
+  ) {
+    throw new Error('Qwen realtime TTS requires a positive sampleRate');
+  }
+  resolveRealtimeEndpoint(config, model);
 }
 
 // ---------------------------------------------------------------------------

@@ -8,10 +8,11 @@
  * holds global config; all provider/model choices arrive through config.
  */
 
-import type {
-  StreamingSTTCallbacks,
-  StreamingSTTProvider,
-  StreamingSTTSession,
+import {
+  isInitialSttError,
+  type StreamingSTTCallbacks,
+  type StreamingSTTProvider,
+  type StreamingSTTSession,
 } from '../media-providers/stt/streaming.js';
 import type { TTSProvider, TTSStream } from '../media-providers/tts/types.js';
 import type { VoiceConfig } from './config.js';
@@ -31,7 +32,7 @@ import type {
   AudioIsolationStats,
 } from './isolation/index.js';
 import { voiceMetrics, type VoiceMetricsCollector } from './metrics.js';
-import { evaluateEndpoint, isBackchannel } from './turn-detector.js';
+import { evaluateEndpoint, isBackchannel, shouldAcceptInterruption } from './turn-detector.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type {
   AudioFormat,
@@ -278,6 +279,7 @@ interface SessionCopy {
   questionRepeat: (options: VoiceUserQuestionOption[]) => string;
   mutedNotice: string;
   unmutedNotice: string;
+  busyNotice: string;
   asrError: string;
   ttsError: string;
   agentError: string;
@@ -301,6 +303,8 @@ function sessionCopy(language?: string): SessionCopy {
           : 'Please say that again, or enter your answer on the screen.',
       mutedNotice: 'Microphone muted. Tap the microphone button to unmute.',
       unmutedNotice: 'Microphone unmuted.',
+      busyNotice:
+        'Another task is already running in this conversation. Please try again when it finishes, or type instead.',
       asrError: 'Speech recognition is temporarily unavailable. You can type instead.',
       ttsError: 'Audio playback failed; the reply is on the screen.',
       agentError: 'The assistant could not complete this turn.',
@@ -322,6 +326,7 @@ function sessionCopy(language?: string): SessionCopy {
         : '请再说一次，或者在屏幕上输入回答。',
     mutedNotice: '已静音，点击麦克风按钮可以恢复。',
     unmutedNotice: '麦克风已恢复。',
+    busyNotice: '当前有其他任务正在进行，请等它完成后再试，或者直接打字。',
     asrError: '语音识别暂时不可用，稍后可以重试，或者直接打字。',
     ttsError: '语音播放失败了，回复已经放在屏幕上。',
     agentError: '助手没能完成这一轮处理，详情在屏幕上。',
@@ -638,6 +643,18 @@ export class VoiceCallSession {
         this.setMutedState(muted, false);
         return;
       }
+      case 'playback.state': {
+        if (!this.requireStarted()) return;
+        if (typeof raw.paused !== 'boolean') {
+          this.sendError('invalid_message', 'playback.state requires a boolean paused field', true);
+          return;
+        }
+        // Client-side playback lookahead reached its high-water mark (or
+        // drained below the low-water mark). Pause/resume the TTS stream
+        // instead of truncating long replies or growing browser memory.
+        this.ttsQueue.setPlaybackPaused(raw.paused);
+        return;
+      }
       case 'text': {
         if (!this.requireStarted()) return;
         const text = typeof raw.text === 'string' ? raw.text.trim() : '';
@@ -732,6 +749,7 @@ export class VoiceCallSession {
     const validation = this.validateCallStart(msg);
     if (!validation.ok) {
       this.sendError('invalid_message', validation.message, false);
+      await this.dispose('invalid_call_start');
       return;
     }
     const ttsSampleRate = this.deps.config.tts?.sampleRate ?? validation.outputFormat.sampleRate;
@@ -744,30 +762,101 @@ export class VoiceCallSession {
     };
     this.ttsQueue.setSampleRate(ttsSampleRate);
     this.ttsQueue.setVoice(validation.voice ?? this.deps.config.tts?.voice);
-    if (!this.vadSession && this.deps.vadSessionFactory) {
-      try {
-        this.vadSession = await this.deps.vadSessionFactory();
-      } catch (err) {
-        this.logger?.warn?.('voice server VAD unavailable; falling back to client VAD', err);
-        this.metrics.recordError('vad_unavailable');
+
+    const callbacks: StreamingSTTCallbacks = {
+      onPartial: (text) => this.onSttPartial(text),
+      onFinal: (text, meta) => this.onSttFinal(text, meta),
+      onError: (err) => this.onSttError(err),
+      onOpen: () => {},
+    };
+    // Start the provider handshake immediately and in parallel with local
+    // VAD/isolation setup so click-to-ready pays one network handshake, not a
+    // serial sum of every setup step.
+    const sttOpenPromise = Promise.resolve().then(() =>
+      this.deps.sttProvider.open(
+        {
+          model: this.deps.config.stt?.model ?? '',
+          language: this.deps.config.stt?.language ?? this.deps.config.language,
+          sampleRate: 16000,
+          channels: 1,
+        },
+        callbacks,
+      ),
+    );
+    let sttAwaitOwned = false;
+    const closePendingStt = (): void => {
+      if (sttAwaitOwned) return;
+      sttAwaitOwned = true;
+      void sttOpenPromise.then(
+        (pendingSession) =>
+          Promise.resolve(pendingSession.close()).catch((err) => {
+            this.logger?.warn?.('voice STT close after dispose failed', err);
+          }),
+        (err) => {
+          this.logger?.warn?.('voice STT open failed after dispose', err);
+        },
+      );
+    };
+
+    // Local VAD/isolation setup also runs concurrently with the provider
+    // handshake: one worst-case setup latency instead of a serial sum.
+    const vadSessionFactory = this.deps.vadSessionFactory;
+    const vadCreatePromise: Promise<ServerVadSession | undefined> =
+      !this.vadSession && vadSessionFactory
+        ? Promise.resolve()
+            .then(() => vadSessionFactory())
+            .catch((err) => {
+              this.logger?.warn?.('voice server VAD unavailable; falling back to client VAD', err);
+              this.metrics.recordError('vad_unavailable');
+              return undefined;
+            })
+        : Promise.resolve(undefined);
+    const isolationProvider = this.deps.isolationProvider;
+    const isolationCreatePromise: Promise<AudioIsolationSession | undefined> = isolationProvider
+      ? Promise.resolve()
+          .then(() =>
+            isolationProvider.createSession({
+              sampleRate: this.inputFormat.sampleRate || 16000,
+              language: this.deps.config.language,
+              strength: this.deps.config.isolation.strength,
+              options: this.deps.config.isolation.options,
+              onAudio: (pcm: Buffer) => {
+                if (!this.disposed && !this.muted) this.processIncomingAudio(pcm);
+              },
+              ...(this.logger ? { logger: this.logger } : {}),
+            }),
+          )
+          .catch((err) => {
+            this.logger?.warn?.('voice target-speaker isolation unavailable; using raw PCM', err);
+            this.metrics.recordError('isolation_unavailable');
+            return undefined;
+          })
+      : Promise.resolve(undefined);
+
+    const [createdVad, createdIsolation] = await Promise.all([
+      vadCreatePromise,
+      isolationCreatePromise,
+    ]);
+    if (this.disposed) {
+      closePendingStt();
+      if (createdVad) {
+        try {
+          await Promise.resolve(createdVad.close?.());
+        } catch (err) {
+          this.logger?.warn?.('voice VAD close after dispose failed', err);
+        }
       }
-    }
-    if (this.deps.isolationProvider) {
-      try {
-        this.isolationSession = await this.deps.isolationProvider.createSession({
-          sampleRate: this.inputFormat.sampleRate || 16000,
-          language: this.deps.config.language,
-          onAudio: (pcm) => {
-            if (!this.disposed && !this.muted) this.processIncomingAudio(pcm);
-          },
-          ...(this.logger ? { logger: this.logger } : {}),
-        });
-      } catch (err) {
-        this.logger?.warn?.('voice target-speaker isolation unavailable; using raw PCM', err);
-        this.metrics.recordError('isolation_unavailable');
-        this.isolationSession = undefined;
+      if (createdIsolation) {
+        try {
+          await createdIsolation.close();
+        } catch (err) {
+          this.logger?.warn?.('voice isolation close after dispose failed', err);
+        }
       }
+      return;
     }
+    if (createdVad) this.vadSession = createdVad;
+    if (createdIsolation) this.isolationSession = createdIsolation;
     this.resetInputCapture();
     this.started = true;
     this.muted = false;
@@ -780,30 +869,28 @@ export class VoiceCallSession {
     if (this.vadSession) {
       try {
         await this.vadSession.reset?.();
+        if (this.disposed) {
+          closePendingStt();
+          return;
+        }
         await this.vadSession.setMode?.('normal');
+        if (this.disposed) {
+          closePendingStt();
+          return;
+        }
       } catch (err) {
         this.logger?.warn?.('voice server VAD reset failed', err);
       }
     }
-
-    const callbacks: StreamingSTTCallbacks = {
-      onPartial: (text) => this.onSttPartial(text),
-      onFinal: (text, meta) => this.onSttFinal(text, meta),
-      onError: (err) => this.onSttError(err),
-      onOpen: () => {},
-    };
+    if (this.disposed) {
+      closePendingStt();
+      return;
+    }
 
     let session: StreamingSTTSession;
     try {
-      session = await this.deps.sttProvider.open(
-        {
-          model: this.deps.config.stt?.model ?? '',
-          language: this.deps.config.stt?.language ?? this.deps.config.language,
-          sampleRate: 16000,
-          channels: 1,
-        },
-        callbacks,
-      );
+      sttAwaitOwned = true;
+      session = await sttOpenPromise;
     } catch (err) {
       this.logger?.error?.('voice STT open failed', err);
       if (!this.disposed) {
@@ -822,8 +909,9 @@ export class VoiceCallSession {
     }
     this.sttSession = session;
     const vadLocation: 'server' | 'client' = this.serverVadActive ? 'server' : 'client';
-    const uplinkMode: 'continuous' | 'gated' =
-      this.serverVadActive && this.deps.config.uplinkMode === 'continuous' ? 'continuous' : 'gated';
+    // Server VAD owns endpointing and needs every unmuted frame, so it always
+    // advertises continuous upload; client VAD keeps local gated upload.
+    const uplinkMode: 'continuous' | 'gated' = this.serverVadActive ? 'continuous' : 'gated';
     this.sendJson({
       type: 'ready',
       callId: this.deps.callId,
@@ -1023,6 +1111,13 @@ export class VoiceCallSession {
     if (this.disposed) return;
     this.logger?.warn?.('voice STT error', err);
     this.metrics.recordError('asr_error');
+    if (isInitialSttError(err)) {
+      // The provider resolved `open()` before acknowledging its first session
+      // update; a handshake/auth failure is fatal for this call (no reconnect).
+      this.sendError('asr_error', errorMessage(err) || this.copy.asrError, false);
+      this.fireDispose('stt_open_failed');
+      return;
+    }
     this.sendError('asr_error', this.copy.asrError, true);
   }
 
@@ -1289,7 +1384,9 @@ export class VoiceCallSession {
     if (this.disposed) return;
     this.bargeInCount++;
     this.lastBargeInAt = Date.now();
-    this.bargeInDuringTurn = Boolean(this.currentTurn);
+    // A barge-in while the turn is still running or during the TTS tail after
+    // the turn finished both start a false-interruption window.
+    this.bargeInDuringTurn = Boolean(this.currentTurn) || this.state === 'speaking';
     this.metrics.inc('bargeIns');
     this.logger?.debug?.('voice barge-in', { trigger });
     this.policy.onBargeIn();
@@ -1397,13 +1494,7 @@ export class VoiceCallSession {
     const trimmed = text.trim();
     if (!trimmed) return;
     this.touchActivity();
-
-    if (this.activeOrPendingBargeIn() && isBackchannel(trimmed, this.deps.config.language)) {
-      this.bargeInDuringTurn = false;
-      this.metrics.inc('falseBargeIns');
-      this.logger?.debug?.('voice ignored backchannel during active turn', { utteranceId });
-      return;
-    }
+    const language = this.deps.config.language;
 
     const control = classifyVoiceControlIntent(trimmed);
     if (control === 'exit') {
@@ -1440,14 +1531,19 @@ export class VoiceCallSession {
       }
       this.pendingApproval = undefined;
       this.pendingQuestion = undefined;
+      this.bargeInDuringTurn = false;
       this.ttsQueue.flush();
       this.setState('listening');
       return;
     }
 
-    // Approvals are never resolved by voice; only swallow consent-like phrases
-    // so an accidental "同意" cannot steer a paused turn into rejecting it.
-    if (this.pendingApproval && APPROVAL_CONSENT_RE.test(trimmed)) {
+    // Approvals are never resolved by voice; swallow consent-like phrases and
+    // pure backchannels while an approval card is pending so neither can steer
+    // a paused turn into rejecting it.
+    if (
+      this.pendingApproval &&
+      (APPROVAL_CONSENT_RE.test(trimmed) || isBackchannel(trimmed, language))
+    ) {
       this.speakSystemNotice(this.copy.approvalReminder);
       return;
     }
@@ -1456,6 +1552,29 @@ export class VoiceCallSession {
     if (this.pendingQuestion && answerMode !== 'off') {
       await this.handlePendingQuestionAnswer(trimmed);
       return;
+    }
+
+    if (this.activeOrPendingBargeIn()) {
+      const rejectedByContent = isBackchannel(trimmed, language);
+      const rejectedByThreshold =
+        !rejectedByContent &&
+        typeof meta.durationMs === 'number' &&
+        !shouldAcceptInterruption({
+          text: trimmed,
+          speechDurationMs: meta.durationMs,
+          config: this.deps.config.turnDetection,
+          language,
+        });
+      if (rejectedByContent || rejectedByThreshold) {
+        this.bargeInDuringTurn = false;
+        this.metrics.inc('falseBargeIns');
+        this.logger?.debug?.('voice ignored non-interruption during barge-in', {
+          utteranceId,
+          reason: rejectedByContent ? 'backchannel' : 'threshold',
+          durationMs: meta.durationMs,
+        });
+        return;
+      }
     }
 
     if (active) {
@@ -1474,24 +1593,37 @@ export class VoiceCallSession {
         );
       } catch (err) {
         this.logger?.warn?.('voice steer failed', err);
+        this.bargeInDuringTurn = false;
         if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
         return;
       }
       if (this.disposed) return;
       if (!steered) {
+        // The active turn belongs to another channel/tab and cannot be
+        // steered from voice: surface it audibly and restore listening.
+        this.bargeInDuringTurn = false;
+        this.policy.onAborted();
         this.sendError('busy', 'Unable to steer the active turn', true);
+        this.setState('listening');
+        this.armIdleTimer();
+        this.speakSystemNotice(this.copy.busyNotice);
         return;
       }
       this.bargeInDuringTurn = false;
       if (this.state === 'listening') this.setState('thinking');
+      this.armIdleTimer();
       return;
     }
 
+    // A valid interruption (or a fresh text turn) has been accepted: clear the
+    // false-interruption window so backchannels in the new turn are judged on
+    // their own turn, not against the previous barge-in timestamp.
+    this.bargeInDuringTurn = false;
     await this.startAgentTurn(trimmed, utteranceId, meta);
   }
 
   private activeOrPendingBargeIn(): boolean {
-    if (!this.bargeInDuringTurn || !this.currentTurn) return false;
+    if (!this.bargeInDuringTurn) return false;
     const windowMs = this.deps.config.turnDetection.falseInterruptionTimeoutMs;
     return this.lastBargeInAt > 0 && Date.now() - this.lastBargeInAt <= windowMs;
   }
@@ -1573,11 +1705,14 @@ export class VoiceCallSession {
         }
         if (steered) {
           this.setState('thinking');
+          this.armIdleTimer();
           return;
         }
         this.policy.onAborted();
         this.sendError('busy', 'A turn is already active', true);
         this.setState('listening');
+        this.armIdleTimer();
+        this.speakSystemNotice(this.copy.busyNotice);
         return;
       }
       this.logger?.error?.('voice startTurn failed', err);
@@ -1876,7 +2011,8 @@ export class VoiceCallSession {
 
   private maxPrerollBytes(): number {
     const sampleRate = this.inputFormat.sampleRate || 16000;
-    return Math.max(2, Math.round((INPUT_PREROLL_MS / 1000) * sampleRate * 2));
+    const prerollMs = this.serverVadActive ? this.deps.config.vad.prerollMs : INPUT_PREROLL_MS;
+    return Math.max(0, Math.round((prerollMs / 1000) * sampleRate * 2));
   }
 
   private captureInputChunk(chunk: Buffer): void {
@@ -1891,6 +2027,13 @@ export class VoiceCallSession {
       return;
     }
     const limit = this.maxPrerollBytes();
+    if (limit <= 0) {
+      // No pre-roll history, but keep the newest frame: it becomes the onset
+      // frame when the server VAD reports speech on this chunk.
+      this.inputPrerollChunks = [Buffer.from(chunk)];
+      this.inputPrerollBytes = chunk.length;
+      return;
+    }
     this.inputPrerollChunks.push(Buffer.from(chunk));
     this.inputPrerollBytes += chunk.length;
     while (this.inputPrerollChunks.length > 1 && this.inputPrerollBytes > limit) {

@@ -32,7 +32,7 @@ const UNMUTE_PATTERNS: readonly RegExp[] = [
 ];
 
 const EXIT_PATTERNS: readonly RegExp[] = [
-  /^(?:请|麻烦|帮我)?(?:退出|退出通话|退出语音|退出语音通话|退出对话|退出聊天|结束通话|结束语音|结束对话|结束语音通话|挂断|挂断电话|挂断通话|关闭通话|关闭语音|关掉通话|关掉语音)(?:一下|吧|了|啊|呀|谢谢)?$/,
+  /^(?:请|麻烦|帮我|你先|先)?(?:退出|退出通话|退出语音|退出语音通话|退出对话|退出聊天|结束通话|结束语音|结束对话|结束语音通话|挂断|挂断电话|挂断通话|关闭通话|关闭语音|关掉通话|关掉语音|退下)(?:一下|吧|了|啊|呀|谢谢)?$/,
   /^(?:please)?(?:hangup|hangupnow|hangupcall|endcall|endthecall|endvoicecall|exit|exitcall|exitvoicecall|leavecall|leavevoicecall|quit|quitcall|quitvoicecall|disconnect)(?:please)?$/,
   /^(?:please)?(?:hangup|end|exit|leave|quit|disconnect)(?:the)?(?:voice|phone)?call(?:please)?$/,
 ];

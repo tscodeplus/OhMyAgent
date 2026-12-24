@@ -15,11 +15,15 @@
 //   <- {"header":{"event":"task-finished",...}}
 //
 // Some deployments omit `task-finished` and simply close the socket after
-// `finish-task`; a close after finish is treated as clean completion. A task
-// that ends without a `sentence_end` result finalizes the last interim text so
-// a client-side endpoint never loses an utterance. The adapter keeps one task
-// per live connection and lazily reopens on the next PCM frame after a finish
-// or cancellation; `src/voice/` only sees the stable StreamingSTTSession.
+// `finish-task`; a close after finish is treated as clean completion. Provider
+// `sentence_end` results (driven by `max_sentence_silence`) are only internal
+// silence boundaries: their text stays pending/partial and is finalized only
+// on `finish-task` / task finish, so the provider can never split an utterance
+// ahead of the call session's semantic endpoint or explicit `endUtterance`. A
+// sealed utterance always reports exactly one final, including an explicit
+// empty final when no text was recognized. The adapter keeps one task per live
+// connection and lazily reopens on the next PCM frame after a finish or
+// cancellation; `src/voice/` only sees the stable StreamingSTTSession.
 
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
@@ -94,6 +98,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   private hasOpenedOnce = false;
   private closePromise: Promise<void> | null = null;
   private partialText = '';
+  private finalizedText = '';
   private utteranceCounter = 0;
 
   constructor(
@@ -174,12 +179,12 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
     if (this.openingPromise || (task && !task.startSettled)) {
-      if (this.pendingFrames.length > 0) this.endAfterStart = true;
+      this.endAfterStart = true;
       return;
     }
     if (task && task.finishSent) {
-      // The previous utterance is finishing; queued frames are the next one.
-      if (this.pendingFrames.length > 0) this.endAfterStart = true;
+      // The previous utterance is finishing; this end belongs to the next one.
+      this.endAfterStart = true;
       return;
     }
     if (this.pendingFrames.length > 0) {
@@ -187,12 +192,13 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       this.startTaskInBackground();
       return;
     }
-    this.finalizePendingUtterance();
+    // No active task and no queued audio: seal an explicit empty utterance.
+    this.emitUtteranceFinal();
   }
 
   cancelUtterance(): void {
     if (this.closed) return;
-    this.partialText = '';
+    this.clearUtteranceText();
     this.endAfterStart = false;
     const task = this.conn;
 
@@ -224,7 +230,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.closed = true;
     this.endAfterStart = false;
     this.pendingFrames = [];
-    this.partialText = '';
+    this.clearUtteranceText();
 
     const task = this.conn;
     this.conn = null;
@@ -393,7 +399,9 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       payload: { input: {} },
     });
     if (!sent) {
-      this.finalizePendingUtterance();
+      // If sendJson failed by throwing, handleTaskError already surfaced the
+      // outage error; do not also fabricate an empty final.
+      if (!task.failed) this.completeTaskUtterance();
       this.retireTask(task, true);
       this.maybeReopen();
       return;
@@ -412,6 +420,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   private retireTask(task: TaskConnection, closeSocket: boolean): void {
     task.suppressOutput = true;
     this.clearTaskTimers(task);
+    this.clearUtteranceText();
     if (this.conn === task) this.conn = null;
     if (closeSocket) this.closeSocket(task.ws);
   }
@@ -496,16 +505,19 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     const sentenceEnd = sentence.sentence_end === true || sentence.sentence_end === 'true';
 
     if (sentenceEnd) {
+      // Provider sentence_end is only an internal silence boundary
+      // (max_sentence_silence). Keep the sentence text pending so it cannot
+      // finalize the utterance ahead of the session's semantic endpoint or
+      // explicit endUtterance / task finish.
+      this.finalizedText += text;
       this.partialText = '';
-      if (text.trim().length === 0) return;
-      const utteranceId = String(++this.utteranceCounter);
-      this.emitFinal(text, utteranceId);
+      if (text.length > 0) this.emitPartial(this.finalizedText);
       return;
     }
 
     if (text.length === 0) return;
     this.partialText = text;
-    this.emitPartial(text);
+    this.emitPartial(`${this.finalizedText}${text}`);
   }
 
   private handleTaskFinished(task: TaskConnection): void {
@@ -515,7 +527,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
     this.clearTaskTimers(task);
-    this.finalizePendingUtterance();
+    this.completeTaskUtterance();
     this.retireTask(task, true);
     this.maybeReopen();
   }
@@ -557,7 +569,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
 
-    this.partialText = '';
+    this.clearUtteranceText();
     if (this.closed) {
       this.closeSocket(task.ws);
       return;
@@ -591,13 +603,13 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     if (task.finishSent) {
       // Some deployments close after finish-task without task-finished.
       task.suppressOutput = true;
-      this.finalizePendingUtterance();
+      this.completeTaskUtterance();
       this.maybeReopen();
       return;
     }
 
     task.suppressOutput = true;
-    this.partialText = '';
+    this.clearUtteranceText();
     this.pendingFrames = [];
     this.emitError(
       new Error(`DashScope realtime STT connection closed unexpectedly (code ${code})`),
@@ -608,11 +620,29 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   // Callbacks / socket helpers
   // -------------------------------------------------------------------
 
-  private finalizePendingUtterance(): void {
-    const text = this.partialText;
+  private clearUtteranceText(): void {
     this.partialText = '';
+    this.finalizedText = '';
+  }
+
+  /**
+   * Seal the current provider task utterance and emit one final (empty or
+   * text). Also flushes a queued empty end for the next utterance when no
+   * audio is pending for it.
+   */
+  private completeTaskUtterance(): void {
+    this.emitUtteranceFinal();
+    if (this.endAfterStart && this.pendingFrames.length === 0) {
+      this.endAfterStart = false;
+      this.emitUtteranceFinal();
+    }
+  }
+
+  private emitUtteranceFinal(): void {
+    const combined = `${this.finalizedText}${this.partialText}`;
+    this.clearUtteranceText();
     if (this.closed) return;
-    if (text.trim().length === 0) return;
+    const text = combined.trim().length > 0 ? combined : '';
     const utteranceId = String(++this.utteranceCounter);
     this.emitFinal(text, utteranceId);
   }
@@ -735,6 +765,27 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.clearStartTimer(task);
     this.clearFinishTimer(task);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Config validation (eagerly checked by the voice gateway before opening a call)
+// ---------------------------------------------------------------------------
+
+export function validateDashScopeRealtimeSTTConfig(config: StreamingSTTProviderConfig): void {
+  const apiKey = asNonEmptyString(config.apiKey);
+  if (!apiKey) throw new Error('DashScope realtime STT requires an apiKey');
+  const model = asNonEmptyString(config.model);
+  if (!model) throw new Error('DashScope realtime STT requires a model');
+  const configuredSampleRate: unknown = config.sampleRate;
+  if (
+    configuredSampleRate !== undefined &&
+    configuredSampleRate !== null &&
+    configuredSampleRate !== '' &&
+    readPositiveNumber(configuredSampleRate) === undefined
+  ) {
+    throw new Error('DashScope realtime STT requires a positive sampleRate');
+  }
+  resolveEndpoint(config);
 }
 
 // ---------------------------------------------------------------------------

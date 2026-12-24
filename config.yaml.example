@@ -755,9 +755,9 @@ channels:
 #   endpointSilenceMs: 400          # trailing silence before speech.end
 #   minSpeechMs: 200                # onset confirmation before speech.start
 #   uplinkPrerollMs: 320            # local pre-roll flushed on speech onset (no silent upload)
-#   uplinkMode: continuous          # server VAD: continuous unmuted upload (quiet speech); gated = local RMS
+#   uplinkMode: continuous          # server VAD requires continuous upload; gated = local RMS (server + gated is rejected)
 #   vad:
-#     location: server              # server | client (client keeps the legacy RMS gate)
+#     location: server              # server | client (client keeps the legacy RMS gate; server requires uplinkMode: continuous)
 #     provider: silero              # silero (Termux native onnxruntime, WASM fallback)
 #     model: silero_vad_v6.onnx
 #     threshold: 0.5
@@ -795,14 +795,6 @@ channels:
 #   onHangup: continue             # continue | abort
 #   voiceModelRef: ''              # optional voice-only model ref, e.g. a faster chat model
 #   reasoningLevel: low            # optional thinking policy override for voice turns (off | minimal | low | ...)
-#   # Two-layer timeouts for realtime speech-to-speech provider sessions
-#   # (OpenAI Realtime / Gemini Live / Doubao realtime ...); 0 disables a timer.
-#   realtimeTimeouts:
-#     connectMs: 10000             # session layer: WS open + session.ready
-#     idleMs: 120000               # session layer: no activity -> close
-#     maxSessionMs: 1800000        # session layer: hard cap, never reset
-#     firstResponseMs: 8000        # response layer: wait for first audio before cancel
-#     responseMs: 30000            # response layer: max duration of one response
 #   stt:
 #     provider: dashscope          # dashscope | qwen | qwen-realtime | mock
 #     model: paraformer-realtime-v2
@@ -826,7 +818,7 @@ channels:
 #   # tts:
 #   #   provider: qwen
 #   #   model: qwen3-tts-flash-realtime
-#   #   voice: Cherry                # required by Qwen TTS
+#   #   voice: Cherry                # optional if call.start supplies voice
 #   #   apiKey: ${DASHSCOPE_API_KEY}
 #   #   region: cn-beijing
 #   #   languageType: Chinese        # optional: Auto | Chinese | English | ...
@@ -856,4 +848,3 @@ channels:
 #     speakQuestions: true
 #     speakApprovalNotice: true
 #     answerQuestionsByVoice: options   # options | all | off
-#     voiceApproval: false              # approval still requires a UI click

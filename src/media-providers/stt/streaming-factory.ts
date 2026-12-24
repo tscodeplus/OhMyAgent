@@ -4,8 +4,14 @@
 // `src/voice/` resolves providers by id through this registry and never imports
 // a concrete vendor adapter. Add new providers here by id.
 
-import { DashScopeRealtimeSTTProvider } from './adapters/dashscope-realtime.js';
-import { QwenRealtimeSTTProvider } from './adapters/qwen-realtime.js';
+import {
+  DashScopeRealtimeSTTProvider,
+  validateDashScopeRealtimeSTTConfig,
+} from './adapters/dashscope-realtime.js';
+import {
+  QwenRealtimeSTTProvider,
+  validateQwenRealtimeSTTConfig,
+} from './adapters/qwen-realtime.js';
 import type {
   StreamingSTTCallbacks,
   StreamingSTTOptions,
@@ -14,26 +20,60 @@ import type {
   StreamingSTTSession,
 } from './streaming.js';
 
-type StreamingSTTProviderCreator = (config: StreamingSTTProviderConfig) => StreamingSTTProvider;
+interface StreamingSTTProviderRegistration {
+  create(config: StreamingSTTProviderConfig): StreamingSTTProvider;
+  /** Eager config check so a misconfigured provider fails at call open. */
+  validate(config: StreamingSTTProviderConfig): void;
+}
 
-const providers = new Map<string, StreamingSTTProviderCreator>([
-  ['dashscope', (config) => new DashScopeRealtimeSTTProvider(config)],
-  ['qwen', (config) => new QwenRealtimeSTTProvider(config)],
-  ['qwen-realtime', (config) => new QwenRealtimeSTTProvider(config)],
-  ['mock', () => new MockStreamingSTTProvider()],
+const providers = new Map<string, StreamingSTTProviderRegistration>([
+  [
+    'dashscope',
+    {
+      create: (config) => new DashScopeRealtimeSTTProvider(config),
+      validate: validateDashScopeRealtimeSTTConfig,
+    },
+  ],
+  [
+    'qwen',
+    {
+      create: (config) => new QwenRealtimeSTTProvider(config),
+      validate: validateQwenRealtimeSTTConfig,
+    },
+  ],
+  [
+    'qwen-realtime',
+    {
+      create: (config) => new QwenRealtimeSTTProvider(config),
+      validate: validateQwenRealtimeSTTConfig,
+    },
+  ],
+  ['mock', { create: () => new MockStreamingSTTProvider(), validate: () => undefined }],
 ]);
+
+function getRegistration(providerId: string): StreamingSTTProviderRegistration {
+  const registration = providers.get(providerId);
+  if (!registration) {
+    throw new Error(
+      `Unknown streaming STT provider "${providerId}". Available: ${listStreamingSTTProviders().join(', ')}`,
+    );
+  }
+  return registration;
+}
 
 export function createStreamingSTTProvider(
   providerId: string,
   config: StreamingSTTProviderConfig,
 ): StreamingSTTProvider {
-  const creator = providers.get(providerId);
-  if (!creator) {
-    throw new Error(
-      `Unknown streaming STT provider "${providerId}". Available: ${listStreamingSTTProviders().join(', ')}`,
-    );
-  }
-  return creator(config);
+  return getRegistration(providerId).create(config);
+}
+
+/** Validate provider credentials/model/endpoint eagerly without opening a connection. */
+export function validateStreamingSTTConfig(
+  providerId: string,
+  config: StreamingSTTProviderConfig,
+): void {
+  getRegistration(providerId).validate(config);
 }
 
 export function listStreamingSTTProviders(): string[] {

@@ -25,12 +25,13 @@
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { resolveRealtimeEndpoint } from '../../realtime-endpoint.js';
-import type {
-  StreamingSTTCallbacks,
-  StreamingSTTOptions,
-  StreamingSTTProvider,
-  StreamingSTTProviderConfig,
-  StreamingSTTSession,
+import {
+  markInitialSttError,
+  type StreamingSTTCallbacks,
+  type StreamingSTTOptions,
+  type StreamingSTTProvider,
+  type StreamingSTTProviderConfig,
+  type StreamingSTTSession,
 } from '../streaming.js';
 
 const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
@@ -154,13 +155,14 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     const conn = this.conn;
 
     if (conn && conn.started && !conn.committed && !conn.suppressOutput && !conn.failed) {
-      const hasAudio = conn.sentAudio || this.pcmBytes > 0;
       this.flushPcm(conn);
-      if (!hasAudio) {
+      if (conn.failed || conn.suppressOutput) return;
+      if (!conn.sentAudio) {
         // Nothing was sent for this utterance: stay idle on the persistent
-        // session instead of tearing it down.
+        // session and still report one explicit empty final.
         this.clearPcmBuffer();
         this.partialText = '';
+        this.emitFinal('', conn);
         return;
       }
       this.beginFinish(conn);
@@ -168,8 +170,8 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     }
     if (conn && conn.started && conn.committed) {
       // Previous utterance is still awaiting its final; queue this utterance's
-      // commit until that completes on the same persistent session.
-      if (this.pendingFrames.length > 0 || this.pcmBytes > 0) this.endAfterStart = true;
+      // end until that completes on the same persistent session.
+      this.endAfterStart = true;
       return;
     }
     if (conn && !conn.started && !conn.failed) {
@@ -184,7 +186,11 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     if (this.pendingFrames.length > 0 || this.pcmBytes > 0) {
       this.endAfterStart = true;
       this.startConnectionInBackground();
+      return;
     }
+    // Idle session with nothing buffered: the utterance is sealed anyway.
+    this.partialText = '';
+    this.emitFinal('');
   }
 
   cancelUtterance(): void {
@@ -323,10 +329,10 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     ws.on('close', (code, reason) => this.handleConnectionClose(conn, code, reason.toString()));
 
     conn.startTimer = setTimeout(() => {
-      if (conn.startSettled || this.closed) return;
+      if (conn.started || this.closed) return;
       this.handleConnectionError(
         conn,
-        new Error(`Qwen realtime STT open timed out after ${this.openTimeoutMs} ms`),
+        new Error(`Qwen realtime STT session.updated timed out after ${this.openTimeoutMs} ms`),
       );
     }, this.openTimeoutMs);
 
@@ -348,12 +354,10 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
       throw conn.failureError ?? new Error('Qwen realtime STT session failed while opening');
     }
 
-    this.clearStartTimer(conn);
-    this.flushPendingFrames(conn);
-    if (this.endAfterStart) {
-      this.endAfterStart = false;
-      this.beginFinish(conn);
-    }
+    // The call can advertise `ready` as soon as the WebSocket is open and
+    // session.update has been sent; audio buffers inside the adapter until
+    // the provider acknowledges with session.updated. This removes a full
+    // provider round-trip from click-to-call latency without dropping speech.
     if (!this.hasOpenedOnce) {
       this.hasOpenedOnce = true;
       try {
@@ -385,6 +389,11 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
         conn,
         new Error('Qwen realtime STT failed to send session.update'),
       );
+      return;
+    }
+    if (!conn.startSettled) {
+      conn.startSettled = true;
+      conn.resolveStart();
     }
   }
 
@@ -392,8 +401,11 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     if (conn.committed || conn.suppressOutput || conn.failed) return;
     // Flush any trailing partial chunk before committing this utterance.
     this.flushPcm(conn);
+    if (conn.failed || conn.suppressOutput) return;
     if (!conn.sentAudio) {
       this.clearPcmBuffer();
+      this.partialText = '';
+      this.emitFinal('', conn);
       return;
     }
     conn.committed = true;
@@ -480,6 +492,7 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
   }
 
   private flushPendingFrames(conn: SttConnection): void {
+    if (!conn.started) return;
     while (this.pendingFrames.length > 0) {
       const frame = this.pendingFrames.shift();
       if (!frame || frame.length === 0) continue;
@@ -558,11 +571,18 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
   }
 
   private handleSessionUpdated(conn: SttConnection): void {
-    if (conn.started || conn.startSettled) return;
+    if (conn.started) return;
     conn.started = true;
-    conn.startSettled = true;
+    if (!conn.startSettled) {
+      conn.startSettled = true;
+      conn.resolveStart();
+    }
     this.clearStartTimer(conn);
-    conn.resolveStart();
+    this.flushPendingFrames(conn);
+    if (this.endAfterStart) {
+      this.endAfterStart = false;
+      this.beginFinish(conn);
+    }
   }
 
   private handleTranscriptionText(msg: Record<string, unknown>): void {
@@ -582,21 +602,17 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
   }
 
   private handleTranscriptionCompleted(conn: SttConnection, msg: Record<string, unknown>): void {
+    // A duplicate completed frame for an utterance already sealed is ignored.
+    if (conn.finalEmitted) return;
     const transcript = asString(msg.transcript) ?? this.partialText;
     const trimmed = transcript.trim();
     this.partialText = '';
     this.clearFinishTimer(conn);
     conn.committed = false;
     conn.sentAudio = false;
-    conn.finalEmitted = true;
-    if (trimmed.length > 0) {
-      const utteranceId = String(++this.utteranceCounter);
-      try {
-        this.callbacks.onFinal(trimmed, { utteranceId });
-      } catch (err) {
-        this.emitError(toError(err));
-      }
-    }
+    // Every committed utterance reports exactly one final, including an
+    // explicit empty final when the provider produced no text.
+    this.emitFinal(trimmed, conn);
     if (this.closed || conn.failed || conn.suppressOutput) return;
     if (conn.ws.readyState !== WebSocket.OPEN) return;
     // Flush speech that arrived while this final was pending on the same conn.
@@ -627,13 +643,8 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     // lazily on the next pushPcm.
     const fallback = conn.committed ? this.partialText.trim() : '';
     this.partialText = '';
-    if (!conn.finalEmitted && fallback.length > 0) {
-      conn.finalEmitted = true;
-      try {
-        this.callbacks.onFinal(fallback, { utteranceId: String(++this.utteranceCounter) });
-      } catch (err) {
-        this.emitError(toError(err));
-      }
+    if (conn.committed && !conn.finalEmitted) {
+      this.emitFinal(fallback, conn);
     }
     this.retireConnection(conn, true);
   }
@@ -660,7 +671,9 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     }
     if (!conn.suppressOutput) {
       conn.suppressOutput = true;
-      this.emitError(err);
+      // open() already resolved on WebSocket open to keep startup fast; an
+      // error before session.updated is still an initial handshake failure.
+      this.emitError(wasStarted ? err : markInitialSttError(err));
     }
     this.closeSocket(conn.ws);
     this.clearPcmBuffer();
@@ -692,12 +705,14 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
       return;
     }
     conn.suppressOutput = true;
-    if (hadActiveUtterance) {
-      this.emitError(
-        new Error(
-          `Qwen realtime STT connection closed unexpectedly (code ${code}${reason ? `: ${reason}` : ''})`,
-        ),
+    const failedBeforeSessionReady = !wasStarted;
+    if (failedBeforeSessionReady || hadActiveUtterance) {
+      const error = new Error(
+        failedBeforeSessionReady
+          ? `Qwen realtime STT connection closed before session.updated (code ${code}${reason ? `: ${reason}` : ''})`
+          : `Qwen realtime STT connection closed unexpectedly (code ${code}${reason ? `: ${reason}` : ''})`,
       );
+      this.emitError(failedBeforeSessionReady ? markInitialSttError(error) : error);
     }
     if (wasStarted) this.maybeStartNext();
   }
@@ -733,6 +748,20 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     }
   }
 
+  private emitFinal(text: string, conn: SttConnection | null = null): void {
+    if (this.closed) return;
+    if (conn) {
+      if (conn.failed || conn.suppressOutput) return;
+      conn.finalEmitted = true;
+    }
+    const utteranceId = String(++this.utteranceCounter);
+    try {
+      this.callbacks.onFinal(text, { utteranceId });
+    } catch (err) {
+      this.emitError(toError(err));
+    }
+  }
+
   private emitError(err: Error): void {
     try {
       this.callbacks.onError?.(err);
@@ -759,6 +788,27 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     this.clearStartTimer(conn);
     this.clearFinishTimer(conn);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Config validation (eagerly checked by the voice gateway before opening a call)
+// ---------------------------------------------------------------------------
+
+export function validateQwenRealtimeSTTConfig(config: StreamingSTTProviderConfig): void {
+  const apiKey = asNonEmptyString(config.apiKey);
+  if (!apiKey) throw new Error('Qwen realtime STT requires an apiKey');
+  const model = asNonEmptyString(config.model);
+  if (!model) throw new Error('Qwen realtime STT requires a model');
+  const configuredSampleRate: unknown = config.sampleRate;
+  if (
+    configuredSampleRate !== undefined &&
+    configuredSampleRate !== null &&
+    configuredSampleRate !== '' &&
+    readPositiveNumber(configuredSampleRate) === undefined
+  ) {
+    throw new Error('Qwen realtime STT requires a positive sampleRate');
+  }
+  resolveRealtimeEndpoint(config, model);
 }
 
 // ---------------------------------------------------------------------------

@@ -222,16 +222,23 @@ export class SileroFrameProcessor {
 export class EmbeddedVadSession {
   private readonly processor: SileroFrameProcessor;
   private readonly detector: VadStateMachine;
+  private closed = false;
 
   constructor(
     private readonly engine: SileroEngine,
     private readonly options: ServerVadOptions,
+    private readonly onClose?: (session: EmbeddedVadSession) => void,
   ) {
     this.processor = new SileroFrameProcessor(engine);
     this.detector = new VadStateMachine(options);
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   async pushPcm(frame: Buffer): Promise<VadTransition[]> {
+    if (this.closed) return [];
     const probs = await this.processor.pushPcm(frame);
     const transitions: VadTransition[] = [];
     for (const prob of probs) {
@@ -241,16 +248,24 @@ export class EmbeddedVadSession {
   }
 
   setMode(mode: 'normal' | 'bargeIn'): void {
+    if (this.closed) return;
     this.detector.setMode(mode);
   }
 
   reset(): void {
+    if (this.closed) return;
     this.processor.reset();
     this.detector.reset();
   }
 
   close(): void {
-    /* engine is shared among sessions; the worker owns its lifecycle */
+    if (this.closed) return;
+    this.closed = true;
+    // The engine is shared across embedded sessions and owned by the worker
+    // client; a session close only releases its own inference/detector state.
+    this.processor.reset();
+    this.detector.reset();
+    this.onClose?.(this);
   }
 
   getStats(): VadWorkerStats {

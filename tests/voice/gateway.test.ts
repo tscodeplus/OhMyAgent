@@ -73,7 +73,6 @@ function makeConfig(voiceModelRef = ''): any {
         speakQuestions: true,
         speakApprovalNotice: true,
         answerQuestionsByVoice: 'options',
-        voiceApproval: false,
       },
       stt: { provider: 'mock', model: 'mock-stt' },
       tts: { provider: 'mock', sampleRate: 24000 },
@@ -553,6 +552,7 @@ function makeUpgradeHarness(app: ReturnType<typeof Fastify>): UpgradeHarness {
 describe('voice routes', () => {
   let app: ReturnType<typeof Fastify>;
   let currentConfig: any;
+  let configError: Error | undefined;
   let db: any;
   let projectStore: any;
   let voiceService: any;
@@ -563,6 +563,7 @@ describe('voice routes', () => {
     process.env.WEBUI_TOKEN = TEST_TOKEN;
     resetWebUIToken();
     currentConfig = { voice: undefined };
+    configError = undefined;
     db = {
       prepare: vi.fn(() => ({
         get: vi.fn((sessionId: string) =>
@@ -578,7 +579,10 @@ describe('voice routes', () => {
     app.addHook('onRequest', webuiAuthHook);
     registerVoiceRoutes(app, {
       voiceService: voiceService as any,
-      getConfig: () => currentConfig,
+      getConfig: () => {
+        if (configError) throw configError;
+        return currentConfig;
+      },
       projectStore: projectStore as any,
       db,
       logger: silentLogger,
@@ -642,6 +646,78 @@ describe('voice routes', () => {
     expect(body).not.toContain('apiKey');
   });
 
+  it('GET /api/voice/status reports enabled only when both STT and TTS are configured', async () => {
+    currentConfig = {
+      voice: {
+        enabled: true,
+        stt: { provider: 'mock', model: 'stt-model' },
+      },
+    };
+    const noTts = await app.inject({
+      method: 'GET',
+      url: '/api/voice/status',
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(noTts.statusCode).toBe(200);
+    expect(noTts.json()).toMatchObject({
+      enabled: false,
+      capabilities: {
+        sttConfigured: true,
+        ttsConfigured: false,
+        voiceApproval: false,
+      },
+    });
+
+    currentConfig = {
+      voice: {
+        enabled: true,
+        tts: { provider: 'mock', sampleRate: 24000 },
+      },
+    };
+    const noStt = await app.inject({
+      method: 'GET',
+      url: '/api/voice/status',
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(noStt.statusCode).toBe(200);
+    expect(noStt.json()).toMatchObject({
+      enabled: false,
+      capabilities: {
+        sttConfigured: false,
+        ttsConfigured: true,
+        voiceApproval: false,
+      },
+    });
+
+    currentConfig = {
+      voice: {
+        enabled: false,
+        stt: { provider: 'mock', model: 'stt-model' },
+        tts: { provider: 'mock', sampleRate: 24000 },
+      },
+    };
+    const disabled = await app.inject({
+      method: 'GET',
+      url: '/api/voice/status',
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(disabled.json()).toMatchObject({
+      enabled: false,
+      capabilities: { sttConfigured: true, ttsConfigured: true },
+    });
+  });
+
+  it('GET /api/voice/status falls back to disabled when live config throws', async () => {
+    configError = new Error('broken config');
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/voice/status',
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ enabled: false });
+  });
+
   it('Ignores upgrade requests for other paths (leaves Vite HMR / /ws untouched)', () => {
     const { listener, socket, request } = makeUpgradeHarness(app);
     listener(request('/webui/@vite/client'), socket, Buffer.alloc(0));
@@ -701,6 +777,44 @@ describe('voice routes', () => {
       Buffer.alloc(0),
     );
     expect(socket.write.mock.calls.at(-1)![0]).toContain('session_not_found');
+  });
+
+  it('rejects with 500 instead of throwing when live config read fails in the upgrade listener', () => {
+    currentConfig = {
+      voice: { enabled: true, stt: { provider: 'mock' }, tts: { provider: 'mock' } },
+    };
+    configError = new Error('broken config');
+    const { listener, socket, request } = makeUpgradeHarness(app);
+    expect(() =>
+      listener(
+        request(`${VOICE_WS_PATH}?token=${TEST_TOKEN}&projectId=proj-1&sessionId=sess-1`),
+        socket,
+        Buffer.alloc(0),
+      ),
+    ).not.toThrow();
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('500 Internal Server Error');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('internal_error');
+    expect(socket.destroy).toHaveBeenCalled();
+  });
+
+  it('rejects with 500 instead of throwing when project lookup fails in the upgrade listener', () => {
+    currentConfig = {
+      voice: { enabled: true, stt: { provider: 'mock' }, tts: { provider: 'mock' } },
+    };
+    projectStore.getById = vi.fn(() => {
+      throw new Error('sqlite busy');
+    });
+    const { listener, socket, request } = makeUpgradeHarness(app);
+    expect(() =>
+      listener(
+        request(`${VOICE_WS_PATH}?token=${TEST_TOKEN}&projectId=proj-1&sessionId=sess-1`),
+        socket,
+        Buffer.alloc(0),
+      ),
+    ).not.toThrow();
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('500 Internal Server Error');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('internal_error');
+    expect(socket.destroy).toHaveBeenCalled();
   });
 
   it('rejects a cross-project session and an already-active call clearly', () => {

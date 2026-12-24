@@ -184,4 +184,38 @@ describe('FillerScheduler', () => {
     vi.advanceTimersByTime(5000);
     expect(emitted).toHaveLength(0);
   });
+
+  it('suppresses tool, progress and retry fillers once answer text has started', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900); // first thinking filler = 1
+    expect(emitted).toHaveLength(1);
+    scheduler.onSpeakableText();
+    scheduler.onPhase('tool', 'bash');
+    scheduler.onToolStart('web_search');
+    scheduler.onRetry();
+    vi.advanceTimersByTime(30_000);
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('does not start a new progress timer after an answer interrupted tool progress', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900); // first filler = 1
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(12_000); // progress = 2
+    expect(emitted).toHaveLength(2);
+    scheduler.onSpeakableText();
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(24_000);
+    expect(emitted).toHaveLength(2);
+  });
+
+  it('suppresses an already pending first filler and retry after answer starts', () => {
+    scheduler.startTurn();
+    scheduler.onToolStart('bash');
+    vi.advanceTimersByTime(300);
+    scheduler.onSpeakableText();
+    scheduler.onRetry();
+    vi.advanceTimersByTime(30_000);
+    expect(emitted).toHaveLength(0);
+  });
 });

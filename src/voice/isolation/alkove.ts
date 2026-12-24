@@ -19,13 +19,37 @@ import type {
 import type { VoiceLogger } from '../types.js';
 
 const SAMPLE_RATE = 16000;
+const DEFAULT_FOCUS_STRENGTH = 0.5;
+/** Bound the input queue to ~5 s of 16 kHz mono audio so stalled inference cannot grow memory unbounded. */
+const MAX_QUEUED_SAMPLES = SAMPLE_RATE * 5;
+
+interface AlkoveFocusConfig {
+  voiceprint?: unknown;
+  strength?: number;
+  lowPower?: boolean;
+  whispers?: boolean;
+}
+
+interface AlkoveCueConfig {
+  confidence?: number;
+  exitConfidence?: number;
+  startSecs?: number;
+  stopSecs?: number;
+}
+
+interface AlkoveStreamOptions {
+  focus?: boolean | AlkoveFocusConfig;
+  cue?: boolean | AlkoveCueConfig;
+  normalize?: boolean;
+  rate?: number;
+}
 
 interface AlkoveModule {
   Alkove: {
     configure(config: { models?: Record<string, Uint8Array> }): void;
     stream(
       source: AsyncIterable<Float32Array>,
-      options: { focus?: boolean; cue?: boolean; rate?: number },
+      options: AlkoveStreamOptions,
     ): AsyncGenerator<{
       audio?: Float32Array;
       speech?: Array<{ start: number; end: number }>;
@@ -121,18 +145,42 @@ async function loadAlkove(logger?: VoiceLogger): Promise<AlkoveModule> {
 
 class PcmInputQueue implements AsyncIterable<Float32Array> {
   private readonly queue: Float32Array[] = [];
+  private queuedSamples = 0;
   private waiter?: (result: IteratorResult<Float32Array>) => void;
   private closed = false;
 
-  push(samples: Float32Array): void {
-    if (this.closed || samples.length === 0) return;
+  constructor(private readonly maxQueuedSamples: number) {}
+
+  get pendingFrames(): number {
+    return this.queue.length;
+  }
+
+  get pendingSamples(): number {
+    return this.queuedSamples;
+  }
+
+  /** Returns false when accepting the frame would exceed the queue bound. */
+  push(samples: Float32Array): boolean {
+    if (this.closed || samples.length === 0) return true;
     if (this.waiter) {
       const waiter = this.waiter;
       this.waiter = undefined;
       waiter({ value: samples, done: false });
-      return;
+      return true;
+    }
+    if (this.maxQueuedSamples > 0 && this.queuedSamples + samples.length > this.maxQueuedSamples) {
+      return false;
     }
     this.queue.push(samples);
+    this.queuedSamples += samples.length;
+    return true;
+  }
+
+  /** Drop buffered frames and close the stream (used when degrading). */
+  discard(): void {
+    this.queue.length = 0;
+    this.queuedSamples = 0;
+    this.close();
   }
 
   close(): void {
@@ -149,7 +197,10 @@ class PcmInputQueue implements AsyncIterable<Float32Array> {
     return {
       next: (): Promise<IteratorResult<Float32Array>> => {
         const value = this.queue.shift();
-        if (value) return Promise.resolve({ value, done: false });
+        if (value) {
+          this.queuedSamples = Math.max(0, this.queuedSamples - value.length);
+          return Promise.resolve({ value, done: false });
+        }
         if (this.closed) {
           return Promise.resolve({ value: undefined as unknown as Float32Array, done: true });
         }
@@ -159,6 +210,73 @@ class PcmInputQueue implements AsyncIterable<Float32Array> {
       },
     };
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function clampStrength(value: unknown): number | undefined {
+  const n = finiteNumber(value);
+  if (n === undefined) return undefined;
+  return Math.max(0, Math.min(1, n));
+}
+
+/**
+ * Map session options onto Alkove's `stream` ProcessOptions.
+ *
+ * Passthrough mapping (`options` is generic config data):
+ * - `strength` (session) -> `focus.strength`; falls back to
+ *   `options.focus.strength`, then 0.5. Always bounded to 0..1.
+ * - `voiceprint` -> `focus.voiceprint` (nested `options.focus.voiceprint` wins,
+ *   then top-level `options.voiceprint`, then the session `voiceprint`).
+ * - `options.focus.lowPower` / `options.focus.whispers` (booleans) -> focus.
+ * - `options.cue`: boolean or partial `{ confidence, exitConfidence, startSecs,
+ *   stopSecs }` (numeric fields only); defaults to `true`.
+ * - `options.normalize` (boolean) -> normalize.
+ * - `rate` is always pinned to the 16 kHz capture format and `focus` is always
+ *   enabled as an object; arbitrary/unknown keys are ignored so options cannot
+ *   override the rate or disable focus.
+ */
+function buildAlkoveStreamOptions(session: AudioIsolationSessionOptions): AlkoveStreamOptions {
+  const passthrough = isRecord(session.options) ? session.options : {};
+  const rawFocus = isRecord(passthrough.focus) ? passthrough.focus : {};
+  const strength =
+    clampStrength(session.strength) ?? clampStrength(rawFocus.strength) ?? DEFAULT_FOCUS_STRENGTH;
+  const focus: AlkoveFocusConfig = { strength };
+  const voiceprint = rawFocus.voiceprint ?? passthrough.voiceprint ?? session.voiceprint;
+  if (voiceprint !== undefined && voiceprint !== null) focus.voiceprint = voiceprint;
+  if (typeof rawFocus.lowPower === 'boolean') focus.lowPower = rawFocus.lowPower;
+  if (typeof rawFocus.whispers === 'boolean') focus.whispers = rawFocus.whispers;
+
+  let cue: boolean | AlkoveCueConfig = true;
+  if (typeof passthrough.cue === 'boolean') {
+    cue = passthrough.cue;
+  } else if (isRecord(passthrough.cue)) {
+    const cueRecord = passthrough.cue;
+    const filtered: AlkoveCueConfig = {};
+    const confidence = finiteNumber(cueRecord.confidence);
+    if (confidence !== undefined) filtered.confidence = confidence;
+    const exitConfidence = finiteNumber(cueRecord.exitConfidence);
+    if (exitConfidence !== undefined) filtered.exitConfidence = exitConfidence;
+    const startSecs = finiteNumber(cueRecord.startSecs);
+    if (startSecs !== undefined) filtered.startSecs = startSecs;
+    const stopSecs = finiteNumber(cueRecord.stopSecs);
+    if (stopSecs !== undefined) filtered.stopSecs = stopSecs;
+    if (Object.keys(filtered).length > 0) cue = filtered;
+  }
+
+  const options: AlkoveStreamOptions = {
+    focus,
+    cue,
+    rate: SAMPLE_RATE,
+  };
+  if (typeof passthrough.normalize === 'boolean') options.normalize = passthrough.normalize;
+  return options;
 }
 
 function pcm16ToFloat32(frame: Buffer): Float32Array {
@@ -180,7 +298,7 @@ function float32ToPcm16(samples: Float32Array): Buffer {
 }
 
 class AlkoveIsolationSession implements AudioIsolationSession {
-  private readonly input = new PcmInputQueue();
+  private readonly input = new PcmInputQueue(MAX_QUEUED_SAMPLES);
   private readonly consumer: Promise<void>;
   private closed = false;
   private degraded = false;
@@ -203,12 +321,11 @@ class AlkoveIsolationSession implements AudioIsolationSession {
 
   private async consume(alkove: AlkoveModule): Promise<void> {
     try {
-      const stream = alkove.Alkove.stream(this.input, {
-        focus: true,
-        cue: true,
-        rate: SAMPLE_RATE,
-      });
+      const stream = alkove.Alkove.stream(this.input, buildAlkoveStreamOptions(this.options));
       for await (const part of stream) {
+        // Degraded mode forwards raw frames directly; stop emitting processed
+        // audio so the output order stays sane.
+        if (this.degraded) break;
         if (this.closed && !part.audio?.length) continue;
         const audio = part.audio;
         if (!audio || audio.length === 0) continue;
@@ -223,10 +340,26 @@ class AlkoveIsolationSession implements AudioIsolationSession {
         }
       }
     } catch (err) {
+      const wasDegraded = this.degraded;
       this.degraded = true;
-      this.options.logger?.warn?.('Alkove isolation stream failed; falling back to raw PCM', err);
+      if (!wasDegraded) {
+        // The failed stream will never drain its input queue; drop it and pass
+        // subsequent frames through raw.
+        this.input.discard();
+        this.options.logger?.warn?.('Alkove isolation stream failed; falling back to raw PCM', err);
+      }
       // Any further input chunks are passed through raw in pushPcm(); buffered
       // audio in this failed stream cannot be recovered.
+    }
+  }
+
+  private emitRaw(frame: Buffer): void {
+    this.stats.framesOut++;
+    this.stats.bytesOut += frame.length;
+    try {
+      this.options.onAudio(frame);
+    } catch (err) {
+      this.options.logger?.warn?.('Voice isolation onAudio callback failed', err);
     }
   }
 
@@ -236,12 +369,23 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     this.stats.framesIn++;
     this.stats.bytesIn += frame.length;
     if (this.degraded) {
-      this.options.onAudio(frame);
+      this.emitRaw(frame);
       return;
     }
     const samples = pcm16ToFloat32(frame);
     if (samples.length === 0) return;
-    this.input.push(samples);
+    if (!this.input.push(samples)) {
+      const queuedFrames = this.input.pendingFrames;
+      const queuedSamples = this.input.pendingSamples;
+      this.input.discard();
+      this.degraded = true;
+      this.options.logger?.warn?.(
+        'Alkove isolation input queue overflow; falling back to raw PCM',
+        { queuedFrames, queuedSamples, maxQueuedSamples: MAX_QUEUED_SAMPLES },
+      );
+      // The overflow frame and all subsequent frames pass through untouched.
+      this.emitRaw(frame);
+    }
   }
 
   async close(): Promise<void> {

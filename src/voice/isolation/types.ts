@@ -12,6 +12,17 @@ export interface AudioIsolationSessionOptions {
   sampleRate: number;
   language?: string;
   voiceprint?: string;
+  /**
+   * Target-speaker separation strength (0..1). Providers map this to their
+   * focus/denoise control; Alkove defaults to 0.5 when omitted.
+   */
+  strength?: number;
+  /**
+   * Provider-specific passthrough options (e.g. Alkove `focus`/`cue` settings).
+   * Providers filter known keys and must not let these override the capture
+   * rate or core focus behavior; unknown keys are ignored.
+   */
+  options?: Record<string, unknown>;
   /** Processed PCM16LE mono at `sampleRate`, delivered in order. */
   onAudio: (pcm: Buffer) => void;
   logger?: VoiceLogger;
