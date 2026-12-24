@@ -23,11 +23,20 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function workerScriptUrl(): URL {
-  // Compiled build loads dist/src/voice/vad/worker.js next to this file. In tsx
-  // dev the same URL has no .js file, so the client cleanly falls back to its
-  // shared in-process engine until a build exists.
-  return new URL('./worker.js', import.meta.url);
+function resolveWorkerEntrypoint(): URL {
+  // A compiled build ships worker.js next to this file. In tsx dev there is
+  // no .js file in src/, so use the tiny loader that imports the TS worker
+  // through tsx. Keeping VAD off the gateway's event loop matters: the
+  // in-process WASM fallback competes with target-speaker isolation and can
+  // fall behind realtime audio during dev calls.
+  const compiled = new URL('./worker.js', import.meta.url);
+  if (existsSync(fileURLToPath(compiled))) return compiled;
+  const devLoader = new URL('./worker-loader.mjs', import.meta.url);
+  if (existsSync(fileURLToPath(devLoader))) return devLoader;
+  throw new Error(
+    `VAD worker script not found next to ${fileURLToPath(import.meta.url)} ` +
+      '(expected worker.js or worker-loader.mjs)',
+  );
 }
 
 function emptyStats(backend: VadWorkerStats['backend'] = 'unknown'): VadWorkerStats {
@@ -74,14 +83,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       this.worker = undefined;
       this.rejectAllPending(new Error('VAD worker restarted'));
     }
-    const scriptUrl = workerScriptUrl();
-    if (!existsSync(fileURLToPath(scriptUrl))) {
-      // tsx dev runs from src/ where only worker.ts exists. Avoid spawning a
-      // worker that deterministically fails with ERR_MODULE_NOT_FOUND and an
-      // extra error/exit round-trip before the in-process fallback starts.
-      throw new Error(`VAD worker script not found: ${fileURLToPath(scriptUrl)}`);
-    }
-    const worker = new Worker(scriptUrl);
+    const worker = new Worker(resolveWorkerEntrypoint());
     this.worker = worker;
     this.initModelPath = modelPath;
     worker.on('message', (msg: { id?: number; ok?: boolean; result?: unknown; error?: string }) => {
@@ -223,8 +225,8 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       this.workerDisabled = true;
       // Warm the in-process Silero engine at boot too. Without this the first
       // voice call pays the ONNX/WASM model load (often >1s) after the user
-      // clicks the call button, even though the worker prewarm already failed
-      // deterministically (e.g. tsx dev without worker.js).
+      // clicks the call button when the worker cannot start (e.g. bundled
+      // runtime without the dev loader).
       try {
         await this.ensureEmbeddedEngine(modelPath);
       } catch (fallbackErr) {
@@ -344,6 +346,10 @@ class RemoteVadSession implements ServerVadSession {
     }
   }
 
+  get inProcess(): boolean {
+    return Boolean(this.embedded);
+  }
+
   async pushPcm(frame: Buffer): Promise<VadTransition[]> {
     if (this.closed) return [];
     if (this.embedded) return this.embedded.pushPcm(frame);
@@ -426,4 +432,5 @@ export function createServerVadWorkerClient(
 /** Exported for tests. */
 export { ServerVadWorkerClientImpl, RemoteVadSession };
 /** Expose path helper for scripts that need to remote-place assets. */
-export const vadWorkerModulePath = (): string => path.resolve(fileURLToPath(workerScriptUrl()));
+export const vadWorkerModulePath = (): string =>
+  path.resolve(fileURLToPath(resolveWorkerEntrypoint()));

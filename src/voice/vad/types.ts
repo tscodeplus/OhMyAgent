@@ -41,6 +41,8 @@ export interface VadWorkerStats {
 }
 
 export interface ServerVadSession {
+  /** True when inference runs on the gateway thread and must yield between chunks. */
+  readonly inProcess?: boolean;
   pushPcm(frame: Buffer): Promise<VadTransition[]>;
   setMode(mode: 'normal' | 'bargeIn'): Promise<void> | void;
   reset(): Promise<void> | void;

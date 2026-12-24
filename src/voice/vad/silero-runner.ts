@@ -220,6 +220,7 @@ export class SileroFrameProcessor {
 
 /** In-process session used by embedded fallback and tests. */
 export class EmbeddedVadSession {
+  readonly inProcess = true;
   private readonly processor: SileroFrameProcessor;
   private readonly detector: VadStateMachine;
   private closed = false;

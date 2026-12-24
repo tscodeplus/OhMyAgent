@@ -717,20 +717,24 @@ export class VoiceCallSession {
       if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
       if (!this.vadSession) return;
       const vad = this.vadSession;
-      this.vadChain = this.vadChain
-        .then(async () => {
-          const transitions = await vad.pushPcm(chunk);
-          for (const transition of transitions) this.handleVadTransition(transition);
-        })
-        // In-process WASM VAD runs on the event-loop thread. A queued chain of
-        // promises resolving through WASM inference can starve timers and I/O
-        // (including the semantic endpoint timer and provider responses); yield
-        // to a macrotask between chunks so timers and sockets keep progressing.
-        .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
-        .catch((err) => {
-          this.logger?.warn?.('voice server VAD push failed', err);
-          this.metrics.recordError('vad_error');
-        });
+      const push = this.vadChain.then(async () => {
+        const transitions = await vad.pushPcm(chunk);
+        for (const transition of transitions) this.handleVadTransition(transition);
+      });
+      // In-process WASM VAD runs on the event-loop thread. A queued chain of
+      // promises resolving through WASM inference can starve timers and I/O
+      // (including the semantic endpoint timer and provider responses); yield
+      // to a macrotask between chunks so timers and sockets keep progressing.
+      // Remote worker requests already yield via IPC — an extra setImmediate
+      // per chunk throttles VAD under heavy isolation CPU load and lets the
+      // audio queue fall behind realtime (dropping late utterances on hangup).
+      const paced = vad.inProcess
+        ? push.then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+        : push;
+      this.vadChain = paced.catch((err) => {
+        this.logger?.warn?.('voice server VAD push failed', err);
+        this.metrics.recordError('vad_error');
+      });
       return;
     }
     this.armUtteranceTimer();

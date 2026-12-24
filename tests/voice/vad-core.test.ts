@@ -220,11 +220,11 @@ describe('Silero ONNX engine + worker client', () => {
     await client.dispose();
   }, 20_000);
 
-  it('prewarm warms the embedded fallback when the worker is unavailable', async () => {
-    const client = createServerVadWorkerClient({ forceBackend: 'wasm' });
+  it('prewarm warms the in-process fallback engine when forced in-process', async () => {
+    const client = createServerVadWorkerClient({ inProcess: true, forceBackend: 'wasm' });
     await client.prewarm?.();
-    // In tsx/vitest the worker script is absent, so prewarm must load the
-    // in-process engine up front instead of leaving it for the first call.
+    // Prewarm must load the in-process engine up front instead of leaving it
+    // for the first call.
     const stats = await client.getStats?.();
     expect(stats?.backend).toBe('wasm');
     await client.dispose();
