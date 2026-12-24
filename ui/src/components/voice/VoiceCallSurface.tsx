@@ -206,10 +206,7 @@ export default function VoiceCallSurface({
             className="no-min-tap inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
           >
             <MessageSquare size={12} className="shrink-0" aria-hidden="true" />
-            <span className="hidden whitespace-nowrap min-[360px]:inline">
-              {t('voice.backToChat')}
-            </span>
-            <span className="whitespace-nowrap min-[360px]:hidden">{t('voice.chatShort')}</span>
+            <span className="hidden whitespace-nowrap sm:inline">{t('voice.backToChat')}</span>
           </button>
         </div>
       </div>
