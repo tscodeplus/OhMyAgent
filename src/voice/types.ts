@@ -161,6 +161,12 @@ export interface VoicePttStartMessage {
 
 export interface VoicePttEndMessage {
   type: 'ptt.end';
+  /**
+   * Client-side reason the hold was released (pointerup / pointercancel /
+   * pointerleave / lostpointercapture / blur / keyup). Diagnostic only;
+   * absent on older clients and non-pointer releases.
+   */
+  source?: string;
 }
 
 export interface VoiceCallEndMessage {

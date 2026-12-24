@@ -215,6 +215,13 @@ export const voiceSectionSchema = z
      */
     uplinkMode: z.enum(['continuous', 'gated']).default('continuous'),
     maxUtteranceMs: z.coerce.number().int().positive().default(60000),
+    /**
+     * Independent hard cap for a held push-to-talk turn. While PTT is held,
+     * VAD endpointing is suppressed, so the short free-talk `maxUtteranceMs`
+     * safety cap would otherwise force-release a long hold at ~60s. Defaults
+     * to 30 min, aligned with `maxCallSeconds` (the whole call's hard ceiling).
+     */
+    pttMaxUtteranceMs: z.coerce.number().int().positive().default(1_800_000),
     idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
     maxCallSeconds: z.coerce.number().int().positive().default(1800),
     /**

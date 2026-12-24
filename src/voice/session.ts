@@ -778,10 +778,15 @@ export class VoiceCallSession {
         if (!this.requireStarted()) return;
         this.startPushToTalk();
         return;
-      case 'ptt.end':
+      case 'ptt.end': {
         if (!this.requireStarted()) return;
-        this.endPushToTalk();
+        // Diagnostic release source from the held button (pointerup /
+        // pointercancel / pointerleave / lostpointercapture / blur / keyup).
+        // Older clients omit it; undefined means a programmatic/legacy release.
+        const source = typeof raw.source === 'string' ? raw.source : undefined;
+        this.endPushToTalk(source);
         return;
+      }
       case 'barge_in':
         if (this.disposed) return;
         this.handleBargeIn('barge_in');
@@ -1945,6 +1950,13 @@ export class VoiceCallSession {
     this.pttCount++;
     this.metrics.inc('pttUtterances');
     this.touchActivity();
+    // Discard any normal/VAD utterance timer armed before the hold: free talk
+    // may already have serverSttOpen plus a 60s timer running. Without this,
+    // armUtteranceTimer() below no-ops on the existing timer and the held PTT
+    // would still be force-released at the free-talk cap. Reset the start
+    // timestamp too so the PTT budget counts from the press, not the VAD onset.
+    this.clearUtteranceTimer();
+    this.utteranceStartedAt = undefined;
     this.logger?.debug?.('voice PTT start', {
       serverVad: this.serverVadActive,
       state: this.state,
@@ -1963,11 +1975,18 @@ export class VoiceCallSession {
     this.armUtteranceTimer();
   }
 
-  private endPushToTalk(): void {
+  private endPushToTalk(source?: string): void {
     if (!this.pttActive) return;
+    const releaseSource = source ?? 'client';
+    const heldMs = this.utteranceStartedAt ? Date.now() - this.utteranceStartedAt : undefined;
     this.pttActive = false;
     this.speechEndTs = Date.now();
-    this.logger?.debug?.('voice PTT end', {
+    // Info-level with the source in the message text: on-device Termux logs
+    // (svlogd + pino) are the only view for a phone PWA with no devtools, and
+    // debug structured fields are not reliably rendered through svlogd.
+    this.logger?.info?.(`voice PTT end source=${releaseSource} heldMs=${heldMs ?? '?'}`, {
+      source: releaseSource,
+      heldMs,
       serverVad: this.serverVadActive,
       heldChars: this.pttHeldText.length,
       state: this.state,
@@ -2946,7 +2965,13 @@ export class VoiceCallSession {
 
   private maxInputCaptureBytes(): number {
     const sampleRate = this.inputFormat.sampleRate || 16000;
-    const ms = Math.max(0, this.deps.config.maxUtteranceMs) + INPUT_CAPTURE_GRACE_MS;
+    // While PTT is held the utterance may run to the long PTT budget; size the
+    // capture/history buffer for that so a long hold is not truncated at the
+    // free-talk 60s cap. Normal VAD utterances keep the shorter limit.
+    const activeCapMs = this.pttActive
+      ? Math.max(this.deps.config.maxUtteranceMs, this.deps.config.pttMaxUtteranceMs)
+      : this.deps.config.maxUtteranceMs;
+    const ms = Math.max(0, activeCapMs) + INPUT_CAPTURE_GRACE_MS;
     return Math.max(1, Math.round((ms / 1000) * sampleRate * 2));
   }
 
@@ -3167,7 +3192,13 @@ export class VoiceCallSession {
     if (this.disposed || !this.started) return;
     if (this.utteranceStartedAt === undefined) this.utteranceStartedAt = Date.now();
     if (this.utteranceTimer) return;
-    const ms = this.deps.config.maxUtteranceMs;
+    // A held PTT turn gets its own long budget (default 30 min, matching the
+    // max call length); free-talk/server-VAD utterances keep the short
+    // maxUtteranceMs safety cap. pttActive is already true when the PTT onset
+    // arms this timer, including the re-arm after startPushToTalk resets it.
+    const ms = this.pttActive
+      ? this.deps.config.pttMaxUtteranceMs
+      : this.deps.config.maxUtteranceMs;
     if (!(ms > 0)) return;
     this.utteranceTimer = setTimeout(() => {
       this.utteranceTimer = undefined;
@@ -3186,7 +3217,7 @@ export class VoiceCallSession {
         // A held PTT must be released too, otherwise the next VAD/PTT onset
         // stays gated by pttActive. endPushToTalk emits speech.end so the
         // client can release its held button/UI state as well.
-        this.endPushToTalk();
+        this.endPushToTalk('max_utterance_timeout');
         return;
       }
       if (this.serverVadActive) {

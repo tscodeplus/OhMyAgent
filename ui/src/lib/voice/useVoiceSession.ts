@@ -336,14 +336,20 @@ export function useVoiceSession({
     sendClientMessage({ type: 'speech.end' });
   }, [sendClientMessage]);
 
-  const pttEnd = useCallback(() => {
-    if (!pttActiveRef.current) return;
-    pttActiveRef.current = false;
-    if (mountedRef.current) setPttActiveState(false);
-    uplinkGateRef.current?.endUtterance();
-    sendClientMessage({ type: 'ptt.end' });
-    console.debug('[voice] pttEnd → ptt.end sent');
-  }, [sendClientMessage]);
+  const pttEnd = useCallback(
+    (source?: string) => {
+      if (!pttActiveRef.current) return;
+      const releaseSource = source ?? 'client';
+      pttActiveRef.current = false;
+      if (mountedRef.current) setPttActiveState(false);
+      uplinkGateRef.current?.endUtterance();
+      // Only attach the diagnostic source when the UI supplied one, so a plain
+      // programmatic release keeps the exact legacy { type: 'ptt.end' } payload.
+      sendClientMessage(source ? { type: 'ptt.end', source } : { type: 'ptt.end' });
+      console.debug('[voice] pttEnd → ptt.end sent', { source: releaseSource });
+    },
+    [sendClientMessage],
+  );
 
   const pttStart = useCallback(() => {
     if (

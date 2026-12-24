@@ -89,7 +89,7 @@ interface VoiceCallSurfaceProps {
   onStart?: () => void;
   onTogglePttMode?: () => void;
   onPttStart?: () => void;
-  onPttEnd?: () => void;
+  onPttEnd?: (source?: string) => void;
 }
 
 /** Errors that a manual retry cannot fix; they stay informational. */
@@ -329,26 +329,26 @@ export default function VoiceCallSurface({
               }}
               onPointerUp={() => {
                 console.debug('[voice] hold pointerup → pttEnd');
-                onPttEnd?.();
+                onPttEnd?.('pointerup');
               }}
               onPointerCancel={() => {
                 // Browser/gesture interruption (system gesture, scroll, focus
                 // loss) cancels the hold without a pointerup; log it because it
                 // is a prime suspect for "releases by itself while still held".
                 console.warn('[voice] hold pointercancel → pttEnd (browser interrupted the hold)');
-                onPttEnd?.();
+                onPttEnd?.('pointercancel');
               }}
               onPointerLeave={() => {
                 console.debug('[voice] hold pointerleave → pttEnd');
-                onPttEnd?.();
+                onPttEnd?.('pointerleave');
               }}
               onLostPointerCapture={() => {
                 console.debug('[voice] hold lostpointercapture → pttEnd');
-                onPttEnd?.();
+                onPttEnd?.('lostpointercapture');
               }}
               onBlur={() => {
                 console.debug('[voice] hold blur → pttEnd');
-                onPttEnd?.();
+                onPttEnd?.('blur');
               }}
               onKeyDown={(event) => {
                 if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
@@ -359,7 +359,7 @@ export default function VoiceCallSurface({
               onKeyUp={(event) => {
                 if (event.key === ' ' || event.key === 'Enter') {
                   event.preventDefault();
-                  onPttEnd?.();
+                  onPttEnd?.('keyup');
                 }
               }}
               onContextMenu={(event) => event.preventDefault()}
