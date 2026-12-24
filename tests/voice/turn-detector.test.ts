@@ -34,6 +34,11 @@ describe('semantic endpoint / interruption policy', () => {
       action: 'finalize',
       reason: 'terminal',
     });
+    // ASR punctuation at a mid-sentence pause must not defeat the semantic wait.
+    expect(evaluateEndpoint({ ...base, text: '我想问一下然后。' })).toEqual({
+      action: 'wait',
+      reason: 'incomplete_connector',
+    });
     expect(evaluateEndpoint({ ...base, text: '你好吗' })).toEqual({
       action: 'finalize',
       reason: 'terminal',

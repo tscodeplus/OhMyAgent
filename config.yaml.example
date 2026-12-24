@@ -752,7 +752,7 @@ channels:
 #   enabled: false
 #   mode: cascade                  # only cascade is implemented
 #   language: zh-CN
-#   endpointSilenceMs: 400          # trailing silence before speech.end
+#   endpointSilenceMs: 800          # trailing silence before speech.end
 #   minSpeechMs: 200                # onset confirmation before speech.start
 #   uplinkPrerollMs: 320            # local pre-roll flushed on speech onset (no silent upload)
 #   uplinkMode: continuous          # server VAD requires continuous upload; gated = local RMS (server + gated is rejected)
@@ -763,7 +763,7 @@ channels:
 #     threshold: 0.5
 #     exitThreshold: 0.35
 #     minSpeechMs: 120
-#     endpointSilenceMs: 300
+#     endpointSilenceMs: 800
 #     prerollMs: 320
 #     bargeInThreshold: 0.65
 #     bargeInMinSpeechMs: 350

@@ -252,6 +252,49 @@ describe('server VAD mode', () => {
     expect(ws.ofType('asr.final')).toHaveLength(1);
   });
 
+  it('keeps one utterance when speech resumes during the semantic endpoint wait', async () => {
+    const { session, stt, vad, ws } = makeCall();
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.partial('我想查一下然后');
+
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 800,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.endCalls).toBe(0);
+
+    // The speaker resumes before maxEndpointSilenceMs: cancel the pending
+    // endpoint and keep streaming into the same STT utterance instead of
+    // splitting the sentence into two turns.
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 500,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick(260);
+    expect(stt.session.endCalls).toBe(0);
+    expect(stt.session.pushed.length).toBeGreaterThanOrEqual(3);
+    expect(ws.ofType('speech.start').length).toBe(2);
+    expect(ws.ofType('speech.end')).toHaveLength(1);
+  });
+
   it('supports push-to-talk start/end in server mode and mutes cancel pending speech', async () => {
     const { session, ws, vad, stt, runner, metrics } = makeCall();
     await start(session);

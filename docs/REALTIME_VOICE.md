@@ -259,8 +259,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   pin). A fast flash model with `low` thinking gives a much shorter first-token
   latency than a slow reasoning model.
 - **Endpointing**: `voice.endpointSilenceMs` (client VAD trailing silence before
-  `speech.end`, default 500, tuned example 400) trades endpoint latency against
-  cutting off a speaker who pauses mid-sentence. `voice.minSpeechMs` (onset
+  `speech.end`, default 500) trades endpoint latency against cutting off a
+  speaker who pauses mid-sentence; `voice.vad.endpointSilenceMs` is the
+  authoritative server-VAD equivalent (default 300, current tuning 800 to keep
+  short mid-sentence pauses in the same utterance). `voice.minSpeechMs` (onset
   confirmation before `speech.start`, default 200) filters short clicks; for
   faster turn-taking use 120–150 ms. `voice.uplinkPrerollMs` (default 320 ms)
   is the local pre-roll uploaded when an utterance starts; silence before/after
@@ -337,7 +339,7 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
       threshold: 0.5
       exitThreshold: 0.35
       minSpeechMs: 120
-      endpointSilenceMs: 300
+      endpointSilenceMs: 800
       prerollMs: 320
       bargeInThreshold: 0.65
       bargeInMinSpeechMs: 350

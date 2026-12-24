@@ -162,14 +162,17 @@ export function evaluateEndpoint(input: EndpointInput): EndpointDecision {
   if (input.silenceMs >= input.config.maxEndpointSilenceMs) {
     return { action: 'finalize', reason: 'max_wait' };
   }
-  if (TERMINAL_RE.test(trimmed) || QUESTION_PARTICLE_RE.test(trimmed)) {
-    return { action: 'finalize', reason: 'terminal' };
-  }
+  // ASR partials often add sentence punctuation at a pause even when the
+  // speaker was mid-sentence (Qwen emits "今天。" after only two words). Check
+  // obvious unfinished shapes before trusting terminal punctuation.
   if (TRAILING_CONTINUATION_RE.test(trimmed)) {
     return { action: 'wait', reason: 'trailing_punctuation' };
   }
   if (looksIncomplete(trimmed)) {
     return { action: 'wait', reason: 'incomplete_connector' };
+  }
+  if (TERMINAL_RE.test(trimmed) || QUESTION_PARTICLE_RE.test(trimmed)) {
+    return { action: 'finalize', reason: 'terminal' };
   }
   if (isBackchannel(trimmed)) {
     return { action: 'finalize', reason: 'complete' };
