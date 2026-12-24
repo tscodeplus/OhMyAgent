@@ -18,9 +18,49 @@ import { getToken } from '../../utils/api';
  * range input / scrollbar).
  */
 
-const WAVEFORM_HEIGHTS = [
+const WAVEFORM_PATTERN = [
   7, 11, 16, 10, 19, 24, 15, 9, 13, 21, 17, 11, 8, 14, 22, 18, 12, 9, 16, 20, 13, 10, 17, 8,
 ];
+
+// Waveform width is piecewise so every range reads clearly on a phone:
+//   0–30s   linear 26px → 132px (a 2s clip is visibly much shorter than 15s)
+//   30s–30m log-curve 132px → 210px (10m still shorter than 30m)
+// Bar count follows width at 2px bar + 2px gap steps.
+const MIN_WAVEFORM_WIDTH = 26;
+const MAX_WAVEFORM_WIDTH = 210;
+const WAVEFORM_SHORT_END_SECONDS = 30;
+const WAVEFORM_SHORT_END_WIDTH = 132;
+const WAVEFORM_SCALE_MAX_SECONDS = 30 * 60;
+const WAVEFORM_BAR_STEP = 4;
+
+function waveformBarCount(durationSeconds: number): number {
+  if (!(Number.isFinite(durationSeconds) && durationSeconds > 0)) return 24;
+  const capped = Math.min(durationSeconds, WAVEFORM_SCALE_MAX_SECONDS);
+  let targetWidth: number;
+  if (capped <= WAVEFORM_SHORT_END_SECONDS) {
+    targetWidth =
+      MIN_WAVEFORM_WIDTH +
+      (capped / WAVEFORM_SHORT_END_SECONDS) * (WAVEFORM_SHORT_END_WIDTH - MIN_WAVEFORM_WIDTH);
+  } else {
+    const ratio =
+      Math.log1p((capped - WAVEFORM_SHORT_END_SECONDS) / WAVEFORM_SHORT_END_SECONDS) /
+      Math.log1p(
+        (WAVEFORM_SCALE_MAX_SECONDS - WAVEFORM_SHORT_END_SECONDS) / WAVEFORM_SHORT_END_SECONDS,
+      );
+    targetWidth =
+      WAVEFORM_SHORT_END_WIDTH + ratio * (MAX_WAVEFORM_WIDTH - WAVEFORM_SHORT_END_WIDTH);
+  }
+  const bars = Math.round((targetWidth + 2) / WAVEFORM_BAR_STEP);
+  return Math.max(8, Math.min(53, bars));
+}
+
+function waveformHeights(count: number): number[] {
+  if (count === WAVEFORM_PATTERN.length) return WAVEFORM_PATTERN;
+  return Array.from({ length: count }, (_, i) => {
+    const index = Math.round((i * (WAVEFORM_PATTERN.length - 1)) / Math.max(1, count - 1));
+    return WAVEFORM_PATTERN[index] ?? 8;
+  });
+}
 
 export function resolveVoiceAudioUrl(url: string): string {
   if (!url.startsWith('/api/')) return url;
@@ -39,12 +79,20 @@ export function formatVoiceTime(seconds: number): string {
   return `${minutes}:${String(secs).padStart(2, '0')}`;
 }
 
-function Waveform({ playing, active }: { playing: boolean; active?: boolean }) {
+function Waveform({
+  playing,
+  active,
+  count,
+}: {
+  playing: boolean;
+  active?: boolean;
+  count: number;
+}) {
   return (
     <div
       className={`voice-bar-wave flex h-full items-center gap-[2px] ${playing ? 'is-playing' : ''}`}
     >
-      {WAVEFORM_HEIGHTS.map((height, i) => (
+      {waveformHeights(count).map((height, i) => (
         <span
           key={i}
           className={`voice-bar w-[2px] shrink-0 rounded-full ${
@@ -87,6 +135,13 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
 
   const progress = duration > 0 ? Math.max(0, Math.min(1, current / duration)) : 0;
   const shownProgress = dragRatio ?? progress;
+  const dragging = dragRatio !== null;
+  const totalTimeText = formatVoiceTime(duration);
+  const shownTimeText =
+    dragging && duration > 0 ? formatVoiceTime(dragRatio * duration) : totalTimeText;
+  const timeSlotWidth = `${Math.max(1, totalTimeText.length)}ch`;
+  const barCount = waveformBarCount(duration);
+  const trackWidth = `${barCount * WAVEFORM_BAR_STEP - 2}px`;
   const src = resolveVoiceAudioUrl(audio.url);
   const label = playing ? t('voice.pause') : t('voice.play');
 
@@ -198,7 +253,7 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
   return (
     <div
       data-role={role}
-      className="voice-message-bar inline-flex max-w-full items-center gap-2.5 rounded-full border border-neutral-200 bg-white/80 px-2.5 py-1.5 text-neutral-700 shadow-sm dark:border-neutral-700 dark:bg-neutral-900/70 dark:text-neutral-200"
+      className="voice-message-bar inline-flex max-w-full items-center gap-2.5 overflow-hidden rounded-full border border-neutral-200 bg-white/80 px-2.5 py-1.5 text-neutral-700 shadow-sm dark:border-neutral-700 dark:bg-neutral-900/70 dark:text-neutral-200"
     >
       <button
         type="button"
@@ -227,16 +282,17 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onKeyDown={handleKeyDown}
-        className="relative h-6 min-w-[96px] flex-1 cursor-pointer touch-none select-none overflow-hidden rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
+        style={{ width: trackWidth }}
+        className="relative h-6 min-w-[32px] shrink cursor-pointer touch-none select-none overflow-hidden rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-blue-500"
       >
         <div className="pointer-events-none absolute inset-0 opacity-35">
-          <Waveform playing={false} />
+          <Waveform playing={false} count={barCount} />
         </div>
         <div
           className="pointer-events-none absolute inset-0"
           style={{ clipPath: `inset(0 ${Math.round((1 - shownProgress) * 100)}% 0 0)` }}
         >
-          <Waveform playing={playing} active />
+          <Waveform playing={playing} active count={barCount} />
         </div>
         {dragRatio !== null && (
           <span
@@ -246,8 +302,14 @@ export default function VoiceMessagePlayer({ audio, role }: VoiceMessagePlayerPr
           />
         )}
       </div>
-      <span className="shrink-0 tabular-nums text-[11px] leading-none text-neutral-400 dark:text-neutral-500">
-        {formatVoiceTime(duration)}
+      <span
+        data-testid="voice-time"
+        className={`inline-block shrink-0 whitespace-nowrap text-right tabular-nums text-[11px] leading-none ${
+          dragging ? 'text-blue-500 dark:text-blue-400' : 'text-neutral-400 dark:text-neutral-500'
+        }`}
+        style={{ width: timeSlotWidth }}
+      >
+        {shownTimeText}
       </span>
       <audio
         ref={audioRef}
