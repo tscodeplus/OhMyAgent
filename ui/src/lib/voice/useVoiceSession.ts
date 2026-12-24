@@ -342,6 +342,7 @@ export function useVoiceSession({
     if (mountedRef.current) setPttActiveState(false);
     uplinkGateRef.current?.endUtterance();
     sendClientMessage({ type: 'ptt.end' });
+    console.debug('[voice] pttEnd → ptt.end sent');
   }, [sendClientMessage]);
 
   const pttStart = useCallback(() => {
@@ -362,6 +363,7 @@ export function useVoiceSession({
     const preroll = gate?.beginUtterance() ?? [];
     sendClientMessage({ type: 'ptt.start' });
     for (const frame of preroll) sendBinary(frame);
+    console.debug('[voice] pttStart → ptt.start sent', { prerollFrames: preroll.length });
   }, [sendBinary, sendClientMessage]);
 
   const setPushToTalk = useCallback(
@@ -643,13 +645,32 @@ export function useVoiceSession({
           }
           return;
         case 'speech.start':
-        case 'speech.end':
+        case 'speech.end': {
           // Server VAD boundaries are authoritative; the local UI follows the
-          // state events and does not open/close uplink here.
+          // state events and does not open/close uplink here. The exception is
+          // PTT: the server can end a held turn itself (60s hard timeout, mute
+          // or transport reset) and emits speech.end source=ptt / reason=muted.
+          // If the local button is still held, release UI + uplink to stay in sync.
+          if (message.type === 'speech.end') {
+            const source = message.source;
+            const reason = message.reason;
+            if (pttActiveRef.current && (source === 'ptt' || reason === 'muted')) {
+              console.warn('[voice] server ended PTT while button held; releasing', {
+                source,
+                reason,
+              });
+              pttEnd();
+            }
+          }
           return;
+        }
         case 'mute': {
           // Server-initiated mute state (e.g. spoken "静音" command).
           const nextMuted = message.muted;
+          console.warn('[voice] server mute state', {
+            muted: nextMuted,
+            pttActive: pttActiveRef.current,
+          });
           mutedRef.current = nextMuted;
           if (mountedRef.current) setMuted(nextMuted);
           bargeInSentRef.current = false;
@@ -688,6 +709,10 @@ export function useVoiceSession({
           playbackRef.current?.flush();
           return;
         case 'error':
+          console.warn('[voice] server error frame', {
+            code: message.code,
+            recoverable: message.recoverable,
+          });
           if (message.recoverable === false) callIdRef.current = null;
           applyError({
             code: message.code,
@@ -706,6 +731,7 @@ export function useVoiceSession({
       applyError,
       applyStatus,
       applyVoiceState,
+      pttEnd,
       requestWakeLock,
       sendBinary,
       sendClientMessage,
@@ -822,6 +848,7 @@ export function useVoiceSession({
         socketDataRef.current(event.data);
       };
       socket.onerror = () => {
+        console.warn('[voice] websocket error; close event follows');
         /* onclose follows and tears the call down */
       };
       socket.onclose = (event: CloseEvent) => {
@@ -838,6 +865,13 @@ export function useVoiceSession({
         // stale id.
         const keepCallId =
           (readyReached || !resumingCall) && (mapped === null || mapped.recoverable);
+        console.warn('[voice] websocket closed', {
+          code: event.code,
+          wasActive,
+          readyReached,
+          keepCallId,
+          mapped: mapped?.code ?? null,
+        });
         teardown(false, { preserveCallId: keepCallId, preserveAudio: wasActive });
         if (wasLive && !errorRef.current) {
           applyError(mapped ?? { code: 'connection_lost', recoverable: true });

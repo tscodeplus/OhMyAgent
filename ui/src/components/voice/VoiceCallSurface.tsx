@@ -321,16 +321,35 @@ export default function VoiceCallSurface({
               onPointerDown={(event) => {
                 try {
                   event.currentTarget.setPointerCapture?.(event.pointerId);
-                } catch {
-                  /* capture may be unavailable or already released */
+                } catch (err) {
+                  console.warn('[voice] hold setPointerCapture failed', err);
                 }
+                console.debug('[voice] hold pointerdown → pttStart');
                 onPttStart?.();
               }}
-              onPointerUp={() => onPttEnd?.()}
-              onPointerCancel={() => onPttEnd?.()}
-              onPointerLeave={() => onPttEnd?.()}
-              onLostPointerCapture={() => onPttEnd?.()}
-              onBlur={() => onPttEnd?.()}
+              onPointerUp={() => {
+                console.debug('[voice] hold pointerup → pttEnd');
+                onPttEnd?.();
+              }}
+              onPointerCancel={() => {
+                // Browser/gesture interruption (system gesture, scroll, focus
+                // loss) cancels the hold without a pointerup; log it because it
+                // is a prime suspect for "releases by itself while still held".
+                console.warn('[voice] hold pointercancel → pttEnd (browser interrupted the hold)');
+                onPttEnd?.();
+              }}
+              onPointerLeave={() => {
+                console.debug('[voice] hold pointerleave → pttEnd');
+                onPttEnd?.();
+              }}
+              onLostPointerCapture={() => {
+                console.debug('[voice] hold lostpointercapture → pttEnd');
+                onPttEnd?.();
+              }}
+              onBlur={() => {
+                console.debug('[voice] hold blur → pttEnd');
+                onPttEnd?.();
+              }}
               onKeyDown={(event) => {
                 if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
                   event.preventDefault();

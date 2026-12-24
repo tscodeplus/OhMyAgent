@@ -516,6 +516,8 @@ export class VoiceCallSession {
   private serverVadActive = false;
   private serverSttOpen = false;
   private pttActive = false;
+  /** Provider finals auto-emitted during a PTT hold, merged into the release final. */
+  private pttHeldText = '';
   private latestSttPartial = '';
   private lastPrefetchText = '';
   private lastPrefetchAt = 0;
@@ -1540,6 +1542,18 @@ export class VoiceCallSession {
 
   private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
     if (this.disposed || !this.started) return;
+    const incoming = (text ?? '').trim();
+
+    // PTT held: the provider emitted an endpoint/final while the user is still
+    // holding the talk button. Push-to-talk commits only on release (ptt.end);
+    // buffer the confirmed text and keep the utterance/recording open instead
+    // of routing a partial agent turn now. The release-triggered final arrives
+    // after endPushToTalk() clears pttActive, and merges this buffer below.
+    if (this.pttActive) {
+      this.handlePttHeldFinal(incoming, meta);
+      return;
+    }
+
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
     // A final ends the partial-stability window; any new utterance starts fresh.
@@ -1547,9 +1561,23 @@ export class VoiceCallSession {
     // Do not clear serverSttOpen here: a late final for the previous utterance
     // can arrive after the next VAD utterance already opened, and that newer
     // utterance must keep streaming until its own endpoint.
-    const trimmed = (text ?? '').trim();
+    const trimmed = incoming;
+    // Merge provider finals that were auto-emitted (silence endpoint or an
+    // unsolicited task finish) during a PTT hold and buffered until release.
+    let heldPrefix = '';
+    if (this.pttHeldText) {
+      heldPrefix = this.pttHeldText;
+      this.pttHeldText = '';
+      this.logger?.info?.('voice PTT flushing buffered provider finals on release', {
+        heldChars: heldPrefix.length,
+        tailChars: trimmed.length,
+        utteranceId: meta?.utteranceId,
+      });
+    }
+    const finalText = heldPrefix ? (trimmed ? `${heldPrefix}${trimmed}` : heldPrefix) : trimmed;
     // Consume the captured audio even for an empty final so the next utterance
-    // does not get mismatched to an older clip.
+    // does not get mismatched to an older clip. During a PTT hold the buffered
+    // auto-finals did not take the audio, so this is the whole held clip.
     const audio = this.takeCapturedInputAudio();
     // Always clear the utterance start timestamp on a final — including
     // ignored/empty/punctuation finals that return below — so the next
@@ -1557,9 +1585,9 @@ export class VoiceCallSession {
     const durationMs = this.takeUtteranceDuration();
     this.latestSttPartial = '';
     this.lastPrefetchText = '';
-    const normalizedFinal = normalizeSpeculativeText(trimmed);
+    const normalizedFinal = normalizeSpeculativeText(finalText);
     const speculative = this.speculativeTurn;
-    if (!trimmed) {
+    if (!finalText) {
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
@@ -1583,12 +1611,12 @@ export class VoiceCallSession {
     }
     this.asrFinalTs = Date.now();
     const match = speculative
-      ? classifySpeculativeFinal(speculative.transcript, trimmed)
+      ? classifySpeculativeFinal(speculative.transcript, finalText)
       : undefined;
     const nonTurnFinal =
-      classifyVoiceControlIntent(trimmed) !== null ||
-      STOP_INTENT_RE.test(trimmed) ||
-      isBackchannel(trimmed, this.deps.config.language);
+      classifyVoiceControlIntent(finalText) !== null ||
+      STOP_INTENT_RE.test(finalText) ||
+      isBackchannel(finalText, this.deps.config.language);
     const adopt = Boolean(speculative && match?.action === 'adopt' && !nonTurnFinal);
     const utteranceId =
       adopt && speculative
@@ -1596,11 +1624,11 @@ export class VoiceCallSession {
         : this.allocateUtteranceId(
             typeof meta?.utteranceId === 'string' ? meta.utteranceId : undefined,
           );
-    this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
+    this.sendJson({ type: 'asr.final', text: finalText, utteranceId });
     this.touchActivity();
     this.trackRoute(
       this.enqueueSttFinalRoute(
-        trimmed,
+        finalText,
         utteranceId,
         {
           source: 'stt',
@@ -1884,12 +1912,43 @@ export class VoiceCallSession {
     this.forceEndUtterance();
   }
 
+  /**
+   * A provider STT final arrived while PTT is still held (provider-side silence
+   * endpoint or an unsolicited task finish). PTT commits on release, so never
+   * route this as an agent turn yet: accumulate the confirmed text, discard
+   * any speculative turn and keep the recording open. The held text is merged
+   * into the release final in onSttFinal().
+   */
+  private handlePttHeldFinal(text: string, meta?: { utteranceId?: string }): void {
+    if (text) this.pttHeldText = this.pttHeldText ? `${this.pttHeldText}${text}` : text;
+    this.latestSttPartial = '';
+    this.lastPrefetchText = '';
+    this.resetSpeculativePartialProgress();
+    const speculative = this.speculativeTurn;
+    if (speculative) {
+      this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
+    }
+    this.logger?.warn?.('voice PTT provider final while held; buffered until release', {
+      heldChars: text.length,
+      bufferedChars: this.pttHeldText.length,
+      state: this.state,
+      serverSttOpen: this.serverSttOpen,
+      serverVad: this.serverVadActive,
+      utteranceId: meta?.utteranceId,
+    });
+  }
+
   private startPushToTalk(): void {
     if (this.disposed || !this.started || this.muted || this.pttActive) return;
     this.pttActive = true;
+    this.pttHeldText = '';
     this.pttCount++;
     this.metrics.inc('pttUtterances');
     this.touchActivity();
+    this.logger?.debug?.('voice PTT start', {
+      serverVad: this.serverVadActive,
+      state: this.state,
+    });
     if (this.state === 'speaking') this.handleBargeIn('ptt');
     this.clearSemanticEndpointTimer();
     if (this.serverVadActive) {
@@ -1908,6 +1967,11 @@ export class VoiceCallSession {
     if (!this.pttActive) return;
     this.pttActive = false;
     this.speechEndTs = Date.now();
+    this.logger?.debug?.('voice PTT end', {
+      serverVad: this.serverVadActive,
+      heldChars: this.pttHeldText.length,
+      state: this.state,
+    });
     if (this.serverVadActive) {
       this.finalizeServerUtterance('ptt');
       this.emitSpeechEnd('ptt');
@@ -1937,6 +2001,7 @@ export class VoiceCallSession {
   private resetPushToTalkForTransport(reason: string): void {
     if (!this.pttActive) return;
     this.pttActive = false;
+    this.pttHeldText = '';
     this.speechEndTs = Date.now();
     this.clearSemanticEndpointTimer();
     const hadUtterance = this.serverSttOpen || this.inputRecording;
@@ -1960,7 +2025,7 @@ export class VoiceCallSession {
           .catch(() => undefined);
       }
     }
-    this.logger?.debug?.('voice push-to-talk reset on transport change', { reason });
+    this.logger?.warn?.('voice push-to-talk reset on transport change', { reason });
   }
 
   private setVadMode(mode: 'normal' | 'bargeIn'): void {
@@ -2034,6 +2099,7 @@ export class VoiceCallSession {
       this.clearSemanticEndpointTimer();
       const hadUtterance = this.serverSttOpen || this.pttActive || this.inputRecording;
       this.pttActive = false;
+      this.pttHeldText = '';
       this.serverSttOpen = false;
       if (hadUtterance) {
         try {
@@ -3105,10 +3171,21 @@ export class VoiceCallSession {
     if (!(ms > 0)) return;
     this.utteranceTimer = setTimeout(() => {
       this.utteranceTimer = undefined;
-      this.logger?.debug?.('voice max utterance reached; finalizing');
+      const heldMs = this.utteranceStartedAt ? Date.now() - this.utteranceStartedAt : undefined;
+      this.logger?.warn?.(
+        'voice max utterance reached; finalizing' +
+          (this.pttActive ? ' (PTT held, force release)' : ''),
+        {
+          maxUtteranceMs: ms,
+          heldMs,
+          pttActive: this.pttActive,
+          serverVad: this.serverVadActive,
+        },
+      );
       if (this.pttActive) {
         // A held PTT must be released too, otherwise the next VAD/PTT onset
-        // stays gated by pttActive.
+        // stays gated by pttActive. endPushToTalk emits speech.end so the
+        // client can release its held button/UI state as well.
         this.endPushToTalk();
         return;
       }
