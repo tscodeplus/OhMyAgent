@@ -30,6 +30,8 @@ export interface CallStartMessage {
   inputFormat: PcmAudioFormat;
   outputFormat: PcmAudioFormat;
   voice?: string;
+  /** Existing callId echoed when reattaching to a call after reconnect. */
+  callId?: string;
 }
 
 export type VoiceVadLocation = 'server' | 'client';
@@ -59,6 +61,7 @@ export type ServerVoiceMessage =
       uplinkMode?: VoiceUplinkMode;
       ptt?: boolean;
       isolation?: VoiceIsolationMode;
+      resumed?: boolean;
     }
   | { type: 'state'; state: VoiceServerState }
   | { type: 'mute'; muted: boolean }
@@ -102,7 +105,7 @@ export const VOICE_OUTPUT_FORMAT: PcmAudioFormat = {
   channels: VOICE_CHANNELS,
 };
 
-export function buildCallStartMessage(voice?: string): CallStartMessage {
+export function buildCallStartMessage(voice?: string, callId?: string): CallStartMessage {
   const message: CallStartMessage = {
     type: 'call.start',
     protocol: VOICE_PROTOCOL_VERSION,
@@ -111,6 +114,7 @@ export function buildCallStartMessage(voice?: string): CallStartMessage {
     outputFormat: VOICE_OUTPUT_FORMAT,
   };
   if (voice) message.voice = voice;
+  if (callId) message.callId = callId;
   return message;
 }
 
@@ -118,6 +122,8 @@ export interface VoiceWsUrlParams {
   token: string;
   projectId: string;
   sessionId: string;
+  /** Existing callId to resume instead of opening a new call. */
+  callId?: string;
   /** Browser location protocol (`https:` / `http:`), injectable for tests. */
   protocol?: string;
   /** Browser location host (including port), injectable for tests. */
@@ -133,6 +139,7 @@ export function buildVoiceWsUrl({
   token,
   projectId,
   sessionId,
+  callId,
   protocol,
   host,
 }: VoiceWsUrlParams): string {
@@ -146,6 +153,7 @@ export function buildVoiceWsUrl({
     `token=${encodeURIComponent(token)}`,
     `projectId=${encodeURIComponent(projectId)}`,
     `sessionId=${encodeURIComponent(sessionId)}`,
+    ...(callId ? [`callId=${encodeURIComponent(callId)}`] : []),
   ].join('&');
   return `${wsProtocol}//${wsHost}/ws/voice?${query}`;
 }
@@ -232,6 +240,7 @@ export function parseServerVoiceMessage(raw: string): ServerVoiceMessage | null 
         ...(uplinkMode ? { uplinkMode } : {}),
         ...(typeof parsed.ptt === 'boolean' ? { ptt: parsed.ptt } : {}),
         ...(isolation ? { isolation } : {}),
+        ...(typeof parsed.resumed === 'boolean' ? { resumed: parsed.resumed } : {}),
       };
     }
     case 'state': {

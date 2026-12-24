@@ -1099,6 +1099,145 @@ describe('VoiceCallSession timers & dispose', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Reconnect / socket swap
+// ---------------------------------------------------------------------------
+
+describe('VoiceCallSession reconnect', () => {
+  it('keeps the call on socket drop and reattach preserves pending approval + running turn', async () => {
+    const { session, ws, runner, sttProvider } = makeSession({ reconnectGraceMs: 5000 });
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    expect(runner.requests).toHaveLength(1);
+    runner.emit({ type: 'turn_start' });
+    runner.emit({ type: 'approval_required', requestId: 'approval-1' });
+    await vi.waitFor(() => expect(session.getState()).toBe('waiting_user'));
+
+    session.handleSocketDrop(ws, 'ws_close');
+    expect(session.canReattach()).toBe(true);
+    expect(sttProvider.session.close).not.toHaveBeenCalled();
+
+    const nextWs = new FakeWs();
+    expect(session.attachSocket(nextWs)).toBe(true);
+    expect(ws.closed).toEqual({ code: 4001, reason: 'call_reassigned' });
+    expect(nextWs.messagesOfType('ready')).toEqual([
+      {
+        type: 'ready',
+        callId: 'call-1',
+        state: 'waiting_user',
+        inputFormat: INPUT_FORMAT,
+        outputFormat: OUTPUT_FORMAT,
+        vadLocation: 'client',
+        uplinkMode: 'gated',
+        ptt: true,
+        isolation: 'off',
+        resumed: true,
+      },
+    ]);
+    expect(nextWs.messagesOfType('state')).toEqual([{ type: 'state', state: 'waiting_user' }]);
+    expect(nextWs.binary()).toHaveLength(0);
+    // Reconnect echo in call.start is accepted idempotently.
+    await session.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: INPUT_FORMAT,
+      outputFormat: OUTPUT_FORMAT,
+      callId: 'call-1',
+    });
+    expect(nextWs.messagesOfType('ready')).toHaveLength(1);
+    expect(nextWs.messagesOfType('error')).toHaveLength(0);
+
+    // Stale old socket drop/events must not dispose or mutate the reattached call.
+    const jsonBefore = nextWs.json().length;
+    session.handleSocketDrop(ws, 'ws_close');
+    expect(nextWs.json()).toHaveLength(jsonBefore);
+    expect(session.canReattach()).toBe(true);
+
+    runner.emit({ type: 'approval_resolved', requestId: 'approval-1' });
+    runner.emit({ type: 'text_delta', data: '继续回答。' });
+    await vi.waitFor(() =>
+      expect(
+        nextWs
+          .messagesOfType('caption')
+          .some((m) => typeof m.text === 'string' && m.text.includes('继续回答')),
+      ).toBe(true),
+    );
+    expect(runner.requests).toHaveLength(1);
+    expect(session.getState()).toBe('speaking');
+  });
+
+  it('reattach resends the last caption and never replays already-sent audio', async () => {
+    const { session, ws, runner, ttsProvider } = makeSession({ reconnectGraceMs: 5000 });
+    await startCall(session);
+    ttsProvider.setGate();
+    await session.handleJson({ type: 'text', text: '开始' });
+    expect(runner.requests).toHaveLength(1);
+    runner.emit({ type: 'turn_start' });
+    runner.emit({ type: 'text_delta', data: '第一段。' });
+    await vi.waitFor(() =>
+      expect(
+        ws
+          .messagesOfType('caption')
+          .some((m) => typeof m.text === 'string' && m.text.includes('第一段')),
+      ).toBe(true),
+    );
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    const oldBinaryCount = ws.binary().length;
+
+    session.handleSocketDrop(ws, 'ws_close');
+    const nextWs = new FakeWs();
+    expect(session.attachSocket(nextWs)).toBe(true);
+    // Already-sent PCM stays on the old socket; only the segment hint is fresh.
+    expect(nextWs.binary()).toHaveLength(0);
+    expect(
+      nextWs
+        .messagesOfType('caption')
+        .some((m) => typeof m.text === 'string' && m.text.includes('第一段')),
+    ).toBe(true);
+    expect(ws.binary()).toHaveLength(oldBinaryCount);
+
+    // Future audio from the still-running turn flows to the new socket only.
+    ttsProvider.gateResolve?.();
+    await vi.waitFor(() => expect(nextWs.binary().length).toBeGreaterThan(0));
+    expect(ws.binary()).toHaveLength(oldBinaryCount);
+  });
+
+  it('disposes on grace expiry and cancels the grace timer when reattached in time', async () => {
+    vi.useFakeTimers();
+    const expired = makeSession({ reconnectGraceMs: 2000, onHangup: 'abort' });
+    await startCall(expired.session);
+    await expired.session.handleJson({ type: 'text', text: '开始' });
+    expect(expired.runner.requests).toHaveLength(1);
+    expired.session.handleSocketDrop(expired.ws, 'ws_close');
+    expect(expired.session.canReattach()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(expired.sttProvider.session.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(expired.sttProvider.session.close).toHaveBeenCalledTimes(1);
+    expect(expired.runner.abort).toHaveBeenCalledWith('sess-1');
+    expect(expired.session.canReattach()).toBe(false);
+
+    const rescued = makeSession({ reconnectGraceMs: 2000 });
+    await startCall(rescued.session);
+    rescued.session.handleSocketDrop(rescued.ws, 'ws_close');
+    await vi.advanceTimersByTimeAsync(1000);
+    const nextWs = new FakeWs();
+    expect(rescued.session.attachSocket(nextWs)).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(rescued.sttProvider.session.close).not.toHaveBeenCalled();
+    expect(rescued.session.canReattach()).toBe(true);
+  });
+
+  it('disposes immediately on socket drop when reconnectGraceMs is 0', async () => {
+    const { session, ws, sttProvider } = makeSession({ reconnectGraceMs: 0 });
+    await startCall(session);
+    session.handleSocketDrop(ws, 'ws_close');
+    await vi.waitFor(() => expect(sttProvider.session.close).toHaveBeenCalledTimes(1));
+    expect(session.canReattach()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Option-answer matcher unit tests
 // ---------------------------------------------------------------------------
 

@@ -94,6 +94,8 @@ export interface VoiceCallStartMessage {
   inputFormat: AudioFormat;
   outputFormat: AudioFormat;
   voice?: string;
+  /** Optional resume echo: the existing callId this connection is reattaching to. */
+  callId?: string;
 }
 
 export interface VoiceSpeechStartMessage {
@@ -166,6 +168,8 @@ export interface VoiceReadyMessage {
   ptt: boolean;
   /** Optional target-speaker isolation capability (`off` | `client` | `server`). */
   isolation?: 'off' | 'client' | 'server';
+  /** True when this `ready` is for a reattached socket on an existing call. */
+  resumed?: boolean;
 }
 
 export interface VoiceStateMessage {

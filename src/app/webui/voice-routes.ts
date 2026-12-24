@@ -231,6 +231,7 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
         sttConfigured,
         ttsConfigured,
+        reconnectGraceMs: voice?.reconnectGraceMs ?? 20_000,
       },
     });
   });
@@ -322,32 +323,63 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         rejectUpgrade(socket, 503, 'Service Unavailable', 'session_lookup_failed');
         return;
       }
-      if (voiceService.hasActiveCallForSession(sessionId)) {
-        rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
+      const resumeCallId = url.searchParams.get('callId') || '';
+      if (resumeCallId.length > 128) {
+        rejectUpgrade(socket, 400, 'Bad Request', 'invalid_call_id');
         return;
       }
-      const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
-      if (!callDecision.allowed) {
-        rejectUpgrade(
-          socket,
-          callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
-          callDecision.reason === 'max_concurrent_calls'
-            ? 'Service Unavailable'
-            : 'Too Many Requests',
-          callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
-        );
-        return;
+      if (resumeCallId) {
+        // Reconnect path: validate ownership/resumability before upgrading.
+        // A reconnect does not open a second call or consume call admission.
+        const info = voiceService.getActiveCallInfo?.(resumeCallId);
+        if (!info) {
+          rejectUpgrade(socket, 404, 'Not Found', 'call_not_found');
+          return;
+        }
+        if (info.projectId !== projectId || info.sessionId !== sessionId) {
+          rejectUpgrade(socket, 403, 'Forbidden', 'call_ownership_mismatch');
+          return;
+        }
+        if (!info.resumable) {
+          rejectUpgrade(socket, 409, 'Conflict', 'call_not_resumable');
+          return;
+        }
+      } else {
+        if (voiceService.hasActiveCallForSession(sessionId)) {
+          rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
+          return;
+        }
+        const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
+        if (!callDecision.allowed) {
+          rejectUpgrade(
+            socket,
+            callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
+            callDecision.reason === 'max_concurrent_calls'
+              ? 'Service Unavailable'
+              : 'Too Many Requests',
+            callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
+          );
+          return;
+        }
       }
 
       wss.handleUpgrade(request, socket, head, (ws) => {
         try {
           let call: VoiceCallHandle;
           try {
-            call = voiceService.openCall(ws as unknown as VoiceSocketLike, {
-              projectId,
-              sessionId,
-            });
-            rateLimiter.recordCall(clientIp, limits);
+            if (resumeCallId) {
+              call = voiceService.reattachCall(ws as unknown as VoiceSocketLike, {
+                projectId,
+                sessionId,
+                callId: resumeCallId,
+              });
+            } else {
+              call = voiceService.openCall(ws as unknown as VoiceSocketLike, {
+                projectId,
+                sessionId,
+              });
+              rateLimiter.recordCall(clientIp, limits);
+            }
           } catch (err) {
             const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
             const message = err instanceof Error ? err.message : String(err);
@@ -414,13 +446,17 @@ function wireVoiceSocket(ws: WebSocket, call: VoiceCallHandle, logger?: VoiceSer
   let jsonChain: Promise<void> = Promise.resolve();
   const enqueueJson = (msg: unknown): void => {
     jsonChain = jsonChain
-      .then(() => call.handleJson(msg))
+      .then(() => {
+        if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
+        return call.handleJson(msg);
+      })
       .catch((err) => {
         logger?.warn({ err, callId: call.callId }, '[voice] handleJson failed');
       });
   };
 
   ws.on('message', (data, isBinary) => {
+    if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
     if (isBinary) {
       try {
         call.handleBinary(toBuffer(data));
@@ -450,18 +486,12 @@ function wireVoiceSocket(ws: WebSocket, call: VoiceCallHandle, logger?: VoiceSer
     enqueueJson(msg);
   });
 
-  let disposed = false;
-  const dispose = (reason: string): void => {
-    if (disposed) return;
-    disposed = true;
-    call.dispose(reason).catch((err) => {
-      logger?.warn({ err, callId: call.callId }, '[voice] call dispose failed');
-    });
-  };
-
-  ws.on('close', () => dispose('ws_close'));
+  ws.on('close', () => {
+    call.handleSocketDrop(ws as unknown as VoiceSocketLike, 'ws_close');
+  });
   ws.on('error', (err) => {
+    if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
     logger?.warn({ err, callId: call.callId }, '[voice] WebSocket error');
-    dispose('ws_error');
+    call.handleSocketDrop(ws as unknown as VoiceSocketLike, 'ws_error');
   });
 }

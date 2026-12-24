@@ -28,6 +28,15 @@ describe('buildCallStartMessage', () => {
     expect(buildCallStartMessage('alloy')).toMatchObject({ voice: 'alloy' });
     expect(buildCallStartMessage('')).not.toHaveProperty('voice');
   });
+
+  it('echoes an optional reconnect callId on call.start', () => {
+    expect(buildCallStartMessage('alloy', 'call-1')).toMatchObject({
+      voice: 'alloy',
+      callId: 'call-1',
+    });
+    expect(buildCallStartMessage(undefined, 'call-1')).toMatchObject({ callId: 'call-1' });
+    expect(buildCallStartMessage()).not.toHaveProperty('callId');
+  });
 });
 
 describe('buildVoiceWsUrl', () => {
@@ -53,6 +62,20 @@ describe('buildVoiceWsUrl', () => {
       host: 'localhost:9191',
     });
     expect(url).toBe('ws://localhost:9191/ws/voice?token=t&projectId=p&sessionId=s');
+  });
+
+  it('adds an encoded callId query param when reconnecting', () => {
+    const url = buildVoiceWsUrl({
+      token: 't',
+      projectId: 'p',
+      sessionId: 's',
+      callId: 'call/1 x',
+      protocol: 'http:',
+      host: 'localhost:9191',
+    });
+    expect(url).toBe(
+      'ws://localhost:9191/ws/voice?token=t&projectId=p&sessionId=s&callId=call%2F1%20x',
+    );
   });
 });
 
@@ -95,6 +118,17 @@ describe('parseServerVoiceMessage', () => {
     for (const [raw, expectedType] of samples) {
       expect(parseServerVoiceMessage(raw)?.type).toBe(expectedType);
     }
+  });
+
+  it('parses the resumed flag on reconnect ready frames', () => {
+    expect(
+      parseServerVoiceMessage(
+        JSON.stringify({ type: 'ready', callId: 'call-1', state: 'thinking', resumed: true }),
+      ),
+    ).toMatchObject({ type: 'ready', callId: 'call-1', state: 'thinking', resumed: true });
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'ready', resumed: 'yes' }))).toEqual({
+      type: 'ready',
+    });
   });
 
   it('keeps audio.start fields and defaults an unknown kind to answer', () => {

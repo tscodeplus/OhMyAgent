@@ -6,6 +6,7 @@ const mockState = vi.hoisted(() => ({
   onSamples: undefined as ((samples: Float32Array, sampleRate: number) => void) | undefined,
   vadEvents: [] as VadEvent[],
   assemblerFrames: [] as ArrayBuffer[],
+  captureStart: vi.fn(),
   captureStop: vi.fn(),
   playbackFlush: vi.fn(),
 }));
@@ -26,6 +27,7 @@ vi.mock('./audio-capture', () => {
       onSamples: (samples: Float32Array, sampleRate: number) => void,
     ): Promise<void> {
       mockState.onSamples = onSamples;
+      mockState.captureStart();
     }
     stop(): void {
       mockState.captureStop();
@@ -84,6 +86,7 @@ vi.mock('./vad', () => ({
 import { useVoiceSession } from './useVoiceSession';
 
 class FakeAudioContext {
+  static instances: FakeAudioContext[] = [];
   sampleRate = 48_000;
   state: AudioContextState = 'running';
   currentTime = 0;
@@ -92,6 +95,10 @@ class FakeAudioContext {
   close = vi.fn(async () => {});
   addEventListener = vi.fn();
   removeEventListener = vi.fn();
+
+  constructor() {
+    FakeAudioContext.instances.push(this);
+  }
 }
 
 class FakeWebSocket {
@@ -128,6 +135,11 @@ class FakeWebSocket {
     this.onopen?.({});
   }
 
+  serverClose(): void {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.({});
+  }
+
   serverSend(payload: unknown): void {
     this.onmessage?.({ data: payload });
   }
@@ -156,9 +168,11 @@ afterEach(() => {
   window.AudioContext = originalAudioContext;
   globalThis.WebSocket = originalWebSocket;
   FakeWebSocket.instances = [];
+  FakeAudioContext.instances = [];
   mockState.onSamples = undefined;
   mockState.vadEvents = [];
   mockState.assemblerFrames = [];
+  mockState.captureStart.mockClear();
   mockState.captureStop.mockClear();
   mockState.playbackFlush.mockClear();
 });
@@ -256,5 +270,220 @@ describe('useVoiceSession pre-ready client-VAD buffering', () => {
       unmount();
     });
     expect(mockState.captureStop).toHaveBeenCalled();
+  });
+});
+
+describe('useVoiceSession reconnect', () => {
+  async function startActive(callId = 'call-1'): Promise<{
+    result: ReturnType<typeof renderHook<ReturnType<typeof useVoiceSession>, unknown>>['result'];
+    unmount: () => void;
+    first: FakeWebSocket;
+  }> {
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, unmount } = renderHook(() =>
+      useVoiceSession({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        vadLocation: 'client',
+        minSpeechMs: 0,
+        endpointSilenceMs: 0,
+        uplinkPrerollMs: 320,
+      }),
+    );
+    await act(async () => {
+      await result.current.start();
+    });
+    const first = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      first.open();
+    });
+    await act(async () => {
+      first.serverSend(
+        JSON.stringify({
+          type: 'ready',
+          callId,
+          state: 'listening',
+          vadLocation: 'client',
+          uplinkMode: 'gated',
+        }),
+      );
+    });
+    return { result, unmount, first };
+  }
+
+  it('reconnects to the same callId without call.end and clears callId only on hangup', async () => {
+    const { result, unmount, first } = await startActive();
+    expect(result.current.status).toBe('active');
+
+    act(() => {
+      first.serverClose();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({ code: 'connection_lost', recoverable: true });
+    expect(first.messages().some((m) => m.type === 'call.end')).toBe(false);
+    expect(first.onopen).toBeNull();
+    expect(first.onmessage).toBeNull();
+    expect(first.onerror).toBeNull();
+    expect(first.onclose).toBeNull();
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).toContain('callId=call-1');
+    await act(async () => {
+      second.open();
+    });
+    expect(second.messages().find((m) => m.type === 'call.start')).toMatchObject({
+      callId: 'call-1',
+    });
+    await act(async () => {
+      second.serverSend(
+        JSON.stringify({
+          type: 'ready',
+          callId: 'call-1',
+          state: 'thinking',
+          vadLocation: 'client',
+          uplinkMode: 'gated',
+          resumed: true,
+        }),
+      );
+    });
+    expect(result.current.status).toBe('active');
+    expect(result.current.voiceState).toBe('thinking');
+    expect(result.current.error).toBeNull();
+
+    act(() => {
+      result.current.hangup();
+    });
+    expect(second.messages().some((m) => m.type === 'call.end')).toBe(true);
+    expect(second.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(result.current.status).toBe('idle');
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const third = FakeWebSocket.instances[2]!;
+    expect(third.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('reuses microphone capture and AudioContext across a reconnect', async () => {
+    const { result, unmount, first } = await startActive();
+    const context = FakeAudioContext.instances[0]!;
+    expect(mockState.captureStart).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      first.serverClose();
+    });
+    expect(mockState.captureStop).not.toHaveBeenCalled();
+    expect(context.close).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    expect(FakeAudioContext.instances).toHaveLength(1);
+    const second = FakeWebSocket.instances[1]!;
+    await act(async () => {
+      second.open();
+      second.serverSend(
+        JSON.stringify({
+          type: 'ready',
+          callId: 'call-1',
+          state: 'thinking',
+          vadLocation: 'client',
+          uplinkMode: 'gated',
+          resumed: true,
+        }),
+      );
+    });
+    expect(mockState.captureStart).toHaveBeenCalledTimes(1);
+    expect(mockState.captureStop).not.toHaveBeenCalled();
+    expect(context.close).not.toHaveBeenCalled();
+    expect(result.current.status).toBe('active');
+
+    act(() => {
+      result.current.hangup();
+    });
+    expect(mockState.captureStop).toHaveBeenCalledTimes(1);
+    expect(context.close).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('retains the recovery error and callId when a reconnect attempt fails before ready', async () => {
+    const { result, unmount, first } = await startActive();
+    act(() => {
+      first.serverClose();
+    });
+    expect(result.current.error?.code).toBe('connection_lost');
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    act(() => {
+      second.serverClose();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({ code: 'connection_lost', recoverable: true });
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const third = FakeWebSocket.instances[2]!;
+    expect(third.url).toContain('callId=call-1');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('clears callId on a server call.end without echoing call.end', async () => {
+    const { result, unmount, first } = await startActive();
+    act(() => {
+      first.serverSend(JSON.stringify({ type: 'call.end', reason: 'idle_timeout' }));
+    });
+    expect(result.current.status).toBe('idle');
+    expect(first.messages().some((m) => m.type === 'call.end')).toBe(false);
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('clears callId on a non-recoverable server error', async () => {
+    const { result, unmount, first } = await startActive();
+    act(() => {
+      first.serverSend(
+        JSON.stringify({
+          type: 'error',
+          code: 'call_not_found',
+          message: 'call expired',
+          recoverable: false,
+        }),
+      );
+      first.serverClose();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toMatchObject({ code: 'call_not_found', recoverable: false });
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
   });
 });

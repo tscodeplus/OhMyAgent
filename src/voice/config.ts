@@ -191,6 +191,12 @@ export const voiceSectionSchema = z
     maxUtteranceMs: z.coerce.number().int().positive().default(60000),
     idleTimeoutSec: z.coerce.number().int().nonnegative().default(120),
     maxCallSeconds: z.coerce.number().int().positive().default(1800),
+    /**
+     * How long a call stays alive after the WebSocket drops unexpectedly so the
+     * same client can reattach with its `callId`. `0` disables reconnect and
+     * disposes immediately on socket close.
+     */
+    reconnectGraceMs: z.coerce.number().int().nonnegative().default(20_000),
     onHangup: z.enum(['continue', 'abort']).default('continue'),
     voiceModelRef: z.string().default(''),
     /** Optional thinking policy override for voice turns (e.g. 'low'/'off' for faster first token). */

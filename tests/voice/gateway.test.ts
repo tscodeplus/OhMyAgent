@@ -521,6 +521,105 @@ describe('VoiceService', () => {
     expect(service.activeCallCount).toBe(0);
     expect(ws.close).toHaveBeenCalled();
   });
+
+  it('reattaches the same call without duplicating it, validates ownership, and disposes on call.end', async () => {
+    const voice = voiceSectionSchema.parse({
+      enabled: true,
+      stt: { provider: 'mock', model: 'mock-stt' },
+      tts: { provider: 'mock', sampleRate: 24000 },
+      output: { filler: { enabled: false } },
+    });
+    const service = makeService(voice);
+    const { ws: oldWs, sent: oldSent } = makeWs();
+    const handle = service.openCall(oldWs, { projectId: 'proj-1', sessionId: 'sess-1' });
+    await handle.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
+      outputFormat: { encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 },
+    });
+    const callId = handle.callId;
+
+    // Unexpected socket drop keeps the active call during the grace window.
+    handle.handleSocketDrop(oldWs, 'ws_close');
+    expect(service.activeCallCount).toBe(1);
+    expect(service.getActiveCallInfo(callId)).toEqual({
+      projectId: 'proj-1',
+      sessionId: 'sess-1',
+      resumable: true,
+    });
+
+    let ownershipError: unknown;
+    try {
+      service.reattachCall(makeWs().ws, {
+        projectId: 'proj-2',
+        sessionId: 'sess-1',
+        callId,
+      });
+    } catch (err) {
+      ownershipError = err;
+    }
+    expect((ownershipError as VoiceServiceError).code).toBe('call_ownership_mismatch');
+    let sessionError: unknown;
+    try {
+      service.reattachCall(makeWs().ws, {
+        projectId: 'proj-1',
+        sessionId: 'sess-2',
+        callId,
+      });
+    } catch (err) {
+      sessionError = err;
+    }
+    expect((sessionError as VoiceServiceError).code).toBe('call_ownership_mismatch');
+    let missingError: unknown;
+    try {
+      service.reattachCall(makeWs().ws, {
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        callId: 'no-such-call',
+      });
+    } catch (err) {
+      missingError = err;
+    }
+    expect((missingError as VoiceServiceError).code).toBe('call_not_found');
+
+    const { ws: newWs, sent: newSent } = makeWs();
+    const reattached = service.reattachCall(newWs, {
+      projectId: 'proj-1',
+      sessionId: 'sess-1',
+      callId,
+    });
+    expect(reattached.session).toBe(handle.session);
+    expect(service.activeCallCount).toBe(1);
+    expect(service.hasActiveCallForSession('sess-1')).toBe(true);
+    expect(oldWs.close).toHaveBeenCalledWith(4001, 'call_reassigned');
+    const newReady = newSent
+      .filter((d) => typeof d === 'string')
+      .map((d) => JSON.parse(d as string))
+      .find((m) => m.type === 'ready');
+    expect(newReady).toMatchObject({ callId, state: 'listening', resumed: true });
+    // The old connection never received audio/session frames after the swap.
+    expect(oldSent.filter((d) => typeof d === 'string').length).toBeGreaterThan(0);
+    const oldSentBefore = oldSent.length;
+    reattached.handleSocketDrop(oldWs, 'ws_close');
+    expect(service.activeCallCount).toBe(1);
+    expect(service.getActiveCallInfo(callId)?.resumable).toBe(true);
+    expect(oldSent).toHaveLength(oldSentBefore);
+
+    // Explicit call.end disposes immediately and frees the session mutex even
+    // without a subsequent socket-close callback.
+    await reattached.handleJson({ type: 'call.end' });
+    expect(service.activeCallCount).toBe(0);
+    expect(service.getActiveCallInfo(callId)).toBeUndefined();
+    expect(() =>
+      service.reattachCall(makeWs().ws, {
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        callId,
+      }),
+    ).toThrowError(/No active voice call/);
+  });
 });
 
 // ─── Voice routes ───
@@ -574,7 +673,11 @@ describe('voice routes', () => {
     projectStore = {
       getById: vi.fn((id: string) => (id === 'proj-1' ? { id, agent_id: 'a' } : undefined)),
     };
-    voiceService = { hasActiveCallForSession: vi.fn(() => false) };
+    voiceService = {
+      hasActiveCallForSession: vi.fn(() => false),
+      getActiveCallInfo: vi.fn(() => undefined),
+      reattachCall: vi.fn(),
+    };
     app = Fastify({ logger: false });
     app.addHook('onRequest', webuiAuthHook);
     registerVoiceRoutes(app, {
@@ -869,5 +972,47 @@ describe('voice routes', () => {
       Buffer.alloc(0),
     );
     expect(socket.write.mock.calls.at(-1)![0]).toContain('409 Conflict');
+  });
+
+  it('validates reconnect callId ownership and resumability before upgrading', () => {
+    currentConfig = {
+      voice: { enabled: true, stt: { provider: 'mock' }, tts: { provider: 'mock' } },
+    };
+    const { listener, socket, request } = makeUpgradeHarness(app);
+    const url = `${VOICE_WS_PATH}?token=${TEST_TOKEN}&projectId=proj-1&sessionId=sess-1&callId=call-1`;
+
+    voiceService.getActiveCallInfo.mockReturnValueOnce(undefined);
+    listener(request(url), socket, Buffer.alloc(0));
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('404 Not Found');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('call_not_found');
+
+    voiceService.getActiveCallInfo.mockReturnValueOnce({
+      projectId: 'other-project',
+      sessionId: 'sess-1',
+      resumable: true,
+    });
+    listener(request(url), socket, Buffer.alloc(0));
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('403 Forbidden');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('call_ownership_mismatch');
+
+    voiceService.getActiveCallInfo.mockReturnValueOnce({
+      projectId: 'proj-1',
+      sessionId: 'other-session',
+      resumable: true,
+    });
+    listener(request(url), socket, Buffer.alloc(0));
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('403 Forbidden');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('call_ownership_mismatch');
+
+    voiceService.getActiveCallInfo.mockReturnValueOnce({
+      projectId: 'proj-1',
+      sessionId: 'sess-1',
+      resumable: false,
+    });
+    listener(request(url), socket, Buffer.alloc(0));
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('409 Conflict');
+    expect(socket.write.mock.calls.at(-1)![0]).toContain('call_not_resumable');
+    // Reconnect attempts are not new calls: admission/record are skipped.
+    expect(voiceService.reattachCall).not.toHaveBeenCalled();
   });
 });

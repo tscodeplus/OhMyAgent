@@ -133,7 +133,7 @@ export class TtsQueue {
   private sampleRate: number;
   private queue: TtsQueueItem[] = [];
   private answerSource?: { source: PushableText; item: TtsQueueItem };
-  private active?: { item: TtsQueueItem; stream?: TtsStreamLike };
+  private active?: { item: TtsQueueItem; stream?: TtsStreamLike; started?: boolean };
   private generation = 0;
   private pumpPromise?: Promise<void>;
   private disposed = false;
@@ -176,6 +176,24 @@ export class TtsQueue {
   /** Pause/resume PCM output based on browser playback lookahead. */
   setPlaybackPaused(paused: boolean): void {
     this.playbackPaused = paused;
+  }
+
+  /**
+   * A reattached socket starts with a fresh playback queue: clear stale
+   * backpressure and re-announce the in-flight segment (never its already-sent
+   * PCM) so future chunks are associated with a segment on the new client.
+   */
+  notifySocketReattached(): void {
+    if (this.disposed) return;
+    this.playbackPaused = false;
+    const active = this.active;
+    if (!active?.started) return;
+    this.safeSendJson({
+      type: 'audio.start',
+      segmentId: active.item.segmentId,
+      kind: active.item.kind,
+      format: this.format,
+    });
   }
 
   isActive(): boolean {
@@ -351,6 +369,7 @@ export class TtsQueue {
         const announceStart = (): void => {
           if (segmentStarted) return;
           segmentStarted = true;
+          if (this.active?.item === item) this.active.started = true;
           this.safeSendJson({
             type: 'audio.start',
             segmentId: item.segmentId,

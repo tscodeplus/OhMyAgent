@@ -6,6 +6,7 @@ describe('voice config schema', () => {
     const parsed = voiceSectionSchema.parse({});
     expect(parsed.vad.location).toBe('client');
     expect(parsed.uplinkMode).toBe('continuous');
+    expect(parsed.reconnectGraceMs).toBe(20_000);
     expect(parsed).not.toHaveProperty('realtimeTimeouts');
     expect(parsed.output).not.toHaveProperty('voiceApproval');
     // Knobs still supported by the runtime remain.
@@ -91,5 +92,11 @@ describe('voice config schema', () => {
     });
     expect(parsed).not.toHaveProperty('realtimeTimeouts');
     expect(parsed.output).not.toHaveProperty('voiceApproval');
+  });
+
+  it('validates reconnectGraceMs as a non-negative integer', () => {
+    expect(voiceSectionSchema.parse({ reconnectGraceMs: 0 }).reconnectGraceMs).toBe(0);
+    expect(voiceSectionSchema.parse({ reconnectGraceMs: 15000 }).reconnectGraceMs).toBe(15000);
+    expect(() => voiceSectionSchema.parse({ reconnectGraceMs: -1 })).toThrow();
   });
 });

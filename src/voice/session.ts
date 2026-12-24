@@ -88,6 +88,8 @@ export interface VoiceCallSessionDeps {
   metrics?: VoiceMetricsCollector;
   /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
   evalSamples?: VoiceEvalSampleSink;
+  /** Called once when the session finishes disposing (lets the service drop it). */
+  onDisposed?: (reason: string) => void;
 }
 
 export const QUESTION_TTL_MS = 5 * 60_000;
@@ -448,6 +450,11 @@ export class VoiceCallSession {
   private disposed = false;
   private disposePromise?: Promise<void>;
   private muted = false;
+  /** Current transport socket; swapped on reconnect without resetting call state. */
+  private ws: VoiceSocketLike;
+  private socketConnected = true;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private lastCaption?: { text: string; final: boolean };
 
   private inputFormat: AudioFormat = { ...DEFAULT_INPUT_FORMAT };
   private outputFormat: AudioFormat = {
@@ -539,6 +546,7 @@ export class VoiceCallSession {
       deps.fillerCache ?? new FillerAudioCache({ ...(deps.logger ? { logger: deps.logger } : {}) });
     this.copy = sessionCopy(deps.config.language);
     this.metrics = deps.metrics ?? voiceMetrics;
+    this.ws = deps.ws;
     this.vadSession = deps.vadSession;
     this.callStartedAt = Date.now();
     const turnDetection = deps.config.turnDetection;
@@ -559,7 +567,7 @@ export class VoiceCallSession {
       sendBinary: (chunk) => this.sendBinary(chunk),
       getBufferedAmount: () => {
         try {
-          return deps.ws.bufferedAmount ?? 0;
+          return this.ws.bufferedAmount ?? 0;
         } catch {
           return 0;
         }
@@ -610,6 +618,74 @@ export class VoiceCallSession {
 
   getState(): VoiceCallState {
     return this.state;
+  }
+
+  /** True while this started call may accept a reattached socket. */
+  canReattach(): boolean {
+    return this.started && !this.disposed && !this.disposePromise;
+  }
+
+  /** Only the currently attached transport may drive or dispose the call. */
+  isCurrentSocket(ws: VoiceSocketLike): boolean {
+    return this.ws === ws;
+  }
+
+  /**
+   * Swap the transport socket on a running call. STT/TTS/turn/pending state is
+   * untouched; the new client receives a fresh ready/current state and any
+   * last caption. Already-sent PCM is never replayed.
+   */
+  attachSocket(ws: VoiceSocketLike): boolean {
+    if (!this.canReattach()) return false;
+    this.clearReconnectTimer();
+    const previous = this.ws;
+    this.ws = ws;
+    this.socketConnected = true;
+    if (previous && previous !== ws) {
+      try {
+        previous.close(4001, 'call_reassigned');
+      } catch {
+        /* old socket already closed */
+      }
+    }
+    this.sendReady(true);
+    this.sendJson({ type: 'state', state: this.state });
+    if (this.muted) this.sendJson({ type: 'mute', muted: true });
+    if (this.lastCaption) {
+      this.sendJson({
+        type: 'caption',
+        text: this.lastCaption.text,
+        final: this.lastCaption.final,
+      });
+    }
+    this.ttsQueue.notifySocketReattached();
+    return true;
+  }
+
+  /**
+   * An attached socket dropped unexpectedly. Keep the call alive for the
+   * configured reconnect grace period (unless the call never started or
+   * reconnect is disabled), and ignore drops from stale sockets.
+   */
+  handleSocketDrop(ws: VoiceSocketLike, reason: string): void {
+    if (this.disposed || this.disposePromise) return;
+    if (ws !== this.ws) return;
+    this.socketConnected = false;
+    if (!this.started) {
+      this.fireDispose(reason);
+      return;
+    }
+    const graceMs = this.deps.config.reconnectGraceMs ?? 0;
+    if (!(graceMs > 0)) {
+      this.fireDispose(reason);
+      return;
+    }
+    if (this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (!this.disposed && !this.socketConnected) this.fireDispose('reconnect_timeout');
+    }, graceMs);
+    this.reconnectTimer.unref?.();
   }
 
   // -------------------------------------------------------------------------
@@ -782,7 +858,13 @@ export class VoiceCallSession {
   async dispose(reason: string): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
-    this.disposePromise = this.performDispose(reason);
+    this.disposePromise = this.performDispose(reason).finally(() => {
+      try {
+        this.deps.onDisposed?.(reason);
+      } catch {
+        /* cleanup callback must not reject dispose */
+      }
+    });
     return this.disposePromise;
   }
 
@@ -793,6 +875,12 @@ export class VoiceCallSession {
   private async handleCallStart(msg: Record<string, unknown>): Promise<void> {
     this.clearStartTimer();
     if (this.started) {
+      const requestedCallId = typeof msg.callId === 'string' ? msg.callId : undefined;
+      if (requestedCallId && requestedCallId === this.deps.callId) {
+        // Reconnect handshake echo after a query-param reattach: the fresh
+        // ready/state was already sent when the socket was attached.
+        return;
+      }
       this.sendError('invalid_message', 'Call already started', true);
       return;
     }
@@ -965,21 +1053,7 @@ export class VoiceCallSession {
       return;
     }
     this.sttSession = session;
-    const vadLocation: 'server' | 'client' = this.serverVadActive ? 'server' : 'client';
-    // Server VAD owns endpointing and needs every unmuted frame, so it always
-    // advertises continuous upload; client VAD keeps local gated upload.
-    const uplinkMode: 'continuous' | 'gated' = this.serverVadActive ? 'continuous' : 'gated';
-    this.sendJson({
-      type: 'ready',
-      callId: this.deps.callId,
-      state: this.state,
-      inputFormat: this.inputFormat,
-      outputFormat: this.outputFormat,
-      vadLocation,
-      uplinkMode,
-      ptt: true,
-      isolation: this.isolationSession ? 'server' : 'off',
-    });
+    this.sendReady(false);
     this.armMaxCallTimer();
     this.armIdleTimer();
     if (this.deps.config.latency?.prewarmRuntime !== false && this.deps.turnRunner.prewarm) {
@@ -999,6 +1073,25 @@ export class VoiceCallSession {
       // first thinking/tool/progress/retry filler does not pay a TTS handshake.
       this.trackDetached(this.prewarmFillers());
     }
+  }
+
+  private sendReady(resumed: boolean): void {
+    const vadLocation: 'server' | 'client' = this.serverVadActive ? 'server' : 'client';
+    // Server VAD owns endpointing and needs every unmuted frame, so it always
+    // advertises continuous upload; client VAD keeps local gated upload.
+    const uplinkMode: 'continuous' | 'gated' = this.serverVadActive ? 'continuous' : 'gated';
+    this.sendJson({
+      type: 'ready',
+      callId: this.deps.callId,
+      state: this.state,
+      inputFormat: this.inputFormat,
+      outputFormat: this.outputFormat,
+      vadLocation,
+      uplinkMode,
+      ptt: true,
+      isolation: this.isolationSession ? 'server' : 'off',
+      ...(resumed ? { resumed: true } : {}),
+    });
   }
 
   private fillerCacheEligible(): boolean {
@@ -1163,6 +1256,9 @@ export class VoiceCallSession {
     }
     if (msg.voice !== undefined && typeof msg.voice !== 'string') {
       return { ok: false, message: 'voice must be a string when provided' };
+    }
+    if (msg.callId !== undefined && typeof msg.callId !== 'string') {
+      return { ok: false, message: 'callId must be a string when provided' };
     }
     return {
       ok: true,
@@ -1608,6 +1704,7 @@ export class VoiceCallSession {
     if (this.disposed) return;
     this.bargeInCount++;
     this.lastBargeInAt = Date.now();
+    this.lastCaption = undefined;
     // A barge-in while the turn is still running or during the TTS tail after
     // the turn finished both start a false-interruption window.
     this.bargeInDuringTurn = Boolean(this.currentTurn) || this.state === 'speaking';
@@ -2110,6 +2207,7 @@ export class VoiceCallSession {
     const trimmed = text.trim();
     if (!trimmed || this.disposed) return;
     this.setState('speaking');
+    this.lastCaption = { text: trimmed, final: true };
     this.sendJson({ type: 'caption', text: trimmed, final: true });
     this.ttsQueue.enqueue({ kind: 'notice', text: trimmed });
   }
@@ -2133,6 +2231,7 @@ export class VoiceCallSession {
       case 'turn_start': {
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
+        this.lastCaption = undefined;
         break;
       }
       case 'approval_required': {
@@ -2203,6 +2302,7 @@ export class VoiceCallSession {
         if (!text) return;
         if (this.firstTextDeltaTs === undefined) this.firstTextDeltaTs = Date.now();
         this.setState('speaking');
+        this.lastCaption = { text, final: delta.finalChunk ?? false };
         this.sendJson({ type: 'caption', text, final: delta.finalChunk ?? false });
         this.ttsQueue.enqueueAnswer({ text, segmentId: delta.segmentId });
         break;
@@ -2211,6 +2311,7 @@ export class VoiceCallSession {
         const text = delta.text.trim();
         if (!text) return;
         this.setState('speaking');
+        this.lastCaption = { text, final: true };
         this.sendJson({ type: 'caption', text, final: true });
         this.ttsQueue.enqueue({ kind: 'notice', text, segmentId: delta.segmentId });
         break;
@@ -2511,6 +2612,13 @@ export class VoiceCallSession {
     }
   }
 
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+
   private clearIdleTimer(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
@@ -2531,6 +2639,7 @@ export class VoiceCallSession {
 
   private async performDispose(reason: string): Promise<void> {
     this.clearStartTimer();
+    this.clearReconnectTimer();
     this.clearMaxCallTimer();
     this.clearIdleTimer();
     this.clearUtteranceTimer();
@@ -2609,16 +2718,19 @@ export class VoiceCallSession {
     }
 
     // call.end must precede ws.close so the client knows why the call stopped.
-    try {
-      this.deps.ws.send(JSON.stringify({ type: 'call.end', reason }));
-    } catch (err) {
-      this.logger?.warn?.('voice call.end send failed', err);
+    if (this.socketConnected) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'call.end', reason }));
+      } catch (err) {
+        this.logger?.warn?.('voice call.end send failed', err);
+      }
+      try {
+        this.ws.close(1000, reason.slice(0, 120));
+      } catch (err) {
+        this.logger?.warn?.('voice socket close failed', err);
+      }
     }
-    try {
-      this.deps.ws.close(1000, reason.slice(0, 120));
-    } catch (err) {
-      this.logger?.warn?.('voice socket close failed', err);
-    }
+    this.socketConnected = false;
 
     await Promise.allSettled([...this.routeTasks]);
     this.logSummary(reason);
@@ -2722,18 +2834,23 @@ export class VoiceCallSession {
   // -------------------------------------------------------------------------
 
   private sendJson(msg: VoiceServerMessage): void {
-    if (this.disposed && msg.type !== 'call.end') return;
+    if (
+      (this.disposed && msg.type !== 'call.end') ||
+      (!this.socketConnected && msg.type !== 'call.end')
+    ) {
+      return;
+    }
     try {
-      this.deps.ws.send(JSON.stringify(msg));
+      this.ws.send(JSON.stringify(msg));
     } catch (err) {
       this.logger?.warn?.('voice ws send failed', err);
     }
   }
 
   private sendBinary(chunk: Buffer): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.socketConnected) return;
     try {
-      this.deps.ws.send(chunk);
+      this.ws.send(chunk);
     } catch (err) {
       this.logger?.warn?.('voice ws binary send failed', err);
     }

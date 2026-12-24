@@ -53,6 +53,13 @@ export interface VoiceSessionError {
   recoverable: boolean;
 }
 
+interface TeardownOptions {
+  /** Keep the current callId so `start()`/`reconnect()` resumes the same call. */
+  preserveCallId?: boolean;
+  /** Keep the AudioContext and microphone capture alive across a reconnect. */
+  preserveAudio?: boolean;
+}
+
 export interface UseVoiceSessionParams {
   projectId?: string;
   sessionId?: string;
@@ -155,7 +162,8 @@ export function useVoiceSession({
   const contextStateHandlerRef = useRef<(() => void) | null>(null);
   const errorRef = useRef<VoiceSessionError | null>(null);
   const callTargetRef = useRef<string | null>(null);
-  const teardownRef = useRef<(sendEnd: boolean) => void>(() => {});
+  const callIdRef = useRef<string | null>(null);
+  const teardownRef = useRef<(sendEnd: boolean, options?: TeardownOptions) => void>(() => {});
   const captureSamplesRef = useRef<(samples: Float32Array, sampleRate: number) => void>(() => {});
   const socketDataRef = useRef<(data: unknown) => void>(() => {});
 
@@ -176,7 +184,8 @@ export function useVoiceSession({
 
   /** Stop every resource this call owns; safe to call when already idle. */
   const teardown = useCallback(
-    (sendEnd: boolean) => {
+    (sendEnd: boolean, options: TeardownOptions = {}) => {
+      const preserveAudio = options.preserveAudio === true;
       startSeqRef.current += 1;
       preReadyFramesRef.current = [];
       pendingClientUtteranceRef.current = null;
@@ -205,19 +214,32 @@ export function useVoiceSession({
 
       readyRef.current = false;
       const playback = playbackRef.current;
-      playbackRef.current = null;
       playback?.flush();
+      if (!preserveAudio) {
+        playbackRef.current = null;
+      }
 
-      const capture = captureRef.current;
-      captureRef.current = null;
-      capture?.stop();
+      if (!preserveAudio) {
+        const capture = captureRef.current;
+        captureRef.current = null;
+        capture?.stop();
 
-      const context = contextRef.current;
-      contextRef.current = null;
-      if (context) {
-        context.close().catch(() => {
-          /* context already closed */
-        });
+        const context = contextRef.current;
+        contextRef.current = null;
+        const stateHandler = contextStateHandlerRef.current;
+        contextStateHandlerRef.current = null;
+        if (context && stateHandler) {
+          try {
+            context.removeEventListener('statechange', stateHandler);
+          } catch {
+            /* context already closed */
+          }
+        }
+        if (context) {
+          context.close().catch(() => {
+            /* context already closed */
+          });
+        }
       }
 
       resamplerRef.current = null;
@@ -240,14 +262,8 @@ export function useVoiceSession({
           /* wake lock already gone */
         });
       }
-      const stateHandler = contextStateHandlerRef.current;
-      contextStateHandlerRef.current = null;
-      if (context && stateHandler) {
-        try {
-          context.removeEventListener('statechange', stateHandler);
-        } catch {
-          /* context already closed */
-        }
+      if (options.preserveCallId !== true) {
+        callIdRef.current = null;
       }
 
       if (mountedRef.current) {
@@ -565,6 +581,7 @@ export function useVoiceSession({
     (message: ServerVoiceMessage) => {
       switch (message.type) {
         case 'ready':
+          if (message.callId) callIdRef.current = message.callId;
           readyRef.current = true;
           serverVadRef.current = message.vadLocation === 'server';
           applyStatus('active');
@@ -674,6 +691,7 @@ export function useVoiceSession({
           if (mountedRef.current) setCaption(message.text);
           return;
         case 'error':
+          if (message.recoverable === false) callIdRef.current = null;
           applyError({
             code: message.code,
             ...(message.message ? { message: message.message } : {}),
@@ -764,6 +782,7 @@ export function useVoiceSession({
     pendingClientUtteranceRef.current = null;
     serverVadRef.current = vadLocation === 'server';
     callTargetRef.current = `${projectId}:${sessionId}`;
+    const resumeCallId = callIdRef.current;
     if (mountedRef.current) {
       setMuted(false);
       setCaption('');
@@ -780,16 +799,24 @@ export function useVoiceSession({
 
     let context: AudioContext | null = null;
     let capture: MicrophoneCapture | null = null;
+    let reusedAudio = false;
     try {
       // Open the gateway socket before waiting on microphone permission and
       // AudioWorklet startup so ASR/provider connections overlap browser setup.
-      const socket = new WebSocket(buildVoiceWsUrl({ token, projectId, sessionId }));
+      const socket = new WebSocket(
+        buildVoiceWsUrl({
+          token,
+          projectId,
+          sessionId,
+          ...(resumeCallId ? { callId: resumeCallId } : {}),
+        }),
+      );
       socket.binaryType = 'arraybuffer';
       wsRef.current = socket;
       socket.onopen = () => {
         if (wsRef.current !== socket) return;
         try {
-          socket.send(JSON.stringify(buildCallStartMessage()));
+          socket.send(JSON.stringify(buildCallStartMessage(undefined, resumeCallId ?? undefined)));
         } catch {
           try {
             socket.close();
@@ -807,45 +834,82 @@ export function useVoiceSession({
       };
       socket.onclose = () => {
         if (wsRef.current !== socket) return;
-        const wasLive = statusRef.current === 'active' || statusRef.current === 'starting';
-        teardown(false);
+        const wasActive = statusRef.current === 'active';
+        const wasLive = wasActive || statusRef.current === 'starting';
+        // A dropped live call keeps its callId (and live audio graph) so the
+        // next start/reconnect resumes the same server call without call.end.
+        teardown(false, { preserveCallId: true, preserveAudio: wasActive });
         if (wasLive && !errorRef.current) {
           applyError({ code: 'connection_lost', recoverable: true });
         }
       };
 
-      context = new AudioCtor();
-      contextRef.current = context;
-      try {
-        await context.resume();
-      } catch {
-        /* resume may reject without activation; capture still runs once allowed */
+      const existingContext = contextRef.current;
+      const existingCapture = captureRef.current;
+      const canReuseAudio =
+        existingContext !== null && existingCapture !== null && existingContext.state !== 'closed';
+      if (canReuseAudio) {
+        context = existingContext;
+        capture = existingCapture;
+        reusedAudio = true;
+        try {
+          if (context.state !== 'running') await context.resume();
+        } catch {
+          /* resume requires a later user gesture */
+        }
+      } else {
+        if (existingCapture) {
+          captureRef.current = null;
+          existingCapture.stop();
+        }
+        if (existingContext) {
+          contextRef.current = null;
+          existingContext.close().catch(() => {
+            /* already closed */
+          });
+        }
+        context = new AudioCtor();
+        contextRef.current = context;
+        try {
+          await context.resume();
+        } catch {
+          /* resume may reject without activation; capture still runs once allowed */
+        }
       }
       if (!isCurrentCall() || wsRef.current !== socket) {
-        context.close().catch(() => {
-          /* already closed */
-        });
+        if (!reusedAudio) {
+          capture?.stop();
+          if (contextRef.current === context) {
+            contextRef.current = null;
+            context.close().catch(() => {
+              /* already closed */
+            });
+          }
+        }
         return;
       }
 
       const activeContext = context;
-      const handleContextState = () => {
-        if (statusRef.current === 'idle') return;
-        const state = activeContext.state as AudioContextState | 'interrupted';
-        if (state === 'running') {
-          if (audioInterruptedRef.current) {
-            audioInterruptedRef.current = false;
-            if (mountedRef.current) setAudioInterrupted(false);
+      if (!contextStateHandlerRef.current) {
+        const handleContextState = () => {
+          if (statusRef.current === 'idle') return;
+          const state = activeContext.state as AudioContextState | 'interrupted';
+          if (state === 'running') {
+            if (audioInterruptedRef.current) {
+              audioInterruptedRef.current = false;
+              if (mountedRef.current) setAudioInterrupted(false);
+            }
+            return;
           }
-          return;
-        }
-        if (state === 'interrupted' || state === 'suspended') {
-          audioInterruptedRef.current = true;
-          if (mountedRef.current) setAudioInterrupted(true);
-        }
-      };
-      context.addEventListener('statechange', handleContextState);
-      contextStateHandlerRef.current = handleContextState;
+          if (state === 'interrupted' || state === 'suspended') {
+            audioInterruptedRef.current = true;
+            if (mountedRef.current) setAudioInterrupted(true);
+          }
+        };
+        context.addEventListener('statechange', handleContextState);
+        contextStateHandlerRef.current = handleContextState;
+      }
+      playbackRef.current?.flush();
       playbackRef.current = new VoicePlaybackQueue(context, {
         // Browser scheduling can run far ahead of audible playback when the
         // gateway streams TTS faster than realtime. Pause/resume the server's
@@ -862,20 +926,22 @@ export function useVoiceSession({
         prerollFrameCount(uplinkPrerollMs ?? DEFAULT_UPLINK_PREROLL_MS),
       );
 
-      capture = new MicrophoneCapture();
-      captureRef.current = capture;
-      await capture.start(context, (samples, sampleRate) => {
-        captureSamplesRef.current(samples, sampleRate);
-      });
-      if (!isCurrentCall() || wsRef.current !== socket) {
-        capture.stop();
-        if (contextRef.current === context) {
-          contextRef.current = null;
-          context.close().catch(() => {
-            /* already closed */
-          });
+      if (!reusedAudio) {
+        capture = new MicrophoneCapture();
+        captureRef.current = capture;
+        await capture.start(context, (samples, sampleRate) => {
+          captureSamplesRef.current(samples, sampleRate);
+        });
+        if (!isCurrentCall() || wsRef.current !== socket) {
+          capture.stop();
+          if (contextRef.current === context) {
+            contextRef.current = null;
+            context.close().catch(() => {
+              /* already closed */
+            });
+          }
+          return;
         }
-        return;
       }
     } catch (err) {
       if (startSeqRef.current === startSeq) {
@@ -956,6 +1022,14 @@ export function useVoiceSession({
 
   const dismissError = useCallback(() => {
     applyError(null);
+    if (
+      statusRef.current === 'idle' &&
+      (captureRef.current !== null || contextRef.current !== null)
+    ) {
+      // Give up quietly: release the preserved mic/audio graph but keep callId so
+      // the next explicit start/reconnect can still reattach during grace.
+      teardownRef.current(false, { preserveCallId: true });
+    }
   }, [applyError]);
 
   // Safari/PWA lifecycle: backgrounded pages may suspend AudioContext/WS, so
@@ -982,7 +1056,7 @@ export function useVoiceSession({
   useEffect(() => {
     mountedRef.current = true;
     const handleUnload = () => {
-      if (statusRef.current === 'idle') return;
+      if (statusRef.current === 'idle' && !callIdRef.current && errorRef.current === null) return;
       teardownRef.current(true);
     };
     window.addEventListener('pagehide', handleUnload);
@@ -991,7 +1065,7 @@ export function useVoiceSession({
       window.removeEventListener('pagehide', handleUnload);
       window.removeEventListener('beforeunload', handleUnload);
       mountedRef.current = false;
-      if (statusRef.current !== 'idle') teardownRef.current(true);
+      teardownRef.current(true);
     };
   }, []);
 
@@ -1000,9 +1074,9 @@ export function useVoiceSession({
   const targetKey = `${projectId ?? ''}:${sessionId ?? ''}`;
   useEffect(() => {
     if (
-      statusRef.current !== 'idle' &&
       callTargetRef.current &&
-      callTargetRef.current !== targetKey
+      callTargetRef.current !== targetKey &&
+      (statusRef.current !== 'idle' || errorRef.current !== null || callIdRef.current !== null)
     ) {
       teardown(true);
       applyError(null);

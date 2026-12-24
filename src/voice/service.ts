@@ -40,7 +40,10 @@ export type VoiceServiceErrorCode =
   | 'invalid_config'
   | 'provider_unavailable'
   | 'session_busy'
-  | 'turn_runner_unavailable';
+  | 'turn_runner_unavailable'
+  | 'call_not_found'
+  | 'call_ownership_mismatch'
+  | 'call_not_resumable';
 
 export class VoiceServiceError extends Error {
   readonly code: VoiceServiceErrorCode;
@@ -81,6 +84,8 @@ export interface VoiceServiceDeps {
 export interface OpenVoiceCallOptions {
   projectId: string;
   sessionId: string;
+  /** When present, reattach this existing call instead of opening a new one. */
+  callId?: string;
 }
 
 /** One live call, as handed to the `/ws/voice` connection handler. */
@@ -94,12 +99,21 @@ export interface VoiceCallHandle {
   handleBinary(frame: Buffer): void;
   dispose(reason?: string): Promise<void>;
   getState(): ReturnType<VoiceCallSession['getState']>;
+  isCurrentSocket(ws: VoiceSocketLike): boolean;
+  handleSocketDrop(ws: VoiceSocketLike, reason: string): void;
 }
 
 interface ActiveCall {
   callId: string;
+  projectId: string;
   sessionId: string;
   session: VoiceCallSession;
+}
+
+export interface ActiveCallInfo {
+  projectId: string;
+  sessionId: string;
+  resumable: boolean;
 }
 
 export class VoiceService {
@@ -199,6 +213,74 @@ export class VoiceService {
     return false;
   }
 
+  /** Ownership/resumability lookup for `/ws/voice` before upgrading a reconnect. */
+  getActiveCallInfo(callId: string): ActiveCallInfo | undefined {
+    const call = this.calls.get(callId);
+    if (!call) return undefined;
+    return {
+      projectId: call.projectId,
+      sessionId: call.sessionId,
+      resumable: call.session.canReattach(),
+    };
+  }
+
+  /**
+   * Reattach an authenticated socket to an existing active call after an
+   * unexpected disconnect. Ownership is checked against project and session;
+   * STT/TTS/turn/pending state stays on the same VoiceCallSession and the
+   * single-session mutex is preserved because no second call entry is created.
+   */
+  reattachCall(
+    ws: VoiceSocketLike,
+    options: Required<Pick<OpenVoiceCallOptions, 'projectId' | 'sessionId' | 'callId'>>,
+  ): VoiceCallHandle {
+    const voice = this.deps.getConfig().voice;
+    if (!voice?.enabled) {
+      throw new VoiceServiceError('disabled', 'Voice is disabled in configuration');
+    }
+    const existing = this.calls.get(options.callId);
+    if (!existing) {
+      throw new VoiceServiceError('call_not_found', `No active voice call: ${options.callId}`);
+    }
+    if (existing.projectId !== options.projectId || existing.sessionId !== options.sessionId) {
+      throw new VoiceServiceError(
+        'call_ownership_mismatch',
+        'Voice call does not belong to this project/session',
+      );
+    }
+    if (!existing.session.attachSocket(ws)) {
+      throw new VoiceServiceError(
+        'call_not_resumable',
+        `Voice call is not resumable: ${options.callId}`,
+      );
+    }
+    return this.makeHandle(existing, ws);
+  }
+
+  private makeHandle(call: ActiveCall, ws: VoiceSocketLike): VoiceCallHandle {
+    const { session, callId } = call;
+    return {
+      callId,
+      projectId: call.projectId,
+      sessionId: call.sessionId,
+      ws,
+      session,
+      handleJson: (msg) => session.handleJson(msg),
+      handleBinary: (frame) => session.handleBinary(frame),
+      getState: () => session.getState(),
+      isCurrentSocket: (socket) => session.isCurrentSocket(socket),
+      handleSocketDrop: (socket, reason) => session.handleSocketDrop(socket, reason),
+      dispose: async (reason = 'dispose') => {
+        try {
+          await session.dispose(reason);
+        } finally {
+          const current = this.calls.get(callId);
+          if (current?.session === session) this.calls.delete(callId);
+        }
+      },
+    };
+  }
+
   /**
    * Open one call for an already-authenticated `/ws/voice` connection.
    *
@@ -207,6 +289,13 @@ export class VoiceService {
    * the configured provider ids (provider/model/endpoint all come from config).
    */
   openCall(ws: VoiceSocketLike, options: OpenVoiceCallOptions): VoiceCallHandle {
+    if (options.callId) {
+      return this.reattachCall(ws, {
+        projectId: options.projectId,
+        sessionId: options.sessionId,
+        callId: options.callId,
+      });
+    }
     const voice = this.deps.getConfig().voice;
     if (!voice?.enabled) {
       throw new VoiceServiceError('disabled', 'Voice is disabled in configuration');
@@ -325,27 +414,21 @@ export class VoiceService {
           this.deps.logger?.warn?.({ err, ...event }, '[voice] audio-saved notifier failed');
         }
       },
+      onDisposed: () => {
+        const current = this.calls.get(callId);
+        if (current?.session === session) this.calls.delete(callId);
+      },
     });
 
-    this.calls.set(callId, { callId, sessionId: options.sessionId, session });
-
-    return {
+    const active: ActiveCall = {
       callId,
       projectId: options.projectId,
       sessionId: options.sessionId,
-      ws,
       session,
-      handleJson: (msg) => session.handleJson(msg),
-      handleBinary: (frame) => session.handleBinary(frame),
-      getState: () => session.getState(),
-      dispose: async (reason = 'dispose') => {
-        try {
-          await session.dispose(reason);
-        } finally {
-          this.calls.delete(callId);
-        }
-      },
     };
+    this.calls.set(callId, active);
+
+    return this.makeHandle(active, ws);
   }
 
   private getIsolationProvider(): AlkoveIsolationProvider {
