@@ -160,6 +160,8 @@ pub async fn poll_config_loop(app: AppHandle) {
     if mirror.cfg.is_remote() && !mirror.cfg.gateway.remote_url.is_empty() {
         grant_remote_origin(&app, mirror.cfg.gateway.remote_url.trim_end_matches('/'));
     }
+    // Publish the media-capture origin allowlist derived from this mirror.
+    crate::media_permission::refresh_policy(&app);
 
     loop {
         let mtime = std::fs::metadata(&path)
@@ -188,6 +190,8 @@ pub async fn poll_config_loop(app: AppHandle) {
             if mirror.cfg.is_remote() && !mirror.cfg.gateway.remote_url.is_empty() {
                 grant_remote_origin(&app, mirror.cfg.gateway.remote_url.trim_end_matches('/'));
             }
+            // Gateway switches change the media-capture allowlist too.
+            crate::media_permission::refresh_policy(&app);
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
@@ -218,7 +222,7 @@ fn grant_remote_origin(app: &AppHandle, origin: &str) {
     use tauri::Manager;
 
     // Keep in sync with capabilities/default.json.
-    const PERMISSIONS: [&str; 26] = [
+    const PERMISSIONS: [&str; 27] = [
         "core:default",
         "dialog:default",
         "opener:default",
@@ -230,6 +234,7 @@ fn grant_remote_origin(app: &AppHandle, origin: &str) {
         "allow-compat-get-platform",
         "allow-compat-get-server-status",
         "allow-compat-get-control-info",
+        "allow-compat-get-media-policy",
         "allow-compat-quit-app",
         "allow-compat-restart-service",
         "allow-compat-window-minimize",

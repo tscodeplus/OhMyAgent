@@ -60,6 +60,16 @@ pub fn compat_get_control_info(app: AppHandle) -> Result<ControlInfo, String> {
     })
 }
 
+/// Current microphone/media-capture origin allowlist. The injected page guard
+/// refreshes through this command so a local ↔ remote gateway switch updates
+/// enforcement in an already-open window.
+#[tauri::command]
+pub fn compat_get_media_policy(
+    app: AppHandle,
+) -> crate::media_permission::MediaPermissionPolicy {
+    crate::media_permission::refresh_policy(&app)
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------

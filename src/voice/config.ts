@@ -101,14 +101,37 @@ const vadSectionSchema = z
  */
 const turnDetectionSectionSchema = z
   .object({
+    /** Delay an acoustic endpoint while the ASR partial looks unfinished. */
     semantic: z.boolean().default(true),
     /** Upper bound for waiting on an unfinished sentence before forcing endpoint. */
     maxEndpointSilenceMs: z.coerce.number().int().positive().default(1500),
+    /** Minimum spoken characters before an ordinary utterance may finalize. */
     minSpeechChars: z.coerce.number().int().nonnegative().default(2),
+    /** Minimum spoken words before an ordinary utterance may finalize. */
     minSpeechWords: z.coerce.number().int().nonnegative().default(1),
+    /** Baseline speech duration needed before a transcript counts as a barge-in. */
     interruptionMinDurationMs: z.coerce.number().int().nonnegative().default(350),
+    /** Baseline spoken characters needed before a transcript counts as a barge-in. */
     interruptionMinChars: z.coerce.number().int().nonnegative().default(2),
+    /** How long a barge-in stays in the false-interruption inspection window. */
     falseInterruptionTimeoutMs: z.coerce.number().int().positive().default(1200),
+    /**
+     * Opt-in adaptive interruption. Defaults off so existing threshold behavior
+     * stays identical; when on, strong substantive speech may pass slightly
+     * earlier while filler/background/ambiguous speech and barge-ins shortly
+     * after recent false interruptions require longer, stronger evidence.
+     */
+    adaptiveInterruption: z.boolean().default(false),
+    /**
+     * Opt-in JSONL sample logging under `data/voice-eval/samples.jsonl` for
+     * mis-truncation and false/ignored barge-in tuning. Transcript excerpts
+     * only; raw audio is never recorded.
+     */
+    evalSamplesEnabled: z.boolean().default(false),
+    /** Maximum JSONL samples kept in the eval file; `0` disables writes. */
+    evalSampleLimit: z.coerce.number().int().nonnegative().default(200),
+    /** Maximum transcript characters stored in one eval sample. */
+    evalSampleMaxChars: z.coerce.number().int().positive().default(240),
   })
   .default({});
 

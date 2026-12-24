@@ -21,7 +21,8 @@ import {
   parseVoiceQuestionOptions,
   type VoicePolicyOutput,
 } from './output-policy.js';
-import { selectFiller, type FillerKey } from './filler.js';
+import { FILLER_CATALOG, resolveFillerLanguage, selectFiller, type FillerKey } from './filler.js';
+import { FillerAudioCache, isValidFillerPcm, type FillerClipKey } from './filler-cache.js';
 import { classifyVoiceControlIntent } from './control-commands.js';
 import { TtsQueue } from './tts-queue.js';
 import { voiceTurnKey } from './types.js';
@@ -32,7 +33,17 @@ import type {
   AudioIsolationStats,
 } from './isolation/index.js';
 import { voiceMetrics, type VoiceMetricsCollector } from './metrics.js';
-import { evaluateEndpoint, isBackchannel, shouldAcceptInterruption } from './turn-detector.js';
+import {
+  assessInterruption,
+  evaluateEndpoint,
+  isBackchannel,
+  type EndpointWaitReason,
+} from './turn-detector.js';
+import {
+  VoiceEvalSampleWriter,
+  type VoiceEvalSample,
+  type VoiceEvalSampleSink,
+} from './eval-samples.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type {
   AudioFormat,
@@ -61,6 +72,8 @@ export interface VoiceCallSessionDeps {
   logger?: VoiceLogger;
   /** Pre-synthesize the first filler clip in the background (default true). */
   prewarmFiller?: boolean;
+  /** Persistent filler clip cache; defaults to `<agent data>/voice-fillers`. */
+  fillerCache?: FillerAudioCache;
   /** Optional archive writer for user/reply audio clips shown in WebUI history. */
   audioHistory?: VoiceAudioHistoryWriter;
   /** Notified after a history clip is saved (drives live history refresh). */
@@ -73,6 +86,8 @@ export interface VoiceCallSessionDeps {
   isolationProvider?: AudioIsolationProvider;
   /** Metrics collector; defaults to the process-wide collector. */
   metrics?: VoiceMetricsCollector;
+  /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
+  evalSamples?: VoiceEvalSampleSink;
 }
 
 export const QUESTION_TTL_MS = 5 * 60_000;
@@ -337,6 +352,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Only fixed catalog filler phrases may read/write the filler clip cache. */
+function isCatalogFillerPhrase(language: string | undefined, text: string): boolean {
+  const catalog = FILLER_CATALOG[resolveFillerLanguage(language)];
+  return Object.values(catalog).some((phrases) => phrases.includes(text));
+}
+
 function fieldString(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
   for (const key of keys) {
     const value = obj[key];
@@ -445,6 +466,8 @@ export class VoiceCallSession {
   private inputUtteranceBytes = 0;
   private capturedInputAudios: CapturedInputAudio[] = [];
   private replyAudioCapture?: ReplyAudioCapture;
+  private readonly fillerCache: FillerAudioCache;
+  /** Call-scoped PCM keyed by persistent cache hash (disk hits + prewarmed). */
   private readonly fillerAudioCache = new Map<string, Buffer>();
   private fillerPrewarmStarted = false;
   private fillerPrewarmStream?: TTSStream;
@@ -478,6 +501,8 @@ export class VoiceCallSession {
   private pttCount = 0;
   private lastBargeInAt = 0;
   private bargeInDuringTurn = false;
+  private falseInterruptionTimestamps: number[] = [];
+  private readonly evalSamples?: VoiceEvalSampleSink;
 
   private startTimer?: ReturnType<typeof setTimeout>;
   private maxCallTimer?: ReturnType<typeof setTimeout>;
@@ -510,10 +535,22 @@ export class VoiceCallSession {
   constructor(deps: VoiceCallSessionDeps) {
     this.deps = deps;
     this.logger = deps.logger;
+    this.fillerCache =
+      deps.fillerCache ?? new FillerAudioCache({ ...(deps.logger ? { logger: deps.logger } : {}) });
     this.copy = sessionCopy(deps.config.language);
     this.metrics = deps.metrics ?? voiceMetrics;
     this.vadSession = deps.vadSession;
     this.callStartedAt = Date.now();
+    const turnDetection = deps.config.turnDetection;
+    this.evalSamples =
+      turnDetection.evalSamplesEnabled && turnDetection.evalSampleLimit > 0
+        ? (deps.evalSamples ??
+          new VoiceEvalSampleWriter({
+            limit: turnDetection.evalSampleLimit,
+            maxTextChars: turnDetection.evalSampleMaxChars,
+            ...(this.logger ? { logger: this.logger } : {}),
+          }))
+        : undefined;
 
     const sampleRate = deps.config.tts?.sampleRate ?? 24000;
     this.ttsQueue = new TtsQueue({
@@ -776,6 +813,9 @@ export class VoiceCallSession {
     this.ttsQueue.setSampleRate(ttsSampleRate);
     this.ttsVoice = validation.voice ?? this.deps.config.tts?.voice;
     this.ttsQueue.setVoice(this.ttsVoice);
+    // Load already-cached clips synchronously before any live synthesis so a
+    // warm cache never opens a TTS connection for a filler on this call.
+    this.loadCachedFillers();
 
     const callbacks: StreamingSTTCallbacks = {
       onPartial: (text) => this.onSttPartial(text),
@@ -958,10 +998,12 @@ export class VoiceCallSession {
     }
   }
 
-  private async prewarmFillers(): Promise<void> {
-    if (this.fillerPrewarmStarted || this.disposed) return;
-    this.fillerPrewarmStarted = true;
-    const lang = this.deps.config.language;
+  private fillerCacheEligible(): boolean {
+    const filler = this.deps.config.output.filler;
+    return filler.enabled && filler.maxPerTurn > 0;
+  }
+
+  private enabledFillerKeys(): FillerKey[] {
     const kinds = this.deps.config.output.filler.kinds;
     const keys: FillerKey[] = [];
     if (kinds?.thinking !== false) keys.push('thinking');
@@ -970,37 +1012,95 @@ export class VoiceCallSession {
     }
     if (kinds?.progress !== false) keys.push('progress');
     if (kinds?.retry !== false) keys.push('retry');
-    const sampleRate = this.deps.config.tts?.sampleRate ?? 24000;
-    const voice = this.ttsVoice ?? this.deps.config.tts?.voice;
-    for (const key of keys) {
+    return keys;
+  }
+
+  /** Cache identity for one filler phrase under this call's live TTS settings. */
+  private fillerClipKey(text: string): FillerClipKey {
+    return {
+      provider: this.deps.config.tts?.provider ?? this.deps.ttsProvider.id,
+      model: this.deps.config.tts?.model,
+      voice: this.ttsVoice,
+      text,
+      format: this.outputFormat.encoding,
+      sampleRate: this.outputFormat.sampleRate,
+    };
+  }
+
+  /**
+   * Load the first catalog phrase of every enabled filler category from disk
+   * into the call's memory cache. Corrupt/read failures are ignored (and
+   * corrupt files removed by the cache); missing keys stay absent for prewarm.
+   */
+  private loadCachedFillers(): void {
+    if (!this.fillerCacheEligible()) return;
+    const lang = this.deps.config.language;
+    for (const key of this.enabledFillerKeys()) {
+      const text = selectFiller(lang, key);
+      if (!text) continue;
+      try {
+        const input = this.fillerClipKey(text);
+        const cacheKey = this.fillerCache.cacheKey(input);
+        if (this.fillerAudioCache.has(cacheKey)) continue;
+        const pcm = this.fillerCache.load(input);
+        if (pcm) this.fillerAudioCache.set(cacheKey, pcm);
+      } catch (err) {
+        this.logger?.warn?.('voice filler cache preload failed', { key, err });
+      }
+    }
+  }
+
+  /**
+   * Resolve cached PCM for one fixed catalog filler phrase, loading it from
+   * disk on demand. Non-catalog text (never expected on the filler path) is
+   * not served from the filler cache.
+   */
+  private getCachedFiller(text: string): Buffer | undefined {
+    if (!isCatalogFillerPhrase(this.deps.config.language, text)) return undefined;
+    try {
+      const input = this.fillerClipKey(text);
+      const cacheKey = this.fillerCache.cacheKey(input);
+      const memory = this.fillerAudioCache.get(cacheKey);
+      if (memory) return memory;
+      const pcm = this.fillerCache.load(input);
+      if (pcm) this.fillerAudioCache.set(cacheKey, pcm);
+      return pcm;
+    } catch (err) {
+      this.logger?.warn?.('voice filler cache lookup failed', { text, err });
+      return undefined;
+    }
+  }
+
+  private async prewarmFillers(): Promise<void> {
+    if (this.fillerPrewarmStarted || this.disposed) return;
+    this.fillerPrewarmStarted = true;
+    const lang = this.deps.config.language;
+    for (const key of this.enabledFillerKeys()) {
       if (this.disposed) return;
       // One cached phrase per filler key (thinking/tool_*/progress/retry):
       // enough to cover every category without opening a dozen TTS sockets
       // on every call. Extra phrases still synthesize live on first use.
       const text = selectFiller(lang, key);
-      if (!text || this.fillerAudioCache.has(this.fillerCacheKey(text))) continue;
-      await this.prewarmOneFiller(text, sampleRate, voice);
+      if (!text) continue;
+      const input = this.fillerClipKey(text);
+      const cacheKey = this.fillerCache.cacheKey(input);
+      if (this.fillerAudioCache.has(cacheKey)) continue;
+      await this.prewarmOneFiller(text, input, cacheKey);
     }
-  }
-
-  private fillerCacheKey(text: string): string {
-    // The cache is call-scoped, but keying by effective voice keeps a stale
-    // clip from a previous speaker from ever being served if voice changes.
-    return `${this.ttsVoice ?? ''}\u0000${text}`;
   }
 
   private async prewarmOneFiller(
     fillerText: string,
-    sampleRate: number,
-    voice?: string,
+    input: FillerClipKey,
+    cacheKey: string,
   ): Promise<void> {
     try {
       async function* oneText(): AsyncIterable<string> {
         yield fillerText;
       }
       const stream = await this.deps.ttsProvider.synthesizeStream(oneText(), {
-        voice,
-        sampleRate,
+        voice: input.voice,
+        sampleRate: input.sampleRate,
         channels: 1,
         format: 'pcm_s16le',
       });
@@ -1019,9 +1119,18 @@ export class VoiceCallSession {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         if (buf.length > 0) chunks.push(buf);
       }
-      if (!this.disposed && chunks.length > 0) {
-        this.fillerAudioCache.set(this.fillerCacheKey(fillerText), Buffer.concat(chunks));
+      if (this.disposed || chunks.length === 0) return;
+      const pcm = Buffer.concat(chunks);
+      if (!isValidFillerPcm(pcm, this.fillerCache.maxClipBytes)) {
+        this.logger?.warn?.('voice filler prewarm produced invalid PCM', {
+          fillerText,
+          bytes: pcm.length,
+        });
+        return;
       }
+      // Keep the clip usable for this call even if the disk write fails.
+      this.fillerAudioCache.set(cacheKey, pcm);
+      this.fillerCache.store(input, pcm);
     } catch (err) {
       this.logger?.warn?.('voice filler prewarm failed', { fillerText, err });
     } finally {
@@ -1266,14 +1375,23 @@ export class VoiceCallSession {
       config: cfg.turnDetection,
       language: cfg.language,
       immediate: Boolean(this.pendingQuestion || this.pendingApproval),
+      isPartial: true,
     });
     if (decision.action === 'finalize') {
+      if (decision.reason === 'max_wait') {
+        this.recordSemanticMaxWait({
+          text: this.latestSttPartial,
+          reason: 'max_wait',
+          cause: 'acoustic',
+          silenceMs: cfg.vad.endpointSilenceMs,
+        });
+      }
       this.finalizeServerUtterance(
         decision.reason === 'max_wait' ? 'semantic_max_wait' : (transition.reason ?? 'vad_end'),
       );
       return;
     }
-    this.scheduleSemanticWait();
+    this.scheduleSemanticWait(decision.reason);
   }
 
   private scheduleClientSpeechEnd(): void {
@@ -1285,15 +1403,24 @@ export class VoiceCallSession {
       config: cfg.turnDetection,
       language: cfg.language,
       immediate: Boolean(this.pendingQuestion || this.pendingApproval),
+      isPartial: true,
     });
     if (decision.action === 'finalize') {
+      if (decision.reason === 'max_wait') {
+        this.recordSemanticMaxWait({
+          text: this.latestSttPartial,
+          reason: 'max_wait',
+          cause: 'acoustic',
+          silenceMs: cfg.endpointSilenceMs,
+        });
+      }
       this.finalizeClientUtterance();
       return;
     }
-    this.scheduleSemanticWait();
+    this.scheduleSemanticWait(decision.reason);
   }
 
-  private scheduleSemanticWait(): void {
+  private scheduleSemanticWait(waitReason: EndpointWaitReason): void {
     this.clearSemanticEndpointTimer();
     const cfg = this.deps.config;
     const acousticMs = this.serverVadActive ? cfg.vad.endpointSilenceMs : cfg.endpointSilenceMs;
@@ -1303,16 +1430,70 @@ export class VoiceCallSession {
     this.semanticEndpointTimer = setTimeout(() => {
       this.semanticEndpointTimer = undefined;
       if (this.disposed) return;
-      this.vadTransitions.semanticMaxWaits++;
       const waited = this.semanticWaitStartedAt
         ? Date.now() - this.semanticWaitStartedAt
         : remaining;
-      this.metrics.observe('semanticEndpointWaitMs', waited);
       this.semanticWaitStartedAt = undefined;
+      this.recordSemanticMaxWait({
+        text: this.latestSttPartial,
+        reason: waitReason,
+        cause: 'timer',
+        silenceMs: acousticMs,
+        waitedMs: waited,
+      });
       if (this.serverVadActive) this.finalizeServerUtterance('semantic_max_wait');
       else this.finalizeClientUtterance();
     }, remaining);
     this.semanticEndpointTimer.unref?.();
+  }
+
+  private recordSemanticMaxWait(input: {
+    text: string;
+    reason: EndpointWaitReason | 'max_wait';
+    cause: 'timer' | 'acoustic';
+    silenceMs: number;
+    waitedMs?: number;
+  }): void {
+    this.vadTransitions.semanticMaxWaits++;
+    this.metrics.inc('semanticMaxWaits');
+    if (typeof input.waitedMs === 'number' && input.waitedMs >= 0) {
+      this.metrics.observe('semanticEndpointWaitMs', input.waitedMs);
+    }
+    this.logger?.debug?.('voice semantic max wait', {
+      callId: this.deps.callId,
+      reason: input.reason,
+      cause: input.cause,
+      silenceMs: input.silenceMs,
+      waitedMs: input.waitedMs,
+      textChars: input.text.trim().length,
+      vadLocation: this.serverVadActive ? 'server' : 'client',
+    });
+    this.recordEvalSample({
+      kind: 'semantic_max_wait',
+      reason: input.reason,
+      text: input.text,
+      cause: input.cause,
+      language: this.deps.config.language,
+      vadLocation: this.serverVadActive ? 'server' : 'client',
+      silenceMs: input.silenceMs,
+      ...(typeof input.waitedMs === 'number' ? { waitedMs: input.waitedMs } : {}),
+      maxEndpointSilenceMs: this.deps.config.turnDetection.maxEndpointSilenceMs,
+    });
+  }
+
+  private recordEvalSample(sample: Omit<VoiceEvalSample, 'version' | 'ts' | 'callId'>): void {
+    if (!this.evalSamples) return;
+    try {
+      const written = this.evalSamples.record({
+        version: 1,
+        ts: new Date().toISOString(),
+        callId: this.deps.callId,
+        ...sample,
+      });
+      if (written !== false) this.metrics.inc('evalSamplesRecorded');
+    } catch (err) {
+      this.logger?.warn?.('voice eval sample failed', err);
+    }
   }
 
   private clearSemanticEndpointTimer(): void {
@@ -1595,26 +1776,64 @@ export class VoiceCallSession {
     }
 
     if (this.activeOrPendingBargeIn()) {
-      const rejectedByContent = isBackchannel(trimmed, language);
-      const rejectedByThreshold =
-        !rejectedByContent &&
-        typeof meta.durationMs === 'number' &&
-        !shouldAcceptInterruption({
-          text: trimmed,
-          speechDurationMs: meta.durationMs,
-          config: this.deps.config.turnDetection,
-          language,
-        });
-      if (rejectedByContent || rejectedByThreshold) {
+      const recentFalseInterruptions = this.recentFalseInterruptionCount();
+      const assessment = assessInterruption({
+        text: trimmed,
+        ...(typeof meta.durationMs === 'number' ? { speechDurationMs: meta.durationMs } : {}),
+        config: this.deps.config.turnDetection,
+        language,
+        recentFalseInterruptions,
+      });
+      const sampleBase = {
+        text: trimmed,
+        language,
+        vadLocation: this.serverVadActive ? ('server' as const) : ('client' as const),
+        ...(typeof meta.durationMs === 'number' ? { speechDurationMs: meta.durationMs } : {}),
+        spokenChars: assessment.spokenChars,
+        spokenWords: assessment.spokenWords,
+        substantiveChars: assessment.substantiveChars,
+        contentStrength: assessment.contentStrength,
+        requiredDurationMs: assessment.requiredDurationMs,
+        requiredChars: assessment.requiredChars,
+        adaptive: assessment.adaptive,
+        recentFalseInterruptions: assessment.recentFalseInterruptions,
+        backchannel: assessment.backchannel,
+        fillerOnly: assessment.fillerOnly,
+        backgroundLikely: assessment.backgroundLikely,
+      };
+      if (!assessment.accepted) {
+        this.noteFalseInterruption();
         this.bargeInDuringTurn = false;
         this.metrics.inc('falseBargeIns');
         this.logger?.debug?.('voice ignored non-interruption during barge-in', {
           utteranceId,
-          reason: rejectedByContent ? 'backchannel' : 'threshold',
+          reason: assessment.reason,
           durationMs: meta.durationMs,
+          adaptive: assessment.adaptive,
+          contentStrength: assessment.contentStrength,
+          recentFalseInterruptions,
+        });
+        this.recordEvalSample({
+          kind: 'barge_in_ignored',
+          outcome: 'ignored',
+          reason: assessment.reason,
+          ...sampleBase,
         });
         return;
       }
+      this.logger?.debug?.('voice barge-in accepted', {
+        utteranceId,
+        durationMs: meta.durationMs,
+        adaptive: assessment.adaptive,
+        contentStrength: assessment.contentStrength,
+        recentFalseInterruptions,
+      });
+      this.recordEvalSample({
+        kind: 'barge_in_accepted',
+        outcome: 'accepted',
+        reason: 'accepted',
+        ...sampleBase,
+      });
     }
 
     if (active) {
@@ -1666,6 +1885,22 @@ export class VoiceCallSession {
     if (!this.bargeInDuringTurn) return false;
     const windowMs = this.deps.config.turnDetection.falseInterruptionTimeoutMs;
     return this.lastBargeInAt > 0 && Date.now() - this.lastBargeInAt <= windowMs;
+  }
+
+  private noteFalseInterruption(): void {
+    this.falseInterruptionTimestamps.push(Date.now());
+    if (this.falseInterruptionTimestamps.length > 16) {
+      this.falseInterruptionTimestamps.shift();
+    }
+  }
+
+  private recentFalseInterruptionCount(): number {
+    const windowMs = Math.max(5_000, this.deps.config.turnDetection.falseInterruptionTimeoutMs * 4);
+    const cutoff = Date.now() - windowMs;
+    this.falseInterruptionTimestamps = this.falseInterruptionTimestamps.filter(
+      (timestamp) => timestamp >= cutoff,
+    );
+    return this.falseInterruptionTimestamps.length;
   }
 
   private voiceMessageMetadata(utteranceId: string, durationMs?: number): Record<string, unknown> {
@@ -1982,7 +2217,7 @@ export class VoiceCallSession {
         if (!text) return;
         this.fillerCount++;
         this.setState('speaking');
-        const cached = this.fillerAudioCache.get(this.fillerCacheKey(text));
+        const cached = this.getCachedFiller(text);
         this.ttsQueue.enqueue({ kind: 'filler', text, ...(cached ? { pcm: cached } : {}) });
         break;
       }

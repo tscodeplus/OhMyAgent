@@ -18,6 +18,7 @@ mod config;
 mod ctl_server;
 mod i18n;
 mod log_file;
+mod media_permission;
 mod sidecar;
 mod tray;
 mod windows;
@@ -45,6 +46,7 @@ pub fn run() {
             commands::compat_restart_service,
             commands::compat_get_server_status,
             commands::compat_get_control_info,
+            commands::compat_get_media_policy,
             commands::compat_save_file_from_url,
             commands::compat_save_local_file,
             commands::compat_window_minimize,
@@ -80,6 +82,10 @@ pub fn run() {
             let cfg = config::DesktopConfig::load(&config::config_path(&handle));
             config::CLOSE_TO_TRAY.store(cfg.close_to_tray, std::sync::atomic::Ordering::SeqCst);
             let _ = windows::apply_theme(&handle, &cfg.theme);
+            // Publish the media-capture origin allowlist before any window is
+            // created; the config poll loop refreshes it on gateway switches.
+            let _ = media_permission::refresh_policy(&handle);
+            media_permission::log_platform_media_privacy();
 
             // Tray + splash first, then the sidecar supervision stack. The
             // main window is NOT created here — it is built lazily by

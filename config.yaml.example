@@ -776,6 +776,10 @@ channels:
 #     interruptionMinDurationMs: 350
 #     interruptionMinChars: 2
 #     falseInterruptionTimeoutMs: 1200
+#     adaptiveInterruption: false   # opt-in: strong speech can barge in slightly earlier; weak/background/repeat-drift needs more evidence
+#     evalSamplesEnabled: false     # opt-in: append decision samples to data/voice-eval/samples.jsonl (transcript excerpts, never audio)
+#     evalSampleLimit: 200          # max samples kept in data/voice-eval/samples.jsonl (0 disables)
+#     evalSampleMaxChars: 240       # transcript excerpt cap per sample
 #   isolation:
 #     enabled: false                # Alkove Focus target-speaker isolation before VAD/STT (Apache-2.0)
 #     provider: alkove

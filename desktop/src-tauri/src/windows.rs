@@ -84,7 +84,8 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .visible(false)
         .background_color(tauri::window::Color::from((10, 10, 10)))
         .icon(window_icon())?
-        .initialization_script(compat_js);
+        .initialization_script(compat_js)
+        .initialization_script_for_all_frames(media_guard_script(app));
     #[cfg(target_os = "macos")]
     {
         // Overlay style: transparent title bar with content under it. The
@@ -99,7 +100,8 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         // (drag region + window buttons) replaces it.
         builder = builder.decorations(false);
     }
-    builder.build()?;
+    let window = builder.build()?;
+    crate::media_permission::install_webview_permission_hook(&window);
     Ok(())
 }
 
@@ -141,6 +143,7 @@ pub fn create_splash(app: &AppHandle) -> tauri::Result<()> {
         WebviewUrl::App("pages/splash.html".into()),
     )
     .initialization_script(&init_script)
+        .initialization_script_for_all_frames(media_guard_script(app))
         .title("OhMyAgent")
         .inner_size(340.0, 240.0)
         .resizable(false)
@@ -198,6 +201,14 @@ fn compat_script() -> &'static str {
     include_str!("../../sidecar/src/compat.js")
 }
 
+/// Microphone/media-capture origin guard injected into every frame before page
+/// scripts run. Re-reads the current gateway config so a local ↔ remote switch
+/// is reflected in the new window's baked policy.
+fn media_guard_script(app: &AppHandle) -> String {
+    let policy = crate::media_permission::refresh_policy(app);
+    crate::media_permission::initialization_script(&policy)
+}
+
 /// Reveal the main window once the sidecar answers /api/health. The window is
 /// created lazily on first reveal (never at shell setup — see
 /// create_main_window) so the first navigation lands on a live server.
@@ -211,6 +222,7 @@ fn compat_script() -> &'static str {
 /// differs so the page origin follows the active gateway (compare without
 /// the cache-busting `_ts`).
 pub fn reveal_main_window(app: &AppHandle) {
+    let _ = crate::media_permission::refresh_policy(app);
     if app.get_webview_window(MAIN_LABEL).is_none() {
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -335,6 +347,7 @@ pub fn reload_main_window(app: &AppHandle) {
         // (with its error banner) instead of a dead connection-refused page
         // with no recovery path — mirror of Electron's relaunch-then-prefight.
         let cfg = DesktopConfig::load(&config_path(&app3));
+        let _ = crate::media_permission::refresh_policy(&app3);
         if cfg.is_remote() && !cfg.gateway.remote_url.is_empty() {
             let remote_url = cfg.gateway.remote_url.clone();
             let remote_token = cfg.gateway.remote_token.clone();
@@ -406,6 +419,7 @@ pub fn show_error_window(app: &AppHandle, message: &str) -> tauri::Result<()> {
         .decorations(false)
         .center()
         .initialization_script(init)
+        .initialization_script_for_all_frames(media_guard_script(app))
         .build()?;
     Ok(())
 }
@@ -460,6 +474,7 @@ pub fn show_chooser_window(
     .decorations(false)
     .center()
     .initialization_script(compat_script())
+    .initialization_script_for_all_frames(media_guard_script(app))
     .build()?;
     Ok(())
 }
@@ -571,6 +586,7 @@ pub fn show_dialog_window(
     .background_color(tauri::window::Color::from((20, 20, 31)))
     .center()
     .initialization_script(compat_script())
+    .initialization_script_for_all_frames(media_guard_script(app))
     .build()?;
     let _ = dark;
     Ok(())

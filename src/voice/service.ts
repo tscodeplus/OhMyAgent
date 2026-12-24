@@ -22,6 +22,7 @@ import { createTTSProvider, validateTTSConfig } from '../media-providers/tts/fac
 import type { StreamingSTTProvider } from '../media-providers/stt/streaming.js';
 import type { TTSProvider } from '../media-providers/tts/types.js';
 import { VoiceCallSession } from './session.js';
+import type { FillerAudioCache } from './filler-cache.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type { VoiceSocketLike, VoiceTurnRunner } from './types.js';
 import { voiceMetrics, type VoiceMetricsCollector, type VoiceMetricsSnapshot } from './metrics.js';
@@ -73,6 +74,8 @@ export interface VoiceServiceDeps {
   metrics?: VoiceMetricsCollector;
   /** Injected shared VAD worker client (tests or custom hosts). */
   vadWorker?: ServerVadWorkerClient;
+  /** Optional filler clip cache (tests inject a temp base dir). */
+  fillerCache?: FillerAudioCache;
 }
 
 export interface OpenVoiceCallOptions {
@@ -309,6 +312,7 @@ export class VoiceService {
       turnRunner,
       sttProviderId: voice.stt!.provider,
       sttModel: voice.stt!.model,
+      ...(this.deps.fillerCache ? { fillerCache: this.deps.fillerCache } : {}),
       logger: this.deps.logger,
       metrics: this.metrics,
       ...(vadSessionFactory ? { vadSessionFactory } : {}),

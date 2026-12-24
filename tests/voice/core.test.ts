@@ -1,6 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { z } from 'zod';
 import { voiceSectionSchema } from '../../src/voice/config.js';
+import { FillerAudioCache } from '../../src/voice/filler-cache.js';
+import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
+import type { VoiceEvalSample } from '../../src/voice/eval-samples.js';
 import {
   matchQuestionAnswer,
   normalizeVoiceAnswerText,
@@ -160,6 +174,42 @@ class FakeTtsProvider implements TTSProvider {
   }
 }
 
+function fakeFillerPcm(text: string): Buffer {
+  const raw = Buffer.from(`pcm:${text}`);
+  return raw.length % 2 === 0 ? raw : Buffer.concat([raw, Buffer.from([0])]);
+}
+
+class FakePcmTtsProvider implements TTSProvider {
+  id = 'fake-tts';
+  readonly calls: RecordedTtsCall[] = [];
+  /** Throw on the first N synthesizeStream calls (prewarm failure tests). */
+  failCalls = 0;
+  private callCount = 0;
+
+  async synthesizeStream(
+    textIterable: AsyncIterable<string>,
+    opts: TTSStreamOptions,
+  ): Promise<TTSStream> {
+    const cancel = vi.fn();
+    const call: RecordedTtsCall = { text: '', opts, cancel };
+    this.calls.push(call);
+    this.callCount++;
+    if (this.callCount <= this.failCalls) throw new Error('synthetic TTS failure');
+    const chunks: AsyncIterable<Buffer> = {
+      [Symbol.asyncIterator]() {
+        return (async function* () {
+          for await (const part of textIterable) {
+            call.text += part;
+            if (cancel.mock.calls.length > 0) return;
+            yield fakeFillerPcm(part);
+          }
+        })();
+      },
+    };
+    return { chunks, cancel };
+  }
+}
+
 interface PendingTurn {
   turnId: string;
   req: VoiceTurnRequest;
@@ -224,6 +274,13 @@ class FakeTurnRunner implements VoiceTurnRunner {
 }
 
 const sessions: Array<VoiceCallSession> = [];
+const fillerCacheDirs: string[] = [];
+
+function makeFillerCacheDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ohmyagent-filler-cache-'));
+  fillerCacheDirs.push(dir);
+  return dir;
+}
 
 function makeConfig(overrides: Record<string, unknown> = {}) {
   return voiceSectionSchema.parse({
@@ -242,6 +299,8 @@ function makeSession(
   const sttProvider = new FakeSttProvider();
   const ttsProvider = new FakeTtsProvider();
   const runner = new FakeTurnRunner();
+  const fillerCache =
+    depsOverrides.fillerCache ?? new FillerAudioCache({ baseDir: makeFillerCacheDir() });
   const session = new VoiceCallSession({
     callId: 'call-1',
     projectId: 'proj-1',
@@ -254,6 +313,7 @@ function makeSession(
     sttProviderId: 'fake-stt',
     sttModel: 'fake-model',
     prewarmFiller: false,
+    fillerCache,
     ...depsOverrides,
   });
   sessions.push(session);
@@ -317,6 +377,13 @@ afterEach(async () => {
     await session.dispose('test_cleanup');
   }
   sessions.length = 0;
+  for (const dir of fillerCacheDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; Windows can hold handles briefly after dispose.
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1722,5 +1789,371 @@ describe('VoiceCallSession barge-in ordering', () => {
     expect(accepted.runner.steer.mock.calls[0][1]).toBe('等一下');
     accepted.ttsProvider.gateResolve?.();
     await settle();
+  });
+
+  it('applies adaptive content checks and records ignored barge-in samples', async () => {
+    const samples: VoiceEvalSample[] = [];
+    const metrics = new VoiceMetricsCollector();
+    const { session, ws, runner, ttsProvider, sttProvider } = makeSession(
+      {
+        turnDetection: {
+          interruptionMinDurationMs: 0,
+          interruptionMinChars: 2,
+          adaptiveInterruption: true,
+          evalSamplesEnabled: true,
+          evalSampleLimit: 10,
+        },
+      },
+      {
+        metrics,
+        evalSamples: {
+          record: (sample) => {
+            samples.push(sample);
+            return true;
+          },
+        },
+      },
+    );
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '回答。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    await session.handleJson({ type: 'speech.start' });
+    await settle(5);
+    sttProvider.session.emitFinal('嗯那个', 'utt-adaptive');
+    await settle(30);
+
+    expect(runner.steer).not.toHaveBeenCalled();
+    expect(metrics.snapshot().counters.falseBargeIns).toBe(1);
+    expect(metrics.snapshot().counters.evalSamplesRecorded).toBe(1);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]).toMatchObject({
+      kind: 'barge_in_ignored',
+      outcome: 'ignored',
+      reason: 'low_content',
+      text: '嗯那个',
+      adaptive: true,
+      fillerOnly: true,
+      contentStrength: 0,
+    });
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
+  it('records accepted barge-in samples for tuning', async () => {
+    const samples: VoiceEvalSample[] = [];
+    const { session, ws, runner, ttsProvider, sttProvider } = makeSession(
+      {
+        turnDetection: {
+          interruptionMinDurationMs: 0,
+          interruptionMinChars: 2,
+          adaptiveInterruption: true,
+          evalSamplesEnabled: true,
+          evalSampleLimit: 10,
+        },
+      },
+      {
+        evalSamples: {
+          record: (sample) => {
+            samples.push(sample);
+            return true;
+          },
+        },
+      },
+    );
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '回答。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    await session.handleJson({ type: 'speech.start' });
+    await settle(5);
+    sttProvider.session.emitFinal('帮我查一下天气', 'utt-barge-accepted');
+    await settle(30);
+
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]).toMatchObject({
+      kind: 'barge_in_accepted',
+      outcome: 'accepted',
+      reason: 'accepted',
+      text: '帮我查一下天气',
+      adaptive: true,
+    });
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Persistent filler audio cache (§15.1)
+// ---------------------------------------------------------------------------
+
+const THINKING_ONLY_FILLER = {
+  output: {
+    filler: {
+      firstDelayMs: 10,
+      kinds: { tool: false, progress: false, retry: false },
+    },
+  },
+};
+
+function startCallWithVoice(session: VoiceCallSession, voice: string): Promise<void> {
+  return session.handleJson({
+    type: 'call.start',
+    protocol: 1,
+    mode: 'cascade',
+    inputFormat: INPUT_FORMAT,
+    outputFormat: OUTPUT_FORMAT,
+    voice,
+  });
+}
+
+async function triggerThinkingFiller(ctx: ReturnType<typeof makeSession>): Promise<void> {
+  await ctx.session.handleJson({ type: 'text', text: '开始' });
+  await vi.waitFor(() => expect(ctx.runner.requests).toHaveLength(1));
+  ctx.runner.emit({ type: 'turn_start' });
+  await vi.waitFor(
+    () => expect(ctx.ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(true),
+    { timeout: 1500 },
+  );
+}
+
+describe('VoiceCallSession persistent filler cache', () => {
+  it('persists prewarmed clips and reuses them across calls without TTS', async () => {
+    const baseDir = makeFillerCacheDir();
+    const voiceConfig = {
+      tts: { provider: 'fake-tts', model: 'fake-model', voice: 'speaker-a' },
+      output: { filler: { firstDelayMs: 10 } },
+    };
+    const firstTts = new FakePcmTtsProvider();
+    const first = makeSession(voiceConfig, {
+      prewarmFiller: true,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: firstTts,
+    });
+    await startCall(first.session);
+    await vi.waitFor(() => expect(firstTts.calls).toHaveLength(7));
+    await vi.waitFor(() =>
+      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(7),
+    );
+    expect(readdirSync(baseDir).some((name) => name.endsWith('.tmp'))).toBe(false);
+    await first.session.dispose('test_call_ended');
+
+    const secondTts = new FakePcmTtsProvider();
+    const second = makeSession(voiceConfig, {
+      prewarmFiller: true,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: secondTts,
+    });
+    await startCall(second.session);
+    await settle(30);
+    expect(secondTts.calls).toHaveLength(0);
+
+    await triggerThinkingFiller(second);
+    await vi.waitFor(() =>
+      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(
+        true,
+      ),
+    );
+    expect(secondTts.calls).toHaveLength(0);
+  });
+
+  it('re-synthesizes when live provider, model, sampleRate or effective voice changes', async () => {
+    const baseDir = makeFillerCacheDir();
+    const baseConfig = {
+      tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a', sampleRate: 24000 },
+      ...THINKING_ONLY_FILLER,
+    };
+    const newCache = () => new FillerAudioCache({ baseDir });
+
+    const p1 = new FakePcmTtsProvider();
+    const s1 = makeSession(baseConfig, {
+      prewarmFiller: true,
+      fillerCache: newCache(),
+      ttsProvider: p1,
+    });
+    await startCall(s1.session);
+    await vi.waitFor(() => expect(p1.calls).toHaveLength(1));
+    await vi.waitFor(() => expect(readdirSync(baseDir)).toHaveLength(1));
+
+    const pSame = new FakePcmTtsProvider();
+    const same = makeSession(baseConfig, {
+      prewarmFiller: true,
+      fillerCache: newCache(),
+      ttsProvider: pSame,
+    });
+    await startCall(same.session);
+    await settle(30);
+    expect(pSame.calls).toHaveLength(0);
+
+    const pModel = new FakePcmTtsProvider();
+    const model = makeSession(
+      { ...baseConfig, tts: { ...baseConfig.tts, model: 'model-b' } },
+      { prewarmFiller: true, fillerCache: newCache(), ttsProvider: pModel },
+    );
+    await startCall(model.session);
+    await vi.waitFor(() => expect(pModel.calls).toHaveLength(1));
+
+    const pProvider = new FakePcmTtsProvider();
+    const provider = makeSession(
+      { ...baseConfig, tts: { ...baseConfig.tts, provider: 'other-tts' } },
+      { prewarmFiller: true, fillerCache: newCache(), ttsProvider: pProvider },
+    );
+    await startCall(provider.session);
+    await vi.waitFor(() => expect(pProvider.calls).toHaveLength(1));
+
+    const pRate = new FakePcmTtsProvider();
+    const rate = makeSession(
+      { ...baseConfig, tts: { ...baseConfig.tts, sampleRate: 16000 } },
+      { prewarmFiller: true, fillerCache: newCache(), ttsProvider: pRate },
+    );
+    await startCall(rate.session);
+    await vi.waitFor(() => expect(pRate.calls).toHaveLength(1));
+    expect(pRate.calls[0].opts.sampleRate).toBe(16000);
+
+    const pVoice = new FakePcmTtsProvider();
+    const voice = makeSession(baseConfig, {
+      prewarmFiller: true,
+      fillerCache: newCache(),
+      ttsProvider: pVoice,
+    });
+    await startCallWithVoice(voice.session, 'voice-b');
+    await vi.waitFor(() => expect(pVoice.calls).toHaveLength(1));
+    expect(pVoice.calls[0].opts.voice).toBe('voice-b');
+
+    await vi.waitFor(() =>
+      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(5),
+    );
+  });
+
+  it('removes a corrupt cache clip, re-synthesizes it and keeps the call healthy', async () => {
+    const baseDir = makeFillerCacheDir();
+    const cache = new FillerAudioCache({ baseDir });
+    const key = {
+      provider: 'fake-tts',
+      model: 'model-a',
+      voice: 'voice-a',
+      text: '嗯，我想一下',
+      format: 'pcm_s16le',
+      sampleRate: 24000,
+    };
+    const filePath = cache.filePath(key);
+    mkdirSync(baseDir, { recursive: true });
+    writeFileSync(filePath, Buffer.from([1, 2, 3])); // odd-length corrupt PCM
+
+    const tts = new FakePcmTtsProvider();
+    const ctx = makeSession(
+      {
+        tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a', sampleRate: 24000 },
+        ...THINKING_ONLY_FILLER,
+      },
+      { prewarmFiller: true, fillerCache: cache, ttsProvider: tts },
+    );
+    await startCall(ctx.session);
+    await vi.waitFor(() => expect(tts.calls).toHaveLength(1));
+    await vi.waitFor(() =>
+      expect(readFileSync(filePath).equals(fakeFillerPcm('嗯，我想一下'))).toBe(true),
+    );
+    await triggerThinkingFiller(ctx);
+    await vi.waitFor(() =>
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+    );
+    expect(tts.calls).toHaveLength(1);
+    expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+  });
+
+  it('keeps working when the cache path cannot be read or written', async () => {
+    const parent = makeFillerCacheDir();
+    const blockedDir = path.join(parent, 'blocked-by-file');
+    writeFileSync(blockedDir, 'not a directory');
+    const tts = new FakePcmTtsProvider();
+    const ctx = makeSession(
+      {
+        tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a', sampleRate: 24000 },
+        ...THINKING_ONLY_FILLER,
+      },
+      {
+        prewarmFiller: true,
+        fillerCache: new FillerAudioCache({ baseDir: blockedDir }),
+        ttsProvider: tts,
+      },
+    );
+    await startCall(ctx.session);
+    await vi.waitFor(() => expect(tts.calls).toHaveLength(1));
+    await triggerThinkingFiller(ctx);
+    await vi.waitFor(() =>
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+    );
+    expect(tts.calls).toHaveLength(1);
+    expect(ctx.ws.messagesOfType('error')).toHaveLength(0);
+    expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+  });
+
+  it('falls back to live synthesis after a prewarm TTS failure without failing the call', async () => {
+    const baseDir = makeFillerCacheDir();
+    const tts = new FakePcmTtsProvider();
+    tts.failCalls = 1;
+    const ctx = makeSession(
+      {
+        tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a', sampleRate: 24000 },
+        ...THINKING_ONLY_FILLER,
+      },
+      {
+        prewarmFiller: true,
+        fillerCache: new FillerAudioCache({ baseDir }),
+        ttsProvider: tts,
+      },
+    );
+    await startCall(ctx.session);
+    await vi.waitFor(() => expect(tts.calls).toHaveLength(1));
+    await settle(30);
+    expect(readdirSync(baseDir)).toEqual([]);
+    expect(ctx.ws.messagesOfType('ready')).toHaveLength(1);
+    expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+
+    await triggerThinkingFiller(ctx);
+    await vi.waitFor(() =>
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+    );
+    expect(tts.calls).toHaveLength(2);
+    expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+  });
+
+  it('does not cache answer or user audio', async () => {
+    const baseDir = makeFillerCacheDir();
+    const tts = new FakePcmTtsProvider();
+    const ctx = makeSession(
+      {
+        tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a' },
+        output: { filler: { enabled: false } },
+      },
+      {
+        prewarmFiller: false,
+        fillerCache: new FillerAudioCache({ baseDir }),
+        ttsProvider: tts,
+      },
+    );
+    await startCall(ctx.session);
+    // User audio frame goes through STT only.
+    ctx.session.handleBinary(Buffer.alloc(640, 7));
+    await ctx.session.handleJson({ type: 'text', text: '你好' });
+    await vi.waitFor(() => expect(ctx.runner.requests).toHaveLength(1));
+    ctx.runner.emit({ type: 'turn_start' });
+    ctx.runner.emit({ type: 'text_delta', data: '回答。' });
+    ctx.runner.emit({ type: 'done' });
+    ctx.runner.finish();
+    await vi.waitFor(() =>
+      expect(ctx.ws.messagesOfType('audio.start').some((m) => m.kind === 'answer')).toBe(true),
+    );
+    await vi.waitFor(() => expect(ctx.ws.messagesOfType('audio.end').length).toBeGreaterThan(0));
+    expect(existsSync(baseDir) ? readdirSync(baseDir) : []).toEqual([]);
   });
 });

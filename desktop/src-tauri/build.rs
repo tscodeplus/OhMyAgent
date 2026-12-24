@@ -11,6 +11,7 @@ fn main() {
             "compat_get_platform",
             "compat_get_server_status",
             "compat_get_control_info",
+            "compat_get_media_policy",
             "compat_quit_app",
             "compat_restart_service",
             "compat_window_minimize",

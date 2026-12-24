@@ -11,6 +11,11 @@ describe('voice config schema', () => {
     // Knobs still supported by the runtime remain.
     expect(parsed.vad.prerollMs).toBe(320);
     expect(parsed.turnDetection.interruptionMinDurationMs).toBe(350);
+    // New semantic/adaptive/eval knobs stay opt-in with conservative defaults.
+    expect(parsed.turnDetection.adaptiveInterruption).toBe(false);
+    expect(parsed.turnDetection.evalSamplesEnabled).toBe(false);
+    expect(parsed.turnDetection.evalSampleLimit).toBe(200);
+    expect(parsed.turnDetection.evalSampleMaxChars).toBe(240);
     expect(parsed.isolation.strength).toBe(0.5);
   });
 

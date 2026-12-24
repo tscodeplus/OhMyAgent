@@ -31,6 +31,7 @@
     "allow-compat-get-platform",
     "allow-compat-get-server-status",
     "allow-compat-get-control-info",
+    "allow-compat-get-media-policy",
     "allow-compat-quit-app",
     "allow-compat-restart-service",
     "allow-compat-window-minimize",

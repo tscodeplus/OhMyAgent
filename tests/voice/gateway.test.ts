@@ -718,6 +718,37 @@ describe('voice routes', () => {
     expect(res.json()).toMatchObject({ enabled: false });
   });
 
+  it('GET /api/voice/metrics exposes semantic max-wait and eval sample counters', async () => {
+    voiceService.activeCallCount = 1;
+    voiceService.getMetricsSnapshot = vi.fn(() => ({
+      timestamp: 123,
+      counters: {
+        bargeIns: 2,
+        falseBargeIns: 1,
+        semanticMaxWaits: 3,
+        evalSamplesRecorded: 1,
+      },
+      histograms: { semanticEndpointWaitMs: { count: 3, p50: 200, p95: 240 } },
+      errors: {},
+    }));
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/voice/metrics',
+      headers: { authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      activeCalls: 1,
+      counters: {
+        bargeIns: 2,
+        falseBargeIns: 1,
+        semanticMaxWaits: 3,
+        evalSamplesRecorded: 1,
+      },
+      histograms: { semanticEndpointWaitMs: { count: 3, p95: 240 } },
+    });
+  });
+
   it('Ignores upgrade requests for other paths (leaves Vite HMR / /ws untouched)', () => {
     const { listener, socket, request } = makeUpgradeHarness(app);
     listener(request('/webui/@vite/client'), socket, Buffer.alloc(0));

@@ -18,6 +18,8 @@ export interface VoiceMetricCounters {
   vadFalseStarts: number;
   bargeIns: number;
   falseBargeIns: number;
+  semanticMaxWaits: number;
+  evalSamplesRecorded: number;
   pttUtterances: number;
   asrPartials: number;
   asrRetries: number;
@@ -52,6 +54,8 @@ const COUNTER_KEYS: readonly VoiceMetricCounter[] = [
   'vadFalseStarts',
   'bargeIns',
   'falseBargeIns',
+  'semanticMaxWaits',
+  'evalSamplesRecorded',
   'pttUtterances',
   'asrPartials',
   'asrRetries',
@@ -177,6 +181,8 @@ function emptyCounters(): VoiceMetricCounters {
     vadFalseStarts: 0,
     bargeIns: 0,
     falseBargeIns: 0,
+    semanticMaxWaits: 0,
+    evalSamplesRecorded: 0,
     pttUtterances: 0,
     asrPartials: 0,
     asrRetries: 0,

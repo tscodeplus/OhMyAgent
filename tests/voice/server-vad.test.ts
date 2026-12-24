@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { voiceSectionSchema } from '../../src/voice/config.js';
-import { VoiceCallSession } from '../../src/voice/session.js';
+import { VoiceCallSession, type VoiceCallSessionDeps } from '../../src/voice/session.js';
+import type { VoiceEvalSample } from '../../src/voice/eval-samples.js';
 import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
 import type {
   StreamingSTTCallbacks,
@@ -128,7 +129,10 @@ class FakeRunner implements VoiceTurnRunner {
   }
 }
 
-function makeCall(configOverrides: Record<string, unknown> = {}) {
+function makeCall(
+  configOverrides: Record<string, unknown> = {},
+  depsOverrides: Partial<VoiceCallSessionDeps> = {},
+) {
   const config = voiceSectionSchema.parse({
     enabled: true,
     stt: { provider: 'fake-stt', model: 'm' },
@@ -158,6 +162,7 @@ function makeCall(configOverrides: Record<string, unknown> = {}) {
     prewarmFiller: false,
     vadSession: vad,
     metrics,
+    ...depsOverrides,
   });
   sessions.push(session);
   return { session, ws, vad, stt, tts, runner, metrics, config };
@@ -443,7 +448,24 @@ describe('server VAD mode', () => {
   });
 
   it('does not let a pure backchannel barge-in steer the active turn', async () => {
-    const { session, ws, vad, stt, runner } = makeCall();
+    const samples: VoiceEvalSample[] = [];
+    const { session, ws, vad, stt, runner, metrics } = makeCall(
+      {
+        turnDetection: {
+          maxEndpointSilenceMs: 500,
+          evalSamplesEnabled: true,
+          evalSampleLimit: 10,
+        },
+      },
+      {
+        evalSamples: {
+          record: (sample) => {
+            samples.push(sample);
+            return true;
+          },
+        },
+      },
+    );
     await start(session);
     // Start a turn normally.
     vad.queue({
@@ -490,6 +512,73 @@ describe('server VAD mode', () => {
     await tick(30);
     expect(runner.requests).toHaveLength(1);
     expect(runner.steer).not.toHaveBeenCalled();
+    expect(metrics.snapshot().counters.falseBargeIns).toBe(1);
+    expect(metrics.snapshot().counters.evalSamplesRecorded).toBe(1);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]).toMatchObject({
+      kind: 'barge_in_ignored',
+      outcome: 'ignored',
+      reason: 'backchannel',
+      text: '嗯',
+      vadLocation: 'server',
+    });
+  });
+
+  it('records semantic max-wait metrics and samples when the wait budget expires', async () => {
+    const samples: VoiceEvalSample[] = [];
+    const { session, vad, stt, metrics } = makeCall(
+      {
+        turnDetection: {
+          maxEndpointSilenceMs: 500,
+          evalSamplesEnabled: true,
+          evalSampleLimit: 10,
+          evalSampleMaxChars: 120,
+        },
+      },
+      {
+        evalSamples: {
+          record: (sample) => {
+            samples.push(sample);
+            return true;
+          },
+        },
+      },
+    );
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.partial('我想查一下然后');
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 800,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.endCalls).toBe(0);
+    await tick(240);
+    expect(stt.session.endCalls).toBe(1);
+    expect(metrics.snapshot().counters.semanticMaxWaits).toBe(1);
+    expect(metrics.snapshot().histograms.semanticEndpointWaitMs.count).toBe(1);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]).toMatchObject({
+      kind: 'semantic_max_wait',
+      reason: 'incomplete_connector',
+      cause: 'timer',
+      text: '我想查一下然后',
+      language: 'zh-CN',
+      vadLocation: 'server',
+      maxEndpointSilenceMs: 500,
+    });
   });
 });
 
