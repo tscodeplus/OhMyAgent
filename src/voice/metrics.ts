@@ -12,7 +12,6 @@ export interface VoiceMetricCounters {
   callsStarted: number;
   callsEnded: number;
   callsFailed: number;
-  vadFrames: number;
   vadSpeechStarts: number;
   vadSpeechEnds: number;
   vadFalseStarts: number;
@@ -26,7 +25,6 @@ export interface VoiceMetricCounters {
   asrFallbacks: number;
   ttsRetries: number;
   ttsFallbacks: number;
-  reconnectHints: number;
   isolationBlocks: number;
   providerErrors: number;
 }
@@ -48,7 +46,6 @@ const COUNTER_KEYS: readonly VoiceMetricCounter[] = [
   'callsStarted',
   'callsEnded',
   'callsFailed',
-  'vadFrames',
   'vadSpeechStarts',
   'vadSpeechEnds',
   'vadFalseStarts',
@@ -62,7 +59,6 @@ const COUNTER_KEYS: readonly VoiceMetricCounter[] = [
   'asrFallbacks',
   'ttsRetries',
   'ttsFallbacks',
-  'reconnectHints',
   'isolationBlocks',
   'providerErrors',
 ];
@@ -175,7 +171,6 @@ function emptyCounters(): VoiceMetricCounters {
     callsStarted: 0,
     callsEnded: 0,
     callsFailed: 0,
-    vadFrames: 0,
     vadSpeechStarts: 0,
     vadSpeechEnds: 0,
     vadFalseStarts: 0,
@@ -189,7 +184,6 @@ function emptyCounters(): VoiceMetricCounters {
     asrFallbacks: 0,
     ttsRetries: 0,
     ttsFallbacks: 0,
-    reconnectHints: 0,
     isolationBlocks: 0,
     providerErrors: 0,
   };

@@ -351,6 +351,7 @@ describe('resilient TTS provider', () => {
     expect(chunks.map((c) => c.toString()).join('')).toBe('hello world');
     expect(primary.calls).toBe(2);
     expect(metrics.snapshot().errors.tts_stream_failed).toBe(1);
+    expect(metrics.snapshot().counters.ttsRetries).toBe(1);
   });
 
   it('falls back when the primary exhausts retries before audio', async () => {
@@ -384,6 +385,7 @@ describe('resilient TTS provider', () => {
     expect(primary.calls).toBe(2);
     expect(fallback.calls).toBe(1);
     expect(metrics.snapshot().counters.ttsFallbacks).toBe(1);
+    expect(metrics.snapshot().counters.ttsRetries).toBe(1);
   });
 
   it('does not replay already-yielded audio after a mid-stream error', async () => {

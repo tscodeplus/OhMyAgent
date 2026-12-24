@@ -39,7 +39,12 @@ export interface SessionDeleteHooks {
    * too, or the next reply answers from history the operator deleted.
    */
   destroyRuntime?: (sessionId: string) => void;
-  /** Remove derived artifacts (e.g. archived voice clips) after a row is gone. */
+  /**
+   * Remove caller-specific derived artifacts after a row is gone. Archived
+   * voice clips are already cleaned inside `deleteSessionCascade` /
+   * `ConversationSessions.forget`, so the web routes leave this unset to avoid
+   * deleting the same audio directory twice.
+   */
   onDeleted?: (sessionId: string) => void;
 }
 

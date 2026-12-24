@@ -4,6 +4,7 @@ import {
   StreamingResampler,
   decodePcm16,
   encodePcm16,
+  fadeIn,
   fadeInOut,
   floatToInt16,
   resampleLinear,
@@ -141,5 +142,26 @@ describe('fadeInOut', () => {
     expect(samples[0]).toBe(0);
     expect(samples[1]).toBe(1);
     expect(samples[2]).toBe(0);
+  });
+});
+
+describe('fadeIn', () => {
+  it('fades only the start of a clip and leaves the tail at full amplitude', () => {
+    const samples = new Float32Array(480).fill(1);
+    fadeIn(samples, 48000, 4); // 192-sample fade
+    expect(samples[0]).toBe(0);
+    expect(samples[95]).toBeGreaterThan(0);
+    expect(samples[95]).toBeLessThan(1);
+    expect(samples[190]).toBeLessThan(1);
+    expect(samples[192]).toBe(1);
+    expect(samples[479]).toBe(1);
+  });
+
+  it('returns short or empty clips unchanged', () => {
+    expect(Array.from(fadeIn(Float32Array.from([1]), 48000, 4))).toEqual([1]);
+    expect(Array.from(fadeIn(new Float32Array(0), 48000, 4))).toEqual([]);
+    const samples = Float32Array.from([1, 1]);
+    fadeIn(samples, 48000, 0);
+    expect(Array.from(samples)).toEqual([1, 1]);
   });
 });

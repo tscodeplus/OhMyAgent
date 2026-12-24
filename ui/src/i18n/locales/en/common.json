@@ -197,7 +197,6 @@
     "seek": "Seek voice message",
     "panelTitle": "Voice call",
     "backToChat": "Switch to chat",
-    "chatShort": "Chat",
     "returnToCall": "Return to call",
     "dismiss": "Dismiss",
     "status": {
@@ -222,18 +221,24 @@
       "tts_error": "Speech synthesis failed; replies will still appear in chat",
       "agent_error": "Error while handling the message",
       "provider_error": "Voice service is temporarily unavailable",
-      "busy": "A call is already active for this session"
+      "busy": "A call is already active for this session",
+      "unauthorized": "Voice connection was not authorized — check your sign-in",
+      "call_not_found": "The voice call is no longer active",
+      "call_not_resumable": "The voice call cannot be resumed",
+      "call_already_active": "A call is already active for this session",
+      "rate_limited": "Too many voice call attempts — try again shortly",
+      "voice_disabled": "Voice calls are not enabled",
+      "voice_unavailable": "Voice service is temporarily unavailable"
     },
     "pushToTalk": "Push to talk",
     "pushToTalkOn": "Push-to-talk on",
-    "pushToTalkOff": "Voice activity",
     "holdToTalk": "Hold to talk",
     "releaseToSend": "Release to send",
     "foregroundWarning": "Keep this page in the foreground during a call",
     "audioInterrupted": "Audio paused — tap to resume",
     "resumeAudio": "Resume audio",
     "reconnect": "Reconnect",
-    "audioPausedTitle": "Audio interrupted"
+    "retry": "Try again"
   },
   "project": {
     "defaultName": "Default Space",

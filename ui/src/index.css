@@ -674,6 +674,19 @@ html.dark .markdown-content a {
   border-color: rgba(212, 212, 216, 0.28);
   animation: none;
 }
+.voice-orb--idle .voice-orb-core {
+  background: radial-gradient(circle at 34% 28%, #e5e7eb 0%, #9ca3af 44%, #4b5563 100%);
+  box-shadow:
+    0 0 22px rgba(148, 163, 184, 0.22),
+    inset 0 0 14px rgba(255, 255, 255, 0.16);
+  animation: none;
+  opacity: 0.72;
+}
+.voice-orb--idle .voice-orb-ring {
+  border-color: rgba(203, 213, 225, 0.22);
+  animation: none;
+  opacity: 0;
+}
 @keyframes voice-orb-breathe {
   0%,
   100% {

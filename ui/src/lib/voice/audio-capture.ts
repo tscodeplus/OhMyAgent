@@ -73,15 +73,19 @@ export class MicrophoneCapture {
       throw mapGetUserMediaError(error);
     }
 
+    // Own the microphone stream before any graph node is created: if
+    // createMediaStreamSource/createGain/AudioWorklet throws, stop() must
+    // release the device or the browser keeps the recording indicator (and
+    // mic lock) alive for the rest of the page's lifetime.
     this.stream = stream;
-    const source = context.createMediaStreamSource(stream);
-    this.source = source;
-    // Zero-gain sink pulls the graph without playing the microphone back.
-    const silentGain = context.createGain();
-    silentGain.gain.value = 0;
-    this.silentGain = silentGain;
-
     try {
+      const source = context.createMediaStreamSource(stream);
+      this.source = source;
+      // Zero-gain sink pulls the graph without playing the microphone back.
+      const silentGain = context.createGain();
+      silentGain.gain.value = 0;
+      this.silentGain = silentGain;
+
       const workletReady = await this.connectWorklet(context, source, silentGain, onSamples);
       if (!workletReady) this.connectScriptProcessor(context, source, silentGain, onSamples);
     } catch (error) {

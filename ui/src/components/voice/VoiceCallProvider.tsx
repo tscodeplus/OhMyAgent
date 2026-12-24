@@ -9,15 +9,11 @@ import {
   type ReactNode,
 } from 'react';
 import { apiRequestShared } from '../../utils/api';
-import {
-  useVoiceSession,
-  type VoiceSessionController,
-  type VoiceSessionStatus,
-} from '../../lib/voice/useVoiceSession';
-import type { VoiceServerState } from '../../lib/voice/protocol';
+import { useVoiceSession, type VoiceSessionController } from '../../lib/voice/useVoiceSession';
 
 export interface VoiceCallUi {
-  /** Gateway reports voice configured and a project is selected. */
+  /** Gateway reports voice configured and a project is selected (or a call is
+   *  already active, which always keeps the surface reachable). */
   enabled: boolean;
   /** Call is starting or active (as opposed to idle). */
   active: boolean;
@@ -25,8 +21,6 @@ export interface VoiceCallUi {
   starting: boolean;
   /** The inline voice composer should be shown in place of the chat input. */
   surfaceVisible: boolean;
-  status: VoiceSessionStatus;
-  voiceState: VoiceServerState | null;
   startCall: () => void;
   showSurface: () => void;
   backToChat: () => void;
@@ -39,8 +33,6 @@ const disabledUi: VoiceCallUi = {
   active: false,
   starting: false,
   surfaceVisible: false,
-  status: 'idle',
-  voiceState: null,
   startCall: noop,
   showSurface: noop,
   backToChat: noop,
@@ -68,9 +60,9 @@ interface VoiceCallProviderProps {
  * high-frequency state from the composer-shape state:
  * - `VoiceCallUiContext` changes only on idle/starting/active, errors, and
  *   opening/closing the inline voice composer — ChatInput subscribes here.
- * - `VoiceCallControllerContext` carries live caption/ASR/audio state and is
- *   consumed only by the small inline VoiceCallSurface, so ASR partials do
- *   not re-render the whole composer.
+ * - `VoiceCallControllerContext` carries live call status, error and
+ *   audio-interruption state and is consumed only by the small inline
+ *   VoiceCallSurface, so voice-state updates do not re-render the composer.
  */
 export function VoiceCallProvider({
   projectId,
@@ -128,7 +120,9 @@ export function VoiceCallProvider({
         });
       })
       .catch(() => {
-        if (!cancelled) setAvailable(false);
+        // Keep the last known availability: a transient status fetch failure
+        // must not hide the trigger or tear down an in-flight call surface.
+        // The first failure still leaves `available` at its initial false.
       });
     return () => {
       cancelled = true;
@@ -137,9 +131,10 @@ export function VoiceCallProvider({
 
   // The trigger is shown whenever voice is configured for the selected
   // project, including the pre-session welcome composer. Starting such a call
-  // first creates a session (see `startCall`).
-  const enabled = available && Boolean(projectId);
+  // first creates a session (see `startCall`). An active call stays reachable
+  // even if the capability fetch transiently fails.
   const active = voice.status !== 'idle';
+  const enabled = Boolean(projectId) && (available || active);
   const starting = voice.status === 'starting';
   const surfaceVisible = surfaceOpen && (active || voice.error !== null);
 
@@ -155,15 +150,34 @@ export function VoiceCallProvider({
   const dismissError = voice.dismissError;
   const hangup = voice.hangup;
 
-  const autoStartedRef = useRef(false);
+  const clearRouterNavigationState = useCallback(() => {
+    // React Router stores its location key/idx alongside the navigation state
+    // in `history.state.usr`; replacing the whole object with `{}` broke
+    // back/forward restoration, so clear only the user state.
+    const current = window.history.state;
+    window.history.replaceState(
+      current && typeof current === 'object' ? { ...current, usr: null } : { usr: null },
+      '',
+    );
+  }, []);
+
+  // Keyed by session: the same ChatView/VoiceCallProvider can stay mounted
+  // across the welcome composer -> new session navigation, so a plain boolean
+  // guard would silently skip the second auto-start. `autoStart === false`
+  // re-arms the guard as well (false -> true second flow).
+  const autoStartedSessionRef = useRef<string | null>(null);
   // The navigation state that requested the call must not survive a reload.
   useEffect(() => {
-    if (!autoStart) return;
-    window.history.replaceState({}, '');
-  }, [autoStart]);
+    if (!autoStart) {
+      autoStartedSessionRef.current = null;
+      return;
+    }
+    clearRouterNavigationState();
+  }, [autoStart, sessionId, clearRouterNavigationState]);
   useEffect(() => {
-    if (!autoStart || autoStartedRef.current || !enabled || !sessionId) return;
-    autoStartedRef.current = true;
+    if (!autoStart || !enabled || !sessionId) return;
+    if (autoStartedSessionRef.current === sessionId) return;
+    autoStartedSessionRef.current = sessionId;
     setSurfaceOpen(true);
     void start();
   }, [autoStart, enabled, sessionId, start]);
@@ -198,25 +212,12 @@ export function VoiceCallProvider({
       active,
       starting,
       surfaceVisible,
-      status: voice.status,
-      voiceState: voice.voiceState,
       startCall,
       showSurface,
       backToChat,
       hangUp,
     }),
-    [
-      enabled,
-      active,
-      starting,
-      surfaceVisible,
-      voice.status,
-      voice.voiceState,
-      startCall,
-      showSurface,
-      backToChat,
-      hangUp,
-    ],
+    [enabled, active, starting, surfaceVisible, startCall, showSurface, backToChat, hangUp],
   );
 
   return (

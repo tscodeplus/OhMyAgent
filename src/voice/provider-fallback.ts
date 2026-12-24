@@ -294,12 +294,16 @@ class ResilientSttSession implements StreamingSTTSession {
 
   private activateSession(session: StreamingSTTSession): Error | undefined {
     this.active = session;
+    this.clearReconnectTimer();
+    const flushError = this.flushPending();
+    // A session that immediately rejects replayed audio is not a successful
+    // reconnect: keep the failure budget so replay failures stay bounded.
+    if (flushError) return flushError;
     this.reconnectBudget = INITIAL_RECONNECT_BUDGET;
     this.reconnectFailures = 0;
     this.nextReconnectAt = 0;
     this.outageNotified = false;
-    this.clearReconnectTimer();
-    return this.flushPending();
+    return undefined;
   }
 
   private registerReconnectFailure(errLike: unknown): void {
@@ -326,6 +330,7 @@ class ResilientSttSession implements StreamingSTTSession {
 
   private async lazyReconnect(): Promise<void> {
     if (this.closed || this.active || this.reconnecting) return;
+    if (this.reconnectFailures >= MAX_AUTO_RECONNECT_FAILURES) return;
     this.reconnecting = true;
     let deferredError: Error | undefined;
     try {
@@ -339,6 +344,7 @@ class ResilientSttSession implements StreamingSTTSession {
 
   private maybeReconnect(): void {
     if (this.closed || this.active || this.reconnecting) return;
+    if (this.reconnectFailures >= MAX_AUTO_RECONNECT_FAILURES) return;
     if (this.reconnectTimer) return;
     const wait = Math.max(0, this.nextReconnectAt - Date.now());
     if (wait > 0) {
@@ -362,6 +368,7 @@ class ResilientSttSession implements StreamingSTTSession {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.closed || this.active || this.reconnecting) return;
+      if (this.reconnectFailures >= MAX_AUTO_RECONNECT_FAILURES) return;
       this.runReconnect(this.lazyReconnect());
     }, waitMs);
     this.reconnectTimer.unref?.();
@@ -572,6 +579,7 @@ class ResilientTtsStream implements TTSStream {
           });
           if (yielded) throw err;
           if (attempt < attempts) {
+            if (!candidate.fallback) this.options.metrics?.inc('ttsRetries');
             const delay = Math.max(0, this.options.retryDelayMs ?? RETRY_DELAY_MS);
             if (delay > 0) await sleep(delay);
             continue;

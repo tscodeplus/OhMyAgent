@@ -142,8 +142,9 @@ export default function ChatInput({
   const location = useLocation();
   const voiceUi = useVoiceCallUi();
   // Inline voice-call composer replaces the textarea and every composer button.
-  // Subscribing only to the lightweight UI context keeps ASR/caption updates
-  // inside VoiceCallSurface instead of re-rendering this whole component.
+  // Subscribing only to the lightweight UI context keeps live voice state
+  // (server state, errors, audio interruption) out of this component's render
+  // path — only enabled/surface visibility change here.
   const voiceSurfaceVisible = voiceUi.enabled && voiceUi.surfaceVisible;
   // This composer's persisted record (utils/chat-composer): a phone that drops
   // the page — lock screen, app switch, OOM reclaim — brings back the unsent
@@ -1046,7 +1047,13 @@ export default function ChatInput({
     const state = location.state as { initialMessage?: string } | null;
     if (state?.initialMessage && projectId && sessionId) {
       autoSentRef.current = true;
-      window.history.replaceState({}, '');
+      const currentHistoryState = window.history.state;
+      window.history.replaceState(
+        currentHistoryState && typeof currentHistoryState === 'object'
+          ? { ...currentHistoryState, usr: null }
+          : { usr: null },
+        '',
+      );
       sendMessage(state.initialMessage);
     }
   }, [projectId, sessionId, sendMessage, location.state]);

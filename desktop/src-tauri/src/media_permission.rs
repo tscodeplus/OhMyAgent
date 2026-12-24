@@ -1,9 +1,11 @@
 //! Microphone / media-capture origin policy for WebView pages.
 //!
 //! The shell serves the WebUI from the local sidecar
-//! (`http://127.0.0.1:{port}` and `http://localhost:{port}`; its control/updater
-//! windows also bind loopback ports) or from the configured remote gateway.
-//! Realtime voice needs microphone capture, but only those origins may get it.
+//! (`http://127.0.0.1:{port}` and `http://localhost:{port}` at the configured
+//! `server_port`) or from the configured remote gateway. Realtime voice needs
+//! microphone capture, but only those exact origins may get it; other loopback
+//! ports (control API, chooser/updater/splash windows, unrelated local services)
+//! are denied.
 //!
 //! Tauri 2.11 / wry 0.55 expose no cross-platform host hook for WebView media
 //! permissions, so the policy is enforced in layers:
@@ -37,11 +39,8 @@ use crate::config::{config_path, DesktopConfig, ShellConfig};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaPermissionPolicy {
-    /// `http://127.0.0.1:*` and `http://localhost:*` — the local sidecar
-    /// origins (mirrors capabilities/default.json remote API access).
-    pub allow_loopback_http: bool,
     /// Explicit origins for the configured sidecar port (`http://127.0.0.1:{port}`,
-    /// `http://localhost:{port}`).
+    /// `http://localhost:{port}`). `server_port == 0` leaves this empty.
     pub local_origins: Vec<String>,
     /// Exact origin of the configured remote gateway, only while remote mode is on.
     pub remote_origins: Vec<String>,
@@ -50,7 +49,6 @@ pub struct MediaPermissionPolicy {
 impl Default for MediaPermissionPolicy {
     fn default() -> Self {
         MediaPermissionPolicy {
-            allow_loopback_http: true,
             local_origins: Vec::new(),
             remote_origins: Vec::new(),
         }
@@ -78,15 +76,15 @@ impl MediaPermissionPolicy {
             }
         }
         MediaPermissionPolicy {
-            allow_loopback_http: true,
             local_origins,
             remote_origins,
         }
     }
 
-    /// True only for the local sidecar loopback origins or the configured
+    /// True only for the configured local sidecar origins or the configured
     /// remote gateway origin. `candidate` may be an origin or a full URL; only
-    /// its origin is compared.
+    /// its origin is compared. There is no wildcard loopback allowance: a
+    /// different localhost port is a different origin and gets no microphone.
     pub fn is_origin_allowed(&self, candidate: &str) -> bool {
         let Some(url) = parse_http_url(candidate) else {
             return false;
@@ -95,13 +93,8 @@ impl MediaPermissionPolicy {
         if origin == "null" {
             return false;
         }
-        if self.local_origins.iter().any(|allowed| allowed == &origin) {
-            return true;
-        }
-        if self.remote_origins.iter().any(|allowed| allowed == &origin) {
-            return true;
-        }
-        self.allow_loopback_http && is_loopback_http(&url)
+        self.local_origins.iter().any(|allowed| allowed == &origin)
+            || self.remote_origins.iter().any(|allowed| allowed == &origin)
     }
 }
 
@@ -120,10 +113,6 @@ fn parse_http_url(input: &str) -> Option<Url> {
         return None;
     }
     Some(url)
-}
-
-fn is_loopback_http(url: &Url) -> bool {
-    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
 }
 
 /// Canonical `scheme://host[:port]` origin (default ports omitted, host
@@ -210,14 +199,6 @@ const GUARD_TEMPLATE: &str = r#"(function () {
     if (!origin || !policy) return false;
     if (Array.isArray(policy.localOrigins) && policy.localOrigins.indexOf(origin) >= 0) return true;
     if (Array.isArray(policy.remoteOrigins) && policy.remoteOrigins.indexOf(origin) >= 0) return true;
-    if (policy.allowLoopbackHttp) {
-      try {
-        var parsed = new URL(origin);
-        if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
-          return true;
-        }
-      } catch (e) {}
-    }
     return false;
   }
 
@@ -336,7 +317,7 @@ const GUARD_TEMPLATE: &str = r#"(function () {
 /// `initialization_script_for_all_frames` so iframes get the same guard.
 pub fn initialization_script(policy: &MediaPermissionPolicy) -> String {
     let policy_json = serde_json::to_string(policy).unwrap_or_else(|_| {
-        r#"{"allowLoopbackHttp":true,"localOrigins":[],"remoteOrigins":[]}"#.to_string()
+        r#"{"localOrigins":[],"remoteOrigins":[]}"#.to_string()
     });
     GUARD_TEMPLATE.replace("__OMA_MEDIA_POLICY_JSON__", &policy_json)
 }
@@ -499,22 +480,37 @@ mod tests {
         assert!(p.local_origins.contains(&"http://localhost:8123".to_string()));
         assert!(p.is_origin_allowed("http://127.0.0.1:8123/webui/"));
         assert!(p.is_origin_allowed("http://localhost:8123"));
-        // Loopback sidecar origins are wildcard-port (control/updater windows
-        // bind ephemeral ports too), so another loopback http port is allowed.
-        assert!(p.is_origin_allowed("http://127.0.0.1:9191"));
+        // Only the configured sidecar port is a media origin; a different
+        // loopback port (control API, chooser/updater, other local services)
+        // is not.
+        assert!(!p.is_origin_allowed("http://127.0.0.1:9191"));
+        assert!(!p.is_origin_allowed("http://localhost:9191"));
     }
 
     #[test]
-    fn loopback_http_wildcard_does_not_cover_https_or_non_loopback() {
+    fn other_loopback_ports_and_non_http_origins_are_denied() {
         let p = policy(9191, None);
-        assert!(p.is_origin_allowed("http://127.0.0.1:6000"));
-        assert!(p.is_origin_allowed("http://localhost:12345"));
-        assert!(!p.is_origin_allowed("https://127.0.0.1:9191"));
-        assert!(!p.is_origin_allowed("https://localhost:9191"));
-        assert!(!p.is_origin_allowed("http://192.168.1.20:9191"));
-        assert!(!p.is_origin_allowed("http://127.0.0.2:9191"));
-        assert!(!p.is_origin_allowed("http://[::1]:9191"));
-        assert!(!p.is_origin_allowed("http://0.0.0.0:9191"));
+        for origin in [
+            "http://127.0.0.1:6000",
+            "http://localhost:12345",
+            "http://127.0.0.1:9192",
+            "https://127.0.0.1:9191",
+            "https://localhost:9191",
+            "http://192.168.1.20:9191",
+            "http://127.0.0.2:9191",
+            "http://[::1]:9191",
+            "http://0.0.0.0:9191",
+        ] {
+            assert!(!p.is_origin_allowed(origin), "{origin} must be denied");
+        }
+    }
+
+    #[test]
+    fn zero_server_port_grants_no_local_origin() {
+        let p = policy(0, None);
+        assert!(p.local_origins.is_empty());
+        assert!(!p.is_origin_allowed("http://127.0.0.1:9191"));
+        assert!(!p.is_origin_allowed("http://localhost:9191"));
     }
 
     #[test]
@@ -597,7 +593,6 @@ mod tests {
     fn policy_serialization_matches_guard_contract() {
         let p = policy(8123, Some("https://gateway.example.com:8443/agent"));
         let json = serde_json::to_value(&p).expect("policy serializes");
-        assert_eq!(json["allowLoopbackHttp"], true);
         assert_eq!(
             json["localOrigins"],
             serde_json::json!(["http://127.0.0.1:8123", "http://localhost:8123"])
@@ -606,6 +601,7 @@ mod tests {
             json["remoteOrigins"],
             serde_json::json!(["https://gateway.example.com:8443"])
         );
+        assert!(json.get("allowLoopbackHttp").is_none());
     }
 
     #[test]
@@ -618,5 +614,6 @@ mod tests {
         assert!(script.contains("compat_get_media_policy"));
         assert!(script.contains("getUserMedia"));
         assert!(script.contains("NotAllowedError"));
+        assert!(!script.contains("allowLoopbackHttp"));
     }
 }

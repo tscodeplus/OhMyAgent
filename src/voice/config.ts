@@ -68,6 +68,12 @@ const outputSectionSchema = z.object({
   speakQuestions: z.boolean().default(true),
   speakApprovalNotice: z.boolean().default(true),
   answerQuestionsByVoice: z.enum(['options', 'all', 'off']).default('options'),
+  /**
+   * Spoken approval consent is intentionally not implemented: approval cards
+   * remain UI-click only. Kept in the schema so the route/status surface can
+   * read the configured value instead of silently dropping it.
+   */
+  voiceApproval: z.boolean().default(false),
 });
 
 /**
@@ -135,13 +141,20 @@ const turnDetectionSectionSchema = z
   })
   .default({});
 
-/** Optional target-speaker isolation layer (Alkove Focus) before VAD/STT. */
+/**
+ * Optional target-speaker isolation layer (Alkove Focus) before VAD/STT.
+ *
+ * Only `provider: 'alkove'` with `location: 'server'` is implemented (the
+ * model runs on the gateway). `location: 'client'` is rejected by validation
+ * below rather than silently falling back to raw PCM; when isolation is off,
+ * the route reports `off`.
+ */
 const isolationSectionSchema = z
   .object({
     enabled: z.boolean().default(false),
     provider: z.string().min(1).default('alkove'),
-    /** `client` runs the near-mic model in the browser; `server` runs it on the gateway. */
-    location: z.enum(['client', 'server']).default('client'),
+    /** Only `server` (gateway Alkove) is implemented; `client` is rejected. */
+    location: z.enum(['client', 'server']).default('server'),
     strength: z.coerce.number().min(0).max(1).default(0.5),
     /** Skip Alkove inference for clearly quiet/silent frames (raw PCM passthrough). */
     quietBypass: z.boolean().default(true),
@@ -171,8 +184,15 @@ const latencySectionSchema = z
     prewarmRuntime: z.boolean().default(true),
     prefetchOnPartial: z.boolean().default(true),
     prewarmFillers: z.boolean().default(true),
-    /** Start a speculative Agent turn from a stable ASR partial before final. */
-    speculativeTurn: z.boolean().default(true),
+    /**
+     * Start a speculative Agent turn from a stable ASR partial before final.
+     *
+     * WARNING: a speculative turn runs real Agent tools before the ASR final is
+     * known; discarding it only removes its message rows and rolls back the
+     * runtime context, not external side effects (shell/file/network/tool
+     * effects). Defaults OFF; enable only for trusted, read-safe workloads.
+     */
+    speculativeTurn: z.boolean().default(false),
     /** Same normalized partial must repeat over this window before speculating. */
     speculativeDebounceMs: z.coerce.number().int().positive().default(500),
     /** Minimum normalized partial length (punctuation/whitespace excluded). */
@@ -228,6 +248,64 @@ export const voiceSectionSchema = z
         message:
           'voice.uplinkMode "gated" is incompatible with voice.vad.location "server": ' +
           'server VAD requires continuous audio upload (use voice.uplinkMode: continuous).',
+      });
+    }
+    if (value.vad.provider !== 'silero') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['vad', 'provider'],
+        message:
+          `voice.vad.provider "${value.vad.provider}" is not supported; ` +
+          'only "silero" is implemented by the server VAD.',
+      });
+    }
+    if (value.isolation.provider !== 'alkove') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['isolation', 'provider'],
+        message:
+          `voice.isolation.provider "${value.isolation.provider}" is not supported; ` +
+          'only "alkove" is implemented.',
+      });
+    }
+    if (value.isolation.location === 'client') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['isolation', 'location'],
+        message:
+          'voice.isolation.location "client" is not implemented; ' +
+          'use "server" (Alkove runs on the gateway) or disable isolation.',
+      });
+    }
+    const vad = value.vad;
+    if (vad.exitThreshold > vad.threshold) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['vad', 'exitThreshold'],
+        message:
+          `voice.vad.exitThreshold (${vad.exitThreshold}) must be <= ` +
+          `voice.vad.threshold (${vad.threshold}).`,
+      });
+    }
+    if (vad.bargeInThreshold < vad.threshold) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['vad', 'bargeInThreshold'],
+        message:
+          `voice.vad.bargeInThreshold (${vad.bargeInThreshold}) must be >= ` +
+          `voice.vad.threshold (${vad.threshold}).`,
+      });
+    }
+    const maxAcousticSilenceMs = Math.max(value.endpointSilenceMs, vad.endpointSilenceMs);
+    if (value.turnDetection.maxEndpointSilenceMs <= maxAcousticSilenceMs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['turnDetection', 'maxEndpointSilenceMs'],
+        message:
+          `voice.turnDetection.maxEndpointSilenceMs (${value.turnDetection.maxEndpointSilenceMs}) ` +
+          'must be greater than both voice.endpointSilenceMs ' +
+          `(${value.endpointSilenceMs}) and voice.vad.endpointSilenceMs ` +
+          `(${vad.endpointSilenceMs}) so the semantic wait budget can delay an endpoint.`,
       });
     }
   });

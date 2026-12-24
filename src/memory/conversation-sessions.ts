@@ -25,6 +25,7 @@ import type Database from 'better-sqlite3';
 import { inferChannel, sessionChannelBase, type SessionChannel } from './session-channel.js';
 import { SessionRepository, type Session } from './repositories/session-repository.js';
 import { deleteSessionCascade } from './session-delete.js';
+import type { VoiceAudioCleaner } from '../voice/audio-history.js';
 
 /**
  * Separator between slot and generation.
@@ -104,13 +105,20 @@ export interface StartConversationOptions {
   externalChatId?: string | null;
 }
 
+export interface ConversationSessionsDeps {
+  /** Override archived-clip cleanup (tests); forwarded to deleteSessionCascade. */
+  audioHistory?: VoiceAudioCleaner;
+}
+
 export class ConversationSessions {
   private readonly db: Database.Database;
   private readonly sessions: SessionRepository;
+  private readonly audioHistory?: VoiceAudioCleaner;
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, deps: ConversationSessionsDeps = {}) {
     this.db = db;
     this.sessions = new SessionRepository(db);
+    this.audioHistory = deps.audioHistory;
   }
 
   /**
@@ -235,7 +243,11 @@ export class ConversationSessions {
 
     const slot = conversationSlot(sessionId);
     const wasCurrent = isConversationChannel(slot) && this.resolve(slot) === sessionId;
-    const { messages } = deleteSessionCascade(this.db, sessionId);
+    const { messages } = deleteSessionCascade(
+      this.db,
+      sessionId,
+      this.audioHistory ? { audioHistory: this.audioHistory } : {},
+    );
 
     // Strictly above the deleted generation, so the removed id is never reused.
     // The replacement is a placeholder: it exists so the next message lands in a

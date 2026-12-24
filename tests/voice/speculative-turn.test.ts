@@ -19,7 +19,8 @@ const config: SpeculativeTurnConfig = {
 describe('speculative voice config', () => {
   it('exposes conservative latency defaults', () => {
     const voice = voiceSectionSchema.parse({});
-    expect(voice.latency.speculativeTurn).toBe(true);
+    // Speculative turns run real Agent tools before ASR final; default off.
+    expect(voice.latency.speculativeTurn).toBe(false);
     expect(voice.latency.speculativeDebounceMs).toBe(500);
     expect(voice.latency.speculativeMinChars).toBe(5);
   });
@@ -30,10 +31,10 @@ describe('speculative voice config', () => {
     expect(() => voiceSectionSchema.parse({ latency: { speculativeMinChars: 0 } })).toThrow();
     expect(
       voiceSectionSchema.parse({
-        latency: { speculativeTurn: false, speculativeDebounceMs: 250, speculativeMinChars: 3 },
+        latency: { speculativeTurn: true, speculativeDebounceMs: 250, speculativeMinChars: 3 },
       }).latency,
     ).toMatchObject({
-      speculativeTurn: false,
+      speculativeTurn: true,
       speculativeDebounceMs: 250,
       speculativeMinChars: 3,
     });

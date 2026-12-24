@@ -5,10 +5,18 @@ import type { VadEvent } from './vad';
 const mockState = vi.hoisted(() => ({
   onSamples: undefined as ((samples: Float32Array, sampleRate: number) => void) | undefined,
   vadEvents: [] as VadEvent[],
+  vadSpeaking: false,
+  vadReset: vi.fn(),
   assemblerFrames: [] as ArrayBuffer[],
   captureStart: vi.fn(),
   captureStop: vi.fn(),
+  captureStartImpl: null as null | (() => Promise<void>),
   playbackFlush: vi.fn(),
+  playbackBusy: false,
+  playbackOptions: null as null | { onBackpressure?: (paused: boolean) => void },
+  playbackBegin: vi.fn(),
+  playbackEnd: vi.fn(),
+  playbackPush: vi.fn(),
 }));
 
 vi.mock('../../utils/api', () => ({ getToken: () => 'test-token' }));
@@ -28,6 +36,7 @@ vi.mock('./audio-capture', () => {
     ): Promise<void> {
       mockState.onSamples = onSamples;
       mockState.captureStart();
+      if (mockState.captureStartImpl) await mockState.captureStartImpl();
     }
     stop(): void {
       mockState.captureStop();
@@ -55,17 +64,26 @@ vi.mock('./pcm', () => ({
 
 vi.mock('./playback', () => ({
   VoicePlaybackQueue: class {
-    beginSegment(): void {}
-    endSegment(): void {}
-    pushChunk(): void {}
+    constructor(_context: unknown, options?: { onBackpressure?: (paused: boolean) => void }) {
+      mockState.playbackOptions = options ?? null;
+    }
+    beginSegment(info: unknown): void {
+      mockState.playbackBegin(info);
+    }
+    endSegment(segmentId?: string): void {
+      mockState.playbackEnd(segmentId);
+    }
+    pushChunk(chunk: unknown): void {
+      mockState.playbackPush(chunk);
+    }
     flush(): void {
       mockState.playbackFlush();
     }
     isBusy(): boolean {
-      return false;
+      return mockState.playbackBusy;
     }
     isPlaying(): boolean {
-      return false;
+      return mockState.playbackBusy;
     }
     activeSourceCount = 0;
   },
@@ -74,29 +92,40 @@ vi.mock('./playback', () => ({
 vi.mock('./vad', () => ({
   VoiceActivityDetector: class {
     get isSpeaking(): boolean {
-      return false;
+      return mockState.vadSpeaking;
     }
     process(): VadEvent[] {
       return mockState.vadEvents.splice(0);
     }
-    reset(): void {}
+    reset(): void {
+      mockState.vadReset();
+      mockState.vadSpeaking = false;
+    }
   },
 }));
 
 import { useVoiceSession } from './useVoiceSession';
+import { VoiceCaptureError } from './audio-capture';
 
 class FakeAudioContext {
   static instances: FakeAudioContext[] = [];
+  static initialState: AudioContextState = 'running';
+  static resumeImpl: (() => Promise<void>) | null = null;
   sampleRate = 48_000;
   state: AudioContextState = 'running';
   currentTime = 0;
   destination = {};
-  resume = vi.fn(async () => {});
-  close = vi.fn(async () => {});
+  resume = vi.fn(async () => {
+    if (FakeAudioContext.resumeImpl) await FakeAudioContext.resumeImpl();
+  });
+  close = vi.fn(async () => {
+    this.state = 'closed';
+  });
   addEventListener = vi.fn();
   removeEventListener = vi.fn();
 
   constructor() {
+    this.state = FakeAudioContext.initialState;
     FakeAudioContext.instances.push(this);
   }
 }
@@ -135,9 +164,9 @@ class FakeWebSocket {
     this.onopen?.({});
   }
 
-  serverClose(): void {
+  serverClose(code = 1006): void {
     this.readyState = FakeWebSocket.CLOSED;
-    this.onclose?.({});
+    this.onclose?.({ code });
   }
 
   serverSend(payload: unknown): void {
@@ -169,12 +198,22 @@ afterEach(() => {
   globalThis.WebSocket = originalWebSocket;
   FakeWebSocket.instances = [];
   FakeAudioContext.instances = [];
+  FakeAudioContext.initialState = 'running';
+  FakeAudioContext.resumeImpl = null;
   mockState.onSamples = undefined;
   mockState.vadEvents = [];
+  mockState.vadSpeaking = false;
+  mockState.vadReset.mockClear();
   mockState.assemblerFrames = [];
   mockState.captureStart.mockClear();
   mockState.captureStop.mockClear();
+  mockState.captureStartImpl = null;
   mockState.playbackFlush.mockClear();
+  mockState.playbackBusy = false;
+  mockState.playbackOptions = null;
+  mockState.playbackBegin.mockClear();
+  mockState.playbackEnd.mockClear();
+  mockState.playbackPush.mockClear();
 });
 
 describe('useVoiceSession pre-ready client-VAD buffering', () => {
@@ -416,7 +455,7 @@ describe('useVoiceSession reconnect', () => {
     });
   });
 
-  it('retains the recovery error and callId when a reconnect attempt fails before ready', async () => {
+  it('clears callId when a resume attempt fails before ready and the next start opens a fresh call', async () => {
     const { result, unmount, first } = await startActive();
     act(() => {
       first.serverClose();
@@ -427,6 +466,9 @@ describe('useVoiceSession reconnect', () => {
       await result.current.reconnect();
     });
     const second = FakeWebSocket.instances[1]!;
+    expect(second.url).toContain('callId=call-1');
+    // Simulate the HTTP upgrade rejection / expired call arriving as a close
+    // before the socket ever reaches `ready`.
     act(() => {
       second.serverClose();
     });
@@ -437,7 +479,21 @@ describe('useVoiceSession reconnect', () => {
       await result.current.reconnect();
     });
     const third = FakeWebSocket.instances[2]!;
-    expect(third.url).toContain('callId=call-1');
+    expect(third.url).not.toContain('callId=');
+    await act(async () => {
+      third.open();
+      third.serverSend(
+        JSON.stringify({
+          type: 'ready',
+          callId: 'call-2',
+          state: 'listening',
+          vadLocation: 'client',
+          uplinkMode: 'gated',
+        }),
+      );
+    });
+    expect(result.current.status).toBe('active');
+    expect(result.current.error).toBeNull();
     await act(async () => {
       unmount();
     });
@@ -476,6 +532,597 @@ describe('useVoiceSession reconnect', () => {
     });
     expect(result.current.status).toBe('idle');
     expect(result.current.error).toMatchObject({ code: 'call_not_found', recoverable: false });
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+function sentTypes(socket: FakeWebSocket): string[] {
+  return socket.messages().map((message) => String(message.type));
+}
+
+function sentBinaries(socket: FakeWebSocket): ArrayBuffer[] {
+  return socket.sent.filter((item): item is ArrayBuffer => item instanceof ArrayBuffer);
+}
+
+function sentBinaryTags(socket: FakeWebSocket): number[] {
+  return sentBinaries(socket).map((buffer) => new Uint8Array(buffer)[0] ?? -1);
+}
+
+async function startSession(): Promise<{
+  result: ReturnType<typeof renderHook<ReturnType<typeof useVoiceSession>, unknown>>['result'];
+  unmount: () => void;
+  socket: FakeWebSocket;
+}> {
+  window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  const hook = renderHook(() =>
+    useVoiceSession({
+      projectId: 'proj-1',
+      sessionId: 'sess-1',
+      vadLocation: 'client',
+      minSpeechMs: 0,
+      endpointSilenceMs: 0,
+      uplinkPrerollMs: 320,
+    }),
+  );
+  await act(async () => {
+    await hook.result.current.start();
+  });
+  const socket = FakeWebSocket.instances[0]!;
+  await act(async () => {
+    socket.open();
+  });
+  return { ...hook, socket };
+}
+
+async function sendReady(
+  socket: FakeWebSocket,
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  await act(async () => {
+    socket.serverSend(
+      JSON.stringify({
+        type: 'ready',
+        callId: 'call-1',
+        state: 'listening',
+        vadLocation: 'client',
+        uplinkMode: 'gated',
+        ...extra,
+      }),
+    );
+  });
+}
+
+describe('useVoiceSession server-VAD and push-to-talk', () => {
+  it('replays pre-ready capture into server VAD and then uploads every frame continuously', async () => {
+    const { result, unmount, socket } = await startSession();
+    mockState.assemblerFrames.push(frame(1), frame(2));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaries(socket)).toHaveLength(0);
+
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+    expect(sentBinaryTags(socket)).toEqual([1, 2]);
+
+    // Continuous upload ignores playback busy / thinking state (for barge-in).
+    mockState.playbackBusy = true;
+    mockState.assemblerFrames.push(frame(3));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaryTags(socket)).toEqual([1, 2, 3]);
+
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'thinking' }));
+    });
+    mockState.assemblerFrames.push(frame(4));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaryTags(socket)).toEqual([1, 2, 3, 4]);
+    expect(result.current.status).toBe('active');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('does not replay pre-ready ambient audio into server VAD while push-to-talk is enabled', async () => {
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, unmount } = renderHook(() =>
+      useVoiceSession({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        vadLocation: 'server',
+        minSpeechMs: 0,
+        endpointSilenceMs: 0,
+        uplinkPrerollMs: 320,
+      }),
+    );
+    await act(async () => {
+      await result.current.start();
+    });
+    const socket = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+      result.current.setPushToTalk(true);
+    });
+    mockState.assemblerFrames.push(frame(1), frame(2));
+    act(() => sample(mockState.onSamples!));
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+
+    expect(sentBinaries(socket)).toHaveLength(0);
+    expect(sentTypes(socket)).toEqual(['call.start']);
+
+    // The first hold sends ptt.start + the local pre-roll (frames 1,2), then
+    // live frames, and ptt.end releases the stream.
+    act(() => result.current.pttStart());
+    expect(sentTypes(socket)).toEqual(['call.start', 'ptt.start']);
+    expect(sentBinaryTags(socket)).toEqual([1, 2]);
+
+    mockState.assemblerFrames.push(frame(3));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaryTags(socket)).toEqual([1, 2, 3]);
+
+    act(() => result.current.pttEnd());
+    expect(sentTypes(socket).at(-1)).toBe('ptt.end');
+    expect(result.current.pttActive).toBe(false);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('sends ptt.end when muting during a push-to-talk hold', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    act(() => result.current.setPushToTalk(true));
+    act(() => result.current.pttStart());
+    expect(sentTypes(socket)).toContain('ptt.start');
+    act(() => result.current.toggleMute());
+    expect(result.current.muted).toBe(true);
+    expect(result.current.pttActive).toBe(false);
+    expect(sentTypes(socket)).toContain('ptt.end');
+    expect(socket.messages().find((message) => message.type === 'mute')).toEqual({
+      type: 'mute',
+      muted: true,
+    });
+    expect(mockState.vadReset).toHaveBeenCalled();
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('clears the push-to-talk preference and hold state across a reconnect teardown', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    act(() => result.current.setPushToTalk(true));
+    act(() => result.current.pttStart());
+    expect(result.current.pushToTalk).toBe(true);
+    expect(result.current.pttActive).toBe(true);
+
+    act(() => {
+      socket.serverClose();
+    });
+    expect(result.current.pushToTalk).toBe(false);
+    expect(result.current.pttActive).toBe(false);
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    await act(async () => {
+      second.open();
+    });
+    await sendReady(second);
+    expect(result.current.status).toBe('active');
+    expect(result.current.pushToTalk).toBe(false);
+    expect(result.current.pttActive).toBe(false);
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+describe('useVoiceSession client-VAD flows', () => {
+  it('flushes playback and sends barge_in then speech.start on onset while the server is speaking', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    expect(result.current.voiceState).toBe('speaking');
+
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+    const afterStart = sentTypes(socket);
+    expect(afterStart).toContain('barge_in');
+    expect(afterStart).toContain('speech.start');
+    expect(afterStart.indexOf('barge_in')).toBeLessThan(afterStart.indexOf('speech.start'));
+    expect(sentBinaryTags(socket)).toEqual([1]);
+
+    mockState.vadEvents.push({ type: 'speech.end', timeMs: 60 });
+    act(() => sample(mockState.onSamples!));
+    expect(sentTypes(socket).at(-1)).toBe('speech.end');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('withholds client-VAD uplink while playback is busy and resumes after it drains', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    mockState.playbackBusy = true;
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(sentTypes(socket)).not.toContain('speech.start');
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+
+    mockState.playbackBusy = false;
+    mockState.assemblerFrames.push(frame(2));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 20 });
+    act(() => sample(mockState.onSamples!));
+    expect(sentTypes(socket)).toContain('speech.start');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('mutes the uplink locally and forwards the mute state to the server', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    act(() => result.current.toggleMute());
+    expect(result.current.muted).toBe(true);
+    expect(sentTypes(socket)).toContain('mute');
+    expect(mockState.vadReset).toHaveBeenCalledTimes(1);
+
+    mockState.assemblerFrames.push(frame(1));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaries(socket)).toHaveLength(0);
+
+    act(() => result.current.toggleMute());
+    expect(result.current.muted).toBe(false);
+    expect(
+      socket
+        .messages()
+        .filter((message) => message.type === 'mute')
+        .at(-1),
+    ).toEqual({
+      type: 'mute',
+      muted: false,
+    });
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+describe('useVoiceSession playback and high-rate messages', () => {
+  it('routes audio.start/end/flush, binary chunks, non-24k formats and playback.state backpressure', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+
+    await act(async () => {
+      socket.serverSend(
+        JSON.stringify({
+          type: 'audio.start',
+          segmentId: 'seg-1',
+          kind: 'filler',
+          format: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
+        }),
+      );
+    });
+    expect(mockState.playbackBegin).toHaveBeenCalledWith({
+      segmentId: 'seg-1',
+      kind: 'filler',
+      sampleRate: 16000,
+    });
+
+    const chunk = Uint8Array.from([1, 2, 3, 4]).buffer;
+    await act(async () => {
+      socket.serverSend(chunk);
+    });
+    expect(mockState.playbackPush).toHaveBeenCalledTimes(1);
+    const pushed = mockState.playbackPush.mock.calls[0]![0] as Uint8Array;
+    expect(Array.from(pushed)).toEqual([1, 2, 3, 4]);
+
+    await act(async () => {
+      socket.serverSend(
+        JSON.stringify({ type: 'audio.start', segmentId: 'seg-2', kind: 'answer' }),
+      );
+    });
+    expect(mockState.playbackBegin).toHaveBeenLastCalledWith({
+      segmentId: 'seg-2',
+      kind: 'answer',
+      sampleRate: 24000,
+    });
+
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'audio.end', segmentId: 'seg-2' }));
+      socket.serverSend(JSON.stringify({ type: 'audio.flush' }));
+    });
+    expect(mockState.playbackEnd).toHaveBeenCalledWith('seg-2');
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+
+    act(() => mockState.playbackOptions?.onBackpressure?.(true));
+    expect(socket.messages()).toContainEqual({ type: 'playback.state', paused: true });
+    act(() => mockState.playbackOptions?.onBackpressure?.(false));
+    expect(socket.messages()).toContainEqual({ type: 'playback.state', paused: false });
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('does not re-render on high-rate ASR, caption or turn.start frames', async () => {
+    let renders = 0;
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, unmount } = renderHook(() => {
+      renders += 1;
+      return useVoiceSession({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        vadLocation: 'client',
+        minSpeechMs: 0,
+        endpointSilenceMs: 0,
+        uplinkPrerollMs: 320,
+      });
+    });
+    await act(async () => {
+      await result.current.start();
+    });
+    const socket = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+    });
+    await sendReady(socket);
+    const before = renders;
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'asr.partial', text: 'hel' }));
+      socket.serverSend(JSON.stringify({ type: 'asr.final', text: 'hello', utteranceId: 'u1' }));
+      socket.serverSend(JSON.stringify({ type: 'caption', text: 'hello', final: true }));
+      socket.serverSend(JSON.stringify({ type: 'turn.start', turnId: 't1' }));
+    });
+    expect(renders).toBe(before);
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+describe('useVoiceSession lifecycle and failures', () => {
+  it('flags audioInterrupted when the AudioContext stays suspended after auto-start and clears it on resumeAudio', async () => {
+    FakeAudioContext.initialState = 'suspended';
+    FakeAudioContext.resumeImpl = () => new Promise<void>(() => {});
+    const { result, unmount } = await startSession();
+    const socket = FakeWebSocket.instances[0]!;
+    await sendReady(socket);
+    expect(result.current.status).toBe('active');
+    expect(result.current.audioInterrupted).toBe(true);
+
+    const context = FakeAudioContext.instances[0]!;
+    context.state = 'running';
+    await act(async () => {
+      await result.current.resumeAudio();
+    });
+    expect(result.current.audioInterrupted).toBe(false);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('tracks visibility background interruption and the screen wake lock lifecycle', async () => {
+    const release = vi.fn(async () => {});
+    const lock = { release };
+    const request = vi.fn(async () => lock);
+    const wakeLockDescriptor = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: { request } });
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      const { result, unmount, socket } = await startSession();
+      await sendReady(socket);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(request).toHaveBeenCalledWith('screen');
+
+      visibility = 'hidden';
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(result.current.backgroundInterrupted).toBe(true);
+
+      visibility = 'visible';
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(result.current.backgroundInterrupted).toBe(false);
+      expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+      act(() => result.current.hangup());
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(release).toHaveBeenCalled();
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      if (wakeLockDescriptor) {
+        Object.defineProperty(navigator, 'wakeLock', wakeLockDescriptor);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).wakeLock;
+      }
+      if (visibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', visibilityDescriptor);
+      }
+    }
+  });
+
+  it('tears the call down cleanly when the session changes', async () => {
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, rerender, unmount } = renderHook(
+      ({ sessionId }: { sessionId: string }) =>
+        useVoiceSession({
+          projectId: 'proj-1',
+          sessionId,
+          vadLocation: 'client',
+          minSpeechMs: 0,
+          endpointSilenceMs: 0,
+          uplinkPrerollMs: 320,
+        }),
+      { initialProps: { sessionId: 'sess-1' } },
+    );
+    await act(async () => {
+      await result.current.start();
+    });
+    const socket = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+    });
+    await sendReady(socket);
+    expect(result.current.status).toBe('active');
+
+    rerender({ sessionId: 'sess-2' });
+    expect(result.current.status).toBe('idle');
+    expect(socket.messages().some((message) => message.type === 'call.end')).toBe(true);
+    expect(mockState.captureStop).toHaveBeenCalled();
+    expect(result.current.error).toBeNull();
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('sends call.end and releases resources when microphone permission fails after the socket opened', async () => {
+    let rejectCapture!: (error: Error) => void;
+    mockState.captureStartImpl = () =>
+      new Promise<void>((_resolve, reject) => {
+        rejectCapture = reject;
+      });
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, unmount } = renderHook(() =>
+      useVoiceSession({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        vadLocation: 'client',
+        minSpeechMs: 0,
+        endpointSilenceMs: 0,
+        uplinkPrerollMs: 320,
+      }),
+    );
+    let startPromise: Promise<void> = Promise.resolve();
+    await act(async () => {
+      startPromise = result.current.start();
+      await Promise.resolve();
+    });
+    const socket = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+    });
+    expect(sentTypes(socket)).toEqual(['call.start']);
+
+    await act(async () => {
+      rejectCapture(new VoiceCaptureError('mic_denied', 'NotAllowedError'));
+      await startPromise;
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({
+      code: 'mic_denied',
+      message: 'NotAllowedError',
+      recoverable: false,
+    });
+    expect(sentTypes(socket)).toContain('call.end');
+    expect(socket.readyState).toBe(FakeWebSocket.CLOSED);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('cleans up resources when the component unmounts during an async capture start', async () => {
+    let resolveCapture!: () => void;
+    mockState.captureStartImpl = () =>
+      new Promise<void>((resolve) => {
+        resolveCapture = resolve;
+      });
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const { result, unmount } = renderHook(() =>
+      useVoiceSession({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        vadLocation: 'client',
+        minSpeechMs: 0,
+        endpointSilenceMs: 0,
+        uplinkPrerollMs: 320,
+      }),
+    );
+    let startPromise: Promise<void> = Promise.resolve();
+    await act(async () => {
+      startPromise = result.current.start();
+      await Promise.resolve();
+    });
+    const socket = FakeWebSocket.instances[0]!;
+    await act(async () => {
+      socket.open();
+    });
+    await act(async () => {
+      unmount();
+    });
+    await act(async () => {
+      resolveCapture();
+      await startPromise;
+    });
+    expect(mockState.captureStop).toHaveBeenCalled();
+    expect(FakeAudioContext.instances[0]!.close).toHaveBeenCalled();
+  });
+
+  it('reports insecure_context without opening a socket', async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+    try {
+      window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+      globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+      const { result, unmount } = renderHook(() =>
+        useVoiceSession({ projectId: 'proj-1', sessionId: 'sess-1' }),
+      );
+      await act(async () => {
+        await result.current.start();
+      });
+      expect(result.current.error).toEqual({ code: 'insecure_context', recoverable: false });
+      expect(result.current.status).toBe('idle');
+      expect(FakeWebSocket.instances).toHaveLength(0);
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(window, 'isSecureContext', descriptor);
+      } else {
+        delete (window as unknown as Record<string, unknown>).isSecureContext;
+      }
+    }
+  });
+
+  it('maps WebSocket close code 4404 to call_not_found and drops the stale callId', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket, { callId: 'call-1' });
+    act(() => {
+      socket.serverClose(4404);
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({ code: 'call_not_found', recoverable: false });
 
     await act(async () => {
       await result.current.reconnect();

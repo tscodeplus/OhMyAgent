@@ -1,30 +1,45 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
-
-const { audio, readInfo, readBytes } = vi.hoisted(() => {
-  const clip = Buffer.alloc(100, 9);
-  const matches = (sessionId: string, turnId: string, role: string) =>
-    sessionId === 's1' && turnId === 't1' && (role === 'user' || role === 'assistant');
-  return {
-    audio: clip,
-    readInfo: vi.fn((sessionId: string, turnId: string, role: string) =>
-      matches(sessionId, turnId, role)
-        ? { url: '/api/voice/audio', role, durationMs: 500, sampleRate: 24000 }
-        : undefined,
-    ),
-    readBytes: vi.fn((sessionId: string, turnId: string, role: string) =>
-      matches(sessionId, turnId, role) ? clip : undefined,
-    ),
-  };
-});
-
-vi.mock('../../../src/voice/audio-history.js', () => ({
-  voiceAudioHistory: { readInfo, readBytes, deleteSession: vi.fn() },
-}));
-
+import { VoiceAudioHistoryStore, encodeWavPcm16 } from '../../../src/voice/audio-history.js';
 import { registerVoiceRoutes } from '../../../src/app/webui/voice-routes.js';
 
 let app: ReturnType<typeof Fastify> | undefined;
+let dir: string;
+let store: VoiceAudioHistoryStore;
+let clip: Buffer;
+
+const pcm = Buffer.alloc(100, 9);
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'oma-voice-audio-route-'));
+  store = new VoiceAudioHistoryStore(() => dir);
+  await store.save({
+    sessionId: 's1',
+    turnId: 't1',
+    role: 'user',
+    pcm16le: pcm,
+    sampleRate: 16000,
+  });
+  await store.save({
+    sessionId: 's1',
+    turnId: 't1',
+    role: 'assistant',
+    pcm16le: pcm,
+    sampleRate: 24000,
+  });
+  clip = encodeWavPcm16(pcm, 16000, 1);
+});
+
+afterEach(async () => {
+  if (app) {
+    await app.close();
+    app = undefined;
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
 
 async function makeApp() {
   app = Fastify({ logger: false });
@@ -32,18 +47,10 @@ async function makeApp() {
     getConfig: () => ({ voice: { enabled: false } }) as never,
     projectStore: { getById: () => undefined } as never,
     db: { prepare: () => ({ get: () => undefined }) } as never,
+    audioHistory: store,
   });
   return app;
 }
-
-afterEach(async () => {
-  if (app) {
-    await app.close();
-    app = undefined;
-  }
-  readInfo.mockClear();
-  readBytes.mockClear();
-});
 
 describe('GET /api/voice/audio', () => {
   it('serves the clip with audio/wav and supports byte ranges', async () => {
@@ -55,7 +62,8 @@ describe('GET /api/voice/audio', () => {
     expect(full.statusCode).toBe(200);
     expect(full.headers['content-type']).toContain('audio/wav');
     expect(full.headers['accept-ranges']).toBe('bytes');
-    expect(Buffer.from(full.rawPayload).equals(audio)).toBe(true);
+    expect(full.headers['content-length']).toBe(String(clip.length));
+    expect(Buffer.from(full.rawPayload).equals(clip)).toBe(true);
 
     const ranged = await server.inject({
       method: 'GET',
@@ -63,15 +71,36 @@ describe('GET /api/voice/audio', () => {
       headers: { range: 'bytes=10-19' },
     });
     expect(ranged.statusCode).toBe(206);
-    expect(ranged.headers['content-range']).toBe('bytes 10-19/100');
-    expect(Buffer.from(ranged.rawPayload).equals(audio.subarray(10, 20))).toBe(true);
+    expect(ranged.headers['content-range']).toBe(`bytes 10-19/${clip.length}`);
+    expect(ranged.headers['content-length']).toBe('10');
+    expect(Buffer.from(ranged.rawPayload).equals(clip.subarray(10, 20))).toBe(true);
+
+    // Suffix range: last 8 bytes.
+    const suffix = await server.inject({
+      method: 'GET',
+      url: '/api/voice/audio?sessionId=s1&turnId=t1&role=user',
+      headers: { range: 'bytes=-8' },
+    });
+    expect(suffix.statusCode).toBe(206);
+    expect(suffix.headers['content-range']).toBe(
+      `bytes ${clip.length - 8}-${clip.length - 1}/${clip.length}`,
+    );
+    expect(Buffer.from(suffix.rawPayload).equals(clip.subarray(clip.length - 8))).toBe(true);
 
     const badRange = await server.inject({
       method: 'GET',
       url: '/api/voice/audio?sessionId=s1&turnId=t1&role=user',
-      headers: { range: 'bytes=200-300' },
+      headers: { range: 'bytes=2000-3000' },
     });
     expect(badRange.statusCode).toBe(416);
+    expect(badRange.headers['content-range']).toBe(`bytes */${clip.length}`);
+
+    const malformedRange = await server.inject({
+      method: 'GET',
+      url: '/api/voice/audio?sessionId=s1&turnId=t1&role=user',
+      headers: { range: 'bytes=abc-def' },
+    });
+    expect(malformedRange.statusCode).toBe(416);
   });
 
   it('rejects invalid references and missing clips', async () => {

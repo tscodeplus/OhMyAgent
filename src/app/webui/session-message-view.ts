@@ -13,7 +13,37 @@ import type { FooterConfig } from '../types.js';
 import { stripXmlTag } from '../../shared/text-extract.js';
 import { refreshDownloadUrl } from '../../shared/download-token.js';
 import { CHAT_MEDIA_TOOL_NAMES, isChatMediaUrl } from '../../shared/chat-media.js';
-import { voiceAudioHistory } from '../../voice/audio-history.js';
+import {
+  voiceAudioHistory,
+  type VoiceAudioInfo,
+  type VoiceAudioInfoReader,
+  type VoiceAudioRole,
+} from '../../voice/audio-history.js';
+
+/** Resolves archived-clip metadata for one message row without touching disk. */
+export type VoiceAudioLookup = (
+  sessionId: string,
+  turnId: string,
+  role: VoiceAudioRole,
+) => VoiceAudioInfo | undefined;
+
+const defaultVoiceAudioLookup: VoiceAudioLookup = (sessionId, turnId, role) =>
+  voiceAudioHistory.peekInfo(sessionId, turnId, role);
+
+function parseMessageMetadata(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(String(raw)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function voiceTurnIdOf(meta: Record<string, unknown> | null): string | undefined {
+  return typeof meta?.voiceTurnId === 'string' && meta.voiceTurnId.length > 0
+    ? meta.voiceTurnId
+    : undefined;
+}
 
 /** Refresh /dl/ tokens in place; see refreshPersistedDownloadUrls below. */
 export function refreshPersistedDownloadUrls(
@@ -50,6 +80,8 @@ export interface LoadSessionMessagesOptions {
    */
   beforeId?: string;
   getFooterConfig?: () => FooterConfig;
+  /** Optional async clip reader (tests); defaults to the process-wide store. */
+  audioHistory?: VoiceAudioInfoReader;
 }
 
 /**
@@ -78,11 +110,11 @@ function messageCursor(
  * Read a page of messages for one session, newest-last, with media, segments
  * and footer reconstructed from persisted metadata.
  */
-export function loadSessionMessages(
+export async function loadSessionMessages(
   db: Database.Database,
   sessionId: string,
   options: LoadSessionMessagesOptions,
-): { messages: any[]; hasMore: boolean } {
+): Promise<{ messages: any[]; hasMore: boolean }> {
   const { limit, before, beforeId, getFooterConfig } = options;
   // Fetch the latest (or cursor-bounded) N messages, returned in ASC order
   // (oldest first) so the frontend renders oldest at top, newest at bottom.
@@ -118,9 +150,45 @@ export function loadSessionMessages(
     hasMore = row !== undefined;
   }
 
-  const formattedMessages = formatMessageRows(messages, getFooterConfig);
+  const voiceAudioLookup = await buildVoiceAudioLookup(
+    messages,
+    options.audioHistory ?? voiceAudioHistory,
+  );
+  const formattedMessages = formatMessageRows(messages, getFooterConfig, voiceAudioLookup);
 
   return { messages: formattedMessages, hasMore };
+}
+
+/**
+ * Resolve every voice clip referenced by this page concurrently (async fs),
+ * then hand the projection a pure in-memory lookup. Without pre-resolution the
+ * synchronous formatter would have to stat each WAV per row on the request
+ * thread.
+ */
+async function buildVoiceAudioLookup(
+  rows: any[],
+  reader: VoiceAudioInfoReader,
+): Promise<VoiceAudioLookup | undefined> {
+  const requests = new Map<string, { sessionId: string; turnId: string; role: VoiceAudioRole }>();
+  for (const row of rows) {
+    if (row?.role !== 'user' && row?.role !== 'assistant') continue;
+    const meta = parseMessageMetadata(row.metadata);
+    const turnId = voiceTurnIdOf(meta);
+    if (!turnId) continue;
+    const sessionId = String(row.session_id ?? '');
+    if (!sessionId) continue;
+    const key = `${sessionId}\u0000${turnId}\u0000${row.role}`;
+    if (!requests.has(key)) requests.set(key, { sessionId, turnId, role: row.role });
+  }
+  if (requests.size === 0) return undefined;
+  const resolved = await Promise.all(
+    [...requests.entries()].map(
+      async ([key, ref]) =>
+        [key, await reader.readInfoAsync(ref.sessionId, ref.turnId, ref.role)] as const,
+    ),
+  );
+  const lookup = new Map<string, VoiceAudioInfo | undefined>(resolved);
+  return (sessionId, turnId, role) => lookup.get(`${sessionId}\u0000${turnId}\u0000${role}`);
 }
 
 /**
@@ -149,14 +217,14 @@ function stripSkillBanner(text: string): string {
  * a *window* of messages around a hit — a second implementation would drift on
  * the first media or footer tweak.
  */
-export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterConfig): any[] {
+export function formatMessageRows(
+  rows: any[],
+  getFooterConfig?: () => FooterConfig,
+  voiceAudioLookup?: VoiceAudioLookup,
+): any[] {
+  const lookup = voiceAudioLookup ?? defaultVoiceAudioLookup;
   return rows.map((m) => {
-    let meta: Record<string, unknown> | null = null;
-    try {
-      meta = m.metadata ? JSON.parse(String(m.metadata)) : null;
-    } catch {
-      /* ignore */
-    }
+    const meta = parseMessageMetadata(m.metadata);
 
     // Strip injected date/time prefix from user messages.
     // The prefix is prepended with \n\n by context-transform, so ^ alone
@@ -435,15 +503,13 @@ export function formatMessageRows(rows: any[], getFooterConfig?: () => FooterCon
       };
     }
 
-    // Historical voice clip: only rows carrying a voiceTurnId can have one;
-    // existence + duration are resolved from the archived WAV so old messages
-    // without audio stay ordinary text bubbles.
-    const voiceTurnId =
-      typeof meta?.voiceTurnId === 'string' && meta.voiceTurnId.length > 0
-        ? meta.voiceTurnId
-        : undefined;
+    // Historical voice clip: only rows carrying a voiceTurnId can have one.
+    // `loadSessionMessages` pre-resolves clip metadata asynchronously; the
+    // lookup here is pure in-memory (cache-only when called synchronously, e.g.
+    // search context) so projection never blocks on per-row filesystem I/O.
+    const voiceTurnId = voiceTurnIdOf(meta);
     if (voiceTurnId && (m.role === 'user' || m.role === 'assistant')) {
-      const audio = voiceAudioHistory.readInfo(m.session_id, voiceTurnId, m.role);
+      const audio = lookup(m.session_id, voiceTurnId, m.role);
       if (audio) result.voiceAudio = audio;
     }
 

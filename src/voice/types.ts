@@ -51,8 +51,11 @@ export interface VoiceTurnRequest {
   durationMs?: number;
   /**
    * Started from a stable ASR partial before the final transcript arrived.
-   * The runner must keep side effects out of the live stream/history until
-   * confirmation, or clean them up on discard.
+   *
+   * WARNING: enabled only when `voice.latency.speculativeTurn: true` (default
+   * off). A speculative turn runs real Agent tools before ASR final; the
+   * runner hides its stream/history until confirmation and cleans up rows on
+   * discard, but external tool side effects are NOT rolled back.
    */
   speculative?: boolean;
 }
@@ -60,9 +63,18 @@ export interface VoiceTurnRequest {
 export interface VoiceTurnHandle {
   turnId: string;
   done: Promise<void>;
-  /** Adopt a speculative turn once the ASR final confirms its transcript. */
-  confirmSpeculative?(finalTranscript?: string): Promise<void> | void;
-  /** Abort-side cleanup for a speculative turn whose final materially changed. */
+  /**
+   * Adopt a speculative turn once the ASR final confirms its transcript.
+   * Return `false` when the speculative turn never became adoptable (for
+   * example it lost a session-busy race); the caller must then route the
+   * final through the normal busy -> steer fallback instead of adopting.
+   */
+  confirmSpeculative?(finalTranscript?: string): Promise<boolean | void> | boolean | void;
+  /**
+   * Abort-side cleanup for a speculative turn whose final materially changed.
+   * Implementations serialize settlement/cleanup before the caller routes the
+   * next utterance.
+   */
   discardSpeculative?(): Promise<void> | void;
 }
 
@@ -130,6 +142,12 @@ export interface VoiceMuteMessage {
   muted: boolean;
 }
 
+/** Client playback backpressure hint (pause/resume TTS streaming). */
+export interface VoicePlaybackStateMessage {
+  type: 'playback.state';
+  paused: boolean;
+}
+
 /** Server-to-client authoritative mute state (e.g. after a spoken mute command). */
 export interface VoiceServerMuteMessage {
   type: 'mute';
@@ -156,6 +174,7 @@ export type VoiceClientMessage =
   | VoiceBargeInMessage
   | VoiceTextMessage
   | VoiceMuteMessage
+  | VoicePlaybackStateMessage
   | VoicePttStartMessage
   | VoicePttEndMessage
   | VoiceCallEndMessage;
@@ -188,14 +207,14 @@ export interface VoiceStateMessage {
 }
 
 /** Authoritative server-side VAD boundaries (also sent as hints in client mode). */
-export interface VoiceSpeechStartMessage {
+export interface VoiceServerSpeechStartMessage {
   type: 'speech.start';
   source?: 'server-vad' | 'ptt' | 'client';
   timeMs?: number;
   probability?: number;
 }
 
-export interface VoiceSpeechEndMessage {
+export interface VoiceServerSpeechEndMessage {
   type: 'speech.end';
   source?: 'server-vad' | 'ptt' | 'client';
   timeMs?: number;
@@ -248,21 +267,24 @@ export interface VoiceCaptionMessage {
 export interface VoiceErrorMessage {
   type: 'error';
   code: string;
-  message: string;
-  recoverable: boolean;
+  /** Optional on the shared wire contract; the server always sends it. */
+  message?: string;
+  /** Optional on the shared wire contract; the server always sends it. */
+  recoverable?: boolean;
 }
 
 export interface VoiceServerCallEndMessage {
   type: 'call.end';
-  reason: string;
+  /** Optional on the shared wire contract; the server always sends it. */
+  reason?: string;
 }
 
 export type VoiceServerMessage =
   | VoiceReadyMessage
   | VoiceStateMessage
   | VoiceServerMuteMessage
-  | VoiceSpeechStartMessage
-  | VoiceSpeechEndMessage
+  | VoiceServerSpeechStartMessage
+  | VoiceServerSpeechEndMessage
   | VoiceAsrPartialMessage
   | VoiceAsrFinalMessage
   | VoiceTurnStartMessage

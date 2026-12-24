@@ -345,3 +345,29 @@ export function binaryPcmBytes(data: unknown): Uint8Array | null {
   }
   return null;
 }
+
+export interface VoiceCloseCodeError {
+  code: string;
+  recoverable: boolean;
+}
+
+/**
+ * WebSocket close codes used by `/ws/voice` when the upgrade or call setup is
+ * refused before a protocol `error` frame can be delivered (4xxx private range
+ * + the closest HTTP semantics): 4401 unauthorized, 4404 call not found,
+ * 4409 conflict/busy, 4429 rate limited, 4503 voice disabled. Mapped here so
+ * the browser sees a meaningful `voice.errors.*` notice instead of a generic
+ * connection loss.
+ */
+const VOICE_CLOSE_CODE_ERRORS: Readonly<Record<number, VoiceCloseCodeError>> = {
+  4401: { code: 'unauthorized', recoverable: false },
+  4404: { code: 'call_not_found', recoverable: false },
+  4409: { code: 'busy', recoverable: true },
+  4429: { code: 'rate_limited', recoverable: true },
+  4503: { code: 'voice_disabled', recoverable: false },
+};
+
+export function voiceErrorForCloseCode(code: number | undefined): VoiceCloseCodeError | null {
+  if (typeof code !== 'number' || !Number.isFinite(code)) return null;
+  return VOICE_CLOSE_CODE_ERRORS[code] ?? null;
+}

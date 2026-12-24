@@ -12,7 +12,11 @@ import { WebUIVoiceTurnRunner } from '../../src/voice/turn-runner.js';
 import { ChatStreamHub } from '../../src/app/webui/chat-stream-hub.js';
 import { ProjectStore } from '../../src/app/webui/project-store.js';
 import { MessageRepository } from '../../src/memory/repositories/message-repository.js';
-import type { AgentService } from '../../src/agent/agent-service.js';
+import {
+  SessionBusyError,
+  TURN_SETTLE_GRACE_MS,
+  type AgentService,
+} from '../../src/agent/agent-service.js';
 
 const silentLogger = { warn: vi.fn(), debug: vi.fn(), info: vi.fn(), error: vi.fn() };
 
@@ -179,11 +183,12 @@ describe('WebUIVoiceTurnRunner speculative turns', () => {
     db.close();
   });
 
-  it('deletes speculative rows and rolls back the runtime on discard', async () => {
+  it('deletes only rows owned by the discarded speculative turn and rolls back the runtime', async () => {
     const { db, projectStore, projectId } = makeDb();
     const hub = new ChatStreamHub({ finishedRetentionMs: 60_000 });
     const wsManager = { broadcast: vi.fn() };
     const sessionId = 'sess-discard';
+    const userQuestionSenderRegistry = new Map<string, any>();
     let capturedOptions: any;
 
     const agentService = makeAgentService({
@@ -207,13 +212,40 @@ describe('WebUIVoiceTurnRunner speculative turns', () => {
           metadata: JSON.stringify({ voiceTurnId: 'voice-call-discard-spec-1' }),
           created_at: now + 1,
         });
+        // Persist the card through the real approval sender so the runner sees
+        // its approval_required tap event and tracks the approval-a1 row.
+        await options.channelApprovalSender.sendApprovalMessage(
+          'webui:proj-1',
+          'a1',
+          'ls',
+          'low',
+          '',
+        );
+        // Rows from another overlapping turn (created after this turn started,
+        // no matching voiceTurnId/card ownership) must survive cleanup.
         repo.create({
-          id: 'approval-a1',
+          id: 'assistant-other',
+          session_id: sessionId,
+          role: 'assistant',
+          content: '另一轮回答',
+          metadata: JSON.stringify({}),
+          created_at: now + 2,
+        });
+        repo.create({
+          id: 'approval-other',
           session_id: sessionId,
           role: 'assistant',
           content: '',
-          metadata: JSON.stringify({ approval: { approvalId: 'a1', status: 'pending' } }),
-          created_at: now + 2,
+          metadata: JSON.stringify({ approval: { approvalId: 'other', status: 'pending' } }),
+          created_at: now + 3,
+        });
+        repo.create({
+          id: 'assistant-other-voice',
+          session_id: sessionId,
+          role: 'assistant',
+          content: '另一路语音',
+          metadata: JSON.stringify({ voiceTurnId: 'voice-other-utt-9' }),
+          created_at: now + 4,
         });
         options.replyDispatcherOverride.onStart();
         options.replyDispatcherOverride.onTextDelta('临时输出');
@@ -228,6 +260,7 @@ describe('WebUIVoiceTurnRunner speculative turns', () => {
       logger: silentLogger as never,
       streamHub: hub,
       wsManager: wsManager as never,
+      userQuestionSenderRegistry,
       getConfig: () => makeConfig(),
     });
     const handle = await runner.startTurn({
@@ -239,18 +272,166 @@ describe('WebUIVoiceTurnRunner speculative turns', () => {
       speculative: true,
       onEvent: vi.fn(),
     });
+    // Persist a question card through the registered sender as well.
+    const questionSender = userQuestionSenderRegistry.get(`webui:${sessionId}`);
+    await questionSender.sendQuestion('webui:proj-1', 'q1', '选哪个？', [
+      { label: 'A', value: 'a' },
+    ]);
     await handle.done;
 
-    await runner.abort(sessionId);
     await handle.discardSpeculative?.();
     await handle.discardSpeculative?.(); // idempotent
 
-    expect(new MessageRepository(db).findBySessionId(sessionId)).toEqual([]);
+    const remaining = new MessageRepository(db)
+      .findBySessionId(sessionId)
+      .map((row) => row.id)
+      .sort();
+    expect(remaining).toEqual(['approval-other', 'assistant-other', 'assistant-other-voice']);
     expect(hub.size).toBe(0);
     expect(hub.hasLiveTurn(sessionId)).toBe(false);
     expect(agentService.discardSpeculativeTurn).toHaveBeenCalledWith(sessionId);
     expect(capturedOptions.speculativeControl.cancelled).toBe(true);
     expect(wsManager.broadcast).not.toHaveBeenCalled();
+    hub.dispose();
+    db.close();
+  });
+
+  it('waits the agent abort settle grace before rollback instead of timing out at 1500ms', async () => {
+    vi.useFakeTimers();
+    try {
+      const { db, projectStore, projectId } = makeDb();
+      const hub = new ChatStreamHub({ finishedRetentionMs: 60_000 });
+      let finishExecute: (() => void) | undefined;
+      const agentService = makeAgentService({
+        execute: vi.fn((_input: string, options: any) => {
+          options.replyDispatcherOverride.onStart();
+          return new Promise<void>((resolve) => {
+            finishExecute = resolve;
+          });
+        }),
+      });
+      const runner = new WebUIVoiceTurnRunner({
+        agentService,
+        projectStore,
+        db,
+        logger: silentLogger as never,
+        streamHub: hub,
+        wsManager: { broadcast: vi.fn() } as never,
+        getConfig: () => makeConfig(),
+      });
+      const handle = await runner.startTurn({
+        sessionId: 'sess-slow',
+        projectId,
+        callId: 'call-slow',
+        utteranceId: 'spec-1',
+        transcript: '帮我查一下明天天气',
+        speculative: true,
+        onEvent: vi.fn(),
+      });
+      const discardPromise = handle.discardSpeculative!();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(1500);
+      // Old 1500ms timeout rolled back here while the turn was still running.
+      expect(agentService.discardSpeculativeTurn).not.toHaveBeenCalled();
+
+      finishExecute?.();
+      await discardPromise;
+      expect(agentService.abort).toHaveBeenCalledWith('sess-slow');
+      expect(agentService.discardSpeculativeTurn).toHaveBeenCalledWith('sess-slow');
+      hub.dispose();
+      db.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses stale final steering while a discarded speculative turn is still active', async () => {
+    vi.useFakeTimers();
+    try {
+      const { db, projectStore, projectId } = makeDb();
+      const hub = new ChatStreamHub({ finishedRetentionMs: 60_000 });
+      const steer = vi.fn(() => true);
+      let active = false;
+      const agentService = makeAgentService({
+        isTurnActive: vi.fn(() => active),
+        steer,
+        execute: vi.fn(async () => new Promise<void>(() => {})),
+      });
+      const runner = new WebUIVoiceTurnRunner({
+        agentService,
+        projectStore,
+        db,
+        logger: silentLogger as never,
+        streamHub: hub,
+        wsManager: { broadcast: vi.fn() } as never,
+        getConfig: () => makeConfig(),
+      });
+      const handle = await runner.startTurn({
+        sessionId: 'sess-stale',
+        projectId,
+        callId: 'call-stale',
+        utteranceId: 'spec-1',
+        transcript: '帮我查一下明天天气',
+        speculative: true,
+        onEvent: vi.fn(),
+      });
+      active = true;
+      const discardPromise = handle.discardSpeculative!();
+      await vi.advanceTimersByTimeAsync(TURN_SETTLE_GRACE_MS + 2_000);
+      await discardPromise;
+      expect(agentService.abort).toHaveBeenCalledWith('sess-stale');
+      expect(runner.steer('sess-stale', '帮我查一下后天的天气', 'client-final')).toBe(false);
+      expect(steer).not.toHaveBeenCalled();
+      hub.dispose();
+      db.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('marks a SessionBusy-lost speculative handle unconfirmable without aborting the other turn', async () => {
+    const { db, projectStore, projectId } = makeDb();
+    const hub = new ChatStreamHub({ finishedRetentionMs: 60_000 });
+    const events: Array<Record<string, any>> = [];
+    const abort = vi.fn(async () => undefined);
+    const steer = vi.fn(() => true);
+    const agentService = makeAgentService({
+      execute: vi.fn(async () => {
+        throw new SessionBusyError('sess-busy-spec');
+      }),
+      abort,
+      steer,
+    });
+    const runner = new WebUIVoiceTurnRunner({
+      agentService,
+      projectStore,
+      db,
+      logger: silentLogger as never,
+      streamHub: hub,
+      wsManager: { broadcast: vi.fn() } as never,
+      getConfig: () => makeConfig(),
+    });
+    const handle = await runner.startTurn({
+      sessionId: 'sess-busy-spec',
+      projectId,
+      callId: 'call-busy-spec',
+      utteranceId: 'spec-1',
+      transcript: '帮我查一下明天天气',
+      speculative: true,
+      onEvent: (evt) => events.push(evt as Record<string, any>),
+    });
+    await handle.done;
+
+    // The final must not adopt/replay an error; it falls back to busy -> steer.
+    expect(await handle.confirmSpeculative?.('帮我查一下明天的天气')).toBe(false);
+    expect(events.some((evt) => evt.type === 'error')).toBe(false);
+    expect(runner.steer('sess-busy-spec', '帮我查一下明天的天气', 'client-final')).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
+    // Discarding the unused handle must not abort/rollback the winning turn.
+    await handle.discardSpeculative?.();
+    expect(abort).not.toHaveBeenCalled();
+    expect(agentService.discardSpeculativeTurn).not.toHaveBeenCalled();
+    expect(hub.hasLiveTurn('sess-busy-spec')).toBe(false);
     hub.dispose();
     db.close();
   });

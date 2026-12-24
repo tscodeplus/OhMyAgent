@@ -12,6 +12,7 @@ function statusLabelKey(status: VoiceSessionStatus, voiceState: VoiceServerState
 }
 
 const DOT_TONE: Record<string, string> = {
+  idle: 'bg-neutral-300 dark:bg-neutral-600',
   connecting: 'bg-neutral-400 dark:bg-neutral-500',
   listening: 'bg-sky-500 dark:bg-sky-400',
   thinking: 'bg-violet-500 dark:bg-violet-400',
@@ -85,10 +86,20 @@ interface VoiceCallSurfaceProps {
   pttActive?: boolean;
   onResumeAudio?: () => void;
   onReconnect?: () => void;
+  onStart?: () => void;
   onTogglePttMode?: () => void;
   onPttStart?: () => void;
   onPttEnd?: () => void;
 }
+
+/** Errors that a manual retry cannot fix; they stay informational. */
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'insecure_context',
+  'not_connected',
+  'audio_unsupported',
+  'unauthorized',
+  'voice_disabled',
+]);
 
 /**
  * Inline voice-call composer: replaces the chat textarea with the animated
@@ -112,6 +123,7 @@ export default function VoiceCallSurface({
   pttActive = false,
   onResumeAudio,
   onReconnect,
+  onStart,
   onTogglePttMode,
   onPttStart,
   onPttEnd,
@@ -130,7 +142,17 @@ export default function VoiceCallSurface({
     Boolean(error) &&
     Boolean(onReconnect) &&
     (error?.code === 'connection_lost' || error?.code === 'connection_failed');
+  const canStart =
+    error !== null &&
+    onStart !== undefined &&
+    !canReconnect &&
+    !NON_RETRYABLE_ERROR_CODES.has(error.code);
+  // Only a recoverable connection loss can still own a server-side call in
+  // its reconnect grace; offering Hang up lets the user abandon it explicitly
+  // (and clears any preserved callId) before starting a fresh call.
+  const canHangUpIdle = Boolean(error) && !active && canReconnect;
   const reconnectLabel = t('voice.reconnect');
+  const retryLabel = t('voice.retry');
 
   const muteButton = (
     <button
@@ -229,6 +251,7 @@ export default function VoiceCallSurface({
             <button
               type="button"
               onClick={onResumeAudio}
+              onPointerDown={() => onResumeAudio()}
               className="rounded-full border border-amber-300 bg-white/70 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-white dark:border-amber-400/50 dark:bg-amber-950/40 dark:text-amber-100"
             >
               {t('voice.resumeAudio')}
@@ -269,12 +292,21 @@ export default function VoiceCallSurface({
               muted={muted}
               label={statusLabel}
             />
-            <ErrorNotice
-              code={error.code}
-              text={errorText}
-              onDismiss={onDismissError}
-              {...(canReconnect ? { actionLabel: reconnectLabel, onAction: onReconnect } : {})}
-            />
+            <div className="flex min-w-0 max-w-[20rem] flex-1 flex-col gap-2">
+              <ErrorNotice
+                code={error.code}
+                text={errorText}
+                onDismiss={onDismissError}
+                {...(canReconnect
+                  ? { actionLabel: reconnectLabel, onAction: onReconnect }
+                  : canStart
+                    ? { actionLabel: retryLabel, onAction: onStart }
+                    : {})}
+              />
+              {canHangUpIdle ? (
+                <div className="flex items-center gap-1.5">{hangupButton}</div>
+              ) : null}
+            </div>
           </div>
         )
       ) : (
@@ -284,14 +316,21 @@ export default function VoiceCallSurface({
             <button
               type="button"
               aria-label={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
+              aria-pressed={pttActive}
               title={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
               onPointerDown={(event) => {
-                event.currentTarget.setPointerCapture?.(event.pointerId);
+                try {
+                  event.currentTarget.setPointerCapture?.(event.pointerId);
+                } catch {
+                  /* capture may be unavailable or already released */
+                }
                 onPttStart?.();
               }}
               onPointerUp={() => onPttEnd?.()}
               onPointerCancel={() => onPttEnd?.()}
               onPointerLeave={() => onPttEnd?.()}
+              onLostPointerCapture={() => onPttEnd?.()}
+              onBlur={() => onPttEnd?.()}
               onKeyDown={(event) => {
                 if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
                   event.preventDefault();
@@ -311,6 +350,7 @@ export default function VoiceCallSurface({
             >
               <VoiceOrb
                 compact
+                decorative
                 status={status}
                 voiceState={voiceState}
                 muted={muted}
@@ -362,6 +402,7 @@ export function VoiceCallSurfaceHost() {
           /* surface error already set */
         });
       }}
+      onStart={ui.startCall}
       onTogglePttMode={() => voice.setPushToTalk(!voice.pushToTalk)}
       onPttStart={voice.pttStart}
       onPttEnd={voice.pttEnd}

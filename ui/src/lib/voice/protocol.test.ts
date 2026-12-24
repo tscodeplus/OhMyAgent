@@ -9,6 +9,7 @@ import {
   buildCallStartMessage,
   buildVoiceWsUrl,
   parseServerVoiceMessage,
+  voiceErrorForCloseCode,
 } from './protocol';
 
 describe('buildCallStartMessage', () => {
@@ -169,6 +170,9 @@ describe('parseServerVoiceMessage', () => {
       code: 'busy',
     });
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'ready' }))).toEqual({ type: 'ready' });
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'call.end' }))).toEqual({
+      type: 'call.end',
+    });
   });
 
   it('parses server-VAD ready capabilities and authoritative speech events', () => {
@@ -228,5 +232,18 @@ describe('binaryPcmBytes', () => {
 
     expect(binaryPcmBytes('{"type":"state"}')).toBeNull();
     expect(binaryPcmBytes(null)).toBeNull();
+  });
+});
+
+describe('voiceErrorForCloseCode', () => {
+  it('maps documented voice close codes to meaningful errors and ignores ordinary closes', () => {
+    expect(voiceErrorForCloseCode(4401)).toEqual({ code: 'unauthorized', recoverable: false });
+    expect(voiceErrorForCloseCode(4404)).toEqual({ code: 'call_not_found', recoverable: false });
+    expect(voiceErrorForCloseCode(4409)).toEqual({ code: 'busy', recoverable: true });
+    expect(voiceErrorForCloseCode(4429)).toEqual({ code: 'rate_limited', recoverable: true });
+    expect(voiceErrorForCloseCode(4503)).toEqual({ code: 'voice_disabled', recoverable: false });
+    expect(voiceErrorForCloseCode(1006)).toBeNull();
+    expect(voiceErrorForCloseCode(undefined)).toBeNull();
+    expect(voiceErrorForCloseCode(Number.NaN)).toBeNull();
   });
 });

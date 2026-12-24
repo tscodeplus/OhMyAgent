@@ -137,7 +137,10 @@ function makeCall(
     enabled: true,
     stt: { provider: 'fake-stt', model: 'm' },
     tts: { provider: 'fake-tts', model: 'm' },
-    vad: { location: 'server' },
+    vad: { location: 'server', endpointSilenceMs: 300 },
+    // Keep the semantic wait budget strictly above both acoustic endpoint
+    // values (new config validation); 500 - 300 = 200ms wait budget.
+    endpointSilenceMs: 300,
     turnDetection: { maxEndpointSilenceMs: 500 },
     latency: { prewarmRuntime: true, prefetchOnPartial: true, prewarmFillers: false },
     ...configOverrides,
@@ -410,6 +413,86 @@ describe('server VAD mode', () => {
     expect(stt.session.pushed).toHaveLength(2);
     expect(stt.session.pushed.reduce((total, frame) => total + frame.length, 0)).toBe(2560);
     expect(stt.session.pushed.at(-1)?.[0]).toBe(9);
+  });
+
+  it('resets a held PTT when the socket drops and reattaches so ptt.start works again', async () => {
+    const { session, ws, stt, runner } = makeCall({ reconnectGraceMs: 5000 });
+    await start(session);
+    await session.handleJson({ type: 'ptt.start' });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.pushed).toHaveLength(1);
+    expect(ws.ofType('speech.start').at(-1)).toMatchObject({ source: 'ptt' });
+
+    // Socket drops while PTT is held: the missing ptt.end must not leave the
+    // server stuck ignoring VAD/PTT.
+    session.handleSocketDrop(ws, 'network_drop');
+    expect(stt.session.cancelCalls).toBe(1);
+
+    const reattached = new FakeWs();
+    expect(session.attachSocket(reattached)).toBe(true);
+    expect(reattached.ofType('ready')[0]).toMatchObject({ resumed: true });
+
+    await session.handleJson({ type: 'ptt.start' });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(reattached.ofType('speech.start').at(-1)).toMatchObject({ source: 'ptt' });
+    expect(stt.session.pushed.length).toBeGreaterThan(1);
+
+    await session.handleJson({ type: 'ptt.end' });
+    expect(stt.session.endCalls).toBe(1);
+    expect(reattached.ofType('speech.end').at(-1)).toMatchObject({ source: 'ptt' });
+    stt.session.final('你好');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+  });
+
+  it('finalizes a server utterance on maxUtteranceMs and captures the next utterance', async () => {
+    const { session, vad, stt, ws } = makeCall({ maxUtteranceMs: 40 });
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    const pushedFirst = stt.session.pushed.length;
+    expect(pushedFirst).toBeGreaterThan(0);
+    stt.session.partial('第一句');
+
+    // maxUtteranceMs forces finalization through the server finalize path.
+    await tick(80);
+    expect(stt.session.endCalls).toBe(1);
+
+    // A late VAD end for the finalized utterance must not end it a second time.
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 400,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.endCalls).toBe(1);
+
+    // Next server VAD utterance opens cleanly and streams captured audio.
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 900,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280, 7));
+    await tick();
+    expect(ws.ofType('speech.start')).toHaveLength(2);
+    expect(stt.session.pushed.length).toBeGreaterThan(pushedFirst);
+
+    stt.session.final('第一句', '1');
+    await tick();
   });
 
   it('advertises continuous uplink for server VAD even if config carries gated', async () => {

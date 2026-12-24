@@ -156,3 +156,44 @@ it('signals playback backpressure at the high-water mark and resumes after drain
   expect(queue.isBackpressured).toBe(false);
   expect(states).toEqual([true, false, true, false]);
 });
+
+it('drops unstarted filler clips when an answer segment starts and keeps a sounding filler', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  const oneSecond = new Uint8Array(48_000);
+  queue.beginSegment({ segmentId: 'f1', kind: 'filler', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  expect(queue.activeSourceCount).toBe(2);
+  const sounding = context.sources[0]!;
+  const unstarted = context.sources[1]!;
+
+  context.currentTime = 0.5;
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  expect(queue.activeSourceCount).toBe(1);
+  expect(unstarted.stop).toHaveBeenCalledTimes(1);
+  expect(sounding.stop).not.toHaveBeenCalled();
+
+  queue.pushChunk(oneSecond);
+  expect(queue.activeSourceCount).toBe(2);
+  const answer = context.sources[context.sources.length - 1]!;
+  expect(answer.start.mock.calls[0]![0] as number).toBeGreaterThanOrEqual(0.99);
+});
+
+it('only ends the segment matching endSegment and clears answer suppression on flush', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  const oneSecond = new Uint8Array(48_000);
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  queue.endSegment('other');
+  expect(queue.isBusy()).toBe(true);
+  queue.endSegment('a1');
+  expect(queue.isBusy()).toBe(false);
+
+  queue.beginSegment({ segmentId: 'a2', kind: 'answer', sampleRate: 24_000 });
+  queue.flush();
+  queue.beginSegment({ segmentId: 'f1', kind: 'filler', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+  expect(queue.activeSourceCount).toBe(1);
+  expect(queue.isPlaying()).toBe(true);
+});

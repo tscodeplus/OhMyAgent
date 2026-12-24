@@ -22,6 +22,8 @@ const SAMPLE_RATE = 16000;
 const DEFAULT_FOCUS_STRENGTH = 0.5;
 /** Bound the input queue to ~5 s of 16 kHz mono audio so stalled inference cannot grow memory unbounded. */
 const MAX_QUEUED_SAMPLES = SAMPLE_RATE * 5;
+/** Released raw input placeholder once a segment's model output is complete or spliced. */
+const EMPTY_PCM = Buffer.alloc(0);
 const DEFAULT_QUIET_BYPASS = true;
 const DEFAULT_QUIET_BYPASS_THRESHOLD_DBFS = -55;
 const DEFAULT_QUIET_BYPASS_HANGOVER_MS = 400;
@@ -43,7 +45,7 @@ interface QuietBypassConfig {
 interface OutputSegment {
   /** Expected sample count for this input frame. */
   length: number;
-  /** Raw input PCM16LE for the frame (used if a pending model tail is spliced raw). */
+  /** Raw input PCM16LE while a pending model tail could still be spliced raw; released once complete. */
   pcm: Buffer;
   /** Output PCM16LE chunks ready for ordered emission. */
   pieces: Buffer[];
@@ -415,6 +417,26 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     return total;
   }
 
+  /**
+   * Bound all queued frames (processed output and quiet-bypass input) to the
+   * same window before accepting a new frame; degrade to raw passthrough and
+   * emit the overflow frame untouched.
+   */
+  private wouldOverflowBuffer(frameSamples: number): boolean {
+    return this.bufferedSamples() + frameSamples > MAX_QUEUED_SAMPLES;
+  }
+
+  private degradeOverflowAndEmitRaw(frame: Buffer): void {
+    const queuedFrames = this.segments.length;
+    const queuedSamples = this.bufferedSamples();
+    this.degrade('overflow', {
+      queuedFrames,
+      queuedSamples,
+      maxQueuedSamples: MAX_QUEUED_SAMPLES,
+    });
+    this.emitRawOrdered(frame);
+  }
+
   private emitPcm(pcm: Buffer): void {
     if (pcm.length === 0) return;
     this.stats.framesOut++;
@@ -435,12 +457,14 @@ class AlkoveIsolationSession implements AudioIsolationSession {
         head.emittedSamples += piece.length / 2;
         this.emitPcm(piece);
         if (head.emittedSamples >= head.length) {
+          head.pcm = EMPTY_PCM;
           this.segments.shift();
           continue;
         }
         continue;
       }
       if (head.truncated) {
+        head.pcm = EMPTY_PCM;
         this.segments.shift();
         continue;
       }
@@ -457,14 +481,16 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     let spliced = 0;
     for (const segment of this.processedOpenSegments) {
       const missing = Math.max(0, segment.length - segment.receivedSamples);
-      if (missing === 0) continue;
-      const startByte = segment.receivedSamples * 2;
-      const endByte = Math.min(startByte + missing * 2, segment.pcm.length);
-      if (endByte > startByte) {
-        segment.pieces.push(segment.pcm.subarray(startByte, endByte));
+      if (missing > 0) {
+        const startByte = segment.receivedSamples * 2;
+        const endByte = Math.min(startByte + missing * 2, segment.pcm.length);
+        if (endByte > startByte) {
+          segment.pieces.push(segment.pcm.subarray(startByte, endByte));
+        }
+        segment.receivedSamples += missing;
+        spliced += missing;
       }
-      segment.receivedSamples += missing;
-      spliced += missing;
+      segment.pcm = EMPTY_PCM;
     }
     this.processedOpenSegments.length = 0;
     this.discardOutputSamples += spliced;
@@ -482,6 +508,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       const segment = this.processedOpenSegments[0]!;
       const missing = segment.length - segment.receivedSamples;
       if (missing <= 0) {
+        segment.pcm = EMPTY_PCM;
         this.processedOpenSegments.shift();
         continue;
       }
@@ -489,7 +516,10 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       segment.pieces.push(float32ToPcm16(audio.subarray(offset, offset + take)));
       segment.receivedSamples += take;
       offset += take;
-      if (segment.receivedSamples >= segment.length) this.processedOpenSegments.shift();
+      if (segment.receivedSamples >= segment.length) {
+        segment.pcm = EMPTY_PCM;
+        this.processedOpenSegments.shift();
+      }
     }
     // Extra output after a splice/degrade cannot be placed in order; ignore it
     // rather than emitting late duplicate audio.
@@ -513,10 +543,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     this.drainSegments();
   }
 
-  private degrade(
-    reason: 'stream' | 'overflow',
-    details?: Record<string, unknown>,
-  ): void {
+  private degrade(reason: 'stream' | 'overflow', details?: Record<string, unknown>): void {
     if (this.degraded) return;
     this.degraded = true;
     this.input.discard();
@@ -525,7 +552,10 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     // Any processed output already received still drains first; unfilled model
     // tails are dropped like the previous raw-fallback behavior, then queued
     // bypass frames keep their input order.
-    for (const segment of this.segments) segment.truncated = true;
+    for (const segment of this.segments) {
+      segment.truncated = true;
+      segment.pcm = EMPTY_PCM;
+    }
     if (reason === 'stream') {
       this.options.logger?.warn?.(
         'Alkove isolation stream failed; falling back to raw PCM',
@@ -548,7 +578,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     }
     this.segments.push({
       length,
-      pcm: frame,
+      pcm: EMPTY_PCM,
       pieces: [frame],
       receivedSamples: length,
       emittedSamples: 0,
@@ -587,15 +617,8 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     }
 
     if (bypass) {
-      if (this.bufferedSamples() + samples.length > MAX_QUEUED_SAMPLES) {
-        const queuedFrames = this.segments.length;
-        const queuedSamples = this.bufferedSamples();
-        this.degrade('overflow', {
-          queuedFrames,
-          queuedSamples,
-          maxQueuedSamples: MAX_QUEUED_SAMPLES,
-        });
-        this.emitRawOrdered(frame);
+      if (this.wouldOverflowBuffer(samples.length)) {
+        this.degradeOverflowAndEmitRaw(frame);
         return;
       }
       if (this.pendingProcessedSamples() > 0) this.splicePendingTail();
@@ -603,13 +626,20 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       this.stats.bypassedBytes += frame.length;
       this.segments.push({
         length: samples.length,
-        pcm: frame,
+        pcm: EMPTY_PCM,
         pieces: [frame],
         receivedSamples: samples.length,
         emittedSamples: 0,
         truncated: false,
       });
       this.drainSegments();
+      return;
+    }
+
+    // The normal model path retains one raw input frame per pending segment too,
+    // so its output buffer must obey the same bound as the bypass/input queue.
+    if (this.wouldOverflowBuffer(samples.length)) {
+      this.degradeOverflowAndEmitRaw(frame);
       return;
     }
 

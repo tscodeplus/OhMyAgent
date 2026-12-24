@@ -5,7 +5,11 @@
  * ambient room noise, a ~120 ms onset confirmation rejects short clicks before
  * reporting speech, and ~500 ms of trailing silence ends the utterance. The
  * detector only reports transitions; callers decide whether an onset means
- * `speech.start` (listening) or a barge-in (speaking).
+ * `speech.start` (listening) or a barge-in (speaking). `reset()` clears the
+ * speech state but preserves the learned noise floor.
+ *
+ * Note: `VadOptions.initialNoiseFloor` is only the constructor seed; it is not
+ * restored by `reset()`.
  */
 
 export interface VadOptions {
@@ -81,12 +85,16 @@ export class VoiceActivityDetector {
     return Math.max(this.minRms, this.noiseFloor * this.noiseMultiplier);
   }
 
+  /**
+   * Clear speech/timing state (mute, unmute, server mute) while keeping the
+   * learned noise floor: wiping it forced the detector to relearn the room
+   * after every mute/unmute and could false-trigger on ambient noise.
+   */
   reset(): void {
     this.speaking = false;
     this.speechMs = 0;
     this.trailingSilenceMs = 0;
     this.elapsedMs = 0;
-    this.noiseFloor = DEFAULTS.initialNoiseFloor;
   }
 
   process(samples: Float32Array, sampleRate: number): VadEvent[] {

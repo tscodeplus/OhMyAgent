@@ -8,7 +8,10 @@ describe('voice config schema', () => {
     expect(parsed.uplinkMode).toBe('continuous');
     expect(parsed.reconnectGraceMs).toBe(20_000);
     expect(parsed).not.toHaveProperty('realtimeTimeouts');
-    expect(parsed.output).not.toHaveProperty('voiceApproval');
+    expect(parsed.output.voiceApproval).toBe(false);
+    // Isolation defaults to the implemented server location (off until enabled).
+    expect(parsed.isolation.enabled).toBe(false);
+    expect(parsed.isolation.location).toBe('server');
     // Knobs still supported by the runtime remain.
     expect(parsed.vad.prerollMs).toBe(320);
     expect(parsed.turnDetection.interruptionMinDurationMs).toBe(350);
@@ -43,9 +46,9 @@ describe('voice config schema', () => {
     expect(
       voiceSectionSchema.safeParse({ isolation: { quietBypassThresholdDbfs: -101 } }).success,
     ).toBe(false);
-    expect(
-      voiceSectionSchema.safeParse({ isolation: { quietBypassHangoverMs: -1 } }).success,
-    ).toBe(false);
+    expect(voiceSectionSchema.safeParse({ isolation: { quietBypassHangoverMs: -1 } }).success).toBe(
+      false,
+    );
   });
 
   it('accepts server VAD with continuous uplink (explicit or defaulted)', () => {
@@ -85,13 +88,107 @@ describe('voice config schema', () => {
     expect(parsed.uplinkMode).toBe('gated');
   });
 
-  it('strips stale realtimeTimeouts and output.voiceApproval keys from old configs', () => {
+  it('strips stale realtimeTimeouts but keeps output.voiceApproval for the route', () => {
     const parsed = voiceSectionSchema.parse({
       realtimeTimeouts: { connectMs: 5000 },
       output: { voiceApproval: true },
     });
     expect(parsed).not.toHaveProperty('realtimeTimeouts');
-    expect(parsed.output).not.toHaveProperty('voiceApproval');
+    expect(parsed.output.voiceApproval).toBe(true);
+    expect(voiceSectionSchema.parse({}).output.voiceApproval).toBe(false);
+    expect(voiceSectionSchema.safeParse({ output: { voiceApproval: 'yes' } }).success).toBe(false);
+  });
+
+  it('rejects client isolation location and unsupported isolation/VAD providers', () => {
+    const client = voiceSectionSchema.safeParse({
+      isolation: { enabled: true, location: 'client' },
+    });
+    expect(client.success).toBe(false);
+    if (!client.success) {
+      expect(client.error.issues[0]?.path).toEqual(['isolation', 'location']);
+      expect(client.error.issues.map((issue) => issue.message).join(' ')).toMatch(
+        /location "client" is not implemented/,
+      );
+    }
+
+    const server = voiceSectionSchema.parse({
+      isolation: { enabled: true, location: 'server', provider: 'alkove' },
+    });
+    expect(server.isolation).toMatchObject({ location: 'server', provider: 'alkove' });
+
+    const badIsolation = voiceSectionSchema.safeParse({ isolation: { provider: 'nonce' } });
+    expect(badIsolation.success).toBe(false);
+    if (!badIsolation.success) {
+      expect(badIsolation.error.issues[0]?.path).toEqual(['isolation', 'provider']);
+      expect(badIsolation.error.issues[0]?.message).toMatch(/only "alkove" is implemented/);
+    }
+
+    const badVad = voiceSectionSchema.safeParse({ vad: { provider: 'ten-vad' } });
+    expect(badVad.success).toBe(false);
+    if (!badVad.success) {
+      expect(badVad.error.issues[0]?.path).toEqual(['vad', 'provider']);
+      expect(badVad.error.issues[0]?.message).toMatch(/only "silero" is implemented/);
+    }
+    expect(voiceSectionSchema.parse({ vad: { provider: 'silero' } }).vad.provider).toBe('silero');
+  });
+
+  it('enforces VAD hysteresis/barge-in ordering and the semantic wait budget ceiling', () => {
+    const exitAbove = voiceSectionSchema.safeParse({
+      vad: { threshold: 0.5, exitThreshold: 0.6 },
+    });
+    expect(exitAbove.success).toBe(false);
+    if (!exitAbove.success) {
+      expect(exitAbove.error.issues[0]).toMatchObject({
+        path: ['vad', 'exitThreshold'],
+      });
+      expect(exitAbove.error.issues[0]?.message).toMatch(/exitThreshold.*must be <=/);
+    }
+    expect(
+      voiceSectionSchema.parse({ vad: { threshold: 0.5, exitThreshold: 0.5 } }).vad.exitThreshold,
+    ).toBe(0.5);
+
+    const bargeBelow = voiceSectionSchema.safeParse({
+      vad: { threshold: 0.5, bargeInThreshold: 0.4 },
+    });
+    expect(bargeBelow.success).toBe(false);
+    if (!bargeBelow.success) {
+      expect(bargeBelow.error.issues[0]).toMatchObject({
+        path: ['vad', 'bargeInThreshold'],
+      });
+      expect(bargeBelow.error.issues[0]?.message).toMatch(/bargeInThreshold.*must be >=/);
+    }
+    expect(
+      voiceSectionSchema.parse({ vad: { threshold: 0.5, bargeInThreshold: 0.5 } }).vad
+        .bargeInThreshold,
+    ).toBe(0.5);
+
+    // maxEndpointSilenceMs must strictly exceed both acoustic endpoint
+    // settings (client endpointSilenceMs and vad.endpointSilenceMs).
+    for (const candidate of [
+      {
+        endpointSilenceMs: 700,
+        vad: { endpointSilenceMs: 300 },
+        turnDetection: { maxEndpointSilenceMs: 700 },
+      },
+      {
+        endpointSilenceMs: 500,
+        vad: { endpointSilenceMs: 700 },
+        turnDetection: { maxEndpointSilenceMs: 700 },
+      },
+    ]) {
+      const result = voiceSectionSchema.safeParse(candidate);
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues[0]?.path).toEqual(['turnDetection', 'maxEndpointSilenceMs']);
+        expect(result.error.issues[0]?.message).toMatch(/must be greater than both/);
+      }
+    }
+    const validBudget = voiceSectionSchema.parse({
+      endpointSilenceMs: 500,
+      vad: { endpointSilenceMs: 300 },
+      turnDetection: { maxEndpointSilenceMs: 501 },
+    });
+    expect(validBudget.turnDetection.maxEndpointSilenceMs).toBe(501);
   });
 
   it('validates reconnectGraceMs as a non-negative integer', () => {

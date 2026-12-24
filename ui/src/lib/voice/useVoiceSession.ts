@@ -2,9 +2,12 @@
  * Voice call state machine for the chat page.
  *
  * Owns the microphone capture graph, the `/ws/voice` socket, playback queue
- * and UI-facing state (status, server state, captions, errors). One call is
- * one socket; hangup, server `call.end`, socket close, page unload, unmount and
- * session switches all funnel through the same idempotent `teardown`.
+ * and UI-facing state (status, server state, errors). High-rate transcript and
+ * caption events are intentionally not stored here: the inline voice surface
+ * renders the orb and status only, so ASR partials never trigger React renders.
+ * One call is one socket; hangup, server `call.end`, socket close, page unload,
+ * unmount and session switches all funnel through the same idempotent
+ * `teardown`.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -21,6 +24,7 @@ import {
   buildCallStartMessage,
   buildVoiceWsUrl,
   parseServerVoiceMessage,
+  voiceErrorForCloseCode,
   type ClientVoiceMessage,
   type ServerVoiceMessage,
   type VoiceServerState,
@@ -87,16 +91,11 @@ export interface VoiceSessionController {
   status: VoiceSessionStatus;
   voiceState: VoiceServerState | null;
   muted: boolean;
-  caption: string;
-  asrPartial: string;
-  asrFinal: string;
   error: VoiceSessionError | null;
   /** Safari/iOS AudioContext was interrupted or suspended during a call. */
   audioInterrupted: boolean;
   /** The page went to background/lock; voice calls need foreground + visible page. */
   backgroundInterrupted: boolean;
-  /** Bytes of live input PCM uploaded in this call (diagnostic). */
-  uploadedBytes: number;
   /** User preference for hold-to-talk mode. */
   pushToTalk: boolean;
   /** PTT button is currently held / stream is open. */
@@ -104,7 +103,6 @@ export interface VoiceSessionController {
   start: () => Promise<void>;
   hangup: () => void;
   toggleMute: () => void;
-  sendText: (text: string) => boolean;
   dismissError: () => void;
   resumeAudio: () => Promise<void>;
   reconnect: () => Promise<void>;
@@ -124,13 +122,9 @@ export function useVoiceSession({
   const [status, setStatus] = useState<VoiceSessionStatus>('idle');
   const [voiceState, setVoiceState] = useState<VoiceServerState | null>(null);
   const [muted, setMuted] = useState(false);
-  const [caption, setCaption] = useState('');
-  const [asrPartial, setAsrPartial] = useState('');
-  const [asrFinal, setAsrFinal] = useState('');
   const [error, setError] = useState<VoiceSessionError | null>(null);
   const [audioInterrupted, setAudioInterrupted] = useState(false);
   const [backgroundInterrupted, setBackgroundInterrupted] = useState(false);
-  const [uploadedBytes, setUploadedBytes] = useState(0);
   const [pushToTalk, setPushToTalkState] = useState(false);
   const [pttActive, setPttActiveState] = useState(false);
 
@@ -156,8 +150,6 @@ export function useVoiceSession({
   const pushToTalkRef = useRef(false);
   const pttActiveRef = useRef(false);
   const audioInterruptedRef = useRef(false);
-  const uploadedBytesRef = useRef(0);
-  const lastUploadedBytesUiAtRef = useRef(0);
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
   const contextStateHandlerRef = useRef<(() => void) | null>(null);
   const errorRef = useRef<VoiceSessionError | null>(null);
@@ -180,6 +172,12 @@ export function useVoiceSession({
   const applyError = useCallback((next: VoiceSessionError | null) => {
     errorRef.current = next;
     if (mountedRef.current) setError(next);
+  }, []);
+
+  const applyAudioInterrupted = useCallback((interrupted: boolean) => {
+    if (audioInterruptedRef.current === interrupted) return;
+    audioInterruptedRef.current = interrupted;
+    if (mountedRef.current) setAudioInterrupted(interrupted);
   }, []);
 
   /** Stop every resource this call owns; safe to call when already idle. */
@@ -253,8 +251,6 @@ export function useVoiceSession({
       pushToTalkRef.current = false;
       pttActiveRef.current = false;
       audioInterruptedRef.current = false;
-      uploadedBytesRef.current = 0;
-      lastUploadedBytesUiAtRef.current = 0;
       const wakeLock = wakeLockRef.current;
       wakeLockRef.current = null;
       if (wakeLock?.release) {
@@ -268,12 +264,8 @@ export function useVoiceSession({
 
       if (mountedRef.current) {
         setMuted(false);
-        setCaption('');
-        setAsrPartial('');
-        setAsrFinal('');
         setAudioInterrupted(false);
         setBackgroundInterrupted(false);
-        setUploadedBytes(0);
         setPushToTalkState(false);
         setPttActiveState(false);
       }
@@ -298,12 +290,6 @@ export function useVoiceSession({
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
       ws.send(frame);
-      uploadedBytesRef.current += frame.byteLength;
-      const now = Date.now();
-      if (mountedRef.current && now - lastUploadedBytesUiAtRef.current >= 1000) {
-        lastUploadedBytesUiAtRef.current = now;
-        setUploadedBytes(uploadedBytesRef.current);
-      }
     } catch {
       /* close handler cleans up */
     }
@@ -396,18 +382,37 @@ export function useVoiceSession({
     if (!context || statusRef.current === 'idle') return;
     try {
       if (context.state !== 'running') await context.resume();
-      if (context.state === 'running') {
-        audioInterruptedRef.current = false;
-        if (mountedRef.current) setAudioInterrupted(false);
-      } else {
-        audioInterruptedRef.current = true;
-        if (mountedRef.current) setAudioInterrupted(true);
-      }
+      applyAudioInterrupted(context.state !== 'running');
     } catch {
-      audioInterruptedRef.current = true;
-      if (mountedRef.current) setAudioInterrupted(true);
+      applyAudioInterrupted(true);
     }
-  }, []);
+  }, [applyAudioInterrupted]);
+
+  /**
+   * Ask a suspended AudioContext to resume without blocking call setup.
+   * Safari/iOS leaves an auto-started context suspended and may keep the
+   * resume promise pending or reject it; callers sync the real state after
+   * the graph is built so the Resume prompt appears instead of listening
+   * into a dead context.
+   */
+  const requestContextResume = useCallback(
+    (ctx: AudioContext) => {
+      if (ctx.state === 'running') return;
+      const markInterrupted = () => {
+        if (contextRef.current !== ctx || statusRef.current === 'idle') return;
+        applyAudioInterrupted(true);
+      };
+      try {
+        ctx.resume().then(() => {
+          if (contextRef.current !== ctx || statusRef.current === 'idle') return;
+          applyAudioInterrupted(ctx.state !== 'running');
+        }, markInterrupted);
+      } catch {
+        markInterrupted();
+      }
+    },
+    [applyAudioInterrupted],
+  );
 
   const requestWakeLock = useCallback(() => {
     if (typeof navigator === 'undefined') return;
@@ -435,7 +440,6 @@ export function useVoiceSession({
 
   const flushPlayback = useCallback(() => {
     playbackRef.current?.flush();
-    if (mountedRef.current) setCaption('');
   }, []);
 
   const handleVadEvent = useCallback(
@@ -538,7 +542,10 @@ export function useVoiceSession({
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
       const frames = assembler.push(resampled);
       if (gate && !mutedRef.current) {
-        if (!readyRef.current && frames.length > 0) {
+        if (!readyRef.current && frames.length > 0 && !pushToTalkRef.current) {
+          // Pre-ready capture is replayed into server VAD or pending client
+          // utterances; in PTT mode the server must not hear ambient audio
+          // before the first hold, so only the local pre-roll ring is kept.
           const preReady = preReadyFramesRef.current;
           for (const frame of frames) {
             preReady.push(frame);
@@ -562,7 +569,7 @@ export function useVoiceSession({
           const sendNow = canSendAudioNow();
           for (const frame of frames) {
             const shouldSend = gate.acceptFrame(frame, sendNow);
-            if (!readyRef.current) {
+            if (!readyRef.current && !pushToTalkRef.current) {
               const pending = pendingClientUtteranceRef.current;
               if (pending && !pending.ended) appendPreReadyFrames(pending.frames, [frame]);
             }
@@ -586,21 +593,22 @@ export function useVoiceSession({
           serverVadRef.current = message.vadLocation === 'server';
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
-          if (pushToTalkRef.current) {
-            requestWakeLock();
-          } else {
-            requestWakeLock();
-          }
+          requestWakeLock();
           const preReady = preReadyFramesRef.current;
           const pendingUtterance = pendingClientUtteranceRef.current;
           preReadyFramesRef.current = [];
           pendingClientUtteranceRef.current = null;
           if (serverVadRef.current) {
-            // Replay everything captured during startup into the authoritative
-            // server VAD so speech begun before `ready` is not lost.
-            uplinkGateRef.current?.reset();
             speechStartSentRef.current = false;
-            for (const frame of preReady) sendBinary(frame);
+            if (!pushToTalkRef.current) {
+              // Replay everything captured during startup into the
+              // authoritative server VAD so speech begun before `ready` is
+              // not lost. In PTT mode pre-call ambient audio must never open
+              // a server turn before the user holds the button; the local
+              // pre-roll ring is kept for the first hold instead.
+              uplinkGateRef.current?.reset();
+              for (const frame of preReady) sendBinary(frame);
+            }
           } else if (pendingUtterance && !pushToTalkRef.current) {
             // Client-VAD audio completed or still in progress before the ready
             // frame: replay it as one utterance (merged with silence gaps if
@@ -659,19 +667,12 @@ export function useVoiceSession({
           return;
         }
         case 'asr.partial':
-          if (mountedRef.current) {
-            setAsrPartial(message.text);
-            setAsrFinal('');
-          }
-          return;
         case 'asr.final':
-          if (mountedRef.current) {
-            setAsrFinal(message.text);
-            setAsrPartial('');
-          }
-          return;
         case 'turn.start':
-          if (mountedRef.current) setCaption('');
+        case 'caption':
+          // Transcript / caption frames are not displayed by the inline voice
+          // surface; dropping them here keeps ASR partials from re-rendering
+          // the provider and the chat composer.
           return;
         case 'audio.start':
           playbackRef.current?.beginSegment({
@@ -685,10 +686,6 @@ export function useVoiceSession({
           return;
         case 'audio.flush':
           playbackRef.current?.flush();
-          if (mountedRef.current) setCaption('');
-          return;
-        case 'caption':
-          if (mountedRef.current) setCaption(message.text);
           return;
         case 'error':
           if (message.recoverable === false) callIdRef.current = null;
@@ -773,8 +770,6 @@ export function useVoiceSession({
     mutedRef.current = false;
     pttActiveRef.current = false;
     audioInterruptedRef.current = false;
-    uploadedBytesRef.current = 0;
-    lastUploadedBytesUiAtRef.current = 0;
     readyRef.current = false;
     speechStartSentRef.current = false;
     bargeInSentRef.current = false;
@@ -783,14 +778,11 @@ export function useVoiceSession({
     serverVadRef.current = vadLocation === 'server';
     callTargetRef.current = `${projectId}:${sessionId}`;
     const resumeCallId = callIdRef.current;
+    const resumingCall = Boolean(resumeCallId);
     if (mountedRef.current) {
       setMuted(false);
-      setCaption('');
-      setAsrPartial('');
-      setAsrFinal('');
       setAudioInterrupted(false);
       setBackgroundInterrupted(false);
-      setUploadedBytes(0);
       setPttActiveState(false);
     }
 
@@ -832,15 +824,23 @@ export function useVoiceSession({
       socket.onerror = () => {
         /* onclose follows and tears the call down */
       };
-      socket.onclose = () => {
+      socket.onclose = (event: CloseEvent) => {
         if (wsRef.current !== socket) return;
         const wasActive = statusRef.current === 'active';
         const wasLive = wasActive || statusRef.current === 'starting';
+        const readyReached = readyRef.current;
+        const mapped = voiceErrorForCloseCode((event as { code?: number } | undefined)?.code);
         // A dropped live call keeps its callId (and live audio graph) so the
         // next start/reconnect resumes the same server call without call.end.
-        teardown(false, { preserveCallId: true, preserveAudio: wasActive });
+        // A resume attempt that never reached `ready` (HTTP upgrade rejected,
+        // expired call, transient 5xx) leaves a dead callId behind: drop it so
+        // the next explicit start opens a fresh call instead of wedging on the
+        // stale id.
+        const keepCallId =
+          (readyReached || !resumingCall) && (mapped === null || mapped.recoverable);
+        teardown(false, { preserveCallId: keepCallId, preserveAudio: wasActive });
         if (wasLive && !errorRef.current) {
-          applyError({ code: 'connection_lost', recoverable: true });
+          applyError(mapped ?? { code: 'connection_lost', recoverable: true });
         }
       };
 
@@ -852,11 +852,7 @@ export function useVoiceSession({
         context = existingContext;
         capture = existingCapture;
         reusedAudio = true;
-        try {
-          if (context.state !== 'running') await context.resume();
-        } catch {
-          /* resume requires a later user gesture */
-        }
+        requestContextResume(context);
       } else {
         if (existingCapture) {
           captureRef.current = null;
@@ -870,11 +866,7 @@ export function useVoiceSession({
         }
         context = new AudioCtor();
         contextRef.current = context;
-        try {
-          await context.resume();
-        } catch {
-          /* resume may reject without activation; capture still runs once allowed */
-        }
+        requestContextResume(context);
       }
       if (!isCurrentCall() || wsRef.current !== socket) {
         if (!reusedAudio) {
@@ -895,15 +887,11 @@ export function useVoiceSession({
           if (statusRef.current === 'idle') return;
           const state = activeContext.state as AudioContextState | 'interrupted';
           if (state === 'running') {
-            if (audioInterruptedRef.current) {
-              audioInterruptedRef.current = false;
-              if (mountedRef.current) setAudioInterrupted(false);
-            }
+            applyAudioInterrupted(false);
             return;
           }
           if (state === 'interrupted' || state === 'suspended') {
-            audioInterruptedRef.current = true;
-            if (mountedRef.current) setAudioInterrupted(true);
+            applyAudioInterrupted(true);
           }
         };
         context.addEventListener('statechange', handleContextState);
@@ -943,9 +931,17 @@ export function useVoiceSession({
           return;
         }
       }
+      // Safari/iOS keep a context created without a user gesture suspended:
+      // resume() may never settle and statechange may never fire. Sync the
+      // real state so the surface offers the Resume prompt instead of
+      // showing Listening with no audio.
+      applyAudioInterrupted(activeContext.state !== 'running');
     } catch (err) {
       if (startSeqRef.current === startSeq) {
-        teardown(false);
+        // End the server call cleanly: a microphone/AudioWorklet failure must
+        // not leave a grace-period call alive on the gateway that blocks the
+        // next attempt as busy until the reconnect window expires.
+        teardown(true);
         applyError(
           err instanceof VoiceCaptureError
             ? { code: err.code, message: err.message, recoverable: false }
@@ -973,8 +969,10 @@ export function useVoiceSession({
     minSpeechMs,
     uplinkPrerollMs,
     vadLocation,
+    applyAudioInterrupted,
     applyError,
     applyStatus,
+    requestContextResume,
     sendClientMessage,
     teardown,
   ]);
@@ -997,38 +995,23 @@ export function useVoiceSession({
     if (next && speechStartSentRef.current) {
       stopUplink();
     }
-    if (next && pttActiveRef.current) {
-      pttActiveRef.current = false;
-      if (mountedRef.current) setPttActiveState(false);
-    }
+    if (next) pttEnd();
     bargeInSentRef.current = false;
     uplinkGateRef.current?.reset();
     vadRef.current?.reset();
     sendClientMessage({ type: 'mute', muted: next });
-  }, [sendClientMessage, stopUplink]);
-
-  const sendText = useCallback((text: string): boolean => {
-    const trimmed = text.trim();
-    if (!trimmed) return false;
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || statusRef.current !== 'active') return false;
-    try {
-      ws.send(JSON.stringify({ type: 'text', text: trimmed } satisfies ClientVoiceMessage));
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  }, [pttEnd, sendClientMessage, stopUplink]);
 
   const dismissError = useCallback(() => {
     applyError(null);
-    if (
-      statusRef.current === 'idle' &&
-      (captureRef.current !== null || contextRef.current !== null)
-    ) {
-      // Give up quietly: release the preserved mic/audio graph but keep callId so
-      // the next explicit start/reconnect can still reattach during grace.
-      teardownRef.current(false, { preserveCallId: true });
+    if (statusRef.current !== 'idle') return;
+    const hasPreservedAudio = captureRef.current !== null || contextRef.current !== null;
+    if (hasPreservedAudio || callIdRef.current !== null) {
+      // Release any preserved mic/audio graph. Keep the callId only while a
+      // preserved live audio graph backs it (the server call may still be in
+      // its reconnect grace); a callId without live audio is stale and must not
+      // wedge the next Start/Reconnect.
+      teardownRef.current(false, { preserveCallId: hasPreservedAudio });
     }
   }, [applyError]);
 
@@ -1087,19 +1070,14 @@ export function useVoiceSession({
     status,
     voiceState,
     muted,
-    caption,
-    asrPartial,
-    asrFinal,
     error,
     audioInterrupted,
     backgroundInterrupted,
-    uploadedBytes,
     pushToTalk,
     pttActive,
     start,
     hangup,
     toggleMute,
-    sendText,
     dismissError,
     resumeAudio,
     reconnect,

@@ -228,7 +228,7 @@ export function registerSessionRoutes(
     const limit = Math.min(Math.max(1, parseInt(limitParam ?? '50', 10) || 50), 100);
     const before = beforeParam ? parseInt(beforeParam, 10) : undefined;
 
-    const { messages: formattedMessages, hasMore } = loadSessionMessages(db, sid, {
+    const { messages: formattedMessages, hasMore } = await loadSessionMessages(db, sid, {
       limit,
       before,
       beforeId: parseBeforeId(beforeIdParam),
@@ -285,7 +285,8 @@ export function registerSessionRoutes(
         return reply.status(404).send({ error: 'Not Found', message: 'Session not found' });
       }
 
-      // Shared with the IM inbox delete so both entry points cascade identically.
+      // Shared with the IM inbox delete so both entry points cascade identically
+      // (including archived voice-clip cleanup).
       deleteSessionCascade(db, sid);
 
       return reply.send({ ok: true });

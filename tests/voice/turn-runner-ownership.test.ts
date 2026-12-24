@@ -96,6 +96,26 @@ describe('WebUIVoiceTurnRunner voice turn ownership', () => {
     expect(rejectPendingApprovals).not.toHaveBeenCalled();
   });
 
+  it('refuses to steer when no turn is active instead of leaking into the next turn', () => {
+    const steer = vi.fn(() => true);
+    const rejectPendingApprovals = vi.fn(() => 0);
+    const agentService = makeAgentService({
+      isTurnActive: vi.fn(() => false),
+      steer,
+      rejectPendingApprovals,
+    });
+    const runner = new WebUIVoiceTurnRunner({
+      agentService,
+      projectStore: makeProjectStore(),
+      logger: silentLogger as any,
+      getConfig: makeConfig,
+    });
+
+    expect(runner.steer('sess-idle', '补充一下', 'client-msg-idle')).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
+    expect(rejectPendingApprovals).not.toHaveBeenCalled();
+  });
+
   it('still steers a turn this runner started, and stops once another channel owns the session', async () => {
     let active = false;
     const gate = deferred<void>();

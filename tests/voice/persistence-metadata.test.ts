@@ -80,6 +80,34 @@ describe('voice user message metadata persistence', () => {
     const assistant = rows.find((r) => r.role === 'assistant');
     const meta = assistant?.metadata ? JSON.parse(String(assistant.metadata)) : {};
     expect(meta).not.toHaveProperty('voiceTurnId');
+    expect(meta).not.toHaveProperty('speculativeTurnId');
+  });
+
+  it('tags assistant rows of a speculative voice turn with an internal speculative marker', async () => {
+    const { rows, repo } = makeRepo();
+    await persistMessages({
+      agent: makeAgent([
+        { role: 'user', content: [{ type: 'text', text: '语音' }], timestamp: 1000 },
+        { role: 'assistant', content: [{ type: 'text', text: '回答' }], timestamp: 2000 },
+      ]),
+      sessionKey: 's-spec',
+      runtime: {
+        persistedMessageCount: 0,
+        userMessageMetadata: {
+          modality: 'voice',
+          voiceTurnId: 'voice-call-spec-u1',
+          speculative: true,
+        },
+      } as never,
+      messageRepository: repo,
+      logger: logger as never,
+      ensureSession: () => {},
+    });
+    const assistant = rows.find((r) => r.role === 'assistant');
+    expect(JSON.parse(String(assistant?.metadata))).toMatchObject({
+      voiceTurnId: 'voice-call-spec-u1',
+      speculativeTurnId: 'voice-call-spec-u1',
+    });
   });
 
   it('keeps per-part metadata on steered voice messages', async () => {

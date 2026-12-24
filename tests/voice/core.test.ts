@@ -13,6 +13,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { voiceSectionSchema } from '../../src/voice/config.js';
 import { FillerAudioCache } from '../../src/voice/filler-cache.js';
+import { FILLER_CATALOG } from '../../src/voice/filler.js';
 import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
 import type { VoiceEvalSample } from '../../src/voice/eval-samples.js';
 import {
@@ -625,6 +626,27 @@ describe('VoiceCallSession routing', () => {
     runner.finish();
     await vi.waitFor(() => expect(session.getState()).toBe('listening'));
     expect(ws.messagesOfType('state')).toContainEqual({ type: 'state', state: 'listening' });
+  });
+
+  it('resets utterance duration after ignored empty/punctuation finals', async () => {
+    for (const ignored of ['   ', '。！？']) {
+      const { session, sttProvider, runner } = makeSession();
+      await startCall(session);
+      await session.handleJson({ type: 'speech.start' });
+      await settle(120);
+      sttProvider.session.emitFinal(ignored, 'utt-ignored');
+      await settle(10);
+
+      // The next utterance must measure from its own start, not accumulate
+      // the ignored utterance's duration (which skews barge-in thresholds).
+      await session.handleJson({ type: 'speech.start' });
+      await settle(20);
+      sttProvider.session.emitFinal('帮我查天气', 'utt-valid');
+      await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+      const durationMs = runner.requests[0]?.durationMs;
+      expect(typeof durationMs).toBe('number');
+      expect(durationMs!).toBeLessThan(80);
+    }
   });
 
   it('keeps utterance ids unique per call when a provider restarts numbering after reconnect', async () => {
@@ -2270,6 +2292,87 @@ describe('VoiceCallSession persistent filler cache', () => {
     );
     expect(tts.calls).toHaveLength(2);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+  });
+
+  it('persists a live-synthesized filler clip and reuses it on later calls', async () => {
+    const baseDir = makeFillerCacheDir();
+    const config = {
+      tts: { provider: 'fake-tts', model: 'fake-model', voice: 'speaker-a' },
+      ...THINKING_ONLY_FILLER,
+    };
+    const firstTts = new FakePcmTtsProvider();
+    const first = makeSession(config, {
+      prewarmFiller: false,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: firstTts,
+    });
+    await startCall(first.session);
+    await triggerThinkingFiller(first);
+    await vi.waitFor(() =>
+      expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+    );
+    expect(firstTts.calls).toHaveLength(1);
+    await vi.waitFor(() =>
+      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(1),
+    );
+    await first.session.dispose('test_call_ended');
+
+    const secondTts = new FakePcmTtsProvider();
+    const second = makeSession(config, {
+      prewarmFiller: true,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: secondTts,
+    });
+    await startCall(second.session);
+    await settle(30);
+    expect(secondTts.calls).toHaveLength(0);
+    await triggerThinkingFiller(second);
+    await vi.waitFor(() =>
+      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(
+        true,
+      ),
+    );
+    expect(secondTts.calls).toHaveLength(0);
+  });
+
+  it('preloads every cached catalog phrase for an enabled filler key', async () => {
+    const baseDir = makeFillerCacheDir();
+    const cache = new FillerAudioCache({ baseDir });
+    const config = {
+      tts: { provider: 'fake-tts', model: 'model-a', voice: 'voice-a', sampleRate: 24000 },
+      ...THINKING_ONLY_FILLER,
+    };
+    const phrases = FILLER_CATALOG['zh-CN'].thinking;
+    for (const text of phrases) {
+      expect(
+        cache.store(
+          {
+            provider: 'fake-tts',
+            model: 'model-a',
+            voice: 'voice-a',
+            text,
+            format: 'pcm_s16le',
+            sampleRate: 24000,
+          },
+          fakeFillerPcm(text),
+        ),
+      ).toBe(true);
+    }
+    const tts = new FakePcmTtsProvider();
+    const ctx = makeSession(config, {
+      prewarmFiller: true,
+      fillerCache: cache,
+      ttsProvider: tts,
+    });
+    await startCall(ctx.session);
+    await settle(30);
+    expect(tts.calls).toHaveLength(0);
+    const session = ctx.session as unknown as {
+      getCachedFiller(text: string): Buffer | undefined;
+    };
+    for (const text of phrases) {
+      expect(session.getCachedFiller(text)).toEqual(fakeFillerPcm(text));
+    }
   });
 
   it('does not cache answer or user audio', async () => {

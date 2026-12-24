@@ -8,14 +8,10 @@ const mocks = vi.hoisted(() => ({
     status: 'idle' as 'idle' | 'starting' | 'active',
     voiceState: null as string | null,
     muted: false,
-    caption: '',
-    asrPartial: '',
-    asrFinal: '',
     error: null as { code: string; message?: string; recoverable: boolean } | null,
     start: vi.fn(() => Promise.resolve()),
     hangup: vi.fn(),
     toggleMute: vi.fn(),
-    sendText: vi.fn(() => false),
     dismissError: vi.fn(),
   },
   apiRequestShared: vi.fn(),
@@ -54,6 +50,8 @@ function Harness() {
 
 beforeEach(() => {
   mocks.controller.status = 'idle';
+  mocks.controller.voiceState = null;
+  mocks.controller.error = null;
   mocks.controller.start.mockClear();
   mocks.controller.hangup.mockClear();
   mocks.apiRequestShared.mockReset();
@@ -142,5 +140,134 @@ describe('VoiceCallProvider', () => {
     );
     await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: /Voice call|Return to call/ })).toBeNull();
+  });
+
+  it('auto-starts again for a second session after autoStart went false', async () => {
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" sessionId="s1" autoStart>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    expect(mocks.controller.start).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s2" autoStart>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(2));
+  });
+
+  it('auto-starts a second session even when autoStart stays true across the route change', async () => {
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" sessionId="s1" autoStart>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(1));
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s2" autoStart>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps the trigger and an active surface available when a capability refetch fails', async () => {
+    mocks.controller.status = 'active';
+    mocks.controller.voiceState = 'listening';
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(1));
+    const button = await screen.findByRole('button', { name: 'Return to call' });
+    fireEvent.click(button);
+    expect(screen.getByTestId('surface').textContent).toBe('true');
+
+    mocks.apiRequestShared.mockRejectedValue(new Error('network down'));
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s2">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('button', { name: 'Return to call' })).toBeInTheDocument();
+    expect(screen.getByTestId('surface').textContent).toBe('true');
+  });
+
+  it('keeps the trigger visible for an active call even when status starts as unavailable', async () => {
+    mocks.apiRequestShared.mockResolvedValue({ enabled: false });
+    mocks.controller.status = 'active';
+    render(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalled());
+    expect(await screen.findByRole('button', { name: 'Return to call' })).toBeInTheDocument();
+  });
+
+  it('clears only the router user state when consuming autoStart navigation state', async () => {
+    window.history.replaceState({ usr: { startVoice: true }, key: 'router-key', idx: 5 }, '');
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+    try {
+      render(
+        <VoiceCallProvider projectId="p1" sessionId="s1" autoStart>
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await waitFor(() => expect(replaceSpy).toHaveBeenCalled());
+      const lastState = replaceSpy.mock.calls.at(-1)?.[0];
+      expect(lastState).toEqual({ usr: null, key: 'router-key', idx: 5 });
+    } finally {
+      replaceSpy.mockRestore();
+      window.history.replaceState(null, '');
+    }
+  });
+
+  it('keeps the UI context reference stable across live voiceState transitions', async () => {
+    const refs = new Set<object>();
+    function Probe() {
+      const ui = useVoiceCallUi();
+      refs.add(ui);
+      return <span data-testid="surface">{String(ui.surfaceVisible)}</span>;
+    }
+    mocks.controller.status = 'active';
+    mocks.controller.voiceState = 'listening';
+    const children = <Probe />;
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        {children}
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalled());
+    expect(refs.size).toBe(1);
+
+    mocks.controller.voiceState = 'speaking';
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        {children}
+      </VoiceCallProvider>,
+    );
+    expect(refs.size).toBe(1);
+
+    // A lifecycle change (idle -> starting -> active) is the only thing that
+    // changes the composer-shape context.
+    mocks.controller.status = 'starting';
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        {children}
+      </VoiceCallProvider>,
+    );
+    expect(refs.size).toBe(2);
   });
 });

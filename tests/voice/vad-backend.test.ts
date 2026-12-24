@@ -159,9 +159,9 @@ describe('Silero VAD backend selection', () => {
       },
     });
     expect(engine.backend).toBe('native');
-    expect(warnings.some((message) => message.includes('native Silero VAD engine init failed'))).toBe(
-      true,
-    );
+    expect(
+      warnings.some((message) => message.includes('native Silero VAD engine init failed')),
+    ).toBe(true);
     const { prob } = await runEngine(engine);
     expect(prob).toBeCloseTo(0.33, 6);
   });
@@ -219,7 +219,9 @@ describe('Silero VAD backend selection', () => {
     });
     expect(engine.backend).toBe('wasm');
     expect(
-      warnings.some((message) => message.includes('onnxruntime-node Silero VAD engine init failed')),
+      warnings.some((message) =>
+        message.includes('onnxruntime-node Silero VAD engine init failed'),
+      ),
     ).toBe(true);
     await engine.close();
   }, 20_000);

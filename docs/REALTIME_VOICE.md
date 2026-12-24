@@ -36,6 +36,10 @@ voice:
     sampleRate: 24000
   output:
     answerQuestionsByVoice: options
+    # Accepted for forward/backward config compatibility, but spoken approval
+    # resolution is NOT implemented: approvals must still be clicked on screen.
+    # /api/voice/status always reports capabilities.voiceApproval: false.
+    voiceApproval: false
 ```
 
 `provider` is an adapter id resolved by the provider registry; model, voice,
@@ -144,6 +148,51 @@ TTS provider are configured; a missing provider keeps the call button hidden
 instead of failing on open. With no `voice:` section the subsystem is inert: no
 provider connection is created and `/ws/voice` refuses upgrades.
 
+Capability honesty: `capabilities.isolation` is `server` only when
+`voice.isolation.enabled` is true and `location: server` (the only implemented
+mode; `isolation.location: client` is rejected by config validation and is
+never advertised — status reports `off` for anything else). `output.voiceApproval`
+is read from config so it is not stripped, but spoken approval is unsupported
+in the MVP; `/api/voice/status` keeps `capabilities.voiceApproval: false`
+(approvals stay on screen — see "Approvals stay on screen" below).
+
+### Upgrade rejection contract (`/ws/voice`)
+
+When a WebSocket upgrade request reaches the listener and is rejected, the
+gateway **accepts the WebSocket handshake** and sends one protocol error frame:
+
+```json
+{ "type": "error", "code": "<error_code>", "message": "<human text>", "recoverable": false }
+```
+
+then immediately closes the socket with the documented code (and the error code
+as the close reason):
+
+| Close code | Meaning                                                    | Error codes                                                                                                                                                      |
+| ---------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `4401`     | unauthorized / bad token                                   | `unauthorized`                                                                                                                                                   |
+| `4404`     | project, session or resumable call not found               | `project_not_found`, `session_not_found`, `call_not_found`                                                                                                       |
+| `4409`     | busy / conflict                                            | `call_already_active`, `call_not_resumable`, `session_busy`                                                                                                      |
+| `4429`     | rate limited                                               | `rate_limited`, `call_rate_limited`                                                                                                                              |
+| `4503`     | voice disabled / unavailable / capacity / provider failure | `voice_disabled`, `voice_unavailable`, `disabled`, `invalid_config`, `provider_unavailable`, `turn_runner_unavailable`, `session_lookup_failed`, `call_capacity` |
+| `4400`     | malformed request                                          | `missing_project_or_session`, `invalid_call_id`                                                                                                                  |
+| `4403`     | forbidden ownership                                        | `session_project_mismatch`, `call_ownership_mismatch`                                                                                                            |
+| `1011`     | unexpected internal error                                  | `internal_error`                                                                                                                                                 |
+
+Failures inside the post-upgrade `openCall`/`reattachCall` step use the same
+error-frame + close-code mapping (for example `provider_unavailable` → 4503,
+`session_busy` → 4409). Clients that are not WebSocket upgrades (for example a
+raw HTTP request without WebSocket headers reaching the upgrade listener) still
+receive the equivalent HTTP status/JSON rejection. The WebUI maps the close
+codes above (and the preceding error frame) to localized messages rather than
+showing a generic `connection_lost`.
+
+Browsers can therefore distinguish pre-upgrade rejections (`4401`, `4404`,
+`4409`, `4429`, `4503`) from an unexpected network drop (`connection_lost`).
+Mid-call drops still keep the call alive for `voice.reconnectGraceMs` and can
+reattach with the original `callId`; expired reconnect windows return
+`call_not_found` / 4404.
+
 ### Realtime speech-to-speech timeout guard (reserved)
 
 Realtime speech-to-speech APIs (OpenAI Realtime, Gemini Live, Doubao realtime,
@@ -245,14 +294,33 @@ Use a real streaming provider for an actual conversation.
   and turn ids) by the voice session; history projection attaches
   `voiceAudio { url, role, durationMs, sampleRate }` only when a row has a
   `voiceTurnId` and the clip exists. The authenticated
-  `GET /api/voice/audio?sessionId=&turnId=&role=` route serves them (with byte
-  ranges and token-in-query for `<audio>`). Partial ASR, filler audio, captions
-  and tool narration are never stored; no new table or schema migration was
-  added (clips are cleaned up when the session is deleted).
+  `GET /api/voice/audio?sessionId=&turnId=&role=` route serves them with HTTP
+  byte ranges (206, `Content-Range`, `Accept-Ranges`; suffix ranges supported;
+  invalid ranges 416) by streaming the WAV from disk (no full-file synchronous
+  read); transcript projection resolves clip metadata asynchronously for the
+  page and never stats WAVs per row on the request thread. Partial ASR, filler
+  audio, captions and tool narration are never stored; no new table or schema
+  migration was added.
+
+  **Audio deletion guarantee:** archived clips are deleted whenever their
+  session row is deleted, on _every_ path: project session delete
+  (`DELETE /api/projects/:projectId/sessions/:sid`), inbox delete
+  (`DELETE /api/inbox/:sid`), the batch sidebar delete
+  (`POST /api/sessions/delete`), and the project cascade delete
+  (`DELETE /api/projects/:id`). Cleanup lives inside the shared
+  `deleteSessionCascade` / `ConversationSessions.forget` helpers and
+  `ProjectStore.cascadeDelete`, after the database commit, and removal is
+  idempotent (`rmSync` force), so route hooks cannot double-delete or leave
+  orphaned WAVs.
+
 - **Transport.** The browser talks only to the gateway's own `/ws/voice`
   WebSocket (token auth via query, one call per session, 256 KiB payload cap,
   binary PCM frames); provider secrets stay server-side. WebRTC/LiveKit/Pipecat
-  are intentionally not part of this MVP.
+  are intentionally not part of this MVP. JSON control frames and binary PCM
+  frames are dispatched through one ordered per-socket promise chain, so a
+  client that sends `speech.start`/`ptt.start` and immediately streams PCM
+  cannot have the audio applied before the control state; queued frames from a
+  replaced socket are skipped after reconnect.
 
 ### Latency and audio quality tuning
 
@@ -400,7 +468,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 
 - `voice.isolation` (schema/example; enabled + `provider: alkove`,
   `location: server` in the deployed configs) runs **Alkove Focus + Cue**
-  (`alkove@0.6.4`, Apache-2.0) on the gateway BEFORE VAD and STT. The vendored
+  (`alkove@0.6.4`, Apache-2.0) on the gateway BEFORE VAD and STT. Only the
+  server implementation exists; `isolation.location: client` is rejected by
+  config validation and `/api/voice/status` never advertises it (reports
+  `off` instead). The vendored
   assets live under `assets/voice/alkove/` (focus/cue/timbre `.alk` + engine
   WASM, ~5.4 MB; `NOTICE`/`LICENSE` included), so production never calls
   Hugging Face. Termux uses the SDK's WASM engine (no native Android package
@@ -456,7 +527,11 @@ interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
   variants) adopt and flush once; materially changed, empty, control,
   stop/backchannel finals discard/abort the speculative turn and clean up its
   provisional `speculative` user row/hub events before routing normally.
-  Config: `voice.latency.speculativeTurn` (default true).
+  Config: `voice.latency.speculativeTurn` (default false). **Opt-in risk:** a
+  speculative turn executes real Agent tools before the ASR final is known;
+  discarding it rolls back provisional message rows/runtime context, not
+  external side effects (file/shell/network/MCP/computer-use/tool effects).
+  Enable only for trusted, read-safe workloads.
 - **Filler prewarm:** on `call.start` the session synthesizes one cached clip
   per enabled filler key (thinking, tool_search/tool_shell/tool_screen/
   tool_generic, progress, retry) with the call's effective TTS voice
@@ -473,8 +548,19 @@ interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
   `asrRetries`/`asrFallbacks`/`ttsRetries`/`ttsFallbacks`.
 - **Admission limits:** `src/voice/rate-limit.ts` enforces per-IP connection
   attempt windows, per-IP accepted-call windows and `maxConcurrentCalls`
-  before `/ws/voice` upgrade/open; rejects with 429/503. Config:
-  `voice.rateLimit.*`.
+  before `/ws/voice` upgrade/open; rejects with protocol error frame +
+  close code 4429/4503 (HTTP 429/503 for non-WebSocket callers). Config:
+  `voice.rateLimit.*`. Behind a reverse proxy (Tailscale serve / Cloudflare
+  Tunnel / local nginx) the client IP is resolved from the left-most valid
+  `X-Forwarded-For` entry (matching the Fastify `trustProxy: true` server
+  semantics), but only when the socket peer is a trusted local reverse proxy
+  (loopback — tailscale serve / cloudflared / local nginx run on the same
+  device); direct public, tailnet or LAN peers cannot spoof their rate-limit
+  bucket. IPv4-mapped IPv6 addresses (`::ffff:…`) are normalized. The limiter
+  prunes fully expired windows before evicting anything at
+  `MAX_RATE_LIMIT_IPS` and evicts the least-recently-seen key rather than
+  insertion-order (FIFO), so spoofed-IP churn cannot reset active clients'
+  counters easily.
 
 ### 6. Safari / iPhone PWA lifecycle
 
@@ -515,7 +601,13 @@ Revisit when production metrics show the cascade ceiling is the bottleneck.
   native worker test detects speech start/end with 0 native frames errors.
 - **Windows:** local gateway restarted from the new worktree build; config has
   the same server VAD + Alkove isolation settings; WASM/no-native fallback is
-  verified by tests/API status.
+  verified by tests/API status. The Tauri shell's WebView media allowlist
+  (`desktop/src-tauri/src/media_permission.rs`) grants microphone/camera only
+  to the configured sidecar origin (`http://127.0.0.1:{server_port}` /
+  `http://localhost:{server_port}`) and the configured remote gateway origin in
+  remote mode; there is no wildcard loopback-port allowance, so control API /
+  chooser / updater / splash origins and unrelated localhost services are
+  denied media capture.
 - Commands: `pnpm exec vitest run tests/voice` (195+ server/voice tests incl.
   server VAD, PTT, semantic detector, fallback, rate limit, metrics, native/WASM
   worker, Alkove isolation), `pnpm -C ui exec vitest run src/lib/voice

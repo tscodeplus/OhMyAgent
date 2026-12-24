@@ -428,8 +428,10 @@ function contextSummaryMessage(summary: string, coveredThroughMs: number): Histo
 /** P1 M6: default wall-clock cap for a single agent turn (5 minutes). */
 const DEFAULT_TURN_TIMEOUT_MS = 300_000;
 /** P1 M6: grace period for an aborted turn to unwind before we abandon the
- *  wait (matches the orchestrator's 10s stopAgent settle window). */
-const TURN_SETTLE_GRACE_MS = 10_000;
+ *  wait (matches the orchestrator's 10s stopAgent settle window). Exported so
+ *  voice speculative rollback waits the same grace instead of timing out
+ *  earlier and leaving partial context behind. */
+export const TURN_SETTLE_GRACE_MS = 10_000;
 
 /**
  * Hard cap on the first-turn wait for MCP servers (design §7.0 / §19-5).

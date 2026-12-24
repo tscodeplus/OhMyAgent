@@ -3,15 +3,26 @@
  *
  * - `GET /api/voice/status` — enabled/capabilities only, no secrets; reads the
  *   live config so a hot reload flips the WebUI voice button without restart.
+ * - `GET /api/voice/audio` — authenticated playback of archived WAV clips,
+ *   streamed from disk with HTTP byte-range support.
  * - `GET /ws/voice` upgrade — its own `ws` noServer listener matching only
  *   `/ws/voice` (Vite HMR and `/ws` are untouched), token verified from the
  *   query string (`verifyToken`, WebSocket cannot carry Authorization),
  *   project/session existence validated, then `VoiceService.openCall()`.
  *
+ * Upgrade rejections are delivered over the accepted WebSocket as a protocol
+ * `error` frame followed by a documented close code (see
+ * `VOICE_ERROR_CLOSE_CODES` / docs/REALTIME_VOICE.md), so a browser can tell
+ * busy/rate-limited/unauthorized apart instead of seeing only `connection_lost`.
+ * Non-WebSocket callers of the upgrade event still receive the HTTP status.
+ *
  * Registered after the WebSocketManager exists so voice turns can broadcast
  * `agent_turn_complete` through the normal WebUI push channel.
  */
 
+import { createReadStream } from 'node:fs';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
 import type { FastifyInstance } from 'fastify';
 import type Database from 'better-sqlite3';
 import { WebSocketServer } from 'ws';
@@ -26,13 +37,102 @@ import {
   type VoiceServiceLogger,
 } from '../../voice/service.js';
 import type { VoiceSocketLike } from '../../voice/types.js';
-import { voiceAudioHistory } from '../../voice/audio-history.js';
-import { normalizeClientIp, VoiceRateLimiter } from '../../voice/rate-limit.js';
+import {
+  voiceAudioHistory,
+  type VoiceAudioClipLocation,
+  type VoiceAudioRole,
+} from '../../voice/audio-history.js';
+import { resolveClientIp, VoiceRateLimiter } from '../../voice/rate-limit.js';
 import { voiceMetrics } from '../../voice/metrics.js';
 
 export const VOICE_WS_PATH = '/ws/voice';
 /** Control frames are small JSON; audio frames are ~1–2 KiB. 256 KiB is generous. */
 export const VOICE_WS_MAX_PAYLOAD_BYTES = 256 * 1024;
+
+/**
+ * Protocol `error` frame codes → WebSocket close codes for pre-call / upgrade
+ * rejections and openCall failures. 4401/4404/4409/4429/4503 are custom
+ * application codes the WebUI maps to localized messages; 4400/4403 cover
+ * malformed/forbidden requests, and 1011 is the standard internal error.
+ */
+export const VOICE_ERROR_CLOSE_CODES: Readonly<Record<string, number>> = {
+  unauthorized: 4401,
+  rate_limited: 4429,
+  call_rate_limited: 4429,
+  voice_disabled: 4503,
+  voice_unavailable: 4503,
+  disabled: 4503,
+  invalid_config: 4503,
+  provider_unavailable: 4503,
+  turn_runner_unavailable: 4503,
+  session_lookup_failed: 4503,
+  call_capacity: 4503,
+  project_not_found: 4404,
+  session_not_found: 4404,
+  call_not_found: 4404,
+  session_project_mismatch: 4403,
+  call_ownership_mismatch: 4403,
+  missing_project_or_session: 4400,
+  invalid_call_id: 4400,
+  call_already_active: 4409,
+  call_not_resumable: 4409,
+  session_busy: 4409,
+  internal_error: 1011,
+};
+
+interface UpgradeRejectionMeta {
+  status: number;
+  reason: string;
+  closeCode: number;
+}
+
+function rejectionMeta(code: string): UpgradeRejectionMeta {
+  const closeCode = VOICE_ERROR_CLOSE_CODES[code] ?? 1011;
+  switch (code) {
+    case 'rate_limited':
+    case 'call_rate_limited':
+      return { status: 429, reason: 'Too Many Requests', closeCode };
+    case 'unauthorized':
+      return { status: 401, reason: 'Unauthorized', closeCode };
+    case 'missing_project_or_session':
+    case 'invalid_call_id':
+      return { status: 400, reason: 'Bad Request', closeCode };
+    case 'project_not_found':
+    case 'session_not_found':
+    case 'call_not_found':
+      return { status: 404, reason: 'Not Found', closeCode };
+    case 'session_project_mismatch':
+    case 'call_ownership_mismatch':
+      return { status: 403, reason: 'Forbidden', closeCode };
+    case 'call_already_active':
+    case 'call_not_resumable':
+    case 'session_busy':
+      return { status: 409, reason: 'Conflict', closeCode };
+    case 'voice_disabled':
+    case 'voice_unavailable':
+    case 'disabled':
+    case 'invalid_config':
+    case 'provider_unavailable':
+    case 'turn_runner_unavailable':
+    case 'session_lookup_failed':
+    case 'call_capacity':
+      return { status: 503, reason: 'Service Unavailable', closeCode };
+    default:
+      return { status: 500, reason: 'Internal Server Error', closeCode };
+  }
+}
+
+export function closeCodeForVoiceError(code: string): number {
+  return VOICE_ERROR_CLOSE_CODES[code] ?? 1011;
+}
+
+export interface VoiceAudioProbe {
+  probeAudio(
+    sessionId: string,
+    turnId: string,
+    role: VoiceAudioRole,
+  ): Promise<VoiceAudioClipLocation | undefined>;
+}
 
 export interface VoiceRouteConfig {
   voiceService?: VoiceService;
@@ -41,6 +141,13 @@ export interface VoiceRouteConfig {
   projectStore: ProjectStore;
   db: Database.Database;
   logger?: VoiceServiceLogger;
+  /** Override archived-clip store (tests); defaults to `voiceAudioHistory`. */
+  audioHistory?: VoiceAudioProbe;
+  /**
+   * Matches the Fastify server's trustProxy setting (the app server enables
+   * it). X-Forwarded-For is still only honoured for trusted local proxy peers.
+   */
+  trustProxy?: boolean;
 }
 
 interface UpgradeSocket {
@@ -48,8 +155,15 @@ interface UpgradeSocket {
   destroy(): void;
 }
 
-function rejectUpgrade(socket: UpgradeSocket, status: number, reason: string, code: string): void {
-  const body = JSON.stringify({ error: code, message: reason });
+/** HTTP response used when the caller is not a WebSocket upgrade / cannot be upgraded. */
+function rejectUpgradeHttp(
+  socket: UpgradeSocket,
+  status: number,
+  reason: string,
+  code: string,
+  message: string,
+): void {
+  const body = JSON.stringify({ error: code, message });
   try {
     socket.write(
       `HTTP/1.1 ${status} ${reason}\r\n` +
@@ -83,6 +197,31 @@ function safeWarn(
   }
 }
 
+/** Send a terminal protocol error frame, then close with the documented code. */
+function sendErrorFrameAndClose(
+  ws: WebSocket,
+  code: string,
+  message: string,
+  closeCode: number = closeCodeForVoiceError(code),
+  logger?: VoiceServiceLogger,
+): void {
+  // A socket that drops while the terminal frame/close is in flight must not
+  // emit an unhandled 'error' (which would take the whole gateway down).
+  ws.on('error', (err) => {
+    safeWarn(logger, err, '[voice] WebSocket error after rejection', { code });
+  });
+  try {
+    ws.send(JSON.stringify({ type: 'error', code, message, recoverable: false }));
+  } catch {
+    /* socket already gone */
+  }
+  try {
+    ws.close(closeCode, code);
+  } catch {
+    /* already closed */
+  }
+}
+
 function toBuffer(data: unknown): Buffer {
   if (Buffer.isBuffer(data)) return data;
   if (Array.isArray(data)) return Buffer.concat(data as Buffer[]);
@@ -110,9 +249,16 @@ function validateSession(
   }
 }
 
+function isWebSocketUpgrade(request: IncomingMessage): boolean {
+  const upgrade = request.headers?.upgrade;
+  return typeof upgrade === 'string' && upgrade.toLowerCase() === 'websocket';
+}
+
 export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig): void {
   const logger = cfg.logger;
   const rateLimiter = new VoiceRateLimiter();
+  const audioHistory = cfg.audioHistory ?? voiceAudioHistory;
+  let warnedUnsupportedVoiceApproval = false;
 
   // ── Historical voice clips: authenticated, token-free metadata URL ──
   // Registered before the voice-enabled checks on purpose: past call audio
@@ -129,15 +275,11 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     if (!sessionId || !turnId || !role || sessionId.length > 256 || turnId.length > 512) {
       return reply.status(400).send({ error: 'Bad Request', message: 'Invalid audio reference' });
     }
-    const info = voiceAudioHistory.readInfo(sessionId, turnId, role);
-    if (!info) {
+    const clip = await audioHistory.probeAudio(sessionId, turnId, role);
+    if (!clip) {
       return reply.status(404).send({ error: 'Not Found', message: 'Audio clip not found' });
     }
-    const data = voiceAudioHistory.readBytes(sessionId, turnId, role);
-    if (!data || data.length === 0) {
-      return reply.status(404).send({ error: 'Not Found', message: 'Audio clip not found' });
-    }
-    const total = data.length;
+    const total = clip.size;
     const baseHeaders = {
       'Content-Type': 'audio/wav',
       'Cache-Control': 'private, max-age=3600',
@@ -173,22 +315,30 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         }
         end = Math.min(end, total - 1);
       }
-      const sliced = data.subarray(start, end + 1);
+      const length = end - start + 1;
+      const stream = createReadStream(clip.path, { start, end });
+      stream.on('error', (err) => {
+        request.log.warn({ err, sessionId, turnId, role }, '[voice] audio range stream failed');
+      });
       return reply
         .status(206)
         .headers({
           ...baseHeaders,
           'Content-Range': `bytes ${start}-${end}/${total}`,
-          'Content-Length': String(sliced.length),
+          'Content-Length': String(length),
         })
-        .send(sliced);
+        .send(stream);
     }
+    const stream = createReadStream(clip.path);
+    stream.on('error', (err) => {
+      request.log.warn({ err, sessionId, turnId, role }, '[voice] audio stream failed');
+    });
     return reply
       .headers({
         ...baseHeaders,
         'Content-Length': String(total),
       })
-      .send(data);
+      .send(stream);
   });
 
   // ── Status: enabled + provider-neutral capabilities, never secrets ──
@@ -205,6 +355,30 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     // A call cannot open without both providers, so the WebUI button follows
     // actual callability rather than only the `enabled` flag.
     const enabled = voice?.enabled === true && sttConfigured && ttsConfigured;
+    // `output.voiceApproval` is accepted by config (and must not be stripped),
+    // but spoken approval resolution is not implemented: approvals always stay
+    // on screen, so the capability must stay false even when config asks for it.
+    const voiceApprovalRequested = voice?.output?.voiceApproval === true;
+    if (voiceApprovalRequested && !warnedUnsupportedVoiceApproval) {
+      warnedUnsupportedVoiceApproval = true;
+      safeWarn(
+        logger,
+        undefined,
+        '[voice] output.voiceApproval is configured but spoken approval is not implemented; approvals stay on screen',
+      );
+    }
+    // Only the server-side Alkove isolation mode exists. `client` is rejected
+    // by the config schema; never advertise an unimplemented mode if an old
+    // in-memory config object still carries it. Missing fields fall back to the
+    // schema defaults (location `server`, provider `alkove`).
+    const isolationLocation = voice?.isolation?.location ?? 'server';
+    const isolationProvider = voice?.isolation?.provider ?? 'alkove';
+    const isolationMode =
+      voice?.isolation?.enabled === true &&
+      isolationLocation === 'server' &&
+      isolationProvider === 'alkove'
+        ? 'server'
+        : 'off';
     return reply.send({
       enabled,
       capabilities: {
@@ -224,10 +398,10 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         uplinkMode:
           voice?.vad?.location === 'server' ? (voice?.uplinkMode ?? 'continuous') : 'gated',
         ptt: true,
-        isolation: voice?.isolation?.enabled ? voice.isolation.location : 'off',
+        isolation: isolationMode,
         prewarmRuntime: voice?.latency?.prewarmRuntime ?? true,
         prefetchOnPartial: voice?.latency?.prefetchOnPartial ?? true,
-        speculativeTurn: voice?.latency?.speculativeTurn ?? true,
+        speculativeTurn: voice?.latency?.speculativeTurn ?? false,
         speakQuestions: voice?.output?.speakQuestions ?? true,
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
         sttConfigured,
@@ -253,6 +427,30 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     perMessageDeflate: false,
   });
 
+  // Reject a pre-upgrade request. A real WebSocket caller receives an accepted
+  // connection with a protocol error frame + documented close code; a caller
+  // without WebSocket upgrade headers keeps the old HTTP JSON rejection/status.
+  const rejectUpgrade = (
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    code: string,
+    message: string,
+  ): void => {
+    const meta = rejectionMeta(code);
+    if (isWebSocketUpgrade(request)) {
+      try {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          sendErrorFrameAndClose(ws, code, message, meta.closeCode, logger);
+        });
+        return;
+      } catch (err) {
+        safeWarn(logger, err, '[voice] Failed to accept WebSocket for rejection frame', { code });
+      }
+    }
+    rejectUpgradeHttp(socket as unknown as UpgradeSocket, meta.status, meta.reason, code, message);
+  };
+
   // This is a raw EventEmitter callback (not a Fastify route): anything thrown
   // here would escape to uncaughtException and shut the gateway down. Config
   // reads and synchronous SQLite lookups can throw, so wrap the whole path.
@@ -268,7 +466,9 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
       }
       if (url.pathname !== VOICE_WS_PATH) return;
 
-      const clientIp = normalizeClientIp(request.socket?.remoteAddress);
+      const clientIp = resolveClientIp(request, {
+        trustProxy: cfg.trustProxy ?? true,
+      });
       const liveVoice = cfg.getConfig().voice;
       const limits = liveVoice?.rateLimit ?? {
         maxConcurrentCalls: 8,
@@ -279,54 +479,72 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
       };
       const attemptDecision = rateLimiter.consumeAttempt(clientIp, limits);
       if (!attemptDecision.allowed) {
-        rejectUpgrade(socket, 429, 'Too Many Requests', 'rate_limited');
+        rejectUpgrade(
+          request,
+          socket,
+          head,
+          'rate_limited',
+          'Too many connection attempts; retry later',
+        );
         return;
       }
 
       const token = url.searchParams.get('token') || '';
       if (!verifyToken(token)) {
-        rejectUpgrade(socket, 401, 'Unauthorized', 'unauthorized');
+        rejectUpgrade(request, socket, head, 'unauthorized', 'Unauthorized');
         return;
       }
 
       const voice = cfg.getConfig().voice;
       if (!voice?.enabled) {
-        rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_disabled');
+        rejectUpgrade(request, socket, head, 'voice_disabled', 'Voice is disabled');
         return;
       }
       const voiceService = cfg.voiceService;
       if (!voiceService) {
-        rejectUpgrade(socket, 503, 'Service Unavailable', 'voice_unavailable');
+        rejectUpgrade(request, socket, head, 'voice_unavailable', 'Voice service unavailable');
         return;
       }
 
       const projectId = url.searchParams.get('projectId') || '';
       const sessionId = url.searchParams.get('sessionId') || '';
       if (!projectId || !sessionId) {
-        rejectUpgrade(socket, 400, 'Bad Request', 'missing_project_or_session');
+        rejectUpgrade(
+          request,
+          socket,
+          head,
+          'missing_project_or_session',
+          'projectId and sessionId are required',
+        );
         return;
       }
 
       if (!cfg.projectStore.getById(projectId)) {
-        rejectUpgrade(socket, 404, 'Not Found', 'project_not_found');
+        rejectUpgrade(request, socket, head, 'project_not_found', 'Project not found');
         return;
       }
       const sessionState = validateSession(cfg.db, sessionId, projectId);
       if (sessionState === 'missing') {
-        rejectUpgrade(socket, 404, 'Not Found', 'session_not_found');
+        rejectUpgrade(request, socket, head, 'session_not_found', 'Session not found');
         return;
       }
       if (sessionState === 'mismatch') {
-        rejectUpgrade(socket, 403, 'Forbidden', 'session_project_mismatch');
+        rejectUpgrade(
+          request,
+          socket,
+          head,
+          'session_project_mismatch',
+          'Session does not belong to this project',
+        );
         return;
       }
       if (sessionState === 'unavailable') {
-        rejectUpgrade(socket, 503, 'Service Unavailable', 'session_lookup_failed');
+        rejectUpgrade(request, socket, head, 'session_lookup_failed', 'Session lookup failed');
         return;
       }
       const resumeCallId = url.searchParams.get('callId') || '';
       if (resumeCallId.length > 128) {
-        rejectUpgrade(socket, 400, 'Bad Request', 'invalid_call_id');
+        rejectUpgrade(request, socket, head, 'invalid_call_id', 'Invalid callId');
         return;
       }
       if (resumeCallId) {
@@ -334,39 +552,54 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         // A reconnect does not open a second call or consume call admission.
         const info = voiceService.getActiveCallInfo?.(resumeCallId);
         if (!info) {
-          rejectUpgrade(socket, 404, 'Not Found', 'call_not_found');
+          rejectUpgrade(request, socket, head, 'call_not_found', 'Call not found');
           return;
         }
         if (info.projectId !== projectId || info.sessionId !== sessionId) {
-          rejectUpgrade(socket, 403, 'Forbidden', 'call_ownership_mismatch');
+          rejectUpgrade(
+            request,
+            socket,
+            head,
+            'call_ownership_mismatch',
+            'Call does not belong to this project/session',
+          );
           return;
         }
         if (!info.resumable) {
-          rejectUpgrade(socket, 409, 'Conflict', 'call_not_resumable');
+          rejectUpgrade(request, socket, head, 'call_not_resumable', 'Call is not resumable');
           return;
         }
       } else {
         if (voiceService.hasActiveCallForSession(sessionId)) {
-          rejectUpgrade(socket, 409, 'Conflict', 'call_already_active');
+          rejectUpgrade(
+            request,
+            socket,
+            head,
+            'call_already_active',
+            'Session already has an active voice call',
+          );
           return;
         }
         const callDecision = rateLimiter.allowCall(clientIp, limits, voiceService.activeCallCount);
         if (!callDecision.allowed) {
-          rejectUpgrade(
-            socket,
-            callDecision.reason === 'max_concurrent_calls' ? 503 : 429,
-            callDecision.reason === 'max_concurrent_calls'
-              ? 'Service Unavailable'
-              : 'Too Many Requests',
-            callDecision.reason === 'max_concurrent_calls' ? 'call_capacity' : 'call_rate_limited',
-          );
+          if (callDecision.reason === 'max_concurrent_calls') {
+            rejectUpgrade(request, socket, head, 'call_capacity', 'Voice capacity is full');
+          } else {
+            rejectUpgrade(
+              request,
+              socket,
+              head,
+              'call_rate_limited',
+              'Too many calls; retry later',
+            );
+          }
           return;
         }
       }
 
       wss.handleUpgrade(request, socket, head, (ws) => {
+        let call: VoiceCallHandle | undefined;
         try {
-          let call: VoiceCallHandle;
           try {
             if (resumeCallId) {
               call = voiceService.reattachCall(ws as unknown as VoiceSocketLike, {
@@ -385,32 +618,26 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
             const code = err instanceof VoiceServiceError ? err.code : 'voice_unavailable';
             const message = err instanceof Error ? err.message : String(err);
             safeWarn(logger, err, '[voice] Failed to open call', { projectId, sessionId });
-            try {
-              ws.send(JSON.stringify({ type: 'error', code, message, recoverable: false }));
-            } catch {
-              /* socket already gone */
-            }
-            try {
-              ws.close(1011, code);
-            } catch {
-              /* already closed */
-            }
+            sendErrorFrameAndClose(ws, code, message, closeCodeForVoiceError(code), logger);
             return;
           }
 
           wireVoiceSocket(ws, call, logger);
         } catch (err) {
           safeWarn(logger, err, '[voice] Upgrade callback failed', { projectId, sessionId });
-          try {
-            ws.close(1011, 'internal_error');
-          } catch {
-            /* already closed */
+          if (call) {
+            call.dispose('internal_error').catch((disposeErr) => {
+              safeWarn(logger, disposeErr, '[voice] Failed to dispose call after wiring failure', {
+                callId: call?.callId,
+              });
+            });
           }
+          sendErrorFrameAndClose(ws, 'internal_error', 'Internal server error', 1011, logger);
         }
       });
     } catch (err) {
       safeWarn(logger, err, '[voice] /ws/voice upgrade handler failed');
-      rejectUpgrade(socket, 500, 'Internal Server Error', 'internal_error');
+      rejectUpgrade(request, socket, head, 'internal_error', 'Internal server error');
     }
   });
 
@@ -438,53 +665,55 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
 /**
  * Wire one WebSocket to its VoiceCallSession.
  *
- * JSON control frames are serialized through a promise chain so two messages
- * keep arrival order; every promise has a catch (no floating rejections — an
- * unhandled rejection exits the gateway). Binary frames go straight to the
- * session's PCM sink. close/error funnel into an idempotent dispose.
+ * Every inbound frame (JSON control and binary PCM) goes through ONE promise
+ * chain so arrival order is preserved: a client that sends `speech.start` /
+ * `ptt.start` and immediately streams PCM can never have the PCM handled
+ * before the control state is applied. Each promise has a catch (no floating
+ * rejections — an unhandled rejection exits the gateway). close/error funnel
+ * into an idempotent dispose.
  */
 function wireVoiceSocket(ws: WebSocket, call: VoiceCallHandle, logger?: VoiceServiceLogger): void {
-  let jsonChain: Promise<void> = Promise.resolve();
-  const enqueueJson = (msg: unknown): void => {
-    jsonChain = jsonChain
-      .then(() => {
+  let chain: Promise<void> = Promise.resolve();
+  const enqueue = (label: string, task: () => void | Promise<void>): void => {
+    chain = chain
+      .then(async () => {
         if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
-        return call.handleJson(msg);
+        await task();
       })
       .catch((err) => {
-        logger?.warn({ err, callId: call.callId }, '[voice] handleJson failed');
+        logger?.warn({ err, callId: call.callId, label }, '[voice] frame handling failed');
       });
   };
 
   ws.on('message', (data, isBinary) => {
     if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
     if (isBinary) {
-      try {
-        call.handleBinary(toBuffer(data));
-      } catch (err) {
-        logger?.warn({ err, callId: call.callId }, '[voice] handleBinary failed');
-      }
+      // Copy now: the frame is processed later on the ordered chain.
+      const frame = Buffer.from(toBuffer(data));
+      enqueue('binary', () => call.handleBinary(frame));
       return;
     }
     let msg: unknown;
     try {
       msg = JSON.parse(toBuffer(data).toString('utf8'));
     } catch {
-      try {
-        ws.send(
-          JSON.stringify({
-            type: 'error',
-            code: 'bad_message',
-            message: 'Malformed JSON control frame',
-            recoverable: true,
-          }),
-        );
-      } catch {
-        /* socket already gone */
-      }
+      enqueue('bad_json', () => {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'error',
+              code: 'bad_message',
+              message: 'Malformed JSON control frame',
+              recoverable: true,
+            }),
+          );
+        } catch {
+          /* socket already gone */
+        }
+      });
       return;
     }
-    enqueueJson(msg);
+    enqueue('json', () => call.handleJson(msg));
   });
 
   ws.on('close', () => {

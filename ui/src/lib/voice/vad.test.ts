@@ -91,4 +91,25 @@ describe('VoiceActivityDetector', () => {
     }
     expect(started).toBe(true);
   });
+
+  it('clears speech and timing on reset while preserving the learned noise floor', () => {
+    const vad = new VoiceActivityDetector();
+    const initialFloor = vad.currentNoiseFloor;
+    for (let i = 0; i < 40; i++) vad.process(block(20, 0.006), RATE);
+    const learnedFloor = vad.currentNoiseFloor;
+    expect(learnedFloor).toBeGreaterThan(initialFloor);
+
+    for (let i = 0; i < 6; i++) vad.process(block(20, 0.2), RATE);
+    expect(vad.isSpeaking).toBe(true);
+
+    vad.reset();
+    expect(vad.isSpeaking).toBe(false);
+    expect(vad.currentNoiseFloor).toBe(learnedFloor);
+
+    // Onset timing restarts from zero after reset.
+    const events: Array<{ type: string; timeMs: number }> = [];
+    for (let i = 0; i < 5; i++) events.push(...vad.process(block(20, 0.2), RATE));
+    expect(events).toEqual([]);
+    expect(vad.process(block(20, 0.2), RATE)).toEqual([{ type: 'speech.start', timeMs: 120 }]);
+  });
 });

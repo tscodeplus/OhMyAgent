@@ -37,7 +37,6 @@ import {
   assessInterruption,
   evaluateEndpoint,
   isBackchannel,
-  shouldAcceptInterruption,
   type EndpointWaitReason,
 } from './turn-detector.js';
 import {
@@ -623,6 +622,7 @@ export class VoiceCallSession {
         }
       },
       onAudioChunk: (chunk, item) => this.handleTtsAudioChunk(chunk, item),
+      onSynthesizedFiller: (item, pcm) => this.handleSynthesizedFiller(item.text, pcm),
     });
 
     this.policy = new VoiceOutputPolicy({
@@ -668,6 +668,9 @@ export class VoiceCallSession {
     const previous = this.ws;
     this.ws = ws;
     this.socketConnected = true;
+    // A PTT hold that straddled a socket swap has no matching ptt.end; reset
+    // it so the new transport's ptt.start/VAD is not permanently ignored.
+    this.resetPushToTalkForTransport('socket_attach');
     if (previous && previous !== ws) {
       try {
         previous.close(4001, 'call_reassigned');
@@ -702,6 +705,10 @@ export class VoiceCallSession {
       this.fireDispose(reason);
       return;
     }
+    // Drop the held PTT state with the transport: the UI resets its own hold
+    // state on reconnect, so a stale server-side pttActive would gate VAD and
+    // make every later ptt.start a no-op.
+    this.resetPushToTalkForTransport('socket_drop');
     const graceMs = this.deps.config.reconnectGraceMs ?? 0;
     if (!(graceMs > 0)) {
       this.fireDispose(reason);
@@ -806,7 +813,9 @@ export class VoiceCallSession {
         const utteranceId = this.allocateUtteranceId(`text-${++this.utteranceSeq}`);
         const tracked = this.handleRouteFailure(
           this.enqueueRoute(text, utteranceId, { source: 'text' }),
-        );
+        ).finally(() => {
+          this.routeTasks.delete(tracked);
+        });
         this.routeTasks.add(tracked);
         await tracked;
         return;
@@ -1151,22 +1160,22 @@ export class VoiceCallSession {
   }
 
   /**
-   * Load the first catalog phrase of every enabled filler category from disk
-   * into the call's memory cache. Corrupt/read failures are ignored (and
-   * corrupt files removed by the cache); missing keys stay absent for prewarm.
+   * Load every cached catalog phrase of the enabled filler categories from disk
+   * into the call's memory cache (bounded per key by the cache API). Corrupt/read
+   * failures are ignored (and corrupt files removed by the cache); missing keys
+   * stay absent for prewarm/live synthesis.
    */
   private loadCachedFillers(): void {
     if (!this.fillerCacheEligible()) return;
     const lang = this.deps.config.language;
+    const catalog = FILLER_CATALOG[resolveFillerLanguage(lang)];
     for (const key of this.enabledFillerKeys()) {
-      const text = selectFiller(lang, key);
-      if (!text) continue;
       try {
-        const input = this.fillerClipKey(text);
-        const cacheKey = this.fillerCache.cacheKey(input);
-        if (this.fillerAudioCache.has(cacheKey)) continue;
-        const pcm = this.fillerCache.load(input);
-        if (pcm) this.fillerAudioCache.set(cacheKey, pcm);
+        const phrases = catalog[key] ?? [];
+        const inputs = phrases.map((text) => this.fillerClipKey(text));
+        for (const entry of this.fillerCache.loadMany(inputs)) {
+          this.fillerAudioCache.set(entry.cacheKey, entry.pcm);
+        }
       } catch (err) {
         this.logger?.warn?.('voice filler cache preload failed', { key, err });
       }
@@ -1200,9 +1209,11 @@ export class VoiceCallSession {
     const lang = this.deps.config.language;
     for (const key of this.enabledFillerKeys()) {
       if (this.disposed) return;
-      // One cached phrase per filler key (thinking/tool_*/progress/retry):
-      // enough to cover every category without opening a dozen TTS sockets
-      // on every call. Extra phrases still synthesize live on first use.
+      // Prewarm the first missing catalog phrase per filler key
+      // (thinking/tool_*/progress/retry): enough to cover every category without
+      // opening a dozen TTS sockets on every call. Other cached phrases are
+      // loaded above, and a phrase synthesized live once is persisted for later
+      // calls (see handleSynthesizedFiller).
       const text = selectFiller(lang, key);
       if (!text) continue;
       const input = this.fillerClipKey(text);
@@ -1317,7 +1328,9 @@ export class VoiceCallSession {
   private speculativeSettings(): SpeculativeTurnConfig {
     const latency = this.deps.config.latency;
     return {
-      enabled: latency?.speculativeTurn !== false,
+      // Schema defaults speculative turns off (real tools run before final);
+      // stay off unless explicitly enabled in config.
+      enabled: latency?.speculativeTurn === true,
       debounceMs: latency?.speculativeDebounceMs ?? 500,
       minChars: latency?.speculativeMinChars ?? 5,
     };
@@ -1538,11 +1551,30 @@ export class VoiceCallSession {
     // Consume the captured audio even for an empty final so the next utterance
     // does not get mismatched to an older clip.
     const audio = this.takeCapturedInputAudio();
+    // Always clear the utterance start timestamp on a final — including
+    // ignored/empty/punctuation finals that return below — so the next
+    // utterance's duration/barge-in metrics do not accumulate this one.
+    const durationMs = this.takeUtteranceDuration();
     this.latestSttPartial = '';
     this.lastPrefetchText = '';
     const normalizedFinal = normalizeSpeculativeText(trimmed);
     const speculative = this.speculativeTurn;
-    if (!trimmed || !normalizedFinal) {
+    if (!trimmed) {
+      if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
+      if (speculative) {
+        this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
+      }
+      return;
+    }
+    // Interjection/particle/punctuation-only finals ("嗯", "。！？") normalize
+    // to empty for speculative comparison. Ignore them unless a barge-in
+    // window or pending approval/question needs to observe the final.
+    if (
+      !normalizedFinal &&
+      !this.activeOrPendingBargeIn() &&
+      !this.pendingApproval &&
+      !this.pendingQuestion
+    ) {
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
@@ -1565,7 +1597,6 @@ export class VoiceCallSession {
             typeof meta?.utteranceId === 'string' ? meta.utteranceId : undefined,
           );
     this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
-    const durationMs = this.takeUtteranceDuration();
     this.touchActivity();
     this.trackRoute(
       this.enqueueSttFinalRoute(
@@ -1898,6 +1929,40 @@ export class VoiceCallSession {
     this.emitSpeechEnd('ptt');
   }
 
+  /**
+   * Transport loss (socket drop/reattach) has no matching `ptt.end`: cancel
+   * the held PTT utterance and clear pttActive/serverSttOpen without routing a
+   * ghost final turn while disconnected. The UI resets its own PTT hold state.
+   */
+  private resetPushToTalkForTransport(reason: string): void {
+    if (!this.pttActive) return;
+    this.pttActive = false;
+    this.speechEndTs = Date.now();
+    this.clearSemanticEndpointTimer();
+    const hadUtterance = this.serverSttOpen || this.inputRecording;
+    this.serverSttOpen = false;
+    if (hadUtterance) {
+      try {
+        this.sttSession?.cancelUtterance();
+      } catch (err) {
+        this.logger?.warn?.('voice STT cancel on transport reset failed', err);
+      }
+      this.clearUtteranceTimer();
+      this.utteranceStartedAt = undefined;
+      this.resetInputCapture();
+      if (this.vadSession) {
+        const vad = this.vadSession;
+        this.vadChain = this.vadChain
+          .then(async () => {
+            await vad.reset?.();
+            await vad.setMode?.('normal');
+          })
+          .catch(() => undefined);
+      }
+    }
+    this.logger?.debug?.('voice push-to-talk reset on transport change', { reason });
+  }
+
   private setVadMode(mode: 'normal' | 'bargeIn'): void {
     const vad = this.vadSession;
     if (!vad) return;
@@ -1960,7 +2025,9 @@ export class VoiceCallSession {
     if (next && changed) {
       this.resetSpeculativePartialProgress();
       const spec = this.speculativeTurn;
-      if (spec) this.trackDetached(this.discardSpeculativeTurn(spec));
+      // Serialize with the route chain so a final arriving right after mute
+      // waits for the speculative discard/cleanup instead of racing it.
+      if (spec) this.trackRoute(this.enqueueSpeculativeDiscard(spec));
     }
     if (next && changed && this.started && !this.disposed) {
       // Muting abandons any in-flight utterance without emitting a final.
@@ -1975,6 +2042,7 @@ export class VoiceCallSession {
           this.logger?.warn?.('voice STT cancel on mute failed', err);
         }
         this.clearUtteranceTimer();
+        this.utteranceStartedAt = undefined;
         this.resetInputCapture();
         this.emitSpeechEnd('server-vad', undefined, undefined, 'muted');
         if (this.vadSession) {
@@ -2024,17 +2092,24 @@ export class VoiceCallSession {
   }
 
   private trackRoute(promise: Promise<void>): void {
-    this.routeTasks.add(this.handleRouteFailure(promise));
+    const tracked = this.handleRouteFailure(promise).finally(() => {
+      this.routeTasks.delete(tracked);
+    });
+    this.routeTasks.add(tracked);
   }
 
   private trackDetached(promise: Promise<void>): void {
-    const tracked = promise.catch((err) => {
-      try {
-        this.logger?.error?.('voice background task failed', err);
-      } catch {
-        // ignore logger failure
-      }
-    });
+    const tracked = promise
+      .catch((err) => {
+        try {
+          this.logger?.error?.('voice background task failed', err);
+        } catch {
+          // ignore logger failure
+        }
+      })
+      .finally(() => {
+        this.detachedTasks.delete(tracked);
+      });
     this.detachedTasks.add(tracked);
   }
 
@@ -2101,6 +2176,13 @@ export class VoiceCallSession {
         classifyVoiceControlIntent(trimmed) === null &&
         isBackchannel(trimmed, this.deps.config.language)
       ) {
+        // During an active barge-in window let routeTranscript score the
+        // backchannel (false-barge metric/eval sample) and ignore it; outside
+        // that window a pure backchannel must not start a new Agent turn.
+        if (this.activeOrPendingBargeIn()) {
+          await this.routeTranscript(trimmed, utteranceId, meta);
+          return;
+        }
         this.setState('listening');
         this.armIdleTimer();
         return;
@@ -2138,12 +2220,22 @@ export class VoiceCallSession {
     spec.phase = 'adopting';
     if (audio) await this.saveHistoryAudio('user', spec.turnKey, audio);
     if (this.disposed) return false;
+    let confirmed: boolean | void = undefined;
     try {
-      await Promise.resolve(handle.confirmSpeculative?.(finalText));
+      confirmed = await Promise.resolve(handle.confirmSpeculative?.(finalText));
     } catch (err) {
       this.logger?.warn?.('voice speculative confirm failed', err);
     }
     if (this.disposed) return false;
+    if (confirmed === false) {
+      // The runner could not adopt this handle (e.g. it lost a session-busy
+      // race): drop it quietly and route the final through the normal path.
+      spec.phase = 'discarded';
+      if (this.speculativeTurn === spec) this.speculativeTurn = undefined;
+      spec.bufferedEvents.length = 0;
+      this.armIdleTimer();
+      return false;
+    }
 
     spec.phase = 'adopted';
     this.speculativeTurn = undefined;
@@ -2178,15 +2270,20 @@ export class VoiceCallSession {
     }
     const handle = spec.handle;
     if (handle) {
-      try {
-        await this.deps.turnRunner.abort(this.deps.sessionId);
-      } catch (err) {
-        this.logger?.warn?.('voice speculative abort failed', err);
-      }
-      try {
-        await Promise.resolve(handle.discardSpeculative?.());
-      } catch (err) {
-        this.logger?.warn?.('voice speculative discard cleanup failed', err);
+      if (handle.discardSpeculative) {
+        // Runner discard owns marking cancellation before the abort and the
+        // settle/cleanup rollback, so the final route queues behind it.
+        try {
+          await Promise.resolve(handle.discardSpeculative());
+        } catch (err) {
+          this.logger?.warn?.('voice speculative discard cleanup failed', err);
+        }
+      } else {
+        try {
+          await this.deps.turnRunner.abort(this.deps.sessionId);
+        } catch (err) {
+          this.logger?.warn?.('voice speculative abort failed', err);
+        }
       }
     }
     if (!this.disposed) this.armIdleTimer();
@@ -2829,6 +2926,7 @@ export class VoiceCallSession {
   private beginInputUtterance(): Buffer[] {
     if (this.inputRecording) return [];
     this.resetSpeculativePartialProgress();
+    this.utteranceStartedAt = Date.now();
     this.inputRecording = true;
     const initial = this.inputPrerollChunks;
     this.inputUtteranceChunks = initial;
@@ -2876,6 +2974,20 @@ export class VoiceCallSession {
       saved: false,
       scheduled: false,
     };
+  }
+
+  private handleSynthesizedFiller(text: string, pcm: Buffer): void {
+    if (this.disposed || !this.fillerCacheEligible()) return;
+    if (!isCatalogFillerPhrase(this.deps.config.language, text)) return;
+    try {
+      if (!isValidFillerPcm(pcm, this.fillerCache.maxClipBytes)) return;
+      const input = this.fillerClipKey(text);
+      const cacheKey = this.fillerCache.cacheKey(input);
+      this.fillerAudioCache.set(cacheKey, pcm);
+      this.fillerCache.store(input, pcm);
+    } catch (err) {
+      this.logger?.warn?.('voice filler cache store failed', { text, err });
+    }
   }
 
   private handleTtsAudioChunk(chunk: Buffer, item: { kind: string }): void {
@@ -2994,7 +3106,20 @@ export class VoiceCallSession {
     this.utteranceTimer = setTimeout(() => {
       this.utteranceTimer = undefined;
       this.logger?.debug?.('voice max utterance reached; finalizing');
-      this.forceEndUtterance();
+      if (this.pttActive) {
+        // A held PTT must be released too, otherwise the next VAD/PTT onset
+        // stays gated by pttActive.
+        this.endPushToTalk();
+        return;
+      }
+      if (this.serverVadActive) {
+        // Server VAD finalization owns serverSttOpen, capture, timer and VAD
+        // state; a raw endUtterance() would leave the utterance half-open.
+        this.resetSpeculativePartialProgress();
+        if (this.serverSttOpen) this.finalizeServerUtterance('max_utterance');
+        return;
+      }
+      this.finalizeClientUtterance();
     }, ms);
     this.utteranceTimer.unref?.();
   }

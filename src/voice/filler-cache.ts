@@ -24,6 +24,9 @@ export const FILLER_PCM_FORMAT = 'pcm_s16le';
 /** Hard ceiling for one filler clip; far above any catalog phrase. */
 export const DEFAULT_MAX_FILLER_CLIP_BYTES = 2 * 1024 * 1024;
 
+/** Bound on catalog phrases cached per filler key (the fixed catalog has at most 3). */
+export const MAX_FILLER_PHRASES_PER_KEY = 3;
+
 export interface FillerClipKey {
   /** Configured TTS provider id. */
   provider: string;
@@ -44,6 +47,12 @@ export interface FillerAudioCacheOptions {
   /** Override max clip size in bytes (mostly for tests). */
   maxClipBytes?: number;
   logger?: VoiceLogger;
+}
+
+export interface FillerClipCacheEntry {
+  input: FillerClipKey;
+  cacheKey: string;
+  pcm: Buffer;
 }
 
 /** Non-empty, whole-sample (even byte length) PCM16 within the size bound. */
@@ -153,6 +162,54 @@ export class FillerAudioCache {
     }
   }
 
+  /**
+   * Load up to `maxPhrases` cached clips for a set of phrase keys (normally
+   * every catalog phrase of one filler key). Inputs are deduped and bounded
+   * before touching disk; missing/corrupt entries are skipped like `load`.
+   */
+  loadMany(
+    inputs: readonly FillerClipKey[],
+    maxPhrases: number = MAX_FILLER_PHRASES_PER_KEY,
+  ): FillerClipCacheEntry[] {
+    const limit = resolvePhraseLimit(maxPhrases);
+    const seen = new Set<string>();
+    const entries: FillerClipCacheEntry[] = [];
+    let attempted = 0;
+    for (const input of inputs) {
+      if (attempted >= limit) break;
+      const cacheKey = fillerClipCacheKey(input);
+      if (seen.has(cacheKey)) continue;
+      seen.add(cacheKey);
+      attempted++;
+      const pcm = this.load(input);
+      if (pcm) entries.push({ input, cacheKey, pcm });
+    }
+    return entries;
+  }
+
+  /**
+   * Persist up to `maxPhrases` clips, each validated and written atomically
+   * through `store`. Returns how many clips were stored; never throws.
+   */
+  storeMany(
+    entries: readonly { input: FillerClipKey; pcm: Buffer }[],
+    maxPhrases: number = MAX_FILLER_PHRASES_PER_KEY,
+  ): number {
+    const limit = resolvePhraseLimit(maxPhrases);
+    const seen = new Set<string>();
+    let attempted = 0;
+    let stored = 0;
+    for (const entry of entries) {
+      if (attempted >= limit) break;
+      const cacheKey = fillerClipCacheKey(entry.input);
+      if (seen.has(cacheKey)) continue;
+      seen.add(cacheKey);
+      attempted++;
+      if (this.store(entry.input, entry.pcm)) stored++;
+    }
+    return stored;
+  }
+
   private removeCorrupt(filePath: string, reason: string): void {
     try {
       unlinkSync(filePath);
@@ -171,4 +228,10 @@ export class FillerAudioCache {
       // Temp file never existed or was already renamed/removed.
     }
   }
+}
+
+function resolvePhraseLimit(value: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : MAX_FILLER_PHRASES_PER_KEY;
 }

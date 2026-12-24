@@ -147,6 +147,12 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
     runtime.userMessageMetadata.voiceTurnId.trim().length > 0
       ? runtime.userMessageMetadata.voiceTurnId
       : undefined;
+  // Every assistant row of a speculative turn carries this internal marker so a
+  // discard can remove intermediates split by approval/question cards without
+  // affecting normal voice history (which keys reply audio off `voiceTurnId` on
+  // the final row only).
+  const speculativeTurnId =
+    runtime.userMessageMetadata?.speculative === true && voiceTurnId ? voiceTurnId : undefined;
 
   try {
     ensureSession(sessionKey);
@@ -619,6 +625,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
         if (batchImages.length > 0) meta.images = batchImages;
         if (batchFiles.length > 0) meta.files = batchFiles;
       }
+      if (speculativeTurnId) meta.speculativeTurnId = speculativeTurnId;
       // Summary of the work THIS row represents: durations and counts only, so
       // the history renders one collapsed line where the live activity strip
       // was. Every assistant row of a split turn carries its own segment — the
@@ -991,6 +998,7 @@ export async function persistMessages(opts: PersistMessagesOptions): Promise<voi
               if (batchImages.length > 0) meta.images = batchImages;
               if (batchFiles.length > 0) meta.files = batchFiles;
             }
+            if (speculativeTurnId) meta.speculativeTurnId = speculativeTurnId;
             // This row bypasses the group flush (no tool calls), so it takes its
             // own segment here — otherwise a turn that only thought, or one
             // that answered in prose after an approval, would lose its summary.

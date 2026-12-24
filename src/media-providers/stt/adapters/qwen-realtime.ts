@@ -445,6 +445,7 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
   private retireConnection(conn: SttConnection, closeSocket: boolean): void {
     conn.suppressOutput = true;
     this.clearTimers(conn);
+    this.partialText = '';
     if (this.conn === conn) this.conn = null;
     if (!conn.startSettled) {
       conn.startSettled = true;
@@ -668,6 +669,9 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     conn.failed = true;
     conn.failureError = err;
     this.clearTimers(conn);
+    // A retired connection's partial transcript must never leak into the
+    // next utterance on a fresh connection.
+    this.partialText = '';
     if (this.conn === conn) this.conn = null;
     const wasStarted = conn.started;
     if (!conn.startSettled) {
@@ -692,6 +696,7 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
   private handleConnectionClose(conn: SttConnection, code: number, reason: string): void {
     conn.closed = true;
     if (this.closed) return;
+    this.partialText = '';
     const wasStarted = conn.started;
     const hadActiveUtterance = conn.committed || conn.sentAudio || this.pcmBytes > 0;
     if (!conn.startSettled) {

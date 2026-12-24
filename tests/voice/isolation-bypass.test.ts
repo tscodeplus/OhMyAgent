@@ -141,9 +141,7 @@ describe('Alkove quiet-environment isolation bypass', () => {
     expect(outputs).toHaveLength(inputs.length);
     const outputSamples = outputs.map((pcm) => pcm.readInt16LE(0));
     // Bypass frames pass through raw (+10); processed frames are negated by the mock.
-    expect(outputSamples).toEqual([
-      10, 10, -8192, -8192, -10, -10, 10, 10, 10, -8192, -8192, -10,
-    ]);
+    expect(outputSamples).toEqual([10, 10, -8192, -8192, -10, -10, 10, 10, 10, -8192, -8192, -10]);
     const totalBytes = outputs.reduce((sum, pcm) => sum + pcm.length, 0);
     expect(totalBytes).toBe(FRAME_BYTES * inputs.length);
     const stats = session.getStats?.();

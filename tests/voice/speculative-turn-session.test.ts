@@ -110,6 +110,8 @@ class FakeSpeculativeTurnRunner implements VoiceTurnRunner {
   active = false;
   startTurnError?: unknown;
   steerResult = true;
+  confirmResult?: boolean | void;
+  discardHook?: () => Promise<void>;
   turnSeq = 0;
   readonly requests: VoiceTurnRequest[] = [];
   readonly turns: PendingTurn[] = [];
@@ -124,8 +126,12 @@ class FakeSpeculativeTurnRunner implements VoiceTurnRunner {
       resolve = res;
       reject = rej;
     });
-    const confirm = vi.fn();
+    const confirm = vi.fn(async () => this.confirmResult);
     const discard = vi.fn(async () => {
+      if (this.discardHook) await this.discardHook();
+      // Mirror WebUIVoiceTurnRunner: discard marks cancellation and owns the
+      // abort before cleanup.
+      await this.abort(req.sessionId);
       this.active = false;
     });
     this.requests.push(req);
@@ -263,6 +269,16 @@ describe('VoiceCallSession speculative turns', () => {
   });
 
   it('never starts speculative turns when disabled, muted, busy, pending approval, or too short', async () => {
+    const defaulted = makeSession({
+      latency: { speculativeDebounceMs: 10, speculativeMinChars: 4 },
+    });
+    await startCall(defaulted.session);
+    defaulted.sttProvider.session.emitPartial('帮我查一下明天的天气');
+    await settle(55);
+    defaulted.sttProvider.session.emitPartial('帮我查一下明天的天气');
+    await settle(30);
+    expect(defaulted.runner.startTurn).not.toHaveBeenCalled();
+
     const disabled = makeSession({
       latency: { speculativeTurn: false, speculativeDebounceMs: 10, speculativeMinChars: 4 },
     });
@@ -463,6 +479,59 @@ describe('VoiceCallSession speculative turns', () => {
     expect(back.runner.turns).toHaveLength(1);
     expect(back.ttsProvider.calls).toHaveLength(0);
     expect(back.session.getState()).toBe('listening');
+  });
+
+  it('falls back to steer when confirmSpeculative reports the handle is not adoptable', async () => {
+    const ctx = makeSession();
+    await startCall(ctx.session);
+    await startSpeculative(ctx);
+    ctx.runner.confirmResult = false;
+    const specTurn = ctx.runner.turns[0]!;
+    ctx.runner.emit({ type: 'turn_start' }, 0);
+    ctx.runner.emit({ type: 'text_delta', data: '不应播报。' }, 0);
+
+    ctx.sttProvider.session.emitFinal('帮我查一下明天的天气。', 'provider-final');
+    await vi.waitFor(() => expect(specTurn.confirm).toHaveBeenCalledTimes(1));
+    // Not adopted: no stale error replay, no speculative turn.start; the
+    // final routes through the active busy -> steer path with the full text.
+    await vi.waitFor(() => expect(ctx.runner.steer).toHaveBeenCalledTimes(1));
+    expect(ctx.runner.steer.mock.calls[0]?.[1]).toBe('帮我查一下明天的天气。');
+    expect(ctx.ws.messagesOfType('turn.start')).toHaveLength(0);
+    expect(ctx.ws.messagesOfType('error')).toHaveLength(0);
+    expect(ctx.ttsProvider.calls).toHaveLength(0);
+    // Clearing the unadoptable spec must not abort the winning turn.
+    expect(specTurn.discard).not.toHaveBeenCalled();
+  });
+
+  it('serializes mute discard before a following final route', async () => {
+    const ctx = makeSession();
+    let releaseDiscard!: () => void;
+    const discardGate = new Promise<void>((resolve) => {
+      releaseDiscard = resolve;
+    });
+    ctx.runner.discardHook = async () => {
+      await discardGate;
+    };
+    await startCall(ctx.session);
+    await startSpeculative(ctx);
+    const specTurn = ctx.runner.turns[0]!;
+    ctx.runner.emit({ type: 'turn_start' }, 0);
+    ctx.runner.emit({ type: 'text_delta', data: '旧回答。' }, 0);
+
+    // Mute abandons the speculative partial; the final that arrives while the
+    // discard cleanup is still pending must wait for it before starting.
+    await ctx.session.handleJson({ type: 'mute', muted: true });
+    ctx.sttProvider.session.emitFinal('帮我查一下后天的天气', 'provider-final-after-mute');
+    await vi.waitFor(() => expect(specTurn.discard).toHaveBeenCalledTimes(1));
+    await settle(25);
+    expect(ctx.runner.requests).toHaveLength(1);
+    expect(ctx.runner.steer).not.toHaveBeenCalled();
+
+    releaseDiscard();
+    await vi.waitFor(() => expect(ctx.runner.turns).toHaveLength(2));
+    expect(ctx.runner.requests[1]?.transcript).toBe('帮我查一下后天的天气');
+    expect(ctx.runner.requests[1]?.speculative).toBeUndefined();
+    expect(ctx.ttsProvider.calls).toHaveLength(0);
   });
 
   it('keeps busy -> steer fallback for a final when a speculative start raced a busy session', async () => {

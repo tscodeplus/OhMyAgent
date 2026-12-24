@@ -6,6 +6,12 @@ import type Database from 'better-sqlite3';
 import { generateId } from '../../shared/ids.js';
 import { MemoryRepository } from '../../memory/repositories/memory-repository.js';
 import { deleteSessionMessageFts } from '../../memory/fts.js';
+import { voiceAudioHistory, type VoiceAudioCleaner } from '../../voice/audio-history.js';
+
+export interface ProjectStoreDeps {
+  /** Override archived-clip cleanup (tests); defaults to `voiceAudioHistory`. */
+  audioHistory?: VoiceAudioCleaner;
+}
 
 export interface ProjectRow {
   id: string;
@@ -30,6 +36,7 @@ export interface UpdateProjectInput {
 
 export class ProjectStore {
   private db: Database.Database;
+  private readonly audioHistory: VoiceAudioCleaner;
   private stmt_insert: Database.Statement;
   private stmt_getById: Database.Statement;
   private stmt_list: Database.Statement;
@@ -37,8 +44,9 @@ export class ProjectStore {
   private stmt_delete: Database.Statement;
   private stmt_countSessions: Database.Statement;
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, deps: ProjectStoreDeps = {}) {
     this.db = db;
+    this.audioHistory = deps.audioHistory ?? voiceAudioHistory;
 
     // Ensure table exists
     db.exec(`
@@ -148,15 +156,25 @@ export class ProjectStore {
 
       return sessionResult.changes;
     });
+    let deletedSessions = 0;
     try {
-      const deletedSessions = cascade();
-      return {
-        deletedSessions,
-        deletedMemories,
-      };
+      deletedSessions = cascade();
     } finally {
-      this.db.exec('PRAGMA foreign_keys = ON');
+      try {
+        this.db.exec('PRAGMA foreign_keys = ON');
+      } catch {
+        /* the connection is closing; the pragma is per-connection anyway */
+      }
     }
+    // Archived voice clips are derived from the removed transcripts; delete
+    // them after the transaction commits, for every session the project owned.
+    for (const session of sessions) {
+      this.audioHistory.deleteSession(session.id);
+    }
+    return {
+      deletedSessions,
+      deletedMemories,
+    };
   }
 
   /**

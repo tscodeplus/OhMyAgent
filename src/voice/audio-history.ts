@@ -9,22 +9,15 @@
  *
  * The hashes keep user-controlled ids out of filesystem paths entirely and the
  * files are addressed only through the authenticated `/api/voice/audio` route.
+ *
+ * File I/O on the request path is asynchronous (promises / streaming); the
+ * synchronous `deleteSession` remains because it is invoked from synchronous
+ * session-deletion helpers and only removes a small hashed directory.
  */
 
 import { createHash } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { rmSync } from 'node:fs';
+import { mkdir, open, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { dataPath } from '../shared/agent-home.js';
 
@@ -48,6 +41,25 @@ export interface VoiceAudioInfo {
 
 export interface VoiceAudioHistoryWriter {
   save(input: VoiceAudioSaveInput): Promise<void> | void;
+}
+
+/** Minimal cleanup contract used by session-deletion helpers and tests. */
+export interface VoiceAudioCleaner {
+  deleteSession(sessionId: string): void;
+}
+
+/** Minimal async metadata reader used by history projection. */
+export interface VoiceAudioInfoReader {
+  readInfoAsync(
+    sessionId: string,
+    turnId: string,
+    role: VoiceAudioRole,
+  ): Promise<VoiceAudioInfo | undefined>;
+}
+
+export interface VoiceAudioClipLocation {
+  path: string;
+  size: number;
 }
 
 const WAV_HEADER_BYTES = 44;
@@ -86,11 +98,22 @@ export function voiceAudioUrl(sessionId: string, turnId: string, role: VoiceAudi
   return `/api/voice/audio?${qs.toString()}`;
 }
 
-export class VoiceAudioHistoryStore implements VoiceAudioHistoryWriter {
+export class VoiceAudioHistoryStore implements VoiceAudioHistoryWriter, VoiceAudioCleaner {
+  /**
+   * In-memory metadata mirror for clips saved or probed in this process.
+   * `peekInfo` serves rows rendered on a synchronous path without touching the
+   * filesystem; the async reader fills it from disk when needed.
+   */
+  private readonly infoCache = new Map<string, VoiceAudioInfo>();
+
   constructor(private readonly baseDir: () => string = () => dataPath('voice-history')) {}
 
   private sessionDir(sessionId: string): string {
     return join(this.baseDir(), sha(`session:${sessionId}`).slice(0, 24));
+  }
+
+  private cacheKey(sessionId: string, turnId: string, role: VoiceAudioRole): string {
+    return `${sessionId}\u0000${turnId}\u0000${role}`;
   }
 
   filePath(sessionId: string, turnId: string, role: VoiceAudioRole): string {
@@ -104,62 +127,95 @@ export class VoiceAudioHistoryStore implements VoiceAudioHistoryWriter {
     const channels = Math.max(1, Math.floor(input.channels ?? 1));
     const usable = input.pcm16le.length - (input.pcm16le.length % (2 * channels));
     if (usable <= 0 || !Number.isFinite(input.sampleRate) || input.sampleRate <= 0) return;
-    const wav = encodeWavPcm16(
-      input.pcm16le.subarray(0, usable),
-      Math.round(input.sampleRate),
-      channels,
-    );
+    const sampleRate = Math.round(input.sampleRate);
+    const wav = encodeWavPcm16(input.pcm16le.subarray(0, usable), sampleRate, channels);
     const target = this.filePath(input.sessionId, input.turnId, input.role);
-    mkdirSync(dirname(target), { recursive: true });
+    await mkdir(dirname(target), { recursive: true });
     const tmp = `${target}.${process.pid}-${Date.now()}.tmp`;
-    writeFileSync(tmp, wav);
+    await writeFile(tmp, wav);
     try {
-      renameSync(tmp, target);
+      await rename(tmp, target);
     } catch {
       // Windows cannot rename over an existing file; overwrite in place.
       try {
-        unlinkSync(tmp);
+        await unlink(tmp);
       } catch {
         /* tmp already gone */
       }
-      writeFileSync(target, wav);
+      await writeFile(target, wav);
     }
+    this.infoCache.set(
+      this.cacheKey(input.sessionId, input.turnId, input.role),
+      this.buildInfo(input.sessionId, input.turnId, input.role, sampleRate, channels, usable),
+    );
   }
 
-  /** Sync lookup used by history projection and the audio route. */
-  readInfo(sessionId: string, turnId: string, role: VoiceAudioRole): VoiceAudioInfo | undefined {
+  private buildInfo(
+    sessionId: string,
+    turnId: string,
+    role: VoiceAudioRole,
+    sampleRate: number,
+    channels: number,
+    dataBytes: number,
+  ): VoiceAudioInfo {
+    return {
+      url: voiceAudioUrl(sessionId, turnId, role),
+      role,
+      durationMs: Math.round((dataBytes / (sampleRate * channels * 2)) * 1000),
+      sampleRate,
+    };
+  }
+
+  /** Async metadata lookup for the transcript projection and audio route. */
+  async readInfoAsync(
+    sessionId: string,
+    turnId: string,
+    role: VoiceAudioRole,
+  ): Promise<VoiceAudioInfo | undefined> {
     const path = this.filePath(sessionId, turnId, role);
-    if (!existsSync(path)) return undefined;
     try {
-      const size = statSync(path).size;
-      if (size <= WAV_HEADER_BYTES) return undefined;
-      const header = Buffer.alloc(WAV_HEADER_BYTES);
-      const fd = openSync(path, 'r');
+      const handle = await open(path, 'r');
       try {
-        readSync(fd, header, 0, WAV_HEADER_BYTES, 0);
+        const metadata = await handle.stat();
+        if (metadata.size <= WAV_HEADER_BYTES) return undefined;
+        const header = Buffer.alloc(WAV_HEADER_BYTES);
+        await handle.read(header, 0, WAV_HEADER_BYTES, 0);
+        const channels = Math.max(1, header.readUInt16LE(22) || 1);
+        const sampleRate = header.readUInt32LE(24) || 16000;
+        const dataBytes = Math.max(0, metadata.size - WAV_HEADER_BYTES);
+        const info = this.buildInfo(sessionId, turnId, role, sampleRate, channels, dataBytes);
+        this.infoCache.set(this.cacheKey(sessionId, turnId, role), info);
+        return info;
       } finally {
-        closeSync(fd);
+        await handle.close();
       }
-      const channels = Math.max(1, header.readUInt16LE(22) || 1);
-      const sampleRate = header.readUInt32LE(24) || 16000;
-      const dataBytes = Math.max(0, size - WAV_HEADER_BYTES);
-      const durationMs = Math.round((dataBytes / (sampleRate * channels * 2)) * 1000);
-      return {
-        url: voiceAudioUrl(sessionId, turnId, role),
-        role,
-        durationMs,
-        sampleRate,
-      };
     } catch {
       return undefined;
     }
   }
 
-  readBytes(sessionId: string, turnId: string, role: VoiceAudioRole): Buffer | undefined {
+  /**
+   * Cached metadata only — never touches the filesystem. Used by synchronous
+   * projections (search context) so a cold clip cannot block the event loop.
+   */
+  peekInfo(sessionId: string, turnId: string, role: VoiceAudioRole): VoiceAudioInfo | undefined {
+    return this.infoCache.get(this.cacheKey(sessionId, turnId, role));
+  }
+
+  /**
+   * Async stat for the streaming audio route: returns the path and byte size
+   * of a servable clip, or undefined when missing/empty.
+   */
+  async probeAudio(
+    sessionId: string,
+    turnId: string,
+    role: VoiceAudioRole,
+  ): Promise<VoiceAudioClipLocation | undefined> {
     const path = this.filePath(sessionId, turnId, role);
-    if (!existsSync(path)) return undefined;
     try {
-      return readFileSync(path);
+      const metadata = await stat(path);
+      if (!metadata.isFile() || metadata.size <= WAV_HEADER_BYTES) return undefined;
+      return { path, size: metadata.size };
     } catch {
       return undefined;
     }
@@ -170,6 +226,10 @@ export class VoiceAudioHistoryStore implements VoiceAudioHistoryWriter {
       rmSync(this.sessionDir(sessionId), { recursive: true, force: true });
     } catch {
       /* best effort cleanup */
+    }
+    const prefix = `${sessionId}\u0000`;
+    for (const key of this.infoCache.keys()) {
+      if (key.startsWith(prefix)) this.infoCache.delete(key);
     }
   }
 }

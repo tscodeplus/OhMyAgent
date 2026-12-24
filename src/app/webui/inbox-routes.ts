@@ -185,7 +185,7 @@ export function registerInboxRoutes(
     const limit = parseLimit(limitParam);
     const before = parseBefore(beforeParam);
 
-    const { messages, hasMore } = loadSessionMessages(db, sid, {
+    const { messages, hasMore } = await loadSessionMessages(db, sid, {
       limit,
       before,
       beforeId: parseBeforeId(beforeIdParam),
@@ -228,10 +228,10 @@ export function registerInboxRoutes(
     return reply.send({ ok: true, title: normalized });
   });
 
-  // Delete a conversation: its messages, tool runs, episodes, approvals and
-  // session-scoped memories go with it (see deleteSessionCascade). Refused while
-  // a turn is running, because the persister would write into a row that no
-  // longer exists.
+  // Delete a conversation: its messages, tool runs, episodes, approvals,
+  // session-scoped memories and archived voice clips go with it (see
+  // deleteSessionCascade). Refused while a turn is running, because the
+  // persister would write into a row that no longer exists.
   app.delete('/api/inbox/:sid', async (request, reply) => {
     const { sid } = request.params as { sid: string };
 

@@ -283,8 +283,9 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     if (this.closed || this.openingPromise) return;
     const promise = this.openTask();
     promise.catch((err: unknown) => {
-      this.pendingFrames = [];
       if (this.closed) return;
+      // Keep pendingFrames / endAfterStart: the next pushPcm retries the open
+      // and flushes speech that arrived while the handshake failed.
       this.emitError(toError(err));
     });
   }

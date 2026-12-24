@@ -197,7 +197,6 @@
     "seek": "拖动语音进度",
     "panelTitle": "语音通话",
     "backToChat": "切换到聊天",
-    "chatShort": "聊天",
     "returnToCall": "返回语音通话",
     "dismiss": "关闭",
     "status": {
@@ -222,18 +221,24 @@
       "tts_error": "语音合成出错，回复会显示在聊天中",
       "agent_error": "处理消息时出错",
       "provider_error": "语音服务暂时不可用",
-      "busy": "当前会话正在通话中"
+      "busy": "当前会话正在通话中",
+      "unauthorized": "语音连接未授权，请检查登录状态",
+      "call_not_found": "语音通话已不存在",
+      "call_not_resumable": "语音通话无法恢复",
+      "call_already_active": "当前会话已有通话进行中",
+      "rate_limited": "语音通话尝试过于频繁，请稍后再试",
+      "voice_disabled": "语音通话未启用",
+      "voice_unavailable": "语音服务暂时不可用"
     },
     "pushToTalk": "按住说话",
     "pushToTalkOn": "按住说话已开启",
-    "pushToTalkOff": "自动语音检测",
     "holdToTalk": "按住说话",
     "releaseToSend": "松开发送",
     "foregroundWarning": "通话期间请保持此页面在前台",
     "audioInterrupted": "音频已暂停，点击恢复",
     "resumeAudio": "恢复音频",
     "reconnect": "重新连接",
-    "audioPausedTitle": "音频中断"
+    "retry": "重试"
   },
   "project": {
     "defaultName": "默认空间",

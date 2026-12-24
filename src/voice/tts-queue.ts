@@ -41,6 +41,8 @@ export interface TtsQueueOptions {
   onFirstAudioChunk?: (item: TtsQueueItem) => void;
   /** Fired for every PCM chunk sent (used to archive reply audio for history). */
   onAudioChunk?: (chunk: Buffer, item: TtsQueueItem) => void;
+  /** Fired with the full PCM of a live-synthesized filler (not cached clips). */
+  onSynthesizedFiller?: (item: TtsQueueItem, pcm: Buffer) => void;
 }
 
 interface TtsStreamLike {
@@ -50,6 +52,7 @@ interface TtsStreamLike {
 
 const DEFAULT_HIGH_WATER_BYTES = 512 * 1024;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_CAPTURED_FILLER_BYTES = 2 * 1024 * 1024;
 
 async function* singleTextIterable(text: string): AsyncIterable<string> {
   yield text;
@@ -128,6 +131,7 @@ export class TtsQueue {
   private readonly onAudioStart?: (item: TtsQueueItem) => void;
   private readonly onFirstAudioChunk?: (item: TtsQueueItem) => void;
   private readonly onAudioChunk?: (chunk: Buffer, item: TtsQueueItem) => void;
+  private readonly onSynthesizedFiller?: (item: TtsQueueItem, pcm: Buffer) => void;
 
   private voice?: string;
   private sampleRate: number;
@@ -159,6 +163,7 @@ export class TtsQueue {
     this.onAudioStart = options.onAudioStart;
     this.onFirstAudioChunk = options.onFirstAudioChunk;
     this.onAudioChunk = options.onAudioChunk;
+    this.onSynthesizedFiller = options.onSynthesizedFiller;
   }
 
   get format(): AudioFormat {
@@ -283,6 +288,15 @@ export class TtsQueue {
     if (!open) return;
     this.answerSource = undefined;
     open.source.close();
+  }
+
+  /** Close and clear the answer text source only when it belongs to `item`. */
+  private closeAnswerSourceFor(item: TtsQueueItem): void {
+    if (this.answerSource?.item !== item) return;
+    const open = this.answerSource;
+    this.answerSource = undefined;
+    open.source.close();
+    item.textSource = undefined;
   }
 
   /** Answer text arrived: drop queued fillers (and cancel a filler playout). */
@@ -432,6 +446,12 @@ export class TtsQueue {
             continue;
           }
           this.active = { item, stream };
+          const captureFiller = Boolean(
+            this.onSynthesizedFiller && item.kind === 'filler' && !item.pcm,
+          );
+          const fillerChunks: Buffer[] = [];
+          let fillerBytes = 0;
+          let fillerOverflow = false;
           for await (const rawChunk of stream.chunks) {
             if (this.disposed || gen !== this.generation) break;
             const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
@@ -441,6 +461,16 @@ export class TtsQueue {
             announceStart();
             this.safeSendBinary(chunk);
             this.notifyAudioChunk(chunk, item);
+            if (captureFiller) {
+              if (fillerBytes + chunk.length > MAX_CAPTURED_FILLER_BYTES) {
+                fillerOverflow = true;
+                fillerChunks.length = 0;
+              } else {
+                const copy = Buffer.from(chunk);
+                fillerChunks.push(copy);
+                fillerBytes += copy.length;
+              }
+            }
             if (!firstChunkSent) {
               firstChunkSent = true;
               try {
@@ -451,6 +481,13 @@ export class TtsQueue {
             }
           }
           if (!this.disposed && gen === this.generation) {
+            if (captureFiller && !fillerOverflow && fillerBytes > 0) {
+              try {
+                this.onSynthesizedFiller?.(item, Buffer.concat(fillerChunks, fillerBytes));
+              } catch (cbErr) {
+                this.logger?.warn?.('voice TTS filler cache callback failed', cbErr);
+              }
+            }
             this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
           }
         } catch (err) {
@@ -460,19 +497,13 @@ export class TtsQueue {
           } catch (cbErr) {
             this.logger?.warn?.('voice TTS error callback failed', cbErr);
           }
-          if (this.answerSource?.item === item) {
-            this.answerSource = undefined;
-            item.textSource = undefined;
-          }
+          this.closeAnswerSourceFor(item);
           if (!this.disposed && gen === this.generation) {
             this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
           }
         } finally {
           if (this.active?.item.segmentId === item.segmentId) this.active = undefined;
-          if (this.answerSource?.item === item) {
-            this.answerSource.source.close();
-            this.answerSource = undefined;
-          }
+          this.closeAnswerSourceFor(item);
         }
       }
     } catch (err) {
@@ -497,33 +528,43 @@ export class TtsQueue {
     let waited = 0;
     for (;;) {
       if (this.disposed || gen !== this.generation) return false;
-      while (this.playbackPaused) {
-        if (this.disposed || gen !== this.generation) return false;
+      if (this.playbackPaused) {
+        // An abandoned/paused client must not stall the provider stream
+        // forever: paused time counts against the same backpressure budget.
+        if (waited >= this.maxBackpressureWaitMs) {
+          return this.dropBackpressureSegment(0, true);
+        }
         await sleep(this.pollIntervalMs);
+        waited += this.pollIntervalMs;
+        continue;
       }
-      if (this.disposed || gen !== this.generation) return false;
       const buffered = this.getBufferedAmount?.() ?? 0;
       if (buffered <= this.highWaterBytes) return true;
       if (buffered >= this.maxBytes || waited >= this.maxBackpressureWaitMs) {
-        const segmentId = this.active?.item.segmentId;
-        this.logger?.warn?.('voice TTS backpressure: dropping segment', {
-          buffered,
-          segmentId,
-        });
-        const stream = this.active?.stream;
-        this.generation++;
-        this.active = undefined;
-        try {
-          stream?.cancel();
-        } catch {
-          // ignore cancel failure
-        }
-        this.safeSendJson(segmentId ? { type: 'audio.flush', segmentId } : { type: 'audio.flush' });
-        return false;
+        return this.dropBackpressureSegment(buffered, false);
       }
       await sleep(this.pollIntervalMs);
       waited += this.pollIntervalMs;
     }
+  }
+
+  private dropBackpressureSegment(buffered: number, paused: boolean): false {
+    const segmentId = this.active?.item.segmentId;
+    this.logger?.warn?.('voice TTS backpressure: dropping segment', {
+      buffered,
+      segmentId,
+      ...(paused ? { paused: true } : {}),
+    });
+    const stream = this.active?.stream;
+    this.generation++;
+    this.active = undefined;
+    try {
+      stream?.cancel();
+    } catch (err) {
+      this.logger?.warn?.('voice TTS cancel failed', err);
+    }
+    this.safeSendJson(segmentId ? { type: 'audio.flush', segmentId } : { type: 'audio.flush' });
+    return false;
   }
 
   private safeSendJson(msg: VoiceServerMessage): void {

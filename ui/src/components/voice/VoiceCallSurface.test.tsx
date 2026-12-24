@@ -143,4 +143,117 @@ describe('VoiceCallSurface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     expect(onReconnect).toHaveBeenCalledTimes(1);
   });
+
+  it('renders a static idle orb and retry/hang-up affordances on idle errors as appropriate', () => {
+    const onStart = vi.fn();
+    const onHangup = vi.fn();
+    const onReconnect = vi.fn();
+    const { rerender } = renderSurface({
+      status: 'idle',
+      voiceState: null,
+      error: { code: 'mic_denied' },
+      onStart,
+      onHangup,
+      onReconnect,
+    });
+    const orb = screen.getByRole('img', { name: 'Not connected' });
+    expect(orb).toHaveAttribute('data-state', 'idle');
+    expect(orb.className).toContain('voice-orb--idle');
+    expect(screen.queryByRole('button', { name: 'Hang up' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onStart).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <VoiceCallSurface
+        status="idle"
+        voiceState={null}
+        muted={false}
+        error={{ code: 'connection_lost' }}
+        onToggleMute={vi.fn()}
+        onHangup={onHangup}
+        onDismissError={vi.fn()}
+        onBackToChat={vi.fn()}
+        onReconnect={onReconnect}
+        onStart={onStart}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Hang up' }));
+    expect(onHangup).toHaveBeenCalledTimes(1);
+
+    // Non-retryable errors stay informational (no Start action).
+    rerender(
+      <VoiceCallSurface
+        status="idle"
+        voiceState={null}
+        muted={false}
+        error={{ code: 'insecure_context' }}
+        onToggleMute={vi.fn()}
+        onHangup={onHangup}
+        onDismissError={vi.fn()}
+        onBackToChat={vi.fn()}
+        onStart={onStart}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('keeps push-to-talk accessible and resilient: aria-pressed, hidden decorative orb, capture guard and blur/lost-capture release', () => {
+    const onPttStart = vi.fn();
+    const onPttEnd = vi.fn();
+    const { rerender } = renderSurface({
+      pushToTalk: true,
+      pttActive: false,
+      onPttStart,
+      onPttEnd,
+    });
+    const hold = screen.getByRole('button', { name: 'Hold to talk' });
+    expect(hold).toHaveAttribute('aria-pressed', 'false');
+    const nestedOrb = hold.querySelector('.voice-orb');
+    expect(nestedOrb).toHaveAttribute('aria-hidden', 'true');
+    expect(nestedOrb).not.toHaveAttribute('role');
+
+    // setPointerCapture can throw on some devices; the hold must still start.
+    Object.defineProperty(hold, 'setPointerCapture', {
+      configurable: true,
+      value: () => {
+        throw new Error('capture unavailable');
+      },
+    });
+    expect(() => fireEvent.pointerDown(hold, { pointerId: 1 })).not.toThrow();
+    expect(onPttStart).toHaveBeenCalledTimes(1);
+    fireEvent(hold, new Event('lostpointercapture', { bubbles: true }));
+    expect(onPttEnd).toHaveBeenCalledTimes(1);
+    fireEvent.blur(hold);
+    expect(onPttEnd).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <VoiceCallSurface
+        status="active"
+        voiceState="listening"
+        muted={false}
+        error={null}
+        onToggleMute={vi.fn()}
+        onHangup={vi.fn()}
+        onDismissError={vi.fn()}
+        onBackToChat={vi.fn()}
+        pushToTalk
+        pttActive
+        onPttStart={onPttStart}
+        onPttEnd={onPttEnd}
+      />,
+    );
+    const held = screen.getByRole('button', { name: 'Release to send' });
+    expect(held).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('allows resuming interrupted audio from pointerdown as well as click', () => {
+    const onResumeAudio = vi.fn();
+    renderSurface({ audioInterrupted: true, onResumeAudio });
+    const resume = screen.getByRole('button', { name: 'Resume audio' });
+    fireEvent.pointerDown(resume, { pointerId: 1 });
+    expect(onResumeAudio).toHaveBeenCalledTimes(1);
+    fireEvent.click(resume);
+    expect(onResumeAudio).toHaveBeenCalledTimes(2);
+  });
 });

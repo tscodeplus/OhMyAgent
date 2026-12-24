@@ -19,6 +19,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import {
   SessionBusyError,
   SpeculativeTurnCancelledError,
+  TURN_SETTLE_GRACE_MS,
   type AgentService,
   type SpeculativeTurnControl,
 } from '../agent/agent-service.js';
@@ -71,41 +72,65 @@ export interface WebUIVoiceTurnRunnerDeps {
 interface ActiveTurn {
   turnId: string;
   done: Promise<void>;
+  /** Present for speculative turns so ownership can reject busy/discarded ones. */
+  speculative?: SpeculativeTurnState;
 }
 
 interface SpeculativeTurnState {
   confirmed: boolean;
   discarded: boolean;
+  /** Set when execute() lost a session-busy race: nothing ran for this handle. */
+  busy?: boolean;
   finished: boolean;
   broadcasted: boolean;
   completionStatus: 'complete' | 'error';
   bufferedHubEvents: ChatStreamEvent[];
+  /** Row ids of approval/question cards created during this speculative turn. */
+  cardRowIds: Set<string>;
   control: SpeculativeTurnControl;
   metadata?: Record<string, unknown>;
   finalTranscript?: string;
   clientMsgId: string;
   turnKey: string;
-  startedAt: number;
 }
 
-/** Upper bound for waiting on runTurn to settle after the caller aborted it. */
-const SPECULATIVE_DISCARD_SETTLE_MS = 1500;
+/**
+ * Upper bound for waiting on runTurn to settle after the caller aborted it.
+ * Matches AgentService's abort settle grace (plus a small margin for the
+ * post-abort persistence/done handlers) so rollback does not time out early.
+ */
+const SPECULATIVE_DISCARD_SETTLE_MS = TURN_SETTLE_GRACE_MS + 1_000;
 
-function waitForSettle(promise: Promise<void>, ms: number): Promise<void> {
+function waitForSettle(promise: Promise<void>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), ms);
     timer.unref?.();
     void promise.then(
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
+      () => finish(true),
+      () => finish(true),
     );
   });
+}
+
+function cardRowIdFromEvent(evt: Record<string, unknown>): string | undefined {
+  const str = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.length > 0 ? value : undefined;
+  if (evt.type === 'approval_required') {
+    const id = str(evt.approvalId) ?? str(evt.requestId) ?? str(evt.approval_id);
+    return id ? `approval-${id}` : undefined;
+  }
+  if (evt.type === 'user_question') {
+    const id = str(evt.requestId) ?? str(evt.request_id);
+    return id ? `question-${id}` : undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -156,15 +181,19 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
           broadcasted: false,
           completionStatus: 'complete',
           bufferedHubEvents: [],
+          cardRowIds: new Set<string>(),
           control: { cancelled: false },
           clientMsgId,
           turnKey: voiceTurnKey(req.callId, req.utteranceId),
-          startedAt: Date.now(),
         }
       : undefined;
 
     const publish = (evt: Record<string, unknown>): void => {
       if (speculativeState?.discarded) return;
+      if (speculativeState) {
+        const cardRowId = cardRowIdFromEvent(evt);
+        if (cardRowId) speculativeState.cardRowIds.add(cardRowId);
+      }
       if (speculativeState && !speculativeState.confirmed) {
         speculativeState.bufferedHubEvents.push(evt as ChatStreamEvent);
       } else {
@@ -244,7 +273,11 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       speculativeState,
     });
 
-    const active: ActiveTurn = { turnId, done };
+    const active: ActiveTurn = {
+      turnId,
+      done,
+      ...(speculativeState ? { speculative: speculativeState } : {}),
+    };
     this.activeTurns.set(sessionId, active);
     // Clean up tracking once settled. runTurn logs and resolves its failures,
     // and the rejection handler keeps even an unexpected failure from becoming
@@ -258,8 +291,11 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
 
     const handle: VoiceTurnHandle = { turnId, done };
     if (speculativeState) {
-      handle.confirmSpeculative = async (finalTranscript?: string): Promise<void> => {
-        if (speculativeState.discarded || speculativeState.confirmed) return;
+      handle.confirmSpeculative = async (finalTranscript?: string): Promise<boolean | void> => {
+        // A discarded or busy-lost speculative turn is not adoptable: return
+        // false so the final routes through the normal busy -> steer fallback.
+        if (speculativeState.discarded) return false;
+        if (speculativeState.confirmed) return;
         speculativeState.confirmed = true;
         speculativeState.finalTranscript = finalTranscript?.trim() || undefined;
         try {
@@ -289,9 +325,25 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         } catch (err) {
           this.deps.logger?.warn({ err }, '[voice] stream hub discard failed');
         }
-        // The caller aborted the turn; wait briefly for runTurn to settle so
-        // its persisted rows and runtime state are cleaned in one place.
-        await waitForSettle(done, SPECULATIVE_DISCARD_SETTLE_MS);
+        // Mark cancellation before aborting so AgentService exits as a
+        // speculative cancellation (no partial persist / error card) when the
+        // turn had not reached the model yet. Run abort alongside the settle
+        // wait (AgentService.abort itself waits up to TURN_SETTLE_GRACE_MS) so
+        // rollback aligns with that grace instead of timing out at 1500ms or
+        // stacking two full grace periods.
+        const abortTask = speculativeState.finished
+          ? Promise.resolve()
+          : this.abort(sessionId).catch((err) => {
+              this.deps.logger?.warn({ err, sessionId }, '[voice] speculative abort failed');
+            });
+        const settled = await waitForSettle(done, SPECULATIVE_DISCARD_SETTLE_MS);
+        await abortTask;
+        if (!settled) {
+          this.deps.logger?.warn(
+            { sessionId, turnId },
+            '[voice] speculative turn did not settle within discard grace',
+          );
+        }
         try {
           this.cleanupSpeculativePersistence(sessionId, speculativeState);
         } catch (err) {
@@ -301,7 +353,13 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
           const svc = this.deps.agentService as unknown as {
             discardSpeculativeTurn?: (id: string) => boolean;
           };
-          svc.discardSpeculativeTurn?.(sessionId);
+          const rolledBack = svc.discardSpeculativeTurn?.(sessionId);
+          if (rolledBack === false) {
+            this.deps.logger?.warn(
+              { sessionId, turnId, settled },
+              '[voice] speculative runtime rollback was skipped (still active)',
+            );
+          }
         } catch (err) {
           this.deps.logger?.warn({ err, sessionId }, '[voice] speculative runtime rollback failed');
         }
@@ -330,10 +388,15 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
   }
 
   private ownsActiveTurn(sessionId: string): boolean {
-    if (this.activeTurns.has(sessionId)) return true;
-    // No tracked voice turn: if an Agent turn is active it belongs to another
-    // channel. When nothing is active, let steer() report that to the caller.
-    return !this.deps.agentService.isTurnActive?.(sessionId);
+    const active = this.activeTurns.get(sessionId);
+    if (!active) return false;
+    if (active.speculative && (active.speculative.discarded || active.speculative.busy)) {
+      // The speculative turn lost its session or was discarded: steering the
+      // message would either hit another channel's turn or leak into the next
+      // turn's queue.
+      return false;
+    }
+    return true;
   }
 
   async abort(sessionId: string): Promise<void> {
@@ -343,7 +406,10 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
   }
 
   isTurnActive(sessionId: string): boolean {
-    if (this.activeTurns.has(sessionId)) return true;
+    const active = this.activeTurns.get(sessionId);
+    if (active && !(active.speculative?.discarded || active.speculative?.busy)) {
+      return true;
+    }
     return this.deps.agentService.isTurnActive?.(sessionId) ?? false;
   }
 
@@ -506,10 +572,14 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         // turn on this session until the retention window expired.
         hubTurn?.discard();
         if (speculativeState) {
-          // A speculative partial must not steer on its own: let the final
-          // route through the normal busy -> steer fallback with the full text.
+          // A speculative partial must not steer on its own and must not replay
+          // an error through adoption: mark the handle unconfirmable so the
+          // final takes the normal busy -> steer fallback with the full text.
+          speculativeState.busy = true;
+          speculativeState.discarded = true;
+          speculativeState.control.cancelled = true;
+          speculativeState.bufferedHubEvents.length = 0;
           completionStatus = 'error';
-          publish({ type: 'error', error: 'Session busy and could not be steered' });
         } else {
           let steered = false;
           try {
@@ -573,10 +643,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     }
   }
 
-  private broadcastSpeculativeComplete(
-    sessionId: string,
-    state: SpeculativeTurnState,
-  ): void {
+  private broadcastSpeculativeComplete(sessionId: string, state: SpeculativeTurnState): void {
     if (state.broadcasted || state.discarded) return;
     state.broadcasted = true;
     this.broadcastTurnComplete(sessionId, state.completionStatus);
@@ -603,12 +670,13 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       } catch {
         /* ignore malformed metadata */
       }
-      const isTurnRow =
+      // Only the provisional row written for this voice turn is confirmed:
+      // its id is the turn key and/or its metadata carries this turn's
+      // voiceTurnId plus the provisional speculative marker.
+      const isProvisional =
         row.id === state.clientMsgId ||
-        meta.voiceTurnId === state.turnKey ||
-        meta.speculative === true;
-      if (!isTurnRow) continue;
-      if (row.id !== state.clientMsgId && meta.speculative !== true) continue;
+        (meta.voiceTurnId === state.turnKey && meta.speculative === true);
+      if (!isProvisional) continue;
       const nextMeta = { ...meta };
       delete nextMeta.speculative;
       const updates: { content?: string; metadata?: string | null } = {
@@ -619,22 +687,20 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     }
   }
 
-  /** Delete persisted rows written by a discarded speculative turn. */
-  private cleanupSpeculativePersistence(
-    sessionId: string,
-    state: SpeculativeTurnState,
-  ): void {
+  /**
+   * Delete persisted rows written by a discarded speculative turn.
+   *
+   * Rows are matched strictly by ownership of this voice turn (provisional
+   * user id, metadata.voiceTurnId, or card ids emitted during the turn) — a
+   * created_at window would also delete overlapping turns' assistant/card rows.
+   */
+  private cleanupSpeculativePersistence(sessionId: string, state: SpeculativeTurnState): void {
     const db = this.deps.db;
     if (!db) return;
     const repo = new MessageRepository(db);
     const rows = db
-      .prepare('SELECT id, role, created_at, metadata FROM messages WHERE session_id = ?')
-      .all(sessionId) as Array<{
-      id: string;
-      role: string;
-      created_at: number | string | null;
-      metadata: string | null;
-    }>;
+      .prepare('SELECT id, metadata FROM messages WHERE session_id = ?')
+      .all(sessionId) as Array<{ id: string; metadata: string | null }>;
     for (const row of rows) {
       let meta: Record<string, unknown> = {};
       try {
@@ -642,14 +708,11 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       } catch {
         /* ignore malformed metadata */
       }
-      const createdAt = Number(row.created_at);
-      const inWindow = Number.isFinite(createdAt) && createdAt >= state.startedAt;
-      const isCard = row.id.startsWith('approval-') || row.id.startsWith('question-');
       const belongs =
         row.id === state.clientMsgId ||
         meta.voiceTurnId === state.turnKey ||
-        meta.speculative === true ||
-        (inWindow && (row.role === 'assistant' || isCard));
+        meta.speculativeTurnId === state.turnKey ||
+        state.cardRowIds.has(row.id);
       if (!belongs) continue;
       repo.delete(row.id);
     }

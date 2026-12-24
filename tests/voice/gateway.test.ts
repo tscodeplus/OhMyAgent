@@ -373,14 +373,21 @@ describe('WebUIVoiceTurnRunner', () => {
     db.close();
   });
 
-  it('delegates steer, abort and resolveUserQuestion to AgentService', async () => {
-    const { db, projectStore } = makeProjectStore();
+  it('delegates steer, abort and resolveUserQuestion to AgentService for an owned turn', async () => {
+    const { db, projectStore, projectId } = makeProjectStore();
     const rejectPendingApprovals = vi.fn(() => 0);
     const rejectPendingQuestions = vi.fn(() => 0);
     const steer = vi.fn(() => true);
     const abort = vi.fn(async () => undefined);
     const resolveUserQuestion = vi.fn(() => true);
+    let releaseExecute: (() => void) | undefined;
     const agentService = makeAgentService({
+      execute: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseExecute = resolve;
+          }),
+      ),
       rejectPendingApprovals,
       rejectPendingQuestions,
       steer,
@@ -395,6 +402,19 @@ describe('WebUIVoiceTurnRunner', () => {
       getConfig: () => makeConfig(),
     });
 
+    // Ownership requires an in-flight voice turn; an idle session must not
+    // accept a steer that would leak into the next turn.
+    expect(runner.steer('sess-1', 'more detail', 'client-msg-1')).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
+
+    const handle = await runner.startTurn({
+      sessionId: 'sess-1',
+      projectId,
+      callId: 'call-delegate',
+      utteranceId: 'utt-delegate',
+      transcript: 'start',
+      onEvent: vi.fn(),
+    });
     expect(runner.steer('sess-1', 'more detail', 'client-msg-1')).toBe(true);
     expect(rejectPendingApprovals).toHaveBeenCalledWith('sess-1', 'steered');
     expect(steer).toHaveBeenCalledWith('sess-1', 'more detail', 'client-msg-1');
@@ -406,6 +426,9 @@ describe('WebUIVoiceTurnRunner', () => {
 
     expect(runner.resolveUserQuestion('sess-1', 'question-1', 'a')).toBe(true);
     expect(resolveUserQuestion).toHaveBeenCalledWith('question-1', 'a');
+    releaseExecute?.();
+    await handle.done;
+    await Promise.resolve();
     expect(runner.isTurnActive('sess-1')).toBe(false);
     db.close();
   });

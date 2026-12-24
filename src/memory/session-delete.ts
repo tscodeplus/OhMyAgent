@@ -20,17 +20,25 @@
 
 import type Database from 'better-sqlite3';
 import { deleteSessionMessageFts } from './fts.js';
+import { voiceAudioHistory, type VoiceAudioCleaner } from '../voice/audio-history.js';
 
 export interface DeletedSessionSummary {
   /** Messages removed with the session (0 for an empty conversation). */
   messages: number;
 }
 
+export interface DeleteSessionDeps {
+  /** Override archived-clip cleanup (tests); defaults to `voiceAudioHistory`. */
+  audioHistory?: VoiceAudioCleaner;
+}
+
 export function deleteSessionCascade(
   db: Database.Database,
   sessionId: string,
+  deps: DeleteSessionDeps = {},
 ): DeletedSessionSummary {
   db.exec('PRAGMA foreign_keys = OFF');
+  let summary: DeletedSessionSummary;
   try {
     const run = db.transaction((): DeletedSessionSummary => {
       db.prepare(
@@ -48,7 +56,7 @@ export function deleteSessionCascade(
       deleteSessionMessageFts(db, sessionId);
       return { messages: messages.changes };
     });
-    return run();
+    summary = run();
   } finally {
     try {
       db.exec('PRAGMA foreign_keys = ON');
@@ -56,4 +64,10 @@ export function deleteSessionCascade(
       /* the connection is closing; the pragma is per-connection anyway */
     }
   }
+  // Archived voice clips are derived artifacts of the transcript; remove them
+  // only after the database delete committed so a rollback never leaves a
+  // playable clip pointing at a row that still exists. `deleteSession` is
+  // idempotent (rmSync force), so a batch or project cascade cannot double-fail.
+  (deps.audioHistory ?? voiceAudioHistory).deleteSession(sessionId);
+  return summary;
 }
