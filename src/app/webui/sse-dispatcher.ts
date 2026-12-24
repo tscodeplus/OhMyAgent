@@ -320,6 +320,7 @@ export class SSEReplyDispatcher implements ReplyDispatcher {
     attempt: number;
     maxRetries: number;
     delayMs: number;
+    reason?: 'timeout' | 'rate_limit' | 'transient';
   }): void {
     // Transient status — the WebUI renders it as a streaming indicator line.
     this.callback({ type: 'stream_retry', data: JSON.stringify(info) });

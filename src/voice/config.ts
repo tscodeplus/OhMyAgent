@@ -49,6 +49,12 @@ export const fillerKindsSchema = z.object({
 const fillerSectionSchema = z.object({
   enabled: z.boolean().default(true),
   firstDelayMs: z.coerce.number().int().nonnegative().default(500),
+  /**
+   * Grace period before a retry filler is spoken. A quick upstream 429 retry
+   * that succeeds before this window stays silent; answer text cancels the
+   * pending filler too.
+   */
+  retryDelayMs: z.coerce.number().int().nonnegative().default(1500),
   progressIntervalMs: z.coerce.number().int().positive().default(12000),
   maxPerTurn: z.coerce.number().int().nonnegative().default(3),
   /** Per-type switches; all enabled by default. */

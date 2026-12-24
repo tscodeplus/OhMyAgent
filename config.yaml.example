@@ -837,6 +837,7 @@ channels:
 #     filler:
 #       enabled: true
 #       firstDelayMs: 500             # pre-warmed short filler starts shortly after 500 ms
+#       retryDelayMs: 1500            # delay before "retry" filler; quick 429 retry stays silent
 #       progressIntervalMs: 12000
 #       maxPerTurn: 3
 #       kinds:                        # per-type switches (all default to true)

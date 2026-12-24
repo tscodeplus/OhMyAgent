@@ -5,7 +5,12 @@ import { VoiceOutputPolicy, type VoicePolicyOutput } from '../../src/voice/outpu
 function makeOutput(overrides: Record<string, unknown> = {}) {
   return voiceSectionSchema.parse({
     output: {
-      filler: { firstDelayMs: 900, progressIntervalMs: 12000, maxPerTurn: 3 },
+      filler: {
+        firstDelayMs: 900,
+        retryDelayMs: 1500,
+        progressIntervalMs: 12000,
+        maxPerTurn: 3,
+      },
       ...(overrides as Record<string, unknown>),
     },
   }).output;
@@ -143,14 +148,59 @@ describe('VoiceOutputPolicy', () => {
     if (fillers[0]?.kind === 'filler') expect(fillers[0].reason).toBe('tool');
   });
 
-  it('emits a one-time retry filler', () => {
+  it('emits a one-time retry filler only after the retry delay', () => {
     const ctx = makePolicy();
     policy = ctx.policy;
     policy.onEvent({ type: 'turn_start' });
-    policy.onEvent({ type: 'stream_retry', data: '{}' });
-    policy.onEvent({ type: 'stream_retry', data: '{}' });
+    const retry = JSON.stringify({
+      scope: 'retry',
+      attempt: 1,
+      maxRetries: 2,
+      delayMs: 2000,
+      reason: 'transient',
+    });
+    policy.onEvent({ type: 'stream_retry', data: retry });
+    policy.onEvent({ type: 'stream_retry', data: retry });
+    vi.advanceTimersByTime(1499);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler' && d.reason === 'retry')).toHaveLength(0);
+    vi.advanceTimersByTime(1);
     const retries = ctx.deltas.filter((d) => d.kind === 'filler' && d.reason === 'retry');
     expect(retries).toHaveLength(1);
+    if (retries[0]?.kind === 'filler') {
+      expect(retries[0].text).toBe('稍等，我换个方式试试');
+    }
+  });
+
+  it('keeps a fast first-attempt 429 retry silent but announces a second retry', () => {
+    const ctx = makePolicy({ filler: { kinds: { thinking: false, retry: true } } });
+    policy = ctx.policy;
+    policy.onEvent({ type: 'turn_start' });
+    policy.onEvent({
+      type: 'stream_retry',
+      data: JSON.stringify({ scope: 'retry', attempt: 1, delayMs: 2000, reason: 'rate_limit' }),
+    });
+    vi.advanceTimersByTime(2000);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler' && d.reason === 'retry')).toHaveLength(0);
+    policy.onEvent({
+      type: 'stream_retry',
+      data: JSON.stringify({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' }),
+    });
+    vi.advanceTimersByTime(1500);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler' && d.reason === 'retry')).toHaveLength(1);
+  });
+
+  it('cancels a pending retry filler when answer text arrives', () => {
+    const ctx = makePolicy({ filler: { kinds: { thinking: false, retry: true } } });
+    policy = ctx.policy;
+    policy.onEvent({ type: 'turn_start' });
+    policy.onEvent({
+      type: 'stream_retry',
+      data: JSON.stringify({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' }),
+    });
+    vi.advanceTimersByTime(300);
+    policy.onEvent({ type: 'text_delta', data: '好了。' });
+    vi.advanceTimersByTime(5000);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler' && d.reason === 'retry')).toHaveLength(0);
   });
 
   it('long answers are truncated with a notice and stop speaking', () => {

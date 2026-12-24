@@ -111,11 +111,67 @@ describe('FillerScheduler', () => {
     expect(emitted.slice(1).every((e) => e.reason === 'progress')).toBe(true);
   });
 
-  it('emits a one-time retry filler', () => {
+  it('delays a retry filler, cancels it on answer text, and speaks once', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
     scheduler.startTurn();
-    scheduler.onRetry();
-    scheduler.onRetry();
+    scheduler.onRetry({ scope: 'retry', attempt: 1, delayMs: 2000, reason: 'transient' });
+    vi.advanceTimersByTime(1499);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
+    vi.advanceTimersByTime(1);
     expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+    expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].retry[0]);
+    scheduler.onRetry({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(5000);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+  });
+
+  it('suppresses the retry filler for a fast first-attempt 429', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    scheduler.onRetry({ scope: 'retry', attempt: 1, delayMs: 2000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(10_000);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
+    // A second retry of the same turn does deserve a delayed announcement.
+    scheduler.onRetry({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(1500);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+  });
+
+  it('announces timeout and fallback retries immediately', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    scheduler.onRetry({ scope: 'retry', attempt: 1, delayMs: 2000, reason: 'timeout' });
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+
+    const beforeFallback = emitted.filter((e) => e.reason === 'retry').length;
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    scheduler.onRetry({ scope: 'fallback', attempt: 2, delayMs: 0, reason: 'rate_limit' });
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(beforeFallback + 1);
+  });
+
+  it('cancels a delayed retry filler when answer text or turn end arrives', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    scheduler.onRetry({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(500);
+    scheduler.onSpeakableText();
+    vi.advanceTimersByTime(5000);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
+
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    scheduler.onRetry({ scope: 'retry', attempt: 2, delayMs: 4000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(500);
+    scheduler.onTurnEnd();
+    vi.advanceTimersByTime(5000);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
   });
 
   it('suppresses filler while paused in waiting_user and resumes', () => {
@@ -179,6 +235,7 @@ describe('FillerScheduler', () => {
     scheduler.startTurn();
     scheduler.onRetry();
     scheduler.onRetry();
+    vi.advanceTimersByTime(5000);
     expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
   });
 

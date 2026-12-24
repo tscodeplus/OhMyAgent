@@ -343,6 +343,7 @@ describe('voice config schema', () => {
         filler: {
           enabled: true,
           firstDelayMs: 500,
+          retryDelayMs: 1500,
           progressIntervalMs: 12000,
           maxPerTurn: 3,
           kinds: { thinking: true, tool: true, progress: true, retry: true },

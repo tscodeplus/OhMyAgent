@@ -46,6 +46,7 @@ function createMockDispatcher(): ReplyDispatcher {
     onToolProgress: vi.fn(),
     onToolStart: vi.fn(),
     onToolEnd: vi.fn(),
+    onStreamRetry: vi.fn(),
     setApprovalStatus: vi.fn(),
     setModel: vi.fn(),
     setAgentName: vi.fn(),
@@ -92,6 +93,32 @@ describe('EventBridge', () => {
     bridge.start(agent as any);
     await agent.emit({ type: 'agent_start' });
     expect(dispatcher.onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('stream_retry forwards the server-side retry reason without the raw error', async () => {
+    bridge.start(agent as any);
+    await agent.emit({
+      type: 'stream_retry',
+      scope: 'retry',
+      failedProvider: 'commandcode',
+      failedModel: 'z-ai/glm-5.3-flash',
+      provider: 'commandcode',
+      model: 'z-ai/glm-5.3-flash',
+      attempt: 1,
+      maxRetries: 2,
+      delayMs: 2000,
+      errorMessage:
+        '429: {"message":"Upstream model provider is temporarily unavailable.","type":"rate_limit_error"}',
+    });
+    expect(dispatcher.onStreamRetry).toHaveBeenCalledWith({
+      scope: 'retry',
+      failedModel: 'commandcode/z-ai/glm-5.3-flash',
+      model: 'commandcode/z-ai/glm-5.3-flash',
+      attempt: 1,
+      maxRetries: 2,
+      delayMs: 2000,
+      reason: 'rate_limit',
+    });
   });
 
   // ------------------------------------------------------------------ message_update: text

@@ -44,7 +44,7 @@ export const FILLER_CATALOG: Record<FillerLanguage, Record<FillerKey, readonly s
     tool_screen: ['我看一下屏幕', '我看一下界面', '我看一下当前屏幕'],
     tool_generic: ['我处理一下', '我看一下', '我操作一下'],
     progress: ['还在处理，稍等', '还在进行中，请稍等', '可能还要一会儿，好了我告诉你'],
-    retry: ['刚才卡了一下，我换个方式重试'],
+    retry: ['稍等，我换个方式试试'],
   },
   en: {
     thinking: ['Hmm, let me think.', 'Let me take a look.', 'One moment.'],
@@ -53,7 +53,7 @@ export const FILLER_CATALOG: Record<FillerLanguage, Record<FillerKey, readonly s
     tool_screen: ['Let me check the screen.', 'Let me look at the screen.'],
     tool_generic: ['Let me take care of that.', 'Let me look into it.'],
     progress: ['Still working on it, one moment.', 'Still in progress, please hold on.'],
-    retry: ['That stalled for a moment, let me try another way.'],
+    retry: ['One moment, let me try another way.'],
   },
 };
 
@@ -83,9 +83,20 @@ export function selectFiller(
   return phrases.find((phrase) => !used?.has(phrase));
 }
 
+export type RetryFillerReason = 'timeout' | 'rate_limit' | 'transient';
+
+export interface RetryFillerInfo {
+  scope?: 'retry' | 'fallback';
+  attempt?: number;
+  delayMs?: number;
+  reason?: RetryFillerReason;
+}
+
 export interface FillerSchedulerOptions {
   enabled: boolean;
   firstDelayMs: number;
+  /** Grace period before announcing a slow retry (quick retries stay silent). */
+  retryDelayMs?: number;
   progressIntervalMs: number;
   maxPerTurn: number;
   /** Per-type switches; omitted types default to enabled. */
@@ -103,6 +114,7 @@ export class FillerScheduler {
   private readonly language: FillerLanguage;
   private readonly enabled: boolean;
   private readonly firstDelayMs: number;
+  private readonly retryDelayMs: number;
   private readonly progressIntervalMs: number;
   private readonly maxPerTurn: number;
   private readonly kinds: Required<FillerKindSwitches>;
@@ -110,6 +122,7 @@ export class FillerScheduler {
   private readonly logger?: VoiceLogger;
 
   private firstTimer?: ReturnType<typeof setTimeout>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
   private progressTimer?: ReturnType<typeof setInterval>;
   private used = new Set<string>();
   private count = 0;
@@ -128,6 +141,7 @@ export class FillerScheduler {
     this.language = resolveFillerLanguage(options.language);
     this.enabled = options.enabled;
     this.firstDelayMs = options.firstDelayMs;
+    this.retryDelayMs = options.retryDelayMs ?? 1500;
     this.progressIntervalMs = options.progressIntervalMs;
     this.maxPerTurn = options.maxPerTurn;
     this.kinds = {
@@ -192,19 +206,43 @@ export class FillerScheduler {
     if (!this.turnActive) return;
     this.answerStarted = true;
     this.clearFirstTimer();
+    this.clearRetryTimer();
     this.stopProgress();
   }
 
-  /** One-time retry filler for `stream_retry`. */
-  onRetry(): void {
+  /**
+   * One-time retry filler for `stream_retry`.
+   *
+   * A fast upstream 429 on the first retry stays silent (the user has barely
+   * waited). Other retries are announced after `retryDelayMs` unless answer
+   * text or turn end arrives first; timeouts and fallbacks are already long
+   * waits and announce immediately.
+   */
+  onRetry(info: RetryFillerInfo = {}): void {
     if (!this.turnActive || this.retrySpoken || this.answerStarted) return;
-    if (!this.isKindEnabled('retry')) return;
-    if (this.emit('retry', 'retry')) {
-      this.retrySpoken = true;
-    } else if (this.enabled && !this.paused && this.count < this.maxPerTurn) {
-      // Phrase exhausted or suppressed; still count the retry as announced.
-      this.retrySpoken = true;
+    if (!this.isKindEnabled('retry') || this.paused || this.retryTimer) return;
+
+    const reason = info.reason ?? 'transient';
+    if (reason === 'rate_limit' && (info.attempt ?? 1) < 2) return;
+
+    const immediate = reason === 'timeout' || info.scope === 'fallback';
+    const speak = (): void => {
+      this.retryTimer = undefined;
+      if (!this.turnActive || this.answerStarted) return;
+      if (this.emit('retry', 'retry')) {
+        this.retrySpoken = true;
+      } else if (this.enabled && !this.paused && this.count < this.maxPerTurn) {
+        // Phrase exhausted or suppressed; still count the retry as announced.
+        this.retrySpoken = true;
+      }
+    };
+
+    if (immediate || this.retryDelayMs <= 0) {
+      speak();
+      return;
     }
+    this.retryTimer = setTimeout(speak, this.retryDelayMs);
+    this.retryTimer.unref?.();
   }
 
   /** Barge-in: reset counts/dedupe and timers but leave already-spoken text alone. */
@@ -304,8 +342,16 @@ export class FillerScheduler {
     }
   }
 
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+
   private clearTimers(): void {
     this.clearFirstTimer();
+    this.clearRetryTimer();
     this.stopProgress();
   }
 

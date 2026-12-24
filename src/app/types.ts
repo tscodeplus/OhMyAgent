@@ -1328,6 +1328,8 @@ export interface ReplyDispatcher {
     attempt: number;
     maxRetries: number;
     delayMs: number;
+    /** Server-side classification (raw provider errors stay in server logs). */
+    reason?: 'timeout' | 'rate_limit' | 'transient';
   }): void;
   setApprovalStatus(status: string | null): void;
   setApprovalRecords(

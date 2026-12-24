@@ -14,6 +14,8 @@ import {
   resolveFillerLanguage,
   type FillerKey,
   type FillerReason,
+  type RetryFillerInfo,
+  type RetryFillerReason,
 } from './filler.js';
 import { sanitizeForSpeech, SpeechSanitizer, type SpeechSanitizePart } from './speech-sanitizer.js';
 import type {
@@ -82,6 +84,31 @@ function strField(obj: Record<string, unknown>, ...keys: string[]): string | und
   return undefined;
 }
 
+function parseRetryFillerInfo(evt: Record<string, unknown>): RetryFillerInfo {
+  let raw: unknown = evt.data;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : undefined;
+  if (!rec) return {};
+  const reason = rec.reason;
+  const validReason: RetryFillerReason | undefined =
+    reason === 'timeout' || reason === 'rate_limit' || reason === 'transient' ? reason : undefined;
+  const scope = rec.scope === 'fallback' || rec.scope === 'retry' ? rec.scope : undefined;
+  const attempt = typeof rec.attempt === 'number' ? rec.attempt : undefined;
+  const delayMs = typeof rec.delayMs === 'number' ? rec.delayMs : undefined;
+  return {
+    ...(scope ? { scope } : {}),
+    ...(attempt !== undefined ? { attempt } : {}),
+    ...(delayMs !== undefined ? { delayMs } : {}),
+    ...(validReason ? { reason: validReason } : {}),
+  };
+}
+
 export function parseVoiceQuestionOptions(raw: unknown): VoiceUserQuestionOption[] {
   if (!Array.isArray(raw)) return [];
   const out: VoiceUserQuestionOption[] = [];
@@ -135,6 +162,7 @@ export class VoiceOutputPolicy {
     this.scheduler = new FillerScheduler({
       enabled: this.output.filler.enabled,
       firstDelayMs: this.output.filler.firstDelayMs,
+      retryDelayMs: this.output.filler.retryDelayMs,
       progressIntervalMs: this.output.filler.progressIntervalMs,
       maxPerTurn: this.output.filler.maxPerTurn,
       kinds: this.output.filler.kinds,
@@ -193,7 +221,7 @@ export class VoiceOutputPolicy {
         // High-frequency tool progress is silent.
         return;
       case 'stream_retry':
-        this.scheduler.onRetry();
+        this.scheduler.onRetry(parseRetryFillerInfo(evt));
         return;
       case 'text_delta': {
         const delta = strField(evt, 'data', 'text', 'delta') ?? '';

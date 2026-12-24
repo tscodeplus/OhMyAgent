@@ -20,6 +20,7 @@ import {
   consumeProviderMissAlert,
 } from './cache-head.js';
 import { recordActualPromptTokens } from './token-calibration.js';
+import { classifyStreamRetryReason } from './retry-reason.js';
 
 /** Tags whose text must never reach the user verbatim. */
 const THINK_TAGS = ['<think>', '</think>'] as const;
@@ -519,6 +520,7 @@ export class EventBridge {
               attempt: event.attempt,
               maxRetries: event.maxRetries,
               delayMs: event.delayMs,
+              reason: classifyStreamRetryReason(event.errorMessage),
             });
           } catch {
             /* best-effort */

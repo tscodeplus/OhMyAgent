@@ -284,7 +284,12 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   serializes it with answer audio. Per-type switches live under
   `voice.output.filler.kinds` (`thinking`, `tool`, `progress`, `retry`, all
   default `true`); set `thinking: false` to keep tool/progress fillers while
-  removing "嗯，我想一下".
+  removing "嗯，我想一下". Retry fillers use neutral wording ("稍等，我换个方式
+  试试" / "One moment, let me try another way."), are suppressed for a fast
+  first-attempt upstream 429, and otherwise wait `voice.output.filler.retryDelayMs`
+  (default 1500 ms) before speaking; answer text, turn end or a pause cancels
+  the pending retry filler. Real stream timeouts and fallbacks, where the user
+  has already waited, announce immediately.
 - **Spoken length**: `voice.output.maxSpeakChars` (default 400, also set in
   `config.yaml`) caps sanitized spoken text as a last-resort guard; the voice
   reply prompt targets roughly 100 Chinese chars / 40 English words first.
@@ -334,10 +339,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 - **Config (`config.yaml`):**
   ```yaml
   voice:
-    uplinkMode: continuous        # continuous | gated
+    uplinkMode: continuous # continuous | gated
     uplinkPrerollMs: 320
     vad:
-      location: server            # server | client
+      location: server # server | client
       provider: silero
       model: silero_vad_v6.onnx
       threshold: 0.5
@@ -431,8 +436,8 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   stop commands still abort. Changing a turn's connection while waiting
   preserves the open utterance.
 - Config: `voice.turnDetection.{semantic, maxEndpointSilenceMs,
-  minSpeechChars, minSpeechWords, interruptionMinDurationMs,
-  interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
+minSpeechChars, minSpeechWords, interruptionMinDurationMs,
+interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
 
 ### 5. Latency and reliability
 
@@ -506,7 +511,7 @@ Revisit when production metrics show the cascade ceiling is the bottleneck.
 - Commands: `pnpm exec vitest run tests/voice` (195+ server/voice tests incl.
   server VAD, PTT, semantic detector, fallback, rate limit, metrics, native/WASM
   worker, Alkove isolation), `pnpm -C ui exec vitest run src/lib/voice
-  src/components/voice`, `pnpm typecheck`, `pnpm typecheck:tests`, `pnpm lint`
+src/components/voice`, `pnpm typecheck`, `pnpm typecheck:tests`, `pnpm lint`
   and `pnpm format:check`.
 
 Framework references: LiveKit Agents turn detection/tuning and noise & echo
