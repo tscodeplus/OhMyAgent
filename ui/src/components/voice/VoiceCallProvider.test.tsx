@@ -96,6 +96,43 @@ describe('VoiceCallProvider', () => {
     expect(mocks.controller.hangup).not.toHaveBeenCalled();
   });
 
+  it('shows the trigger in the pre-session composer and asks for a session on click', async () => {
+    const onEnsureSession = vi.fn();
+    render(
+      <VoiceCallProvider projectId="p1" onEnsureSession={onEnsureSession}>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    const button = await screen.findByRole('button', { name: 'Voice call' });
+    fireEvent.click(button);
+    expect(onEnsureSession).toHaveBeenCalledTimes(1);
+    expect(mocks.controller.start).not.toHaveBeenCalled();
+  });
+
+  it('auto-starts a call once the created session is available', async () => {
+    const onEnsureSession = vi.fn();
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" autoStart onEnsureSession={onEnsureSession}>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalled());
+    // No session id yet, so the call waits instead of erroring.
+    expect(mocks.controller.start).not.toHaveBeenCalled();
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1" autoStart onEnsureSession={onEnsureSession}>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(1));
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1" autoStart onEnsureSession={onEnsureSession}>
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    expect(mocks.controller.start).toHaveBeenCalledTimes(1);
+  });
+
   it('hides the trigger when voice is not configured', async () => {
     mocks.apiRequestShared.mockResolvedValue({ enabled: false });
     render(

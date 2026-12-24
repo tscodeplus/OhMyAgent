@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -16,7 +17,7 @@ import {
 import type { VoiceServerState } from '../../lib/voice/protocol';
 
 export interface VoiceCallUi {
-  /** Gateway reports voice configured AND a session is available. */
+  /** Gateway reports voice configured and a project is selected. */
   enabled: boolean;
   /** Call is starting or active (as opposed to idle). */
   active: boolean;
@@ -52,6 +53,13 @@ const VoiceCallControllerContext = createContext<VoiceSessionController | null>(
 interface VoiceCallProviderProps {
   projectId?: string;
   sessionId?: string;
+  /** Start a call as soon as the session exists (set when the user tapped the
+   *  phone button on the pre-session welcome composer). */
+  autoStart?: boolean;
+  /** Creates a session for a voice call requested before one exists. The
+   *  chat view navigates to it with `autoStart`, since `/ws/voice` requires a
+   *  persisted session row. */
+  onEnsureSession?: () => void;
   children: ReactNode;
 }
 
@@ -64,7 +72,13 @@ interface VoiceCallProviderProps {
  *   consumed only by the small inline VoiceCallSurface, so ASR partials do
  *   not re-render the whole composer.
  */
-export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallProviderProps) {
+export function VoiceCallProvider({
+  projectId,
+  sessionId,
+  autoStart = false,
+  onEnsureSession,
+  children,
+}: VoiceCallProviderProps) {
   const [available, setAvailable] = useState(false);
   const [vad, setVad] = useState<{
     endpointSilenceMs?: number;
@@ -121,7 +135,10 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
     };
   }, [projectId, sessionId]);
 
-  const enabled = available && Boolean(projectId && sessionId);
+  // The trigger is shown whenever voice is configured for the selected
+  // project, including the pre-session welcome composer. Starting such a call
+  // first creates a session (see `startCall`).
+  const enabled = available && Boolean(projectId);
   const active = voice.status !== 'idle';
   const starting = voice.status === 'starting';
   const surfaceVisible = surfaceOpen && (active || voice.error !== null);
@@ -138,11 +155,28 @@ export function VoiceCallProvider({ projectId, sessionId, children }: VoiceCallP
   const dismissError = voice.dismissError;
   const hangup = voice.hangup;
 
-  const startCall = useCallback(() => {
-    if (!enabled) return;
+  const autoStartedRef = useRef(false);
+  // The navigation state that requested the call must not survive a reload.
+  useEffect(() => {
+    if (!autoStart) return;
+    window.history.replaceState({}, '');
+  }, [autoStart]);
+  useEffect(() => {
+    if (!autoStart || autoStartedRef.current || !enabled || !sessionId) return;
+    autoStartedRef.current = true;
     setSurfaceOpen(true);
     void start();
-  }, [enabled, start]);
+  }, [autoStart, enabled, sessionId, start]);
+
+  const startCall = useCallback(() => {
+    if (!enabled) return;
+    if (!sessionId) {
+      onEnsureSession?.();
+      return;
+    }
+    setSurfaceOpen(true);
+    void start();
+  }, [enabled, sessionId, onEnsureSession, start]);
 
   const showSurface = useCallback(() => {
     setSurfaceOpen(true);

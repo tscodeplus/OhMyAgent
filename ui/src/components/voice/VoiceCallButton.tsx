@@ -29,7 +29,7 @@ export default function VoiceCallButton() {
       aria-label={label}
       aria-pressed={active}
       title={label}
-      className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors ${
+      className={`no-min-tap inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors ${
         active
           ? 'border-emerald-500 bg-emerald-500 text-white hover:border-emerald-600 hover:bg-emerald-600 dark:border-emerald-400 dark:bg-emerald-400 dark:hover:border-emerald-500 dark:hover:bg-emerald-500'
           : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'

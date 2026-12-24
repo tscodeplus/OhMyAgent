@@ -1553,7 +1553,7 @@ export default function ChatInput({
                 disabled={!projectId || (!sessionId && !onQuickStart)}
                 aria-label={t('chat.input.slashCommands')}
                 title={t('chat.input.slashCommands')}
-                className={`absolute bottom-1.5 left-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full border text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                className={`no-min-tap absolute bottom-1.5 left-1.5 inline-flex h-6 w-6 items-center justify-center rounded-full border text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
                   slashActive
                     ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
                     : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
@@ -1578,7 +1578,7 @@ export default function ChatInput({
             three pills visually adjacent. */}
               <div
                 ref={selectorRef}
-                className="absolute bottom-1.5 left-[30px] flex max-w-[calc(100%-6rem)] items-center gap-0 sm:left-9 sm:gap-1"
+                className="absolute bottom-1.5 left-[30px] right-[6.25rem] flex items-center gap-0 sm:left-9 sm:gap-1"
               >
                 {/* Agent selector */}
                 <div className="relative shrink-0">
@@ -1600,7 +1600,7 @@ export default function ChatInput({
                     disabled={!projectId || (!sessionId && !onQuickStart) || agents.length === 0}
                     aria-label={t('chat.input.agentSelector')}
                     title={t('chat.input.agentSelector')}
-                    className="inline-flex h-6 max-w-[130px] items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:max-w-[160px] sm:px-2"
+                    className="no-min-tap inline-flex h-6 max-w-[130px] items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:max-w-[160px] sm:px-2"
                   >
                     <Bot size={12} className="shrink-0" />
                     <span className="truncate">
@@ -1680,7 +1680,7 @@ export default function ChatInput({
                     }
                     aria-label={t('chat.input.modelSelector')}
                     title={t('chat.input.modelSelector')}
-                    className="inline-flex h-6 min-w-0 max-w-full items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:px-2"
+                    className="no-min-tap inline-flex h-6 min-w-0 max-w-full items-center gap-0.5 rounded-full border border-transparent px-1 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-200 hover:text-neutral-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-neutral-400 dark:hover:bg-neutral-700 dark:hover:text-neutral-200 sm:gap-1 sm:px-2"
                   >
                     <Brain size={12} className="shrink-0" />
                     <span className="min-w-0 truncate">
@@ -1868,7 +1868,7 @@ export default function ChatInput({
               </div>
 
               {/* Corner buttons — bottom-right inside the textarea */}
-              <div className="absolute right-1 bottom-1.5 flex items-center gap-1">
+              <div className="absolute right-1 bottom-1.5 flex items-center gap-0.5 sm:gap-1">
                 {/* Voice call (only renders when the gateway reports voice enabled) */}
                 <VoiceCallButton />
 
@@ -1884,7 +1884,7 @@ export default function ChatInput({
                     fileInputRef.current?.click();
                   }}
                   disabled={!projectId || (!sessionId && !onQuickStart)}
-                  className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                  className={`no-min-tap inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
                     attachActive
                       ? 'border-blue-500 bg-blue-500 text-white dark:border-blue-400 dark:bg-blue-400 dark:text-white'
                       : 'border-transparent text-neutral-400 hover:bg-neutral-200 hover:text-neutral-700 dark:text-neutral-500 dark:hover:bg-neutral-700 dark:hover:text-neutral-200'
@@ -1904,7 +1904,7 @@ export default function ChatInput({
                 {sending && sessionId && !hasInput && !hasDoneFiles ? (
                   <button
                     onClick={() => sendMessage('/stop')}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 dark:bg-blue-400 dark:hover:bg-blue-500"
+                    className="no-min-tap inline-flex h-7 w-7 items-center justify-center rounded-full bg-blue-500 text-white transition-colors hover:bg-blue-600 dark:bg-blue-400 dark:hover:bg-blue-500"
                     aria-label={t('chat.slash.stop')}
                     title={t('chat.slash.stop')}
                   >
@@ -1926,7 +1926,7 @@ export default function ChatInput({
                       hasUploading ||
                       (!sessionId && !onQuickStart)
                     }
-                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
+                    className={`no-min-tap inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-30 ${
                       hasInput || hasDoneFiles
                         ? 'border-blue-500 bg-blue-500 text-white hover:border-blue-600 hover:bg-blue-600 dark:border-blue-400 dark:bg-blue-400 dark:hover:border-blue-500 dark:hover:bg-blue-500'
                         : 'border-transparent text-neutral-400 dark:text-neutral-500'

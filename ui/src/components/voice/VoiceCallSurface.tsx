@@ -186,7 +186,7 @@ export default function VoiceCallSurface({
               aria-label={pushToTalk ? t('voice.pushToTalkOn') : t('voice.pushToTalk')}
               aria-pressed={pushToTalk}
               title={pushToTalk ? t('voice.pushToTalkOn') : t('voice.pushToTalk')}
-              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              className={`no-min-tap inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
                 pushToTalk
                   ? 'border-amber-400 bg-amber-100 text-amber-900 dark:border-amber-500 dark:bg-amber-500/20 dark:text-amber-200'
                   : 'border-neutral-200 bg-neutral-50 text-neutral-600 hover:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700'
@@ -203,7 +203,7 @@ export default function VoiceCallSurface({
             onClick={onBackToChat}
             aria-label={t('voice.backToChat')}
             title={t('voice.backToChat')}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
+            className="no-min-tap inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 text-[11px] font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
           >
             <MessageSquare size={12} className="shrink-0" aria-hidden="true" />
             <span className="hidden whitespace-nowrap min-[360px]:inline">

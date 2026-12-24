@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Bot } from 'lucide-react';
 import { apiRequest } from '../../utils/api';
@@ -21,6 +21,7 @@ import type { Message } from '../../types/session';
 export default function ChatView() {
   const { projectId, sessionId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const { t } = useTranslation('common');
   const { showToast } = useToast();
   const { bumpSessionsRefreshKey } = useProject();
@@ -177,25 +178,44 @@ export default function ChatView() {
     });
   }, []);
 
+  /** Create a session row in the active space (a chat/voice turn needs one). */
+  const createEmptySession = useCallback(async (): Promise<Session | null> => {
+    if (!projectId) return null;
+    try {
+      const session = await apiRequest<Session>(`/api/projects/${projectId}/sessions`, {
+        method: 'POST',
+        body: JSON.stringify({ baseTitle: t('chat.newSession') }),
+      });
+      bumpSessionsRefreshKey();
+      return session;
+    } catch {
+      showToast(t('chat.createSessionError'), 'error');
+      return null;
+    }
+  }, [projectId, bumpSessionsRefreshKey, showToast, t]);
+
   /** Create a session and navigate to it; the typed text rides along via
    *  navigation state and ChatInput auto-sends it as the first message.
    *  Called by ChatInput when the user sends with no session selected. */
   const handleQuickStart = useCallback(
     async (text: string) => {
       if (!projectId || !text.trim()) return;
-      try {
-        const session = await apiRequest<Session>(`/api/projects/${projectId}/sessions`, {
-          method: 'POST',
-          body: JSON.stringify({ baseTitle: t('chat.newSession') }),
-        });
-        bumpSessionsRefreshKey();
-        navigate(`/p/${projectId}/s/${session.id}`, { state: { initialMessage: text.trim() } });
-      } catch {
-        showToast(t('chat.createSessionError'), 'error');
-      }
+      const session = await createEmptySession();
+      if (!session) return;
+      navigate(`/p/${projectId}/s/${session.id}`, { state: { initialMessage: text.trim() } });
     },
-    [projectId, navigate, bumpSessionsRefreshKey, showToast, t],
+    [projectId, createEmptySession, navigate],
   );
+
+  /** Phone button on the pre-session welcome composer: `/ws/voice` needs a
+   *  persisted session, so create one and let VoiceCallProvider auto-start
+   *  the call once the route lands on it. */
+  const handleStartVoiceInNewSession = useCallback(async () => {
+    if (!projectId) return;
+    const session = await createEmptySession();
+    if (!session) return;
+    navigate(`/p/${projectId}/s/${session.id}`, { state: { startVoice: true } });
+  }, [projectId, createEmptySession, navigate]);
 
   // No project selected
   if (!projectId) {
@@ -226,6 +246,7 @@ export default function ChatView() {
       stream.messages.length === 0 &&
       !stream.thinking &&
       !stream.sending);
+  const autoStartVoice = (location.state as { startVoice?: boolean } | null)?.startVoice === true;
 
   return (
     <div className="flex h-full flex-col">
@@ -251,7 +272,12 @@ export default function ChatView() {
           now the top half of (see `ActivityDock`). VoiceCallProvider owns the
           per-page voice call so the inline composer surface and its high-rate
           ASR state stay out of ChatInput's render path. */}
-      <VoiceCallProvider projectId={projectId} sessionId={sessionId}>
+      <VoiceCallProvider
+        projectId={projectId}
+        sessionId={sessionId}
+        autoStart={autoStartVoice}
+        onEnsureSession={handleStartVoiceInNewSession}
+      >
         <ChatInput
           projectId={projectId}
           sessionId={sessionId}
