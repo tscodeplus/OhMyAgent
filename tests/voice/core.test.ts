@@ -1304,6 +1304,23 @@ describe('VoiceCallSession filler kinds', () => {
 });
 
 describe('VoiceCallSession filler prewarm (latency optimization)', () => {
+  it('prewarms cached fillers with the call.start voice override', async () => {
+    const { session, ttsProvider } = makeSession(
+      { tts: { provider: 'fake-tts', model: 'fake-model', voice: 'config-voice' } },
+      { prewarmFiller: true },
+    );
+    await session.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: INPUT_FORMAT,
+      outputFormat: OUTPUT_FORMAT,
+      voice: 'override-voice',
+    });
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(7));
+    expect(ttsProvider.calls.every((call) => call.opts.voice === 'override-voice')).toBe(true);
+  });
+
   it('uses pre-synthesized filler PCM without starting a second provider task', async () => {
     const { session, ttsProvider, ws, runner } = makeSession({}, { prewarmFiller: true });
     await startCall(session);

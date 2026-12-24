@@ -31,6 +31,10 @@ describe('filler catalog', () => {
     }
   });
 
+  it('uses the tool-check filler phrase prewarmed for tool_search', () => {
+    expect(FILLER_CATALOG['zh-CN'].tool_search[0]).toBe('我调工具查一下');
+  });
+
   it('dedupes selected phrases', () => {
     const used = new Set<string>();
     const first = selectFiller('zh-CN', 'tool_search', used)!;

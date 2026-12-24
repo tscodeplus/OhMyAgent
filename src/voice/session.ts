@@ -434,6 +434,8 @@ export class VoiceCallSession {
     sampleRate: 24000,
     channels: 1,
   };
+  /** Effective TTS voice for this call (call.start override or config). */
+  private ttsVoice?: string;
 
   private sttSession?: StreamingSTTSession;
   private inputPrerollChunks: Buffer[] = [];
@@ -768,7 +770,8 @@ export class VoiceCallSession {
       sampleRate: ttsSampleRate,
     };
     this.ttsQueue.setSampleRate(ttsSampleRate);
-    this.ttsQueue.setVoice(validation.voice ?? this.deps.config.tts?.voice);
+    this.ttsVoice = validation.voice ?? this.deps.config.tts?.voice;
+    this.ttsQueue.setVoice(this.ttsVoice);
 
     const callbacks: StreamingSTTCallbacks = {
       onPartial: (text) => this.onSttPartial(text),
@@ -964,24 +967,35 @@ export class VoiceCallSession {
     if (kinds?.progress !== false) keys.push('progress');
     if (kinds?.retry !== false) keys.push('retry');
     const sampleRate = this.deps.config.tts?.sampleRate ?? 24000;
+    const voice = this.ttsVoice ?? this.deps.config.tts?.voice;
     for (const key of keys) {
       if (this.disposed) return;
       // One cached phrase per filler key (thinking/tool_*/progress/retry):
       // enough to cover every category without opening a dozen TTS sockets
       // on every call. Extra phrases still synthesize live on first use.
       const text = selectFiller(lang, key);
-      if (!text || this.fillerAudioCache.has(text)) continue;
-      await this.prewarmOneFiller(text, sampleRate);
+      if (!text || this.fillerAudioCache.has(this.fillerCacheKey(text))) continue;
+      await this.prewarmOneFiller(text, sampleRate, voice);
     }
   }
 
-  private async prewarmOneFiller(fillerText: string, sampleRate: number): Promise<void> {
+  private fillerCacheKey(text: string): string {
+    // The cache is call-scoped, but keying by effective voice keeps a stale
+    // clip from a previous speaker from ever being served if voice changes.
+    return `${this.ttsVoice ?? ''}\u0000${text}`;
+  }
+
+  private async prewarmOneFiller(
+    fillerText: string,
+    sampleRate: number,
+    voice?: string,
+  ): Promise<void> {
     try {
       async function* oneText(): AsyncIterable<string> {
         yield fillerText;
       }
       const stream = await this.deps.ttsProvider.synthesizeStream(oneText(), {
-        voice: this.deps.config.tts?.voice,
+        voice,
         sampleRate,
         channels: 1,
         format: 'pcm_s16le',
@@ -1002,7 +1016,7 @@ export class VoiceCallSession {
         if (buf.length > 0) chunks.push(buf);
       }
       if (!this.disposed && chunks.length > 0) {
-        this.fillerAudioCache.set(fillerText, Buffer.concat(chunks));
+        this.fillerAudioCache.set(this.fillerCacheKey(fillerText), Buffer.concat(chunks));
       }
     } catch (err) {
       this.logger?.warn?.('voice filler prewarm failed', { fillerText, err });
@@ -1964,7 +1978,7 @@ export class VoiceCallSession {
         if (!text) return;
         this.fillerCount++;
         this.setState('speaking');
-        const cached = this.fillerAudioCache.get(text);
+        const cached = this.fillerAudioCache.get(this.fillerCacheKey(text));
         this.ttsQueue.enqueue({ kind: 'filler', text, ...(cached ? { pcm: cached } : {}) });
         break;
       }

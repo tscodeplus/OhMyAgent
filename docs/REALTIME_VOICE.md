@@ -446,8 +446,11 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   no duplicates/visible side effects. Config: `voice.latency.prefetchOnPartial`.
 - **Filler prewarm:** on `call.start` the session synthesizes one cached clip
   per enabled filler key (thinking, tool_search/tool_shell/tool_screen/
-  tool_generic, progress, retry), so the first filler of each category avoids
-  a TTS handshake; failures fall back to live synthesis. Config:
+  tool_generic, progress, retry) with the call's effective TTS voice
+  (`call.start.voice` or `voice.tts.voice`), so the first filler of each
+  category avoids a TTS handshake; failures fall back to live synthesis. The
+  cache is call-scoped and refreshed on the next call, so a changed speaker
+  applies automatically without stale clips. Config:
   `voice.latency.prewarmFillers`.
 - **Provider fallback/retry:** `src/voice/provider-fallback.ts` wraps streaming
   STT (open retry once → optional `sttFallback`; runtime error reconnects once

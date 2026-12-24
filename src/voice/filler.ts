@@ -39,7 +39,7 @@ export function fillerKindOf(key: FillerKey): FillerKind {
 export const FILLER_CATALOG: Record<FillerLanguage, Record<FillerKey, readonly string[]>> = {
   'zh-CN': {
     thinking: ['嗯，我想一下', '我看一下', '嗯，稍等'],
-    tool_search: ['我查一下', '我搜索一下', '我找一下'],
+    tool_search: ['我调工具查一下', '我搜索一下', '我找一下'],
     tool_shell: ['我执行一下', '我运行一下', '我处理一下'],
     tool_screen: ['我看一下屏幕', '我看一下界面', '我看一下当前屏幕'],
     tool_generic: ['我处理一下', '我看一下', '我操作一下'],
