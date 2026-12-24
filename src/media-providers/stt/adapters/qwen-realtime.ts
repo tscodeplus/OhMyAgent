@@ -35,7 +35,10 @@ import {
 } from '../streaming.js';
 
 const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
-const DEFAULT_FINISH_TIMEOUT_MS = 5_000;
+// Qwen can take several seconds to finalize a committed utterance (especially
+// the second+ on a reused session). 5s cut off valid finals and forced a
+// reconnect; leave room for provider latency before recovering.
+const DEFAULT_FINISH_TIMEOUT_MS = 12_000;
 const DEFAULT_CHUNK_MS = 40;
 
 interface SttConnection {
@@ -426,10 +429,16 @@ class QwenRealtimeSTTSession implements StreamingSTTSession {
     this.clearFinishTimer(conn);
     conn.finishTimer = setTimeout(() => {
       if (this.closed || conn.closed || conn.suppressOutput || conn.failed) return;
-      this.handleConnectionError(
-        conn,
-        new Error(`Qwen realtime STT finish timed out after ${this.finishTimeoutMs} ms`),
-      );
+      // The provider never finalized the commit. Preserve the turn with the
+      // best available transcript, retire this stale socket, and let the next
+      // utterance open a fresh connection (pending frames survive retirement).
+      const fallback = conn.committed ? this.partialText.trim() : '';
+      this.partialText = '';
+      this.clearFinishTimer(conn);
+      conn.committed = false;
+      conn.sentAudio = false;
+      this.emitFinal(fallback, conn);
+      this.retireConnection(conn, true);
     }, this.finishTimeoutMs);
   }
 

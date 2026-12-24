@@ -1148,6 +1148,74 @@ describe('Qwen realtime STT adapter', () => {
     }
   });
 
+  it('falls back to the partial transcript and reconnects lazily when finalization times out', async () => {
+    const state = { connections: 0, commits: 0 };
+    const finals: Array<{ text: string; utteranceId: string }> = [];
+    const errors: Error[] = [];
+    const server = await createTestServer((socket) => {
+      const connectionIndex = state.connections++;
+      sendJson(socket, {
+        type: 'session.created',
+        session: { id: `sess_timeout_${connectionIndex}` },
+      });
+      socket.on('message', (data) => {
+        const msg = parseJson(data);
+        const type = asString(msg.type);
+        if (type === 'session.update') {
+          sendJson(socket, {
+            type: 'session.updated',
+            session: { id: `sess_timeout_${connectionIndex}` },
+          });
+        } else if (type === 'input_audio_buffer.append') {
+          sendJson(socket, {
+            type: 'conversation.item.input_audio_transcription.text',
+            text: connectionIndex === 0 ? '慢' : '恢复',
+            stash: connectionIndex === 0 ? '了' : '',
+          });
+        } else if (type === 'input_audio_buffer.commit') {
+          state.commits += 1;
+          if (connectionIndex > 0) {
+            sendJson(socket, {
+              type: 'conversation.item.input_audio_transcription.completed',
+              transcript: '恢复',
+            });
+          }
+          // First connection never completes: the adapter must emit its partial,
+          // retire the stale socket, and open a fresh one for the next utterance.
+        }
+      });
+    });
+    const provider = createStreamingSTTProvider('qwen', {
+      apiKey: 'qwen-key',
+      baseUrl: new URL(server.url).origin,
+      model: 'qwen3-asr-flash-realtime',
+      chunkMs: 10,
+      openTimeoutMs: 2_000,
+      finishTimeoutMs: 60,
+    });
+    const session = await provider.open(STT_OPEN_OPTS, {
+      onFinal: (text, meta) => finals.push({ text, utteranceId: meta.utteranceId }),
+      onError: (err) => errors.push(err),
+    });
+    try {
+      session.pushPcm(Buffer.alloc(320, 1));
+      session.endUtterance();
+      await waitFor(() => finals.length === 1);
+      expect(finals[0]).toEqual({ text: '慢了', utteranceId: '1' });
+      expect(errors).toEqual([]);
+
+      session.pushPcm(Buffer.alloc(320, 2));
+      session.endUtterance();
+      await waitFor(() => finals.length === 2 && state.connections === 2);
+      expect(finals[1]).toEqual({ text: '恢复', utteranceId: '2' });
+      expect(state.commits).toBe(2);
+      expect(errors).toEqual([]);
+    } finally {
+      await session.close();
+      await server.close();
+    }
+  });
+
   it('reports one explicit empty final for an empty transcript, ignores duplicate completions, and seals silent endUtterances', async () => {
     const state = { commits: 0, connections: 0 };
     const finals: Array<{ text: string; utteranceId: string }> = [];

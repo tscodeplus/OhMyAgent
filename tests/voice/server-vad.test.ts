@@ -295,6 +295,66 @@ describe('server VAD mode', () => {
     expect(ws.ofType('speech.end')).toHaveLength(1);
   });
 
+  it('does not let a late final from the previous utterance close the next one', async () => {
+    const { session, vad, stt, ws, runner } = makeCall();
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.partial('第一句');
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 400,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.endCalls).toBe(1);
+
+    // The next utterance starts while the provider final for the first is still
+    // in flight; it must keep streaming and finalize independently.
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 900,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    const pushedAfterSecondStart = stt.session.pushed.length;
+    stt.session.final('第一句', '1');
+    await tick();
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.pushed.length).toBeGreaterThan(pushedAfterSecondStart);
+
+    stt.session.partial('第二句');
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 1200,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(stt.session.endCalls).toBe(2);
+    stt.session.final('第二句', '2');
+    await tick();
+    expect(ws.ofType('asr.final').map((msg) => msg.text)).toEqual(['第一句', '第二句']);
+    expect(runner.requests).toHaveLength(1);
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+  });
+
   it('supports push-to-talk start/end in server mode and mutes cancel pending speech', async () => {
     const { session, ws, vad, stt, runner, metrics } = makeCall();
     await start(session);

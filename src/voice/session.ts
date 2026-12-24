@@ -483,6 +483,8 @@ export class VoiceCallSession {
   private utteranceTimer?: ReturnType<typeof setTimeout>;
   private utteranceStartedAt?: number;
   private utteranceSeq = 0;
+  /** Provider ids may restart after a reconnect; keep per-call keys unique. */
+  private readonly usedUtteranceIds = new Set<string>();
   private systemSeq = 0;
 
   private routeChain: Promise<void> = Promise.resolve();
@@ -659,7 +661,7 @@ export class VoiceCallSession {
         if (!this.requireStarted()) return;
         const text = typeof raw.text === 'string' ? raw.text.trim() : '';
         if (!text) return;
-        const utteranceId = `text-${++this.utteranceSeq}`;
+        const utteranceId = this.allocateUtteranceId(`text-${++this.utteranceSeq}`);
         const tracked = this.handleRouteFailure(
           this.enqueueRoute(text, utteranceId, { source: 'text' }),
         );
@@ -718,6 +720,11 @@ export class VoiceCallSession {
           const transitions = await vad.pushPcm(chunk);
           for (const transition of transitions) this.handleVadTransition(transition);
         })
+        // In-process WASM VAD runs on the event-loop thread. A queued chain of
+        // promises resolving through WASM inference can starve timers and I/O
+        // (including the semantic endpoint timer and provider responses); yield
+        // to a macrotask between chunks so timers and sockets keep progressing.
+        .then(() => new Promise<void>((resolve) => setImmediate(resolve)))
         .catch((err) => {
           this.logger?.warn?.('voice server VAD push failed', err);
           this.metrics.recordError('vad_error');
@@ -1075,16 +1082,31 @@ export class VoiceCallSession {
     }
   }
 
+  private allocateUtteranceId(preferred?: string): string {
+    const candidate = preferred && preferred.trim().length > 0 ? preferred : undefined;
+    if (candidate && !this.usedUtteranceIds.has(candidate)) {
+      this.usedUtteranceIds.add(candidate);
+      return candidate;
+    }
+    let id: string;
+    do {
+      id = `utt-${++this.utteranceSeq}`;
+    } while (this.usedUtteranceIds.has(id));
+    this.usedUtteranceIds.add(id);
+    return id;
+  }
+
   private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
     if (this.disposed || !this.started) return;
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
-    this.serverSttOpen = false;
+    // Do not clear serverSttOpen here: a late final for the previous utterance
+    // can arrive after the next VAD utterance already opened, and that newer
+    // utterance must keep streaming until its own endpoint.
     const trimmed = (text ?? '').trim();
-    const utteranceId =
-      typeof meta?.utteranceId === 'string' && meta.utteranceId
-        ? meta.utteranceId
-        : `utt-${++this.utteranceSeq}`;
+    const utteranceId = this.allocateUtteranceId(
+      typeof meta?.utteranceId === 'string' ? meta.utteranceId : undefined,
+    );
     // Consume the captured audio even for an empty final so the next utterance
     // does not get mismatched to an older clip.
     const audio = this.takeCapturedInputAudio();

@@ -83,7 +83,11 @@ voice:
   connection opens lazily only after a provider error or cancel. `open()`
   resolves once the WebSocket is open and `session.update` is sent (audio is
   buffered until `session.updated`); an error/close before `session.updated` is
-  reported as a fatal initial handshake failure (no reconnect).
+  reported as a fatal initial handshake failure (no reconnect). Finalization is
+  bounded by `finishTimeoutMs` (default 12s); if a commit still times out, the
+  adapter emits its latest partial transcript as the final, retires that stale
+  socket, and opens a fresh one lazily for the next utterance instead of
+  dropping the turn.
 - The `qwen` TTS adapter uses `mode: "commit"`, sends one
   `input_text_buffer.append` + `input_text_buffer.commit` per text clause, and
   streams `response.audio.delta` base64 PCM into the existing TTS queue until

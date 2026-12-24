@@ -559,6 +559,23 @@ describe('VoiceCallSession routing', () => {
     expect(ws.messagesOfType('state')).toContainEqual({ type: 'state', state: 'listening' });
   });
 
+  it('keeps utterance ids unique per call when a provider restarts numbering after reconnect', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    sttProvider.session.emitFinal('第一次', '1');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    runner.finish();
+    await vi.waitFor(() => expect(session.getState()).toBe('listening'));
+
+    sttProvider.session.emitFinal('第二次', '1');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(2));
+    const ids = ws.messagesOfType('asr.final').map((msg) => msg.utteranceId);
+    expect(ids[0]).toBe('1');
+    expect(ids[1]).not.toBe('1');
+    expect(typeof ids[1]).toBe('string');
+    expect(runner.requests[1]?.utteranceId).toBe(ids[1]);
+  });
+
   it('text message routes like a final transcript without asr.final', async () => {
     const { session, ws, runner } = makeSession();
     await startCall(session);
