@@ -49,11 +49,21 @@ export interface VoiceTurnRequest {
   sttProvider?: string;
   sttModel?: string;
   durationMs?: number;
+  /**
+   * Started from a stable ASR partial before the final transcript arrived.
+   * The runner must keep side effects out of the live stream/history until
+   * confirmation, or clean them up on discard.
+   */
+  speculative?: boolean;
 }
 
 export interface VoiceTurnHandle {
   turnId: string;
   done: Promise<void>;
+  /** Adopt a speculative turn once the ASR final confirms its transcript. */
+  confirmSpeculative?(finalTranscript?: string): Promise<void> | void;
+  /** Abort-side cleanup for a speculative turn whose final materially changed. */
+  discardSpeculative?(): Promise<void> | void;
 }
 
 export interface VoiceTurnRunner {

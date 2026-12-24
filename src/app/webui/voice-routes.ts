@@ -227,6 +227,7 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         isolation: voice?.isolation?.enabled ? voice.isolation.location : 'off',
         prewarmRuntime: voice?.latency?.prewarmRuntime ?? true,
         prefetchOnPartial: voice?.latency?.prefetchOnPartial ?? true,
+        speculativeTurn: voice?.latency?.speculativeTurn ?? true,
         speakQuestions: voice?.output?.speakQuestions ?? true,
         answerQuestionsByVoice: voice?.output?.answerQuestionsByVoice ?? 'options',
         sttConfigured,

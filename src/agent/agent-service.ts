@@ -72,6 +72,11 @@ import {
 } from './session-title.js';
 import { getModel } from '@earendil-works/pi-ai';
 
+/** Mutable cancel token for a speculative voice turn before its final lands. */
+export interface SpeculativeTurnControl {
+  cancelled: boolean;
+}
+
 export interface AgentServiceOptions {
   sessionId?: string;
   chatId?: string;
@@ -159,6 +164,13 @@ export interface AgentServiceOptions {
    *  metadata rides on the single user row and the turn-end persister skips
    *  it; absent leaves every existing path unchanged (metadata null). */
   userMessageMetadata?: Record<string, unknown>;
+  /**
+   * Set for a speculative voice turn. If the final transcript materially
+   * changes before execution begins, the caller flips `cancelled` so execute()
+   * exits before persisting or prompting; a turn already running is aborted
+   * through the normal abort() chain.
+   */
+  speculativeControl?: SpeculativeTurnControl;
 }
 
 export interface AgentServicePersistenceOptions {
@@ -473,6 +485,22 @@ export class SessionBusyError extends Error {
     super(`Session already has a turn in flight: ${sessionId}`);
     this.name = 'SessionBusyError';
   }
+}
+
+/** Internal cancellation signal for a speculative turn replaced by a final. */
+export class SpeculativeTurnCancelledError extends Error {
+  constructor() {
+    super('Speculative turn cancelled');
+    this.name = 'SpeculativeTurnCancelledError';
+  }
+}
+
+function isSpeculativeCancelled(options?: AgentServiceOptions): boolean {
+  return options?.speculativeControl?.cancelled === true;
+}
+
+function throwIfSpeculativeCancelled(options?: AgentServiceOptions): void {
+  if (isSpeculativeCancelled(options)) throw new SpeculativeTurnCancelledError();
 }
 
 export class AgentService {
@@ -920,12 +948,14 @@ export class AgentService {
   async execute(input: string, options?: AgentServiceOptions): Promise<Agent> {
     const sessionId = options?.sessionId ?? 'default';
     const voiceMode = options?.userMessageMetadata?.modality === 'voice';
+    throwIfSpeculativeCancelled(options);
     const inflightPrewarm = this.prewarmInFlight.get(sessionId);
     if (inflightPrewarm) {
       // A call.start prewarm may be populating the cold runtime; wait for it
       // so execute reuses the warmed history/tools instead of racing it.
       await inflightPrewarm.catch(() => undefined);
     }
+    throwIfSpeculativeCancelled(options);
     let runtime = this.runtimes.get(sessionId);
     if (runtime?.turnActive) {
       // A second turn on a live session would overwrite the bridge and
@@ -1010,6 +1040,7 @@ export class AgentService {
     // (like waitForMcpReady before it) widens the window in which a second
     // execute() could pass the initial check at line ~305 and overwrite the
     // bridge/dispatcher the streaming turn is still using.
+    throwIfSpeculativeCancelled(options);
     if (runtime?.turnActive) {
       throw new SessionBusyError(sessionId);
     }
@@ -1181,6 +1212,7 @@ export class AgentService {
     }
 
     try {
+      throwIfSpeculativeCancelled(options);
       // Mark the runtime busy for the whole turn: the idle sweeper must never
       // evict a session that is generating, running a tool, or parked on an
       // approval (isStreaming is false during tool execution).
@@ -1303,6 +1335,7 @@ export class AgentService {
         }
       }
 
+      throwIfSpeculativeCancelled(options);
       // Run the prompt — Agent.state.messages provides conversation continuity
       // P1 M6: turn-level watchdog — a provider stream or tool that never
       // settles (network hang, provider fault) must not block this session's
@@ -1381,6 +1414,18 @@ export class AgentService {
     } catch (error) {
       runtime.bridge?.stop();
       runtime.auditUnsubscribe?.();
+      const speculativeCancelled =
+        error instanceof SpeculativeTurnCancelledError || isSpeculativeCancelled(options);
+      if (speculativeCancelled) {
+        // A speculative turn replaced by its final before it reached the model
+        // must not persist a partial user row or log a real turn error.
+        runtime.userMessageMetadata = undefined;
+        this.persistence?.logger?.debug(
+          { sessionId },
+          'Speculative voice turn cancelled before execution',
+        );
+        throw error;
+      }
       // The pre-complete persist only runs on agent_end, so an error mid-turn
       // used to lose the turn's messages as well as the in-memory transcript.
       if (this.persistence && sessionId) {
@@ -2566,6 +2611,36 @@ export class AgentService {
    */
   isTurnActive(sessionId: string): boolean {
     return this.runtimes.get(sessionId)?.turnActive ?? false;
+  }
+
+  /**
+   * Roll back state appended by an aborted speculative voice turn.
+   *
+   * The caller has already aborted the turn and removed its speculative rows
+   * from the message store; restoring the pre-turn message baseline keeps the
+   * next real turn's context identical to before the speculative attempt.
+   */
+  discardSpeculativeTurn(sessionId: string): boolean {
+    const runtime = this.runtimes.get(sessionId);
+    if (!runtime) return false;
+    if (runtime.turnActive || (runtime.agent.state?.isStreaming ?? false)) return false;
+    const baseline = runtime.turnBaselineMessages;
+    if (baseline) {
+      runtime.agent.state.messages = runtime.agent.state.messages.filter((m) => baseline.has(m));
+    }
+    runtime.persistedMessageCount = runtime.agent.state.messages.filter(
+      (m) => m.role === 'user' || m.role === 'assistant',
+    ).length;
+    runtime.bridge?.stop();
+    runtime.bridge = null;
+    runtime.auditUnsubscribe?.();
+    runtime.auditUnsubscribe = undefined;
+    runtime.turnMessageBaseline = undefined;
+    runtime.turnBaselineMessages = undefined;
+    runtime.userMessageMetadata = undefined;
+    runtime.pendingSteer = undefined;
+    runtime.turnContext.voiceMode = false;
+    return true;
   }
 
   isRunning(sessionId?: string): boolean {

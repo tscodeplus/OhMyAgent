@@ -37,6 +37,7 @@ import {
   assessInterruption,
   evaluateEndpoint,
   isBackchannel,
+  shouldAcceptInterruption,
   type EndpointWaitReason,
 } from './turn-detector.js';
 import {
@@ -44,6 +45,14 @@ import {
   type VoiceEvalSample,
   type VoiceEvalSampleSink,
 } from './eval-samples.js';
+import {
+  classifySpeculativeFinal,
+  evaluateSpeculativePartial,
+  evaluateSpeculativePartialTimer,
+  normalizeSpeculativeText,
+  type SpeculativePartialProgress,
+  type SpeculativeTurnConfig,
+} from './speculative-turn.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
 import type {
   AudioFormat,
@@ -429,6 +438,20 @@ interface CurrentTurn {
   done: Promise<void>;
 }
 
+interface SpeculativeTurn {
+  utteranceId: string;
+  transcript: string;
+  normalized: string;
+  turnKey: string;
+  phase: 'starting' | 'active' | 'adopting' | 'adopted' | 'discarded';
+  handle?: VoiceTurnHandle;
+  bufferedEvents: VoiceTurnTapEvent[];
+  startPromise: Promise<void>;
+  startedAt: number;
+}
+
+const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
+
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
 const INPUT_PREROLL_MS = 350;
 /** Extra allowed duration beyond `maxUtteranceMs` for capture safety. */
@@ -479,6 +502,10 @@ export class VoiceCallSession {
   private fillerPrewarmStarted = false;
   private fillerPrewarmStream?: TTSStream;
   private currentTurn?: CurrentTurn;
+  private speculativeTurn?: SpeculativeTurn;
+  private speculativePartial?: SpeculativePartialProgress;
+  private speculativePartialTimer?: ReturnType<typeof setTimeout>;
+  private speculativeUtteranceSeq = 0;
   private pendingQuestion?: PendingQuestion;
   private pendingApproval?: { requestId: string };
 
@@ -1284,6 +1311,182 @@ export class VoiceCallSession {
     this.metrics.inc('asrPartials');
     this.maybePrefetch(text);
     this.sendJson({ type: 'asr.partial', text });
+    this.observeSpeculativePartial(text);
+  }
+
+  private speculativeSettings(): SpeculativeTurnConfig {
+    const latency = this.deps.config.latency;
+    return {
+      enabled: latency?.speculativeTurn !== false,
+      debounceMs: latency?.speculativeDebounceMs ?? 500,
+      minChars: latency?.speculativeMinChars ?? 5,
+    };
+  }
+
+  private canStartSpeculativeTurn(): boolean {
+    if (!this.started || this.disposed || this.muted) return false;
+    if (this.currentTurn || this.speculativeTurn) return false;
+    if (this.pendingQuestion || this.pendingApproval) return false;
+    if (this.state !== 'listening') return false;
+    return this.speculativeSettings().enabled;
+  }
+
+  private clearSpeculativePartialTimer(): void {
+    if (this.speculativePartialTimer) {
+      clearTimeout(this.speculativePartialTimer);
+      this.speculativePartialTimer = undefined;
+    }
+  }
+
+  private resetSpeculativePartialProgress(): void {
+    this.clearSpeculativePartialTimer();
+    this.speculativePartial = undefined;
+  }
+
+  private observeSpeculativePartial(text: string): void {
+    if (!this.canStartSpeculativeTurn()) {
+      this.resetSpeculativePartialProgress();
+      return;
+    }
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    const language = this.deps.config.language;
+    if (
+      trimmed &&
+      (classifyVoiceControlIntent(trimmed) !== null ||
+        STOP_INTENT_RE.test(trimmed) ||
+        isBackchannel(trimmed, language))
+    ) {
+      this.resetSpeculativePartialProgress();
+      return;
+    }
+    const now = Date.now();
+    const decision = evaluateSpeculativePartial({
+      text: trimmed,
+      now,
+      previous: this.speculativePartial,
+      config: this.speculativeSettings(),
+    });
+    if (decision.action === 'ignore') {
+      this.resetSpeculativePartialProgress();
+      return;
+    }
+    this.speculativePartial = decision.progress;
+    if (decision.action === 'start') {
+      this.clearSpeculativePartialTimer();
+      this.speculativePartial = undefined;
+      this.maybeStartSpeculativeTurn(decision.progress.transcript, decision.progress.normalized);
+      return;
+    }
+    this.clearSpeculativePartialTimer();
+    if (decision.timerDelayMs !== undefined) {
+      this.speculativePartialTimer = setTimeout(() => {
+        this.speculativePartialTimer = undefined;
+        if (this.disposed || !this.speculativePartial) return;
+        if (!this.canStartSpeculativeTurn()) {
+          this.resetSpeculativePartialProgress();
+          return;
+        }
+        const timerDecision = evaluateSpeculativePartialTimer({
+          progress: this.speculativePartial,
+          now: Date.now(),
+          config: this.speculativeSettings(),
+        });
+        if (timerDecision.action === 'start') {
+          const progress = timerDecision.progress;
+          this.speculativePartial = undefined;
+          this.maybeStartSpeculativeTurn(progress.transcript, progress.normalized);
+        }
+      }, decision.timerDelayMs);
+      this.speculativePartialTimer.unref?.();
+    }
+  }
+
+  private maybeStartSpeculativeTurn(transcript: string, normalized: string): void {
+    if (!this.canStartSpeculativeTurn()) return;
+    const utteranceId = this.allocateUtteranceId(`spec-${++this.speculativeUtteranceSeq}`);
+    const turnKey = voiceTurnKey(this.deps.callId, utteranceId);
+    const spec: SpeculativeTurn = {
+      utteranceId,
+      transcript,
+      normalized,
+      turnKey,
+      phase: 'starting',
+      bufferedEvents: [],
+      startedAt: Date.now(),
+      startPromise: Promise.resolve(),
+    };
+    this.speculativeTurn = spec;
+    this.turnStartTs = spec.startedAt;
+    this.firstTextDeltaTs = undefined;
+    this.firstAudioTs = undefined;
+    this.firstAnswerAudioStartTs = undefined;
+    this.firstAnswerChunkTs = undefined;
+    this.turnTimingLogged = false;
+
+    const sttProvider = this.deps.sttProviderId ?? this.deps.config.stt?.provider;
+    const sttModel = this.deps.sttModel ?? this.deps.config.stt?.model;
+    const req: VoiceTurnRequest = {
+      sessionId: this.deps.sessionId,
+      projectId: this.deps.projectId,
+      callId: this.deps.callId,
+      utteranceId,
+      transcript,
+      onEvent: (evt) => this.handleSpeculativeTapEvent(spec, evt),
+      speculative: true,
+    };
+    if (sttProvider !== undefined) req.sttProvider = sttProvider;
+    if (sttModel !== undefined) req.sttModel = sttModel;
+
+    spec.startPromise = (async () => {
+      try {
+        let busy = false;
+        try {
+          busy = Boolean(await this.deps.turnRunner.isTurnActive(this.deps.sessionId));
+        } catch (err) {
+          this.logger?.warn?.('voice speculative isTurnActive failed', err);
+          busy = Boolean(this.currentTurn);
+        }
+        if (this.disposed || spec.phase !== 'starting') return;
+        if (busy) {
+          spec.phase = 'discarded';
+          if (this.speculativeTurn === spec) this.speculativeTurn = undefined;
+          if (!this.disposed) this.armIdleTimer();
+          return;
+        }
+        const handle = await this.deps.turnRunner.startTurn(req);
+        spec.handle = handle;
+        // Prevent an unhandled rejection while the final is still pending; the
+        // adoption path attaches its own terminal listener once confirmed.
+        void handle.done.catch((err) => {
+          this.logger?.debug?.('voice speculative turn rejected', err);
+        });
+        if (this.disposed || spec.phase !== 'starting') {
+          return;
+        }
+        spec.phase = 'active';
+      } catch (err) {
+        spec.phase = 'discarded';
+        if (this.speculativeTurn === spec) this.speculativeTurn = undefined;
+        if (isSessionBusyError(err)) {
+          this.logger?.debug?.('voice speculative start busy; waiting for final');
+        } else {
+          this.logger?.warn?.('voice speculative start failed', err);
+        }
+        if (!this.disposed) this.armIdleTimer();
+      }
+    })();
+  }
+
+  private handleSpeculativeTapEvent(spec: SpeculativeTurn, evt: VoiceTurnTapEvent): void {
+    if (this.speculativeTurn !== spec && spec.phase !== 'adopted') return;
+    if (spec.phase === 'discarded') return;
+    if (spec.phase === 'adopted') {
+      this.handleTurnTapEvent(evt);
+      return;
+    }
+    if (spec.bufferedEvents.length < MAX_SPECULATIVE_BUFFERED_EVENTS) {
+      spec.bufferedEvents.push(evt);
+    }
   }
 
   private maybePrefetch(text: string): void {
@@ -1326,32 +1529,55 @@ export class VoiceCallSession {
     if (this.disposed || !this.started) return;
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
+    // A final ends the partial-stability window; any new utterance starts fresh.
+    this.resetSpeculativePartialProgress();
     // Do not clear serverSttOpen here: a late final for the previous utterance
     // can arrive after the next VAD utterance already opened, and that newer
     // utterance must keep streaming until its own endpoint.
     const trimmed = (text ?? '').trim();
-    const utteranceId = this.allocateUtteranceId(
-      typeof meta?.utteranceId === 'string' ? meta.utteranceId : undefined,
-    );
     // Consume the captured audio even for an empty final so the next utterance
     // does not get mismatched to an older clip.
     const audio = this.takeCapturedInputAudio();
     this.latestSttPartial = '';
     this.lastPrefetchText = '';
-    if (!trimmed) {
+    const normalizedFinal = normalizeSpeculativeText(trimmed);
+    const speculative = this.speculativeTurn;
+    if (!trimmed || !normalizedFinal) {
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
+      if (speculative) {
+        this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
+      }
       return;
     }
     this.asrFinalTs = Date.now();
+    const match = speculative
+      ? classifySpeculativeFinal(speculative.transcript, trimmed)
+      : undefined;
+    const nonTurnFinal =
+      classifyVoiceControlIntent(trimmed) !== null ||
+      STOP_INTENT_RE.test(trimmed) ||
+      isBackchannel(trimmed, this.deps.config.language);
+    const adopt = Boolean(speculative && match?.action === 'adopt' && !nonTurnFinal);
+    const utteranceId =
+      adopt && speculative
+        ? speculative.utteranceId
+        : this.allocateUtteranceId(
+            typeof meta?.utteranceId === 'string' ? meta.utteranceId : undefined,
+          );
     this.sendJson({ type: 'asr.final', text: trimmed, utteranceId });
     const durationMs = this.takeUtteranceDuration();
     this.touchActivity();
     this.trackRoute(
-      this.enqueueRoute(trimmed, utteranceId, {
-        source: 'stt',
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(audio ? { audio } : {}),
-      }),
+      this.enqueueSttFinalRoute(
+        trimmed,
+        utteranceId,
+        {
+          source: 'stt',
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(audio ? { audio } : {}),
+        },
+        { adopt, speculative },
+      ),
     );
   }
 
@@ -1416,6 +1642,7 @@ export class VoiceCallSession {
     if (!this.serverSttOpen) {
       this.latestSttPartial = '';
       this.lastPrefetchText = '';
+      this.resetSpeculativePartialProgress();
       const initial = this.beginInputUtterance();
       this.serverSttOpen = true;
       this.armUtteranceTimer();
@@ -1730,6 +1957,11 @@ export class VoiceCallSession {
   private setMutedState(next: boolean, notifyClient: boolean): void {
     const changed = this.muted !== next;
     this.muted = next;
+    if (next && changed) {
+      this.resetSpeculativePartialProgress();
+      const spec = this.speculativeTurn;
+      if (spec) this.trackDetached(this.discardSpeculativeTurn(spec));
+    }
     if (next && changed && this.started && !this.disposed) {
       // Muting abandons any in-flight utterance without emitting a final.
       this.clearSemanticEndpointTimer();
@@ -1806,6 +2038,160 @@ export class VoiceCallSession {
     this.detachedTasks.add(tracked);
   }
 
+  private enqueueSpeculativeDiscard(spec: SpeculativeTurn): Promise<void> {
+    const run = this.routeChain.then(async () => {
+      if (this.speculativeTurn === spec) await this.discardSpeculativeTurn(spec);
+    });
+    this.routeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private enqueueSttFinalRoute(
+    text: string,
+    utteranceId: string,
+    meta: { source: 'stt'; durationMs?: number; audio?: CapturedInputAudio },
+    opts: { adopt: boolean; speculative?: SpeculativeTurn },
+  ): Promise<void> {
+    const run = this.routeChain.then(() =>
+      this.resolveSttFinalRoute(text, utteranceId, meta, opts),
+    );
+    this.routeChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async resolveSttFinalRoute(
+    text: string,
+    utteranceId: string,
+    meta: { source: 'stt'; durationMs?: number; audio?: CapturedInputAudio },
+    opts: { adopt: boolean; speculative?: SpeculativeTurn },
+  ): Promise<void> {
+    if (this.disposed) return;
+    const current = this.speculativeTurn;
+    let discardedSpeculative = false;
+    if (current) {
+      if (opts.adopt && current === opts.speculative) {
+        const adopted = await this.adoptSpeculativeTurn(current, text, meta.audio);
+        if (adopted) return;
+        if (this.disposed) return;
+      } else {
+        await this.discardSpeculativeTurn(current);
+        discardedSpeculative = true;
+      }
+    }
+    if (this.disposed) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (discardedSpeculative) {
+      if (STOP_INTENT_RE.test(trimmed)) {
+        this.pendingApproval = undefined;
+        this.pendingQuestion = undefined;
+        this.bargeInDuringTurn = false;
+        this.ttsQueue.flush();
+        this.setState('listening');
+        this.armIdleTimer();
+        return;
+      }
+      if (
+        classifyVoiceControlIntent(trimmed) === null &&
+        isBackchannel(trimmed, this.deps.config.language)
+      ) {
+        this.setState('listening');
+        this.armIdleTimer();
+        return;
+      }
+    }
+    await this.routeTranscript(trimmed, utteranceId, meta);
+  }
+
+  private async adoptSpeculativeTurn(
+    spec: SpeculativeTurn,
+    finalText: string,
+    audio?: CapturedInputAudio,
+  ): Promise<boolean> {
+    if (this.speculativeTurn !== spec) return false;
+    if (spec.phase === 'starting') {
+      try {
+        await spec.startPromise;
+      } catch {
+        /* start failure handled in startPromise */
+      }
+    }
+    if (
+      this.disposed ||
+      this.speculativeTurn !== spec ||
+      spec.phase === 'discarded' ||
+      !spec.handle
+    ) {
+      if (this.speculativeTurn === spec) this.speculativeTurn = undefined;
+      spec.phase = 'discarded';
+      spec.bufferedEvents.length = 0;
+      if (!this.disposed) this.armIdleTimer();
+      return false;
+    }
+    const handle = spec.handle;
+    spec.phase = 'adopting';
+    if (audio) await this.saveHistoryAudio('user', spec.turnKey, audio);
+    if (this.disposed) return false;
+    try {
+      await Promise.resolve(handle.confirmSpeculative?.(finalText));
+    } catch (err) {
+      this.logger?.warn?.('voice speculative confirm failed', err);
+    }
+    if (this.disposed) return false;
+
+    spec.phase = 'adopted';
+    this.speculativeTurn = undefined;
+    this.currentTurn = {
+      turnId: handle.turnId,
+      utteranceId: spec.utteranceId,
+      turnKey: spec.turnKey,
+      done: handle.done,
+    };
+    this.beginReplyAudioCapture(spec.turnKey, handle.turnId);
+    this.clearIdleTimer();
+    this.setState('thinking');
+    this.sendJson({ type: 'turn.start', turnId: handle.turnId, utteranceId: spec.utteranceId });
+    const buffered = spec.bufferedEvents.splice(0);
+    for (const evt of buffered) this.handleTurnTapEvent(evt);
+    this.attachTurnCompletion(handle, handle.turnId);
+    return true;
+  }
+
+  private async discardSpeculativeTurn(spec: SpeculativeTurn): Promise<void> {
+    if (spec.phase === 'discarded') return;
+    const wasStarting = spec.phase === 'starting';
+    spec.phase = 'discarded';
+    if (this.speculativeTurn === spec) this.speculativeTurn = undefined;
+    spec.bufferedEvents.length = 0;
+    if (wasStarting) {
+      try {
+        await spec.startPromise;
+      } catch {
+        /* start failure already handled */
+      }
+    }
+    const handle = spec.handle;
+    if (handle) {
+      try {
+        await this.deps.turnRunner.abort(this.deps.sessionId);
+      } catch (err) {
+        this.logger?.warn?.('voice speculative abort failed', err);
+      }
+      try {
+        await Promise.resolve(handle.discardSpeculative?.());
+      } catch (err) {
+        this.logger?.warn?.('voice speculative discard cleanup failed', err);
+      }
+    }
+    if (!this.disposed) this.armIdleTimer();
+  }
+
   private async routeTranscript(
     text: string,
     utteranceId: string,
@@ -1816,6 +2202,14 @@ export class VoiceCallSession {
     if (!trimmed) return;
     this.touchActivity();
     const language = this.deps.config.language;
+
+    // Typed input (steer/stop/control) supersedes an unconfirmed speculative
+    // voice turn for the utterance it was started from.
+    const speculative = meta.source === 'text' ? this.speculativeTurn : undefined;
+    if (speculative) {
+      await this.discardSpeculativeTurn(speculative);
+      if (this.disposed) return;
+    }
 
     const control = classifyVoiceControlIntent(trimmed);
     if (control === 'exit') {
@@ -1843,18 +2237,21 @@ export class VoiceCallSession {
 
     // A whole-utterance stop command wins even while a question/approval is
     // pending (e.g. "取消" aborts the paused turn and rejects its cards).
-    if (active && STOP_INTENT_RE.test(trimmed)) {
-      try {
-        await this.deps.turnRunner.abort(this.deps.sessionId);
-      } catch (err) {
-        this.logger?.error?.('voice abort failed', err);
-        if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
+    if ((active || speculative) && STOP_INTENT_RE.test(trimmed)) {
+      if (active) {
+        try {
+          await this.deps.turnRunner.abort(this.deps.sessionId);
+        } catch (err) {
+          this.logger?.error?.('voice abort failed', err);
+          if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
+        }
       }
       this.pendingApproval = undefined;
       this.pendingQuestion = undefined;
       this.bargeInDuringTurn = false;
       this.ttsQueue.flush();
       this.setState('listening');
+      this.armIdleTimer();
       return;
     }
 
@@ -2118,8 +2515,10 @@ export class VoiceCallSession {
     this.beginReplyAudioCapture(turnKey, handle.turnId);
     this.clearIdleTimer();
     this.sendJson({ type: 'turn.start', turnId: handle.turnId, utteranceId });
+    this.attachTurnCompletion(handle, handle.turnId);
+  }
 
-    const turnId = handle.turnId;
+  private attachTurnCompletion(handle: VoiceTurnHandle, turnId: string): void {
     const doneTask = handle.done.then(
       () => {
         try {
@@ -2429,6 +2828,7 @@ export class VoiceCallSession {
 
   private beginInputUtterance(): Buffer[] {
     if (this.inputRecording) return [];
+    this.resetSpeculativePartialProgress();
     this.inputRecording = true;
     const initial = this.inputPrerollChunks;
     this.inputUtteranceChunks = initial;
@@ -2569,7 +2969,15 @@ export class VoiceCallSession {
   private armIdleTimer(): void {
     this.clearIdleTimer();
     const seconds = this.deps.config.idleTimeoutSec;
-    if (!(seconds > 0) || this.disposed || !this.started || this.currentTurn) return;
+    if (
+      !(seconds > 0) ||
+      this.disposed ||
+      !this.started ||
+      this.currentTurn ||
+      this.speculativeTurn
+    ) {
+      return;
+    }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       this.fireDispose('idle_timeout');
@@ -2644,6 +3052,15 @@ export class VoiceCallSession {
     this.clearIdleTimer();
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
+    this.resetSpeculativePartialProgress();
+    const speculative = this.speculativeTurn;
+    if (speculative) {
+      try {
+        await this.discardSpeculativeTurn(speculative);
+      } catch (err) {
+        this.logger?.warn?.('voice speculative discard on dispose failed', err);
+      }
+    }
     // Keep whatever reply audio was actually sent before the call ended.
     if (this.replyAudioCapture) {
       this.finalizeReplyAudioCapture(this.replyAudioCapture);

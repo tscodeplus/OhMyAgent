@@ -16,7 +16,13 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { Logger } from 'pino';
 import type { FastifyBaseLogger } from 'fastify';
-import { SessionBusyError, type AgentService } from '../agent/agent-service.js';
+import {
+  SessionBusyError,
+  SpeculativeTurnCancelledError,
+  type AgentService,
+  type SpeculativeTurnControl,
+} from '../agent/agent-service.js';
+import { MessageRepository } from '../memory/repositories/message-repository.js';
 import type { AgentManager } from '../agent/agent-manager.js';
 import type { UserQuestionSender } from '../agent/user-question-port.js';
 import { resolveModelRef } from '../agent/model-resolver.js';
@@ -67,6 +73,41 @@ interface ActiveTurn {
   done: Promise<void>;
 }
 
+interface SpeculativeTurnState {
+  confirmed: boolean;
+  discarded: boolean;
+  finished: boolean;
+  broadcasted: boolean;
+  completionStatus: 'complete' | 'error';
+  bufferedHubEvents: ChatStreamEvent[];
+  control: SpeculativeTurnControl;
+  metadata?: Record<string, unknown>;
+  finalTranscript?: string;
+  clientMsgId: string;
+  turnKey: string;
+  startedAt: number;
+}
+
+/** Upper bound for waiting on runTurn to settle after the caller aborted it. */
+const SPECULATIVE_DISCARD_SETTLE_MS = 1500;
+
+function waitForSettle(promise: Promise<void>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    void promise.then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+    );
+  });
+}
+
 /**
  * Turn runner backed by the WebUI dispatcher, stream hub and agent service.
  *
@@ -102,13 +143,36 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     // its retention window (do NOT dispose it here — the WebUI re-attaches).
     const hubTurn = this.deps.streamHub?.begin(sessionId);
     const turnId = hubTurn?.streamId ?? randomUUID();
-    const clientMsgId = randomUUID();
+    const speculative = req.speculative === true;
+    // Speculative turns use the voice turn key as the row/client id so a
+    // confirm/discard can cleanly target the provisional row without a random
+    // id leak; normal turns keep their existing random client message id.
+    const clientMsgId = speculative ? voiceTurnKey(req.callId, req.utteranceId) : randomUUID();
+    const speculativeState: SpeculativeTurnState | undefined = speculative
+      ? {
+          confirmed: false,
+          discarded: false,
+          finished: false,
+          broadcasted: false,
+          completionStatus: 'complete',
+          bufferedHubEvents: [],
+          control: { cancelled: false },
+          clientMsgId,
+          turnKey: voiceTurnKey(req.callId, req.utteranceId),
+          startedAt: Date.now(),
+        }
+      : undefined;
 
     const publish = (evt: Record<string, unknown>): void => {
-      try {
-        hubTurn?.publish(evt as ChatStreamEvent);
-      } catch (err) {
-        this.deps.logger?.warn({ err }, '[voice] stream hub publish failed');
+      if (speculativeState?.discarded) return;
+      if (speculativeState && !speculativeState.confirmed) {
+        speculativeState.bufferedHubEvents.push(evt as ChatStreamEvent);
+      } else {
+        try {
+          hubTurn?.publish(evt as ChatStreamEvent);
+        } catch (err) {
+          this.deps.logger?.warn({ err }, '[voice] stream hub publish failed');
+        }
       }
       try {
         req.onEvent(evt as VoiceTurnTapEvent);
@@ -177,6 +241,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       model,
       reasoningLevel,
       agentId,
+      speculativeState,
     });
 
     const active: ActiveTurn = { turnId, done };
@@ -191,7 +256,58 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     };
     void done.then(cleanup, cleanup);
 
-    return { turnId, done };
+    const handle: VoiceTurnHandle = { turnId, done };
+    if (speculativeState) {
+      handle.confirmSpeculative = async (finalTranscript?: string): Promise<void> => {
+        if (speculativeState.discarded || speculativeState.confirmed) return;
+        speculativeState.confirmed = true;
+        speculativeState.finalTranscript = finalTranscript?.trim() || undefined;
+        try {
+          this.confirmSpeculativePersistence(sessionId, speculativeState, finalTranscript);
+        } catch (err) {
+          this.deps.logger?.warn({ err, sessionId }, '[voice] speculative row confirm failed');
+        }
+        const buffered = speculativeState.bufferedHubEvents.splice(0);
+        for (const evt of buffered) {
+          try {
+            hubTurn?.publish(evt);
+          } catch (err) {
+            this.deps.logger?.warn({ err }, '[voice] stream hub publish failed');
+          }
+        }
+        if (speculativeState.finished) {
+          this.broadcastSpeculativeComplete(sessionId, speculativeState);
+        }
+      };
+      handle.discardSpeculative = async (): Promise<void> => {
+        if (speculativeState.discarded) return;
+        speculativeState.discarded = true;
+        speculativeState.control.cancelled = true;
+        speculativeState.bufferedHubEvents.length = 0;
+        try {
+          (hubTurn as { discard?: () => void } | undefined)?.discard?.();
+        } catch (err) {
+          this.deps.logger?.warn({ err }, '[voice] stream hub discard failed');
+        }
+        // The caller aborted the turn; wait briefly for runTurn to settle so
+        // its persisted rows and runtime state are cleaned in one place.
+        await waitForSettle(done, SPECULATIVE_DISCARD_SETTLE_MS);
+        try {
+          this.cleanupSpeculativePersistence(sessionId, speculativeState);
+        } catch (err) {
+          this.deps.logger?.warn({ err, sessionId }, '[voice] speculative row cleanup failed');
+        }
+        try {
+          const svc = this.deps.agentService as unknown as {
+            discardSpeculativeTurn?: (id: string) => boolean;
+          };
+          svc.discardSpeculativeTurn?.(sessionId);
+        } catch (err) {
+          this.deps.logger?.warn({ err, sessionId }, '[voice] speculative runtime rollback failed');
+        }
+      };
+    }
+    return handle;
   }
 
   steer(
@@ -320,6 +436,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     model?: unknown;
     reasoningLevel?: string;
     agentId?: string;
+    speculativeState?: SpeculativeTurnState;
   }): Promise<void> {
     const {
       req,
@@ -334,6 +451,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       model,
       reasoningLevel,
       agentId,
+      speculativeState,
     } = args;
     const { sessionId } = req;
 
@@ -345,7 +463,9 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       ...(req.sttProvider ? { sttProvider: req.sttProvider } : {}),
       ...(req.sttModel ? { sttModel: req.sttModel } : {}),
       ...(typeof req.durationMs === 'number' ? { durationMs: req.durationMs } : {}),
+      ...(speculativeState ? { speculative: true } : {}),
     };
+    if (speculativeState) speculativeState.metadata = userMessageMetadata;
 
     let completionStatus: 'complete' | 'error' = 'complete';
     try {
@@ -363,7 +483,21 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         eagerPersistUserMessage: true,
         clientMsgId,
         userMessageMetadata,
+        ...(speculativeState ? { speculativeControl: speculativeState.control } : {}),
       });
+      if (speculativeState?.confirmed && speculativeState.finalTranscript) {
+        // Confirmation may have raced ahead of eager persistence; reconcile
+        // the row content once execute has certainly written it.
+        try {
+          this.confirmSpeculativePersistence(
+            sessionId,
+            speculativeState,
+            speculativeState.finalTranscript,
+          );
+        } catch {
+          /* best-effort row reconcile */
+        }
+      }
     } catch (err) {
       if (err instanceof SessionBusyError) {
         // Race with another turn that started between the caller's check and
@@ -371,16 +505,29 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         // immediately — a live-but-empty record would block every later voice
         // turn on this session until the retention window expired.
         hubTurn?.discard();
-        let steered = false;
-        try {
-          steered = this.steer(sessionId, req.transcript, clientMsgId, userMessageMetadata);
-        } catch (steerErr) {
-          this.deps.logger?.warn({ err: steerErr, sessionId }, '[voice] steer fallback failed');
-        }
-        if (!steered) {
+        if (speculativeState) {
+          // A speculative partial must not steer on its own: let the final
+          // route through the normal busy -> steer fallback with the full text.
           completionStatus = 'error';
           publish({ type: 'error', error: 'Session busy and could not be steered' });
+        } else {
+          let steered = false;
+          try {
+            steered = this.steer(sessionId, req.transcript, clientMsgId, userMessageMetadata);
+          } catch (steerErr) {
+            this.deps.logger?.warn({ err: steerErr, sessionId }, '[voice] steer fallback failed');
+          }
+          if (!steered) {
+            completionStatus = 'error';
+            publish({ type: 'error', error: 'Session busy and could not be steered' });
+          }
         }
+      } else if (
+        speculativeState &&
+        (speculativeState.control.cancelled || err instanceof SpeculativeTurnCancelledError)
+      ) {
+        // Expected cancellation before execution: no error event for a stale partial.
+        hubTurn?.discard();
       } else {
         completionStatus = 'error';
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -398,19 +545,113 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       } catch {
         /* best-effort registry cleanup */
       }
-      // Notify all WebSocket clients (same as the chat route finally) so the
-      // WebUI refetches the persisted history.
-      try {
-        this.deps.wsManager?.broadcast({
-          type: 'agent_turn_complete',
-          sessionId,
-          status: completionStatus,
-        });
-      } catch (err) {
-        this.deps.logger?.warn({ err, sessionId }, '[voice] agent_turn_complete broadcast failed');
+      if (speculativeState) {
+        speculativeState.finished = true;
+        speculativeState.completionStatus = completionStatus;
+        if (speculativeState.confirmed && !speculativeState.discarded) {
+          this.broadcastSpeculativeComplete(sessionId, speculativeState);
+        }
+      } else {
+        // Notify all WebSocket clients (same as the chat route finally) so the
+        // WebUI refetches the persisted history.
+        this.broadcastTurnComplete(sessionId, completionStatus);
       }
       // The stream hub keeps its own baseline until its retention timer fires
       // (never dispose it here).
+    }
+  }
+
+  private broadcastTurnComplete(sessionId: string, status: 'complete' | 'error'): void {
+    try {
+      this.deps.wsManager?.broadcast({
+        type: 'agent_turn_complete',
+        sessionId,
+        status,
+      });
+    } catch (err) {
+      this.deps.logger?.warn({ err, sessionId }, '[voice] agent_turn_complete broadcast failed');
+    }
+  }
+
+  private broadcastSpeculativeComplete(
+    sessionId: string,
+    state: SpeculativeTurnState,
+  ): void {
+    if (state.broadcasted || state.discarded) return;
+    state.broadcasted = true;
+    this.broadcastTurnComplete(sessionId, state.completionStatus);
+  }
+
+  /** Clear the provisional marker (and update punctuation/content) on confirm. */
+  private confirmSpeculativePersistence(
+    sessionId: string,
+    state: SpeculativeTurnState,
+    finalTranscript?: string,
+  ): void {
+    if (state.metadata) delete state.metadata.speculative;
+    const db = this.deps.db;
+    if (!db) return;
+    const repo = new MessageRepository(db);
+    const finalText = finalTranscript?.trim();
+    const rows = db
+      .prepare('SELECT id, metadata FROM messages WHERE session_id = ?')
+      .all(sessionId) as Array<{ id: string; metadata: string | null }>;
+    for (const row of rows) {
+      let meta: Record<string, unknown> = {};
+      try {
+        meta = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : {};
+      } catch {
+        /* ignore malformed metadata */
+      }
+      const isTurnRow =
+        row.id === state.clientMsgId ||
+        meta.voiceTurnId === state.turnKey ||
+        meta.speculative === true;
+      if (!isTurnRow) continue;
+      if (row.id !== state.clientMsgId && meta.speculative !== true) continue;
+      const nextMeta = { ...meta };
+      delete nextMeta.speculative;
+      const updates: { content?: string; metadata?: string | null } = {
+        metadata: Object.keys(nextMeta).length > 0 ? JSON.stringify(nextMeta) : null,
+      };
+      if (row.id === state.clientMsgId && finalText) updates.content = finalText;
+      repo.update(row.id, updates);
+    }
+  }
+
+  /** Delete persisted rows written by a discarded speculative turn. */
+  private cleanupSpeculativePersistence(
+    sessionId: string,
+    state: SpeculativeTurnState,
+  ): void {
+    const db = this.deps.db;
+    if (!db) return;
+    const repo = new MessageRepository(db);
+    const rows = db
+      .prepare('SELECT id, role, created_at, metadata FROM messages WHERE session_id = ?')
+      .all(sessionId) as Array<{
+      id: string;
+      role: string;
+      created_at: number | string | null;
+      metadata: string | null;
+    }>;
+    for (const row of rows) {
+      let meta: Record<string, unknown> = {};
+      try {
+        meta = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : {};
+      } catch {
+        /* ignore malformed metadata */
+      }
+      const createdAt = Number(row.created_at);
+      const inWindow = Number.isFinite(createdAt) && createdAt >= state.startedAt;
+      const isCard = row.id.startsWith('approval-') || row.id.startsWith('question-');
+      const belongs =
+        row.id === state.clientMsgId ||
+        meta.voiceTurnId === state.turnKey ||
+        meta.speculative === true ||
+        (inWindow && (row.role === 'assistant' || isCard));
+      if (!belongs) continue;
+      repo.delete(row.id);
     }
   }
 }

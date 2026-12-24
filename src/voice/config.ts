@@ -171,6 +171,12 @@ const latencySectionSchema = z
     prewarmRuntime: z.boolean().default(true),
     prefetchOnPartial: z.boolean().default(true),
     prewarmFillers: z.boolean().default(true),
+    /** Start a speculative Agent turn from a stable ASR partial before final. */
+    speculativeTurn: z.boolean().default(true),
+    /** Same normalized partial must repeat over this window before speculating. */
+    speculativeDebounceMs: z.coerce.number().int().positive().default(500),
+    /** Minimum normalized partial length (punctuation/whitespace excluded). */
+    speculativeMinChars: z.coerce.number().int().positive().default(5),
   })
   .default({});
 

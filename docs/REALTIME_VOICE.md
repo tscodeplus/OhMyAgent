@@ -445,10 +445,18 @@ interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
   `voice.latency.prewarmRuntime` is true: waits bounded MCP ready, loads cold
   history/compression seed (no user row, no turn) and builds the runtime;
   `execute()` awaits an in-flight prewarm and reuses the warmed history/tools.
-- **ASR partial prefetch:** each stable ASR partial (≥5 chars, 400 ms throttle)
-  calls `AgentService.prefetch()` to warm the same grouped memory-recall cache
-  the turn's transform reads, without starting a speculative turn; guarded so
-  no duplicates/visible side effects. Config: `voice.latency.prefetchOnPartial`.
+- **ASR partial prefetch + speculative turn:** each stable ASR partial
+  (≥5 chars, 400 ms throttle) calls `AgentService.prefetch()` to warm the same
+  grouped memory-recall cache the turn's transform reads (config:
+  `voice.latency.prefetchOnPartial`). Separately, a partial whose normalized
+  text stays identical over `speculativeDebounceMs` (default 500 ms) and
+  reaches `speculativeMinChars` (default 5) starts a speculative Agent turn
+  via `src/voice/speculative-turn.ts`; events/TTS are buffered until the ASR
+  final. Equivalent finals (punctuation/whitespace/particle/numeral trivial
+  variants) adopt and flush once; materially changed, empty, control,
+  stop/backchannel finals discard/abort the speculative turn and clean up its
+  provisional `speculative` user row/hub events before routing normally.
+  Config: `voice.latency.speculativeTurn` (default true).
 - **Filler prewarm:** on `call.start` the session synthesizes one cached clip
   per enabled filler key (thinking, tool_search/tool_shell/tool_screen/
   tool_generic, progress, retry) with the call's effective TTS voice
