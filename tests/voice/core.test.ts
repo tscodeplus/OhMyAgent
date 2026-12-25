@@ -1592,7 +1592,7 @@ describe('VoiceCallSession filler kinds', () => {
       () => expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(true),
       { timeout: 1500 },
     );
-    expect(ttsProvider.calls.some((c) => c.text.includes('执行'))).toBe(true);
+    expect(ttsProvider.calls.some((c) => c.text.includes('我调工具处理一下'))).toBe(true);
   });
 });
 

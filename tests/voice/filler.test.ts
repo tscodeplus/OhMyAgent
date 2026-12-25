@@ -43,8 +43,8 @@ describe('filler catalog', () => {
     }
   });
 
-  it('uses the tool-check filler phrase prewarmed for tool_search', () => {
-    expect(FILLER_CATALOG['zh-CN'].tool_search[0]).toBe('我调工具查一下');
+  it('uses the conversational first phrase for tool_search', () => {
+    expect(FILLER_CATALOG['zh-CN'].tool_search[0]).toBe('我搜索一下');
   });
 
   it('dedupes selected phrases', () => {
@@ -126,7 +126,7 @@ describe('FillerScheduler', () => {
     vi.advanceTimersByTime(900);
     expect(emitted).toHaveLength(1);
     expect(emitted[0].key).toBe('tool_shell');
-    expect(emitted[0].text).toContain('执行');
+    expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].tool_shell[0]);
   });
 
   it('emits periodic progress fillers and respects maxPerTurn', () => {
