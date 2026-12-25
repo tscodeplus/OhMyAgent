@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  Pcm16StreamDecoder,
   PcmFrameAssembler,
   StreamingResampler,
   decodePcm16,
@@ -163,5 +164,62 @@ describe('fadeIn', () => {
     const samples = Float32Array.from([1, 1]);
     fadeIn(samples, 48000, 0);
     expect(Array.from(samples)).toEqual([1, 1]);
+  });
+});
+
+describe('Pcm16StreamDecoder', () => {
+  it('decodes an even aligned stream like decodePcm16', () => {
+    const pcm = encodePcm16(Float32Array.from([0.25, -0.5, 0.75, -1]));
+    const dec = new Pcm16StreamDecoder();
+    const out = dec.push(new Uint8Array(pcm));
+    expect(out).toHaveLength(4);
+    expect(out[0]).toBeCloseTo(0.25, 2);
+    expect(out[1]).toBeCloseTo(-0.5, 2);
+  });
+
+  it('carries an orphan byte across odd message splits without shifting samples', () => {
+    const original = Float32Array.from([0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]);
+    const bytes = new Uint8Array(encodePcm16(original)); // 16 bytes
+    // Split at odd boundaries (3, then 7, then 6): several messages end
+    // mid-sample; the decoder must carry the orphan byte and rejoin it.
+    const splits = [3, 7, 6];
+    const dec = new Pcm16StreamDecoder();
+    const received: number[] = [];
+    let offset = 0;
+    for (const len of splits) {
+      const chunk = bytes.subarray(offset, offset + len);
+      offset += len;
+      for (const s of dec.push(chunk)) received.push(s);
+    }
+    expect(offset).toBe(16);
+    expect(received).toHaveLength(original.length);
+    for (let i = 0; i < original.length; i++) {
+      expect(received[i]).toBeCloseTo(original[i] ?? 0, 2);
+    }
+  });
+
+  it('holds a lone orphan until the next message completes the split sample', () => {
+    const original = Float32Array.from([0.5, -0.5]); // 4 bytes: lo0 hi0 lo1 hi1
+    const bytes = new Uint8Array(encodePcm16(original));
+    const dec = new Pcm16StreamDecoder();
+    // First message: 3 bytes = sample0 (2) + low byte of sample1.
+    const first = dec.push(bytes.subarray(0, 3));
+    expect(first).toHaveLength(1);
+    expect(first[0]).toBeCloseTo(0.5, 2);
+    // Second message: the remaining high byte of sample1; orphan rejoins it.
+    const second = dec.push(bytes.subarray(3, 4));
+    expect(second).toHaveLength(1);
+    expect(second[0]).toBeCloseTo(-0.5, 2);
+  });
+
+  it('reset drops a held orphan so a new segment starts sample-aligned', () => {
+    const original = Float32Array.from([0.5, -0.5]);
+    const bytes = new Uint8Array(encodePcm16(original));
+    const dec = new Pcm16StreamDecoder();
+    dec.push(bytes.subarray(0, 3)); // holds the orphan low byte
+    dec.reset();
+    const out = dec.push(bytes.subarray(0, 2)); // fresh aligned sample
+    expect(out).toHaveLength(1);
+    expect(out[0]).toBeCloseTo(0.5, 2);
   });
 });

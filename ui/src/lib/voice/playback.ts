@@ -7,7 +7,7 @@
  * clear the queue; unstarted filler clips are dropped once an answer starts.
  */
 
-import { decodePcm16, fadeIn, StreamingResampler } from './pcm';
+import { fadeIn, Pcm16StreamDecoder, StreamingResampler } from './pcm';
 import { VOICE_OUTPUT_SAMPLE_RATE, type VoiceAudioSegmentKind } from './protocol';
 
 const SEGMENT_FADE_IN_MS = 4;
@@ -40,6 +40,7 @@ export class VoicePlaybackQueue {
   private readonly onBackpressure?: (paused: boolean) => void;
   private segment: ActiveSegment | null = null;
   private resampler: StreamingResampler | null = null;
+  private readonly pcmDecoder = new Pcm16StreamDecoder();
   private segmentFirstChunk = true;
   private nextStartAt = 0;
   private answerStarted = false;
@@ -65,6 +66,8 @@ export class VoicePlaybackQueue {
     // chunk; a fresh resampler per chunk (and per-chunk fades) made streamed
     // 166 ms TTS frames sound warbled/robotic.
     this.resampler = new StreamingResampler(sampleRate, this.context.sampleRate);
+    // Each audio.start begins a fresh provider byte stream / sample alignment.
+    this.pcmDecoder.reset();
     this.segmentFirstChunk = true;
     if (info.kind !== 'filler') {
       this.answerStarted = true;
@@ -81,7 +84,8 @@ export class VoicePlaybackQueue {
     if (!segment) return;
     if (segment.kind === 'filler' && this.answerStarted) return;
 
-    const decoded = decodePcm16(bytes);
+    // Frame across WS messages: one PCM16 sample can be split between chunks.
+    const decoded = this.pcmDecoder.push(bytes);
     if (decoded.length === 0) return;
 
     const sampleRate = this.context.sampleRate;
@@ -155,6 +159,7 @@ export class VoicePlaybackQueue {
     }
     this.segment = null;
     this.resampler = null;
+    this.pcmDecoder.reset();
     this.segmentFirstChunk = true;
     this.nextStartAt = now;
     this.answerStarted = false;

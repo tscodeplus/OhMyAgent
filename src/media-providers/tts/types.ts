@@ -25,8 +25,10 @@ export interface TTSProvider {
    * Delivery/streaming profile. `'steady'` (default) streams low-latency
    * incremental frames (cloud realtime providers). `'burst'` describes
    * on-device engines that synthesize a whole utterance before sending a
-   * large chunk, with blind generation gaps between clauses; the voice queue
-   * applies a startup jitter prebuffer and socket-only backpressure for them.
+   * large chunk, with blind generation gaps between clauses. For burst providers
+   * the queue does not honor client playback-pause; it relies on socket
+   * bufferedAmount flow control so pausing provider reads cannot stall the
+   * offline engine's mutex-held synthesis.
    */
   readonly deliveryProfile?: 'steady' | 'burst';
   synthesizeStream(text: AsyncIterable<string>, opts: TTSStreamOptions): Promise<TTSStream>;

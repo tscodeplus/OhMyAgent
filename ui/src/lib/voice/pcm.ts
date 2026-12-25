@@ -40,6 +40,56 @@ export function decodePcm16(bytes: ArrayBuffer | ArrayBufferView): Float32Array 
   return samples;
 }
 
+/** Normalize an ArrayBuffer or ArrayBufferView to a Uint8Array over its bytes. */
+function asUint8(bytes: ArrayBuffer | ArrayBufferView): Uint8Array {
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/**
+ * Stateful PCM16LE stream decoder for the binary WebSocket channel.
+ *
+ * WebSocket messages preserve message boundaries, but the gateway forwards
+ * arbitrary-sized chunks from the upstream HTTP/TTS reader: one 2-byte PCM
+ * sample can be split across two binary messages. Decoding each message with
+ * the stateless {@link decodePcm16} would drop the orphan trailing byte and
+ * shift every later sample in that message by one byte, producing a loud
+ * garbage/crackle burst until the next sample-aligned frame. This carries the
+ * orphan byte across messages so the decoded stream stays aligned — matching
+ * the concatenated/recorded WAV.
+ */
+export class Pcm16StreamDecoder {
+  private leftover: Uint8Array | null = null;
+
+  push(bytes: ArrayBuffer | ArrayBufferView): Float32Array {
+    const incoming = asUint8(bytes);
+    let data: Uint8Array;
+    if (this.leftover && this.leftover.length > 0) {
+      const joined = new Uint8Array(this.leftover.length + incoming.length);
+      joined.set(this.leftover, 0);
+      joined.set(incoming, this.leftover.length);
+      this.leftover = null;
+      data = joined;
+    } else {
+      data = incoming;
+    }
+
+    // PCM16 is two bytes per sample; retain any odd trailing byte for the
+    // next message. slice() copies because the incoming view may be detached.
+    if ((data.length & 1) === 1) {
+      this.leftover = data.slice(data.length - 1);
+      data = data.subarray(0, data.length - 1);
+    }
+
+    if (data.length === 0) return new Float32Array(0);
+    return decodePcm16(data);
+  }
+
+  reset(): void {
+    this.leftover = null;
+  }
+}
+
 /**
  * Resample a complete mono Float32 clip with linear interpolation. Used for
  * playback chunks (24k → AudioContext rate), where each PCM frame is an

@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { TTSProvider, TTSProviderConfig, TTSStream, TTSStreamOptions } from '../types.js';
+import { normalizeChineseYears } from '../chinese-normalize.js';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8788';
 const DEFAULT_SAMPLE_RATE = 24_000;
@@ -43,8 +44,8 @@ interface SherpaLocalTTSDeps {
 export class SherpaLocalTTSProvider implements TTSProvider {
   readonly id = 'sherpa-local';
   // Whole-utterance on-device synthesis delivered as large chunks with blind
-  // gaps between clauses; the playback queue jitter-buffers and avoids
-  // pause-stalling this source (see TtsQueue burst handling).
+  // gaps between clauses; the playback queue avoids pause-stalling this source
+  // by not gating reads on client playback-pause (see TtsQueue burst handling).
   readonly deliveryProfile = 'burst' as const;
 
   constructor(private readonly config: TTSProviderConfig) {}
@@ -109,7 +110,9 @@ class SherpaLocalTTSStream implements TTSStream {
                     'Content-Type': 'text/plain; charset=utf-8',
                     Accept: 'audio/pcm',
                   },
-                  body: clause,
+                  // MeloTTS reads "2026年" as a cardinal (二千零二十六年); spell
+                  // calendar years digit-by-digit before synthesis.
+                  body: normalizeChineseYears(clause),
                   signal: ac.signal,
                 });
               } catch (err) {
