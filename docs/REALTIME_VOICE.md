@@ -623,6 +623,78 @@ turn detection and audio filters (`docs.pipecat.ai/pipecat/learn/speech-input`,
 Detection (`github.com/TEN-framework/ten-vad`,
 `github.com/TEN-framework/ten-turn-detection`).
 
+### 9. Local stack (Termux sidecar) measurement — inputs for the streaming decision
+
+The on-device stack: `sherpa-local` STT takes its authoritative final from
+SenseVoice (`POST /stt`) and can optionally emit partials (`stt.partialMode`):
+`none` (default), `prefix` (re-decode the growing buffer every
+`prefixPartialIntervalMs`, default 600 ms, capped at `prefixMaxAudioMs`), or
+`stream` (PCM deltas to the sidecar's online zipformer at `/stt/stream` every
+`streamPartialIntervalMs`, with `finalFrom: sensevoice` two-pass or
+`finalFrom: stream`). `sherpa-local` TTS streams PCM chunks per clause over
+chunked HTTP (`deliveryProfile: 'burst'`). The sidecar has separate TTS, ASR and
+streaming-recognizer mutexes (an ASR decode no longer waits behind a TTS clause)
+and per-engine threads (`SHERPA_TTS_THREADS`, `SHERPA_ASR_THREADS`,
+`SHERPA_STREAM_THREADS`, `SHERPA_STREAM_DIR`). Phone CPU and memory are the
+binding constraint, so measure before/after changes:
+
+```bash
+pnpm exec tsx scripts/eval-voice-local-stack.ts \
+  --sidecar http://127.0.0.1:8788 --gateway http://127.0.0.1:9191 \
+  --rounds 3 --max-clips 3 --out ~/voice-bench/local-stack.json
+```
+
+What it reports (timings, byte counts and character counts only — never audio or
+transcripts):
+
+- `environment`: CPU count, `/proc/meminfo` headroom, loadavg, sidecar RSS and
+  peak (VmHWM), idle CPU %, optional gateway RSS (`--gateway-pid`) and
+  `ticksPerSecond` (CLK_TCK, default 100). `/proc` metrics are omitted on Windows.
+- `tts`: per clause (2/5/8/14/24 chars) first-chunk latency, total, audio
+  duration, RTF, chunk count and max chunk gap (burstiness), sidecar CPU and RSS.
+- `asr`: SenseVoice decode latency/RTF at 0.5/1/2/4/8 s utterances.
+- `pseudoPartial`: cost of SenseVoice "fake streaming" (re-decoding growing
+  prefixes at 400 ms / 600 ms); `loadFactor > 1` means more than realtime CPU.
+- `contention`: an ASR request fired while a TTS clause is synthesizing —
+  measures the residual CPU contention (before the mutex split this was a ~25×
+  serialization; now ~2–3× under a 3-thread TTS).
+- `gateway`: `GET /api/voice/status` plus `/api/voice/metrics` histograms
+  (`speechEndToAsrFinalMs`, `asrFinalToTurnStartMs`, `turnStartToFirstTextMs`,
+  `turnStartToFirstAnswerChunkMs`, `speechEndToFirstAnswerChunkMs`).
+- `signals`: heuristic flags using the thresholds in the script
+  (`memoryHeadroomOk` ≥ 512 MB free, `tts/asrHeadroomOk` RTF ≤ 0.5,
+  `mutexContention` ratio ≥ 1.5, `pseudoStreamAffordable` loadFactor ≤ 1).
+
+`scripts/eval-voice-asr-stream.ts` compares the partial strategies on the same
+recorded speech at real-time pace (`full`, `prefix`, `stream`, `stream-final`):
+first-partial latency, partial update count, endpoint→final latency, device CPU
+time/load factor, RSS and character-error rate against the SenseVoice final:
+
+```bash
+pnpm exec tsx scripts/eval-voice-asr-stream.ts --max-clips 3 --out /tmp/asr-stream.json
+```
+
+Measured on the SM8350 Termux device (2026-12): TTS RTF ≈ 0.67 with 4 threads
+(~390 % CPU), ≈ 0.74 with 3 threads (~293 % CPU); SenseVoice decode RTF
+0.06–0.15 with 2 threads; sidecar RSS ≈ 566 MB with the 14 M streaming model
+loaded (+38 MB). Splitting the mutex cut ASR-under-TTS from 2586 ms to ~350 ms
+(CPU contention only). Partial strategies: `prefix` gives the best partial text
+(last-partial CER ≈ 0.09 vs final, first partial ≈ 0.7 s, CPU loadFactor 0.71),
+`stream` two-pass is lighter (0.44) but coarser (CER ≈ 0.20); `stream-final`
+finalizes in ~30 ms but its own final is ~17 % CER away from SenseVoice, so
+SenseVoice stays the authoritative final. `output.firstClauseMaxChars` shortens
+the first TTS clause (measured 2 chars first-audio 0.4 s vs 13 chars 1.5 s).
+
+`scripts/voice-call-sim.ts` drives real `/ws/voice` calls with recorded PCM so
+end-to-end histograms can be collected without a human speaker: it creates a
+throwaway WebUI session (deleted afterwards unless `--keep-session`), streams a
+compacted speech clip in real time plus trailing silence, waits for the reply
+and hangs up; only timings and character counts are recorded.
+
+```bash
+WEBUI_TOKEN=... pnpm exec tsx scripts/voice-call-sim.ts --calls 3 --out /tmp/call-sim.json
+```
+
 ## Tests
 
 ```bash
@@ -635,6 +707,12 @@ pnpm format:check
 
 # Replay evaluation (uses local recordings; override --clips for any WAV dir)
 pnpm exec tsx scripts/eval-voice-vad.ts --max-clips 3 --out /tmp/vad-eval.json
+
+# Local stack benchmark (Termux sidecar engines + live gateway voice metrics)
+pnpm exec tsx scripts/eval-voice-local-stack.ts --max-clips 3 --out /tmp/local-stack.json
+
+# Local ASR partial-strategy comparison (full / prefix / stream / stream-final)
+pnpm exec tsx scripts/eval-voice-asr-stream.ts --max-clips 3 --out /tmp/asr-stream.json
 ```
 
 Manual E2E needs a real provider key and a browser with HTTPS/localhost:

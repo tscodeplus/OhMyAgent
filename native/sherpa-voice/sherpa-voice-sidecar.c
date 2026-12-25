@@ -22,22 +22,37 @@
 // Configuration (env, all optional):
 //   SHERPA_PORT            listen port (default 8788)
 //   SHERPA_BIND            bind address (default 0.0.0.0)
-//   SHERPA_THREADS         ONNX intra-op threads (default 4; 8 measured slower
-//                          on SM8350 due to big.LITTLE scheduling)
+//   SHERPA_THREADS         default ONNX intra-op threads for both engines
+//                          (default 4; 8 measured slower on SM8350 due to
+//                          big.LITTLE scheduling)
+//   SHERPA_TTS_THREADS     override threads for MeloTTS (default SHERPA_THREADS)
+//   SHERPA_ASR_THREADS     override threads for SenseVoice (default SHERPA_THREADS)
+//   SHERPA_STREAM_THREADS  override threads for the streaming ASR model
+//                          (default SHERPA_ASR_THREADS)
 //   SHERPA_HOME            base dir for models (default $HOME/voice-bench)
 //   SHERPA_MELO_DIR        MeloTTS model dir (default $SHERPA_HOME/models-dl/
 //                          melo/vits-melo-tts-zh_en); TTS disabled if absent
 //   SHERPA_SENSEVOICE_DIR  SenseVoice dir (default $SHERPA_HOME/models/
 //                          sense-voice); ASR disabled if absent
+//   SHERPA_STREAM_DIR      streaming transducer model dir (default
+//                          $SHERPA_HOME/models-dl/streaming/szh14m); the
+//                          /stt/stream endpoint is disabled if absent
 //
 // Endpoints (one request per connection, no TLS — trusted device/LAN only):
 //   GET  /health
-//        -> 200 JSON {"ok":true,"tts":1,"asr":1,"tts_sr":44100}
+//        -> 200 JSON {"ok":true,"tts":1,"asr":1,"stream":1,"tts_sr":44100,"tts_threads":4,"asr_threads":4,"stream_threads":4}
 //
 //   POST /stt?sr=16000
 //        body: raw mono PCM16LE at `sr` (default 16000), OR a complete WAV file
 //              (RIFF...WAVE, sample rate read from the header and resampled).
-//        -> 200 text/plain; charset=utf-8 transcript.
+//        -> 200 text/plain; charset=utf-8 transcript (SenseVoice).
+//
+//   POST /stt/stream?id=<utterance>&sr=16000[&eof=1|&drop=1]
+//        body: raw mono PCM16LE delta since the previous call for this id
+//              (empty allowed with eof=1). The sidecar keeps one streaming
+//              recognizer state per id, feeds the delta and decodes as far as
+//              the model is ready; eof=1 finalizes and releases the id.
+//        -> 200 application/json {"text":"...","final":false}
 //
 //   POST /tts?sr=24000&sid=0&speed=1.0
 //        body: UTF-8 text (one clause).
@@ -46,11 +61,13 @@
 //           response is aborted early if the client closes the connection,
 //           which is the barge-in/cancel path.
 //
-// The inference calls are serialized by one mutex: ONNX Runtime sessions are
-// thread-safe for Run, but the offline stream/tts handles are used serially and
-// the phone's CPU is already saturated by 4 threads; a barge-in closes the TTS
-// connection, the send callback notices EPIPE and stops generation, releasing
-// the mutex for the next ASR request.
+// Inference serialization: TTS, SenseVoice and the streaming recognizer each
+// have their own mutex, so an ASR decode (barge-in final, partial) no longer
+// waits behind a TTS clause, and TTS never waits behind ASR. Handles are still
+// used serially within each engine: ONNX Runtime sessions are thread-safe for
+// Run, but each engine's stream/tts handles are driven one at a time. A
+// barge-in closes the TTS connection, the send callback notices EPIPE and
+// stops generation, releasing the TTS mutex for the next clause.
 // ============================================================================
 
 #define _GNU_SOURCE
@@ -60,6 +77,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
@@ -78,8 +96,27 @@
 // ---------------------------------------------------------------------------
 static const SherpaOnnxOfflineTts *g_tts = NULL;
 static const SherpaOnnxOfflineRecognizer *g_asr = NULL;
+static const SherpaOnnxOnlineRecognizer *g_stream = NULL;
 static int g_tts_native_sr = 44100;
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tts_threads = 4;
+static int g_asr_threads = 4;
+static int g_stream_threads = 4;
+// Separate per-engine mutexes: an ASR decode must not wait behind a TTS clause
+// and TTS must not wait behind ASR (measured: single mutex turned a ~100 ms
+// final into ~2.6 s while a clause was synthesizing).
+static pthread_mutex_t g_tts_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_asr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_stream_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Streaming recognizer sessions (one per utterance id), held under g_stream_mu.
+#define MAX_STREAM_SESSIONS 8
+#define STREAM_SESSION_TTL_MS 120000.0
+typedef struct {
+  char id[80];
+  const SherpaOnnxOnlineStream *stream;
+  double last_used_ms;
+} StreamSession;
+static StreamSession g_streams[MAX_STREAM_SESSIONS];
 
 #define MAX_BODY_BYTES (16 * 1024 * 1024)  // 16 MiB; generous for a VAD utterance
 #define HDR_CAP (64 * 1024)
@@ -379,7 +416,7 @@ static void handle_tts(int fd, const HttpRequest *req) {
   ctx.aborted = 0;
   ctx.rs = rs;
 
-  pthread_mutex_lock(&g_mu);
+  pthread_mutex_lock(&g_tts_mu);
   const SherpaOnnxGeneratedAudio *audio =
       SherpaOnnxOfflineTtsGenerateWithCallbackWithArg(
           g_tts, text, sid, (float)speed, tts_audio_cb, &ctx);
@@ -394,7 +431,7 @@ static void handle_tts(int fd, const HttpRequest *req) {
     }
     send_str(fd, "0\r\n\r\n");  // chunked terminator
   }
-  pthread_mutex_unlock(&g_mu);
+  pthread_mutex_unlock(&g_tts_mu);
 
   if (audio) SherpaOnnxDestroyOfflineTtsGeneratedAudio(audio);
   SherpaOnnxDestroyLinearResampler(rs);
@@ -457,7 +494,7 @@ static void handle_stt(int fd, const HttpRequest *req) {
   }
 
   char *text = strdup("");
-  pthread_mutex_lock(&g_mu);
+  pthread_mutex_lock(&g_asr_mu);
   const SherpaOnnxOfflineStream *stream =
       SherpaOnnxCreateOfflineStream(g_asr);
   if (stream) {
@@ -472,7 +509,7 @@ static void handle_stt(int fd, const HttpRequest *req) {
     SherpaOnnxDestroyOfflineRecognizerResult(r);
     SherpaOnnxDestroyOfflineStream(stream);
   }
-  pthread_mutex_unlock(&g_mu);
+  pthread_mutex_unlock(&g_asr_mu);
 
   if (wave) SherpaOnnxFreeWave(wave);
   free(pcm);
@@ -488,12 +525,209 @@ static void handle_stt(int fd, const HttpRequest *req) {
   free(text);
 }
 
+// ---------------------------------------------------------------------------
+// Streaming ASR: incremental online recognizer sessions keyed by utterance id.
+// ---------------------------------------------------------------------------
+
+static void json_escape(const char *in, char *out, size_t out_cap) {
+  size_t o = 0;
+  const unsigned char *p = (const unsigned char *)(in ? in : "");
+  for (; *p && o + 8 < out_cap; p++) {
+    unsigned char c = *p;
+    if (c == '"' || c == '\\') {
+      out[o++] = '\\';
+      out[o++] = (char)c;
+    } else if (c == '\n') {
+      out[o++] = '\\';
+      out[o++] = 'n';
+    } else if (c == '\r') {
+      out[o++] = '\\';
+      out[o++] = 'r';
+    } else if (c == '\t') {
+      out[o++] = '\\';
+      out[o++] = 't';
+    } else if (c < 0x20) {
+      o += (size_t)snprintf(out + o, out_cap - o, "\\u%04x", c);
+    } else {
+      out[o++] = (char)c;
+    }
+  }
+  out[o] = '\0';
+}
+
+// All g_streams helpers must be called with g_stream_mu held.
+static StreamSession *stream_find_locked(const char *id) {
+  for (int i = 0; i < MAX_STREAM_SESSIONS; i++) {
+    if (g_streams[i].stream && strcmp(g_streams[i].id, id) == 0) return &g_streams[i];
+  }
+  return NULL;
+}
+
+static void stream_remove_locked(StreamSession *sess) {
+  if (sess->stream) SherpaOnnxDestroyOnlineStream(sess->stream);
+  sess->stream = NULL;
+  sess->id[0] = '\0';
+  sess->last_used_ms = 0;
+}
+
+// Find the session for `id` or claim a free/LRU slot and create its stream.
+// Expired sessions (no request for STREAM_SESSION_TTL_MS) are released first,
+// so a cancelled utterance whose drop request never arrived does not leak.
+static StreamSession *stream_acquire_locked(const char *id) {
+  double now = now_ms();
+  for (int i = 0; i < MAX_STREAM_SESSIONS; i++) {
+    if (g_streams[i].stream && now - g_streams[i].last_used_ms > STREAM_SESSION_TTL_MS) {
+      stream_remove_locked(&g_streams[i]);
+    }
+  }
+  StreamSession *found = stream_find_locked(id);
+  if (found) {
+    found->last_used_ms = now;
+    return found;
+  }
+  StreamSession *slot = NULL;
+  for (int i = 0; i < MAX_STREAM_SESSIONS; i++) {
+    if (!g_streams[i].stream) {
+      slot = &g_streams[i];
+      break;
+    }
+    if (!slot || g_streams[i].last_used_ms < slot->last_used_ms) slot = &g_streams[i];
+  }
+  if (!slot) return NULL;
+  if (slot->stream) stream_remove_locked(slot);
+  const SherpaOnnxOnlineStream *st = SherpaOnnxCreateOnlineStream(g_stream);
+  if (!st) return NULL;
+  snprintf(slot->id, sizeof(slot->id), "%.79s", id);
+  slot->stream = st;
+  slot->last_used_ms = now;
+  return slot;
+}
+
+static void stream_drain_locked(const SherpaOnnxOnlineStream *st) {
+  while (SherpaOnnxIsOnlineStreamReady(g_stream, st)) {
+    SherpaOnnxDecodeOnlineStream(g_stream, st);
+  }
+}
+
+static void send_stream_json(int fd, const char *text, int final, int dropped) {
+  char esc[8192];
+  json_escape(text, esc, sizeof(esc));
+  char body[8600];
+  snprintf(body, sizeof(body), "{\"text\":\"%s\",\"final\":%s%s}", esc,
+           final ? "true" : "false", dropped ? ",\"dropped\":true" : "");
+  send_text(fd, 200, "OK", "application/json; charset=utf-8", body);
+}
+
+static void handle_stt_stream(int fd, const HttpRequest *req) {
+  if (!g_stream) {
+    send_text(fd, 503, "Service Unavailable", "text/plain; charset=utf-8",
+              "streaming ASR model not loaded");
+    return;
+  }
+  const char *id_q = qparam(req->query, "id");
+  if (!id_q || !*id_q) {
+    send_text(fd, 400, "Bad Request", "text/plain; charset=utf-8", "missing id");
+    return;
+  }
+  // qparam returns a pointer into the query string up to its end; cut at '&'.
+  char id[80];
+  {
+    const char *amp = strchr(id_q, '&');
+    size_t id_len = amp ? (size_t)(amp - id_q) : strlen(id_q);
+    if (id_len >= sizeof(id)) id_len = sizeof(id) - 1;
+    memcpy(id, id_q, id_len);
+    id[id_len] = '\0';
+  }
+  int sr = qint(req->query, "sr", 16000);
+  if (sr <= 0) sr = 16000;
+  int eof = qint(req->query, "eof", 0);
+  int drop = qint(req->query, "drop", 0);
+
+  if (drop) {
+    pthread_mutex_lock(&g_stream_mu);
+    StreamSession *dead = stream_find_locked(id);
+    if (dead) stream_remove_locked(dead);
+    pthread_mutex_unlock(&g_stream_mu);
+    send_stream_json(fd, "", 1, 1);
+    return;
+  }
+
+  int n_samples = req->body_len / 2;
+  float *pcm = NULL;
+  if (n_samples > 0) {
+    pcm = (float *)malloc((size_t)n_samples * sizeof(float));
+    if (!pcm) {
+      send_text(fd, 500, "Internal Server Error", "text/plain; charset=utf-8", "out of memory");
+      return;
+    }
+    for (int i = 0; i < n_samples; i++) {
+      unsigned char lo = (unsigned char)req->body[2 * i];
+      unsigned char hi = (unsigned char)req->body[2 * i + 1];
+      int16_t v = (int16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+      pcm[i] = (float)v / 32768.0f;
+    }
+  }
+
+  char *text = strdup("");
+  int failed = 0;
+  pthread_mutex_lock(&g_stream_mu);
+  StreamSession *sess = stream_acquire_locked(id);
+  if (!sess) {
+    failed = 1;
+  } else {
+    const SherpaOnnxOnlineStream *st = sess->stream;
+    if (pcm && n_samples > 0) SherpaOnnxOnlineStreamAcceptWaveform(st, sr, pcm, n_samples);
+    stream_drain_locked(st);
+    // Snapshot the text before InputFinished: sherpa-onnx 1.13.8 returns an
+    // empty result from GetOnlineStreamResult once the stream is finished, so
+    // take the pre-finish text and only override it when the post-finish
+    // result is non-empty.
+    {
+      const SherpaOnnxOnlineRecognizerResult *pre =
+          SherpaOnnxGetOnlineStreamResult(g_stream, st);
+      if (pre && pre->text) {
+        free(text);
+        text = strdup(pre->text);
+      }
+      if (pre) SherpaOnnxDestroyOnlineRecognizerResult(pre);
+    }
+    if (eof) {
+      SherpaOnnxOnlineStreamInputFinished(st);
+      stream_drain_locked(st);
+      const SherpaOnnxOnlineRecognizerResult *post =
+          SherpaOnnxGetOnlineStreamResult(g_stream, st);
+      if (post && post->text && post->text[0]) {
+        free(text);
+        text = strdup(post->text);
+      }
+      if (post) SherpaOnnxDestroyOnlineRecognizerResult(post);
+    }
+    if (eof) {
+      stream_remove_locked(sess);
+    } else {
+      sess->last_used_ms = now_ms();
+    }
+  }
+  pthread_mutex_unlock(&g_stream_mu);
+  free(pcm);
+
+  if (failed) {
+    free(text);
+    send_text(fd, 503, "Service Unavailable", "text/plain; charset=utf-8", "no stream slot");
+    return;
+  }
+  send_stream_json(fd, text, eof, 0);
+  free(text);
+}
+
 static void handle_health(int fd) {
-  char body[256];
+  char body[320];
   int n = snprintf(body, sizeof(body),
-                   "{\"ok\":true,\"tts\":%s,\"asr\":%s,\"tts_sr\":%d}",
+                   "{\"ok\":true,\"tts\":%s,\"asr\":%s,\"stream\":%s,\"tts_sr\":%d,"
+                   "\"tts_threads\":%d,\"asr_threads\":%d,\"stream_threads\":%d}",
                    g_tts ? "true" : "false", g_asr ? "true" : "false",
-                   g_tts_native_sr);
+                   g_stream ? "true" : "false", g_tts_native_sr, g_tts_threads,
+                   g_asr_threads, g_stream_threads);
   char hdr[512];
   int hlen = snprintf(
       hdr, sizeof(hdr),
@@ -518,11 +752,14 @@ static void *conn_thread(void *arg) {
                strcmp(req.path, "/stt") == 0) {
       handle_stt(fd, &req);
     } else if (strcmp(req.method, "POST") == 0 &&
+               strcmp(req.path, "/stt/stream") == 0) {
+      handle_stt_stream(fd, &req);
+    } else if (strcmp(req.method, "POST") == 0 &&
                strcmp(req.path, "/tts") == 0) {
       handle_tts(fd, &req);
     } else {
       send_text(fd, 404, "Not Found", "text/plain; charset=utf-8",
-                "sherpa-voice-sidecar: use GET /health, POST /stt, POST /tts");
+                "sherpa-voice-sidecar: use GET /health, POST /stt, POST /stt/stream, POST /tts");
     }
     free(req.body);
   }
@@ -610,6 +847,73 @@ static int load_asr(const char *sv_dir, int threads) {
   return 0;
 }
 
+// Pick a model file in `dir` whose name contains `needle` and ends with .onnx,
+// preferring the int8 quantized variant when one exists.
+static int find_model_file(const char *dir, const char *needle, char *out,
+                           size_t out_cap) {
+  DIR *d = opendir(dir);
+  if (!d) return -1;
+  char best[1200] = "";
+  struct dirent *e;
+  while ((e = readdir(d)) != NULL) {
+    const char *n = e->d_name;
+    if (!strstr(n, needle) || !strstr(n, ".onnx")) continue;
+    if (strstr(n, "int8") != NULL) {
+      snprintf(best, sizeof(best), "%s", n);
+      break;
+    }
+    if (!best[0]) snprintf(best, sizeof(best), "%s", n);
+  }
+  closedir(d);
+  if (!best[0]) return -1;
+  snprintf(out, out_cap, "%s/%s", dir, best);
+  return 0;
+}
+
+static int load_stream(const char *dir, int threads) {
+  char enc[1200], dec[1200], joi[1200], tok[1200];
+  if (find_model_file(dir, "encoder", enc, sizeof(enc)) != 0 ||
+      find_model_file(dir, "decoder", dec, sizeof(dec)) != 0 ||
+      find_model_file(dir, "joiner", joi, sizeof(joi)) != 0) {
+    fprintf(stderr,
+            "[stream-asr] transducer files missing in %s — streaming partials disabled\n",
+            dir);
+    return -1;
+  }
+  snprintf(tok, sizeof(tok), "%s/tokens.txt", dir);
+  if (!path_readable(tok)) {
+    fprintf(stderr, "[stream-asr] tokens.txt missing in %s — streaming partials disabled\n",
+            dir);
+    return -1;
+  }
+
+  SherpaOnnxOnlineRecognizerConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.feat_config.sample_rate = 16000;
+  cfg.feat_config.feature_dim = 80;
+  cfg.model_config.transducer.encoder = enc;
+  cfg.model_config.transducer.decoder = dec;
+  cfg.model_config.transducer.joiner = joi;
+  cfg.model_config.tokens = tok;
+  cfg.model_config.num_threads = threads;
+  cfg.model_config.debug = 0;
+  cfg.model_config.provider = "cpu";
+  cfg.decoding_method = "greedy_search";
+  cfg.max_active_paths = 4;
+  cfg.enable_endpoint = 0;
+
+  double t0 = now_ms();
+  g_stream = SherpaOnnxCreateOnlineRecognizer(&cfg);
+  if (!g_stream) {
+    fprintf(stderr, "[stream-asr] SherpaOnnxCreateOnlineRecognizer failed for %s\n",
+            dir);
+    return -1;
+  }
+  printf("[stream-asr] streaming model loaded from %s in %.0f ms (threads=%d rss=%ldMB)\n",
+         dir, now_ms() - t0, threads, peak_rss_mb());
+  return 0;
+}
+
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
@@ -626,9 +930,10 @@ int main(int argc, char **argv) {
     voice_home = vhome;
   }
 
-  char melo_dir[1200], sv_dir[1200];
+  char melo_dir[1200], sv_dir[1200], stream_dir[1200];
   const char *env_melo = getenv("SHERPA_MELO_DIR");
   const char *env_sv = getenv("SHERPA_SENSEVOICE_DIR");
+  const char *env_stream = getenv("SHERPA_STREAM_DIR");
   if (env_melo && *env_melo) {
     snprintf(melo_dir, sizeof(melo_dir), "%s", env_melo);
   } else {
@@ -640,24 +945,43 @@ int main(int argc, char **argv) {
   } else {
     snprintf(sv_dir, sizeof(sv_dir), "%s/models/sense-voice", voice_home);
   }
+  if (env_stream && *env_stream) {
+    snprintf(stream_dir, sizeof(stream_dir), "%s", env_stream);
+  } else {
+    snprintf(stream_dir, sizeof(stream_dir),
+             "%s/models-dl/streaming/szh14m", voice_home);
+  }
 
-  int threads = 4;
+  int base_threads = 4;
   const char *env_th = getenv("SHERPA_THREADS");
-  if (env_th && atoi(env_th) > 0) threads = atoi(env_th);
+  if (env_th && atoi(env_th) > 0) base_threads = atoi(env_th);
+  g_tts_threads = base_threads;
+  g_asr_threads = base_threads;
+  g_stream_threads = base_threads;
+  const char *env_tts_th = getenv("SHERPA_TTS_THREADS");
+  if (env_tts_th && atoi(env_tts_th) > 0) g_tts_threads = atoi(env_tts_th);
+  const char *env_asr_th = getenv("SHERPA_ASR_THREADS");
+  if (env_asr_th && atoi(env_asr_th) > 0) g_asr_threads = atoi(env_asr_th);
+  g_stream_threads = g_asr_threads;
+  const char *env_stream_th = getenv("SHERPA_STREAM_THREADS");
+  if (env_stream_th && atoi(env_stream_th) > 0) g_stream_threads = atoi(env_stream_th);
   int port = 8788;
   const char *env_port = getenv("SHERPA_PORT");
   if (env_port && atoi(env_port) > 0) port = atoi(env_port);
   const char *bind_host = getenv("SHERPA_BIND");
   if (!bind_host || !*bind_host) bind_host = "0.0.0.0";
 
-  printf("sherpa-voice-sidecar starting (home=%s, threads=%d)\n", voice_home,
-         threads);
-  if (dir_readable(melo_dir)) load_tts(melo_dir, threads);
+  printf("sherpa-voice-sidecar starting (home=%s, tts_threads=%d asr_threads=%d stream_threads=%d)\n",
+         voice_home, g_tts_threads, g_asr_threads, g_stream_threads);
+  if (dir_readable(melo_dir)) load_tts(melo_dir, g_tts_threads);
   else fprintf(stderr, "[tts] dir not readable: %s — TTS disabled\n", melo_dir);
-  if (dir_readable(sv_dir)) load_asr(sv_dir, threads);
+  if (dir_readable(sv_dir)) load_asr(sv_dir, g_asr_threads);
   else fprintf(stderr, "[asr] dir not readable: %s — ASR disabled\n", sv_dir);
+  if (dir_readable(stream_dir)) load_stream(stream_dir, g_stream_threads);
+  else fprintf(stderr, "[stream-asr] dir not readable: %s — streaming ASR disabled\n",
+               stream_dir);
 
-  if (!g_tts && !g_asr) {
+  if (!g_tts && !g_asr && !g_stream) {
     fprintf(stderr, "no TTS or ASR engine loaded; exiting\n");
     return 1;
   }
@@ -687,8 +1011,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  printf("sherpa-voice-sidecar listening on %s:%d (tts=%d asr=%d)\n", bind_host,
-         port, g_tts ? 1 : 0, g_asr ? 1 : 0);
+  printf("sherpa-voice-sidecar listening on %s:%d (tts=%d asr=%d stream=%d)\n",
+         bind_host, port, g_tts ? 1 : 0, g_asr ? 1 : 0, g_stream ? 1 : 0);
 
   for (;;) {
     struct sockaddr_in caddr;

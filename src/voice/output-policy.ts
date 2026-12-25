@@ -131,7 +131,7 @@ export class VoiceOutputPolicy {
   private readonly logger?: VoiceLogger;
   private readonly segmentIdPrefix: string;
   private readonly sanitizer: SpeechSanitizer;
-  private readonly splitter = new ClauseSplitter();
+  private readonly splitter: ClauseSplitter;
   private readonly scheduler: FillerScheduler;
 
   private sink: VoiceOutputSink;
@@ -155,6 +155,10 @@ export class VoiceOutputPolicy {
     this.logger = options.logger;
     this.segmentIdPrefix = options.segmentIdPrefix ?? 'seg';
     this.sink = options.sink ?? (() => {});
+    this.splitter =
+      this.output.firstClauseMaxChars !== undefined
+        ? new ClauseSplitter({ firstMaxChars: this.output.firstClauseMaxChars })
+        : new ClauseSplitter();
     this.sanitizer = new SpeechSanitizer({
       language: this.language,
       maxSpeakChars: this.output.maxSpeakChars,

@@ -54,4 +54,23 @@ describe('clause-splitter', () => {
     expect(splitter.push('文本<thi')).toEqual([]);
     expect(splitter.flush()).toEqual(['文本']);
   });
+
+  it('cuts the first forced clause shorter but later clauses keep maxChars', () => {
+    const splitter = new ClauseSplitter({ maxChars: 14, firstMaxChars: 6 });
+    const clauses = splitter.push('今天天气非常好我们出去走走吧反正也没什么事做');
+    expect(clauses[0]).toBe('今天天气非常');
+    expect(clauses[1]).toHaveLength(14);
+    // Once a clause was emitted the shorter limit no longer applies.
+    const more = splitter.flush();
+    for (const clause of more) expect(clause.length).toBeLessThanOrEqual(14);
+  });
+
+  it('firstMaxChars defaults to maxChars and is clamped to that maximum', () => {
+    const plain = new ClauseSplitter({ maxChars: 8 });
+    expect(plain.push('一二三四五六七八九十')).toEqual(['一二三四五六七八']);
+    expect(plain.flush()).toEqual(['九十']);
+    const clamped = new ClauseSplitter({ maxChars: 8, firstMaxChars: 99 });
+    expect(clamped.push('一二三四五六七八九十')).toEqual(['一二三四五六七八']);
+    expect(clamped.flush()).toEqual(['九十']);
+  });
 });

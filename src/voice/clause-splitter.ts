@@ -9,6 +9,12 @@
 export interface ClauseSplitterOptions {
   /** Maximum clause length before forcing a cut. Defaults to 14 (within 8–16). */
   maxChars?: number;
+  /**
+   * Maximum length of the FIRST clause (within 4–maxChars); defaults to
+   * `maxChars`. A shorter first clause gets the first TTS request out earlier
+   * (the local MeloTTS first-audio cost scales with clause length).
+   */
+  firstMaxChars?: number;
   /** Optional minimum length before punctuation splits; defaults to 1. */
   minChars?: number;
   /** Prefixes whose partial trailing suffix must be held back (defaults to tag/fence openers). */
@@ -50,14 +56,25 @@ export function trailingTokenPrefix(text: string, tokens: readonly string[]): st
 
 export class ClauseSplitter {
   private readonly maxChars: number;
+  private readonly firstMaxChars: number;
   private readonly minChars: number;
   private readonly holdPrefixes: readonly string[];
   private buffer = '';
+  private emitted = 0;
 
   constructor(options: ClauseSplitterOptions = {}) {
     this.maxChars = Math.max(8, Math.min(16, options.maxChars ?? DEFAULT_CLAUSE_MAX_CHARS));
+    this.firstMaxChars =
+      options.firstMaxChars === undefined
+        ? this.maxChars
+        : Math.max(4, Math.min(this.maxChars, options.firstMaxChars));
     this.minChars = Math.max(1, options.minChars ?? 1);
     this.holdPrefixes = options.holdPrefixes ?? DEFAULT_HOLD_PREFIXES;
+  }
+
+  /** Clause-length limit for the next forced cut (shorter while nothing is emitted yet). */
+  private limit(): number {
+    return this.emitted === 0 ? this.firstMaxChars : this.maxChars;
   }
 
   push(text: string): string[] {
@@ -81,18 +98,27 @@ export class ClauseSplitter {
     // Guarantee the max-length bound even for an unpunctuated tail.
     const out: string[] = [];
     let rest = trimmed;
-    while (rest.length > this.maxChars) {
-      const piece = rest.slice(0, this.maxChars).trim();
-      if (piece) out.push(piece);
-      rest = rest.slice(this.maxChars);
+    let lim = this.limit();
+    while (rest.length > lim) {
+      const piece = rest.slice(0, lim).trim();
+      if (piece) {
+        out.push(piece);
+        this.emitted += 1;
+      }
+      rest = rest.slice(lim);
+      lim = this.limit();
     }
     const last = rest.trim();
-    if (last) out.push(last);
+    if (last) {
+      out.push(last);
+      this.emitted += 1;
+    }
     return out;
   }
 
   reset(): void {
     this.buffer = '';
+    this.emitted = 0;
   }
 
   get pending(): string {
@@ -107,6 +133,7 @@ export class ClauseSplitter {
       const clause = raw.trim();
       if (!clause) return;
       out.push(clause);
+      this.emitted += 1;
     };
 
     for (let i = 0; i < safe.length; i++) {
@@ -128,10 +155,11 @@ export class ClauseSplitter {
         continue;
       }
 
-      while (current.length >= this.maxChars) {
-        const cut = current.slice(0, this.maxChars).trim();
+      const lim = this.limit();
+      while (current.length >= lim) {
+        const cut = current.slice(0, lim).trim();
         if (cut) emit(cut);
-        current = current.slice(this.maxChars);
+        current = current.slice(lim);
         if (!current.trim()) {
           current = '';
           break;

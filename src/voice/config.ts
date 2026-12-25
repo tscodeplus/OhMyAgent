@@ -65,6 +65,12 @@ const outputSectionSchema = z.object({
   filler: fillerSectionSchema.default({}),
   /** Hard cap on spoken text per reply; prompt asks for far less, this is the guard. */
   maxSpeakChars: z.coerce.number().int().positive().default(400),
+  /**
+   * Optional shorter first-clause length for TTS (4–16 chars). The first
+   * clause is synthesized first and its length dominates the first-audio
+   * latency of a local TTS engine; unset keeps the default clause length.
+   */
+  firstClauseMaxChars: z.coerce.number().int().positive().optional(),
   speakQuestions: z.boolean().default(true),
   speakApprovalNotice: z.boolean().default(true),
   answerQuestionsByVoice: z.enum(['options', 'all', 'off']).default('options'),
