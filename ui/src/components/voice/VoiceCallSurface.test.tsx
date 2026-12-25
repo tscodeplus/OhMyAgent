@@ -256,4 +256,24 @@ describe('VoiceCallSurface', () => {
     fireEvent.click(resume);
     expect(onResumeAudio).toHaveBeenCalledTimes(2);
   });
+
+  it('does not release push-to-talk on a spurious pointerleave while still held', () => {
+    const onPttStart = vi.fn();
+    const onPttEnd = vi.fn();
+    renderSurface({ pushToTalk: true, pttActive: false, onPttStart, onPttEnd });
+    const hold = screen.getByRole('button', { name: 'Hold to talk' });
+
+    fireEvent.pointerDown(hold, { pointerId: 1, buttons: 1 });
+    expect(onPttStart).toHaveBeenCalledTimes(1);
+
+    // Android/PWA fires pointerleave with the finger still down (capture
+    // quirk, a small slide, or orb re-render); that must not end the hold.
+    fireEvent.pointerLeave(hold, { pointerId: 1, buttons: 1 });
+    expect(onPttEnd).not.toHaveBeenCalled();
+
+    // The real release is pointerup.
+    fireEvent.pointerUp(hold, { pointerId: 1, buttons: 0 });
+    expect(onPttEnd).toHaveBeenCalledTimes(1);
+    expect(onPttEnd).toHaveBeenCalledWith('pointerup');
+  });
 });

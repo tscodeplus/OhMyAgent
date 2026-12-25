@@ -338,8 +338,23 @@ export default function VoiceCallSurface({
                 console.warn('[voice] hold pointercancel → pttEnd (browser interrupted the hold)');
                 onPttEnd?.('pointercancel');
               }}
-              onPointerLeave={() => {
-                console.debug('[voice] hold pointerleave → pttEnd');
+              onPointerLeave={(event) => {
+                // pointerleave is not a reliable release while holding. On
+                // touch/PWA the browser fires it spuriously with the finger
+                // still down (implicit + explicit pointer capture, a small
+                // slide, or the orb re-rendering); ending here cut holds at
+                // <1s (Termux logs: source=pointerleave heldMs~250-1300).
+                // Real releases arrive via pointerup and interruptions via
+                // pointercancel / lostpointercapture / blur / keyup, so ignore
+                // leave while the hold is active, a button is still pressed,
+                // or the pointer is captured.
+                if (
+                  pttActive ||
+                  event.buttons !== 0 ||
+                  event.currentTarget.hasPointerCapture?.(event.pointerId)
+                ) {
+                  return;
+                }
                 onPttEnd?.('pointerleave');
               }}
               onLostPointerCapture={() => {
