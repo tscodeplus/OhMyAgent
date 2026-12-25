@@ -151,7 +151,6 @@ class SherpaLocalSTTSession implements StreamingSTTSession {
   private partialInFlightEnd = 0;
   private uttId?: string;
   private partialEpoch = 0;
-  private lastPartialText = '';
   private streamSent = 0;
 
   constructor(private readonly deps: SherpaLocalSTTDeps) {}
@@ -182,7 +181,6 @@ class SherpaLocalSTTSession implements StreamingSTTSession {
       this.uttId = undefined;
       this.streamSent = 0;
       this.partialInFlightEnd = 0;
-      this.lastPartialText = '';
       if (pcm.length === 0) {
         if (pending) void pending.catch(() => undefined);
         return;
@@ -213,7 +211,6 @@ class SherpaLocalSTTSession implements StreamingSTTSession {
     this.bufferedBytes = 0;
     this.uttId = undefined;
     this.streamSent = 0;
-    this.lastPartialText = '';
     if (pcm.length === 0) return;
     void this.transcribe(pcm, uttId).catch((err: unknown) => this.reportError(err));
   }
@@ -225,7 +222,6 @@ class SherpaLocalSTTSession implements StreamingSTTSession {
     this.bufferedBytes = 0;
     this.uttId = undefined;
     this.streamSent = 0;
-    this.lastPartialText = '';
     if (this.inFlight) {
       this.inFlight.abort();
       this.inFlight = null;
@@ -340,8 +336,10 @@ class SherpaLocalSTTSession implements StreamingSTTSession {
   private emitPartialText(raw: string, epoch: number): void {
     if (this.closed || epoch !== this.partialEpoch || !this.partialTimer) return;
     const text = raw.trim();
-    if (!text || text === this.lastPartialText) return;
-    this.lastPartialText = text;
+    if (!text) return;
+    // Re-emit unchanged text on every tick: the session dedupes asr.partial
+    // frames/metrics, but stable repetition is what the speculative-turn
+    // stability window needs (two identical partials over debounceMs).
     this.deps.callbacks.onPartial?.(text);
   }
 

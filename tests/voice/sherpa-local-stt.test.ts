@@ -156,6 +156,10 @@ describe('sherpa-local STT partial modes', () => {
       opened.partials.length > 0 ? opened.partials[0] : undefined,
     );
     expect(opened.partials[0]).toMatch(/^sv-final-/);
+    // Unchanged text keeps re-emitting (one heartbeat per tick) so the
+    // session's speculative stability window can observe a stable partial.
+    await waitFor('prefix heartbeat', () => (opened.partials.length >= 2 ? true : undefined));
+    expect(opened.partials[1]).toBe(opened.partials[0]);
     opened.session.endUtterance();
     const final = await waitFor('final', () => opened.finals[0]);
     expect(final.text).toBe(`sv-final-${3200 * 3}`);

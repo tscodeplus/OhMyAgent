@@ -1376,10 +1376,15 @@ export class VoiceCallSession {
     if (this.disposed || !this.started) return;
     if (typeof text !== 'string') return;
     this.touchActivity();
+    const changed = text !== this.latestSttPartial;
     this.latestSttPartial = text;
-    this.metrics.inc('asrPartials');
-    this.maybePrefetch(text);
-    this.sendJson({ type: 'asr.partial', text });
+    if (changed) {
+      this.metrics.inc('asrPartials');
+      this.maybePrefetch(text);
+      this.sendJson({ type: 'asr.partial', text });
+    }
+    // Heartbeat partials (same text re-emitted) only advance the speculative
+    // stability window; they must not spam captions or prefetch.
     this.observeSpeculativePartial(text);
   }
 
@@ -1487,6 +1492,15 @@ export class VoiceCallSession {
       startPromise: Promise.resolve(),
     };
     this.speculativeTurn = spec;
+    this.logger?.debug?.(
+      'voice speculative start ' +
+        JSON.stringify({
+          callId: this.deps.callId,
+          utteranceId,
+          transcriptChars: transcript.length,
+          normalizedChars: normalized.length,
+        }),
+    );
     this.turnStartTs = spec.startedAt;
     this.firstTextDeltaTs = undefined;
     this.firstAudioTs = undefined;
@@ -1676,6 +1690,20 @@ export class VoiceCallSession {
       STOP_INTENT_RE.test(finalText) ||
       isBackchannel(finalText, this.deps.config.language);
     const adopt = Boolean(speculative && match?.action === 'adopt' && !nonTurnFinal);
+    if (speculative) {
+      this.logger?.debug?.(
+        'voice speculative final ' +
+          JSON.stringify({
+            callId: this.deps.callId,
+            utteranceId: speculative.utteranceId,
+            action: match?.action,
+            reason: match?.reason,
+            adopt,
+            speculativeChars: speculative.transcript.length,
+            finalChars: finalText.length,
+          }),
+      );
+    }
     const utteranceId =
       adopt && speculative
         ? speculative.utteranceId

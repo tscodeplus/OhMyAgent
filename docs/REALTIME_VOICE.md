@@ -531,7 +531,14 @@ interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
   speculative turn executes real Agent tools before the ASR final is known;
   discarding it rolls back provisional message rows/runtime context, not
   external side effects (file/shell/network/MCP/computer-use/tool effects).
-  Enable only for trusted, read-safe workloads.
+  Enable only for trusted, read-safe workloads. For `sherpa-local`, the adapter
+  re-emits an unchanged partial on every tick (a heartbeat; the session dedupes
+  `asr.partial` frames and the `asrPartials` counter, but feeds the stability
+  window). Measured on the Termux device with `prefix` at 400 ms and 500 ms
+  debounce, this starts a speculative turn after only ~7 stable chars about 2 s
+  into a 7 s utterance, then discards it ~5 s later (`reason: changed`): local
+  prefix stability means "no new chars decoded in two ticks", not "the user
+  finished", so speculative turns stay off for the local stack.
 - **Filler prewarm:** on `call.start` the session synthesizes one cached clip
   per enabled filler key (thinking, tool_search/tool_shell/tool_screen/
   tool_generic, progress, retry) with the call's effective TTS voice
@@ -676,14 +683,23 @@ pnpm exec tsx scripts/eval-voice-asr-stream.ts --max-clips 3 --out /tmp/asr-stre
 
 Measured on the SM8350 Termux device (2026-12): TTS RTF ≈ 0.67 with 4 threads
 (~390 % CPU), ≈ 0.74 with 3 threads (~293 % CPU); SenseVoice decode RTF
-0.06–0.15 with 2 threads; sidecar RSS ≈ 566 MB with the 14 M streaming model
-loaded (+38 MB). Splitting the mutex cut ASR-under-TTS from 2586 ms to ~350 ms
-(CPU contention only). Partial strategies: `prefix` gives the best partial text
-(last-partial CER ≈ 0.09 vs final, first partial ≈ 0.7 s, CPU loadFactor 0.71),
-`stream` two-pass is lighter (0.44) but coarser (CER ≈ 0.20); `stream-final`
-finalizes in ~30 ms but its own final is ~17 % CER away from SenseVoice, so
-SenseVoice stays the authoritative final. `output.firstClauseMaxChars` shortens
-the first TTS clause (measured 2 chars first-audio 0.4 s vs 13 chars 1.5 s).
+0.04–0.15 with 4 threads (~320–360 % CPU during decode; `full` 6 s final 299 ms
+vs 411 ms with 2 threads); sidecar RSS ≈ 566 MB with the 14 M streaming model
+loaded (+38 MB; climbs to ~690 MB after repeated benchmark sessions).
+Splitting the mutex cut ASR-under-TTS from 2586 ms to ~296 ms (TTS 3 threads +
+ASR 4 threads; baseline 118 ms, ratio ~2.5–2.6×; TTS 3 + ASR 2 measured 323–346 ms
+under TTS with delta 170–205 ms). Partial strategies: `prefix` gives the best
+partial text (last-partial CER ≈ 0.14 vs final with ASR 4), `stream` two-pass
+is lighter (~0.44 loadFactor) but coarser (CER ≈ 0.20); `stream-final` finalizes
+in ~30 ms but its own final is ~17 % CER away from SenseVoice, so SenseVoice
+stays the authoritative final. Per-engine threads: TTS 3, ASR 4, stream 2.
+`prefix` cadence: at 400 ms first partial ≈ 0.5 s, 13 updates, final ≈ 261 ms,
+CPU loadFactor 1.47; at 600 ms first partial ≈ 0.71 s, 9 updates, final ≈
+269 ms, loadFactor 1.01 (end-to-end `speechEnd→asrFinal` ≈ 410–450 ms).
+Speculative turns with the 400 ms heartbeat fire prematurely and discard (see
+§6), so `latency.speculativeTurn` stays false. `output.firstClauseMaxChars`
+shortens the first TTS clause (measured 2 chars first-audio 0.4 s vs 13 chars
+1.5 s).
 
 `scripts/voice-call-sim.ts` drives real `/ws/voice` calls with recorded PCM so
 end-to-end histograms can be collected without a human speaker: it creates a
