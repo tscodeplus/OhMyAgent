@@ -250,6 +250,9 @@ Use a real streaming provider for an actual conversation.
   heard, so unmute/exit by voice require an unmuted mic). Exit ends the call
   with `call.end` reason `voice_command`. Matching is strict and
   whole-utterance, so normal speech like "取消订单" or "停车场在哪" is unaffected.
+  Exit accepts polite prefixes/tails ("好，退下吧", "那你先退下吧", "退下吧谢谢",
+  "你可以退下了") and the common ASR variant "退一下吧" / "退一下" for
+  "退下吧".
 - **Uplink mode (server VAD is implemented and configured by default here).**
   With `voice.vad.location: server` and `voice.uplinkMode: continuous`, the
   browser uploads every unmuted 16k PCM frame while the call is active (needed
@@ -352,7 +355,11 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   serializes it with answer audio. Per-type switches live under
   `voice.output.filler.kinds` (`thinking`, `tool`, `progress`, `retry`, all
   default `true`); set `thinking: false` to keep tool/progress fillers while
-  removing "嗯，我想一下". Retry fillers use neutral wording ("稍等，我换个方式
+  removing "嗯，我想一下". With the local stack the prewarmed clip is ready at
+  `firstDelayMs` while the first answer token usually arrives later, so
+  `thinking` fires on nearly every turn; keep `kinds.thinking: false` there
+  (tool/progress/retry fillers still speak only when a tool is running, a long
+  tool/progress wait occurs, or a retry happens). Retry fillers use neutral wording ("稍等，我换个方式
   试试" / "One moment, let me try another way."), are suppressed for a fast
   first-attempt upstream 429, and otherwise wait `voice.output.filler.retryDelayMs`
   (default 1500 ms) before speaking; answer text, turn end or a pause cancels

@@ -31,8 +31,18 @@ const UNMUTE_PATTERNS: readonly RegExp[] = [
   /^(?:please)?(?:turnon|enable)(?:your|the)?(?:mic|microphone)(?:please)?$/,
 ];
 
+// Polite/leading particles that ASR commonly prefixes to a spoken command
+// ("好，退下吧", "那你先退下吧", "你可以退下了").
+const EXIT_LEAD =
+  '(?:好的?|好嘞|好吧|好了|行吧?|嗯|那|那就|请|麻烦|帮我|给我|你|先|快|赶紧|可以|能不能)*';
+// Exit verbs; `退(下|一下|下去)` tolerates the common ASR homophone/paraphrase
+// "退一下吧" for "退下吧".
+const EXIT_VERB =
+  '(?:退出(?:语音)?通话|退出语音|退出对话|退出聊天|退出|结束(?:语音)?通话|结束语音|结束对话|结束语音通话|挂断(?:电话|通话)?|关闭(?:语音)?通话|关闭语音|关掉(?:语音)?通话|关掉语音|退(?:下|一下|下去))';
+const EXIT_TAIL = '(?:一下|吧|了|啊|呀|谢谢|好吗|啦|哦|嘛)*';
+
 const EXIT_PATTERNS: readonly RegExp[] = [
-  /^(?:请|麻烦|帮我|你先|先)?(?:退出|退出通话|退出语音|退出语音通话|退出对话|退出聊天|结束通话|结束语音|结束对话|结束语音通话|挂断|挂断电话|挂断通话|关闭通话|关闭语音|关掉通话|关掉语音|退下)(?:一下|吧|了|啊|呀|谢谢)?$/,
+  new RegExp(`^${EXIT_LEAD}${EXIT_VERB}${EXIT_TAIL}$`),
   /^(?:please)?(?:hangup|hangupnow|hangupcall|endcall|endthecall|endvoicecall|exit|exitcall|exitvoicecall|leavecall|leavevoicecall|quit|quitcall|quitvoicecall|disconnect)(?:please)?$/,
   /^(?:please)?(?:hangup|end|exit|leave|quit|disconnect)(?:the)?(?:voice|phone)?call(?:please)?$/,
 ];

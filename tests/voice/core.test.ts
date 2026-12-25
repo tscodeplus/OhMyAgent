@@ -1406,7 +1406,7 @@ describe('VoiceCallSession voice control commands', () => {
   });
 
   it('hangs up by spoken exit command without starting an agent turn', async () => {
-    for (const phrase of ['退出', '退下吧']) {
+    for (const phrase of ['退出', '退下吧', '退一下吧', '好，退下吧']) {
       const { session, ws, runner, sttProvider } = makeSession();
       await startCall(session);
       await session.handleJson({ type: 'speech.start' });
