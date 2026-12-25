@@ -20,6 +20,7 @@ describe('buildCallStartMessage', () => {
       mode: 'cascade',
       inputFormat: { encoding: 'pcm_s16le', sampleRate: 16000, channels: 1 },
       outputFormat: { encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 },
+      playbackAck: true,
     });
     expect(VOICE_INPUT_FORMAT.sampleRate).toBe(VOICE_INPUT_SAMPLE_RATE);
     expect(VOICE_OUTPUT_FORMAT.sampleRate).toBe(VOICE_OUTPUT_SAMPLE_RATE);

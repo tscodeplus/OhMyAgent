@@ -13,7 +13,10 @@ const mockState = vi.hoisted(() => ({
   captureStartImpl: null as null | (() => Promise<void>),
   playbackFlush: vi.fn(),
   playbackBusy: false,
-  playbackOptions: null as null | { onBackpressure?: (paused: boolean) => void },
+  playbackOptions: null as null | {
+    onBackpressure?: (paused: boolean, segmentId?: string) => void;
+    onIdle?: () => void;
+  },
   playbackBegin: vi.fn(),
   playbackEnd: vi.fn(),
   playbackPush: vi.fn(),
@@ -64,7 +67,13 @@ vi.mock('./pcm', () => ({
 
 vi.mock('./playback', () => ({
   VoicePlaybackQueue: class {
-    constructor(_context: unknown, options?: { onBackpressure?: (paused: boolean) => void }) {
+    constructor(
+      _context: unknown,
+      options?: {
+        onBackpressure?: (paused: boolean, segmentId?: string) => void;
+        onIdle?: () => void;
+      },
+    ) {
       mockState.playbackOptions = options ?? null;
     }
     beginSegment(info: unknown): void {
@@ -629,6 +638,45 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     });
   });
 
+  it('flushes stale local playback on a server-VAD onset without a duplicate barge_in after the server left speaking', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'listening' }));
+    });
+    // Server already sent all audio and is listening, but the client still has
+    // buffered lookahead/tail playing.
+    mockState.playbackBusy = true;
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    mockState.assemblerFrames.push(frame(1));
+    act(() => sample(mockState.onSamples!));
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+    expect(sentTypes(socket)).not.toContain('barge_in');
+    expect(sentTypes(socket)).not.toContain('speech.start');
+    expect(sentTypes(socket)).not.toContain('speech.end');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('sends barge_in before flushing on a server-VAD onset while the server is still speaking', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    mockState.playbackBusy = true;
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    mockState.assemblerFrames.push(frame(1));
+    act(() => sample(mockState.onSamples!));
+    expect(sentTypes(socket)).toContain('barge_in');
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+    expect(sentTypes(socket)).not.toContain('speech.start');
+    await act(async () => {
+      unmount();
+    });
+  });
+
   it('does not replay pre-ready ambient audio into server VAD while push-to-talk is enabled', async () => {
     window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
@@ -850,9 +898,15 @@ describe('useVoiceSession playback and high-rate messages', () => {
     expect(mockState.playbackFlush).toHaveBeenCalled();
 
     act(() => mockState.playbackOptions?.onBackpressure?.(true));
-    expect(socket.messages()).toContainEqual({ type: 'playback.state', paused: true });
+    expect(socket.messages()).toContainEqual({
+      type: 'playback.state',
+      paused: true,
+      reason: 'lookahead',
+    });
     act(() => mockState.playbackOptions?.onBackpressure?.(false));
     expect(socket.messages()).toContainEqual({ type: 'playback.state', paused: false });
+    act(() => mockState.playbackOptions?.onIdle?.());
+    expect(socket.messages()).toContainEqual({ type: 'playback.idle' });
     await act(async () => {
       unmount();
     });

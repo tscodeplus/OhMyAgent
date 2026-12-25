@@ -32,6 +32,8 @@ export interface CallStartMessage {
   voice?: string;
   /** Existing callId echoed when reattaching to a call after reconnect. */
   callId?: string;
+  /** Client reports audible playback drain so the server can hold `speaking`. */
+  playbackAck?: boolean;
 }
 
 export type VoiceVadLocation = 'server' | 'client';
@@ -47,7 +49,13 @@ export type ClientVoiceMessage =
   | { type: 'ptt.end' }
   | { type: 'text'; text: string }
   | { type: 'mute'; muted: boolean }
-  | { type: 'playback.state'; paused: boolean }
+  | {
+      type: 'playback.state';
+      paused: boolean;
+      segmentId?: string;
+      reason?: 'lookahead' | 'suspended';
+    }
+  | { type: 'playback.idle'; segmentId?: string }
   | { type: 'call.end' };
 
 export type ServerVoiceMessage =
@@ -115,6 +123,7 @@ export function buildCallStartMessage(voice?: string, callId?: string): CallStar
   };
   if (voice) message.voice = voice;
   if (callId) message.callId = callId;
+  message.playbackAck = true;
   return message;
 }
 

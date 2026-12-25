@@ -459,6 +459,8 @@ const MAX_CAPTURED_UTTERANCES = 4;
 const STALE_CAPTURED_AUDIO_MS = 60_000;
 /** Hard memory ceiling for one reply's archived PCM. */
 const MAX_REPLY_AUDIO_BYTES = 24 * 1024 * 1024;
+/** Fallback when a playback-ack client never reports audible playback drained. */
+const PLAYBACK_IDLE_TIMEOUT_MS = 6000;
 
 export class VoiceCallSession {
   private readonly deps: VoiceCallSessionDeps;
@@ -536,6 +538,14 @@ export class VoiceCallSession {
   private pttCount = 0;
   private lastBargeInAt = 0;
   private bargeInDuringTurn = false;
+  /** After a mid-turn barge-in, drop the old turn's remaining text until routed. */
+  private suppressTurnSpeech = false;
+  /** Client reports `playback.idle`; hold `speaking` until audible playback ends. */
+  private playbackAckCapable = false;
+  private awaitingPlaybackIdle = false;
+  private playbackIdleTimer?: ReturnType<typeof setTimeout>;
+  private playbackIdleReceived = false;
+  private lastAudioSegmentId?: string;
   private falseInterruptionTimestamps: number[] = [];
   private readonly evalSamples?: VoiceEvalSampleSink;
 
@@ -609,6 +619,11 @@ export class VoiceCallSession {
       },
       onIdle: () => this.handleQueueIdle(),
       onAudioStart: (item) => {
+        // New audio means any previous idle hold/wait is stale: this segment
+        // will send its own playback.idle when it drains.
+        this.lastAudioSegmentId = item.segmentId;
+        this.clearPlaybackIdleWait();
+        this.playbackIdleReceived = false;
         if (item.kind === 'answer' && this.firstAnswerAudioStartTs === undefined) {
           this.firstAnswerAudioStartTs = Date.now();
         }
@@ -680,6 +695,9 @@ export class VoiceCallSession {
         /* old socket already closed */
       }
     }
+    // A reattached client has an empty playback queue: audible playback from
+    // the previous socket is gone, so unblock any pending `speaking` hold.
+    if (this.awaitingPlaybackIdle) this.finishQueueIdle();
     this.sendReady(true);
     this.sendJson({ type: 'state', state: this.state });
     if (this.muted) this.sendJson({ type: 'mute', muted: true });
@@ -803,10 +821,36 @@ export class VoiceCallSession {
           this.sendError('invalid_message', 'playback.state requires a boolean paused field', true);
           return;
         }
+        if (raw.segmentId !== undefined && typeof raw.segmentId !== 'string') {
+          this.sendError('invalid_message', 'playback.state segmentId must be a string', true);
+          return;
+        }
+        if (raw.reason !== undefined && raw.reason !== 'lookahead' && raw.reason !== 'suspended') {
+          this.sendError(
+            'invalid_message',
+            'playback.state reason must be lookahead or suspended',
+            true,
+          );
+          return;
+        }
         // Client-side playback lookahead reached its high-water mark (or
         // drained below the low-water mark). Pause/resume the TTS stream
         // instead of truncating long replies or growing browser memory.
-        this.ttsQueue.setPlaybackPaused(raw.paused);
+        this.ttsQueue.setPlaybackPaused(raw.paused, {
+          ...(typeof raw.segmentId === 'string' ? { segmentId: raw.segmentId } : {}),
+          ...(raw.reason === 'lookahead' || raw.reason === 'suspended'
+            ? { reason: raw.reason }
+            : {}),
+        });
+        return;
+      }
+      case 'playback.idle': {
+        if (!this.requireStarted()) return;
+        if (raw.segmentId !== undefined && typeof raw.segmentId !== 'string') {
+          this.sendError('invalid_message', 'playback.idle segmentId must be a string', true);
+          return;
+        }
+        this.handlePlaybackIdle(typeof raw.segmentId === 'string' ? raw.segmentId : undefined);
         return;
       }
       case 'text': {
@@ -1043,6 +1087,9 @@ export class VoiceCallSession {
     if (createdIsolation) this.isolationSession = createdIsolation;
     this.resetInputCapture();
     this.started = true;
+    this.playbackAckCapable = validation.playbackAck === true;
+    this.playbackIdleReceived = false;
+    this.awaitingPlaybackIdle = false;
     this.muted = false;
     this.state = 'listening';
     this.serverVadActive = Boolean(this.vadSession);
@@ -1275,10 +1322,14 @@ export class VoiceCallSession {
     }
   }
 
-  private validateCallStart(
-    msg: Record<string, unknown>,
-  ):
-    | { ok: true; inputFormat: AudioFormat; outputFormat: AudioFormat; voice?: string }
+  private validateCallStart(msg: Record<string, unknown>):
+    | {
+        ok: true;
+        inputFormat: AudioFormat;
+        outputFormat: AudioFormat;
+        voice?: string;
+        playbackAck?: boolean;
+      }
     | { ok: false; message: string } {
     if (msg.protocol !== 1) {
       return { ok: false, message: 'Unsupported protocol version (expected 1)' };
@@ -1301,11 +1352,15 @@ export class VoiceCallSession {
     if (msg.callId !== undefined && typeof msg.callId !== 'string') {
       return { ok: false, message: 'callId must be a string when provided' };
     }
+    if (msg.playbackAck !== undefined && typeof msg.playbackAck !== 'boolean') {
+      return { ok: false, message: 'playbackAck must be a boolean when provided' };
+    }
     return {
       ok: true,
       inputFormat: msg.inputFormat,
       outputFormat: msg.outputFormat,
       ...(typeof msg.voice === 'string' ? { voice: msg.voice } : {}),
+      ...(typeof msg.playbackAck === 'boolean' ? { playbackAck: msg.playbackAck } : {}),
     };
   }
 
@@ -1589,6 +1644,7 @@ export class VoiceCallSession {
     const normalizedFinal = normalizeSpeculativeText(finalText);
     const speculative = this.speculativeTurn;
     if (!finalText) {
+      this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
@@ -1604,6 +1660,7 @@ export class VoiceCallSession {
       !this.pendingApproval &&
       !this.pendingQuestion
     ) {
+      this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
@@ -2068,6 +2125,9 @@ export class VoiceCallSession {
     // A barge-in while the turn is still running or during the TTS tail after
     // the turn finished both start a false-interruption window.
     this.bargeInDuringTurn = Boolean(this.currentTurn) || this.state === 'speaking';
+    // Mid-turn: silence the old turn's remaining text deltas until the new
+    // utterance is routed (steer/new turn) or rejected as a backchannel.
+    this.suppressTurnSpeech = Boolean(this.currentTurn);
     this.metrics.inc('bargeIns');
     this.logger?.debug?.('voice barge-in', { trigger });
     this.policy.onBargeIn();
@@ -2079,6 +2139,7 @@ export class VoiceCallSession {
   private setState(next: VoiceCallState): void {
     if (this.state === next) return;
     this.state = next;
+    if (next !== 'speaking') this.clearPlaybackIdleWait();
     if (this.started && !this.disposed) {
       this.sendJson({ type: 'state', state: next });
     }
@@ -2308,6 +2369,7 @@ export class VoiceCallSession {
 
     spec.phase = 'adopted';
     this.speculativeTurn = undefined;
+    this.suppressTurnSpeech = false;
     this.currentTurn = {
       turnId: handle.turnId,
       utteranceId: spec.utteranceId,
@@ -2365,7 +2427,10 @@ export class VoiceCallSession {
   ): Promise<void> {
     if (this.disposed) return;
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      this.suppressTurnSpeech = false;
+      return;
+    }
     this.touchActivity();
     const language = this.deps.config.language;
 
@@ -2386,6 +2451,7 @@ export class VoiceCallSession {
     }
     if (control === 'mute' || control === 'unmute') {
       const nextMuted = control === 'mute';
+      this.suppressTurnSpeech = false;
       this.setMutedState(nextMuted, true);
       if (nextMuted) this.ttsQueue.flush();
       this.speakSystemNotice(nextMuted ? this.copy.mutedNotice : this.copy.unmutedNotice);
@@ -2415,6 +2481,7 @@ export class VoiceCallSession {
       this.pendingApproval = undefined;
       this.pendingQuestion = undefined;
       this.bargeInDuringTurn = false;
+      this.suppressTurnSpeech = false;
       this.ttsQueue.flush();
       this.setState('listening');
       this.armIdleTimer();
@@ -2428,12 +2495,14 @@ export class VoiceCallSession {
       this.pendingApproval &&
       (APPROVAL_CONSENT_RE.test(trimmed) || isBackchannel(trimmed, language))
     ) {
+      this.suppressTurnSpeech = false;
       this.speakSystemNotice(this.copy.approvalReminder);
       return;
     }
 
     const answerMode = this.deps.config.output.answerQuestionsByVoice;
     if (this.pendingQuestion && answerMode !== 'off') {
+      this.suppressTurnSpeech = false;
       await this.handlePendingQuestionAnswer(trimmed);
       return;
     }
@@ -2467,6 +2536,9 @@ export class VoiceCallSession {
       if (!assessment.accepted) {
         this.noteFalseInterruption();
         this.bargeInDuringTurn = false;
+        // A false interruption (backchannel/filler) must not mute the rest of
+        // the still-running old reply.
+        this.suppressTurnSpeech = false;
         this.metrics.inc('falseBargeIns');
         this.logger?.debug?.('voice ignored non-interruption during barge-in', {
           utteranceId,
@@ -2516,6 +2588,7 @@ export class VoiceCallSession {
       } catch (err) {
         this.logger?.warn?.('voice steer failed', err);
         this.bargeInDuringTurn = false;
+        this.suppressTurnSpeech = false;
         if (!this.disposed) this.sendError('agent_error', this.copy.agentError, true);
         return;
       }
@@ -2524,6 +2597,7 @@ export class VoiceCallSession {
         // The active turn belongs to another channel/tab and cannot be
         // steered from voice: surface it audibly and restore listening.
         this.bargeInDuringTurn = false;
+        this.suppressTurnSpeech = false;
         this.policy.onAborted();
         this.sendError('busy', 'Unable to steer the active turn', true);
         this.setState('listening');
@@ -2532,6 +2606,10 @@ export class VoiceCallSession {
         return;
       }
       this.bargeInDuringTurn = false;
+      this.suppressTurnSpeech = false;
+      // The accepted new input interrupts any previous reply audio still
+      // playing (typed steers never sent a barge_in).
+      if (this.ttsQueue.isActive() || this.state === 'speaking') this.ttsQueue.flush();
       if (this.state === 'listening') this.setState('thinking');
       this.armIdleTimer();
       return;
@@ -2590,6 +2668,10 @@ export class VoiceCallSession {
       this.sendError('busy', 'A turn is already active', true);
       return;
     }
+    this.suppressTurnSpeech = false;
+    // A new turn's reply interrupts the previous reply: flush any still-queued
+    // or streaming old TTS and tell the client to drop its buffered tail.
+    if (this.ttsQueue.isActive() || this.state === 'speaking') this.ttsQueue.flush();
     const turnKey = voiceTurnKey(this.deps.callId, utteranceId);
     // Persist the user's clip before the turn starts so the user row's
     // `voiceTurnId` resolves immediately when history is fetched.
@@ -2783,7 +2865,11 @@ export class VoiceCallSession {
 
   private handleTurnTapEvent(evt: VoiceTurnTapEvent): void {
     if (this.disposed || !evt || typeof evt.type !== 'string') return;
-    this.policy.onEvent(evt);
+    // Mid-turn barge-in: the old turn keeps streaming while the user is still
+    // talking; drop its remaining answer text until the utterance is routed or
+    // ignored so the interrupted reply does not start speaking again.
+    const suppressed = this.suppressTurnSpeech && evt.type === 'text_delta';
+    if (!suppressed) this.policy.onEvent(evt);
     if (this.disposed) return;
 
     // `policy.onEvent('done')` flushes remaining sanitizer/splitter text into
@@ -2794,6 +2880,10 @@ export class VoiceCallSession {
 
     switch (evt.type) {
       case 'turn_start': {
+        // A new turn starts a new answer run; close any previous run so the
+        // old reply's text cannot merge into the new reply's TTS stream.
+        this.suppressTurnSpeech = false;
+        this.ttsQueue.endAnswer();
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
         this.lastCaption = undefined;
@@ -2811,6 +2901,7 @@ export class VoiceCallSession {
           this.pendingApproval = undefined;
         }
         if (!this.pendingApproval && !this.pendingQuestion) {
+          this.suppressTurnSpeech = false;
           this.setState(this.currentTurn ? 'thinking' : 'listening');
         }
         break;
@@ -2833,6 +2924,7 @@ export class VoiceCallSession {
           this.pendingQuestion = undefined;
         }
         if (!this.pendingApproval && !this.pendingQuestion) {
+          this.suppressTurnSpeech = false;
           this.setState(this.currentTurn ? 'thinking' : 'listening');
         }
         break;
@@ -2840,6 +2932,7 @@ export class VoiceCallSession {
       case 'aborted': {
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
+        this.suppressTurnSpeech = false;
         this.ttsQueue.flush();
         this.setState('listening');
         break;
@@ -2849,9 +2942,14 @@ export class VoiceCallSession {
         if (/^aborted$/i.test(errText.trim())) {
           this.pendingApproval = undefined;
           this.pendingQuestion = undefined;
+          this.suppressTurnSpeech = false;
           this.ttsQueue.flush();
           this.setState('listening');
         }
+        break;
+      }
+      case 'done': {
+        this.suppressTurnSpeech = false;
         break;
       }
       default:
@@ -2861,6 +2959,9 @@ export class VoiceCallSession {
 
   private handlePolicyOutput(delta: VoicePolicyOutput): void {
     if (this.disposed) return;
+    // Scheduler timers can still fire after a mid-turn barge-in; never let
+    // them restart old-reply audio while the new utterance is being routed.
+    if (this.suppressTurnSpeech && (delta.kind === 'speak' || delta.kind === 'filler')) return;
     switch (delta.kind) {
       case 'speak': {
         const text = delta.text.trim();
@@ -2905,7 +3006,56 @@ export class VoiceCallSession {
       this.setState('waiting_user');
       return;
     }
+    if (this.playbackAckCapable && !this.playbackIdleReceived) {
+      // The server finished sending, but the client may still be audibly
+      // playing buffered lookahead. Hold `speaking` until `playback.idle` so
+      // barge-in/state match what the user actually hears.
+      if (!this.awaitingPlaybackIdle) {
+        this.awaitingPlaybackIdle = true;
+        this.playbackIdleTimer = setTimeout(() => {
+          this.playbackIdleTimer = undefined;
+          this.finishQueueIdle();
+        }, PLAYBACK_IDLE_TIMEOUT_MS);
+        this.playbackIdleTimer.unref?.();
+      }
+      return;
+    }
+    this.finishQueueIdle();
+  }
+
+  private handlePlaybackIdle(segmentId?: string): void {
+    if (this.disposed) return;
+    // Ignore a stale idle from an earlier segment: it raced with the start of
+    // a newer reply and must not mark the new reply as audibly drained.
+    if (
+      segmentId !== undefined &&
+      this.lastAudioSegmentId !== undefined &&
+      segmentId !== this.lastAudioSegmentId
+    ) {
+      return;
+    }
+    this.playbackIdleReceived = true;
+    if (this.awaitingPlaybackIdle) this.finishQueueIdle();
+  }
+
+  private finishQueueIdle(): void {
+    this.clearPlaybackIdleWait();
+    this.playbackIdleReceived = false;
+    if (this.disposed) return;
+    if (this.state !== 'speaking') return;
+    if (this.pendingApproval || this.pendingQuestion) {
+      this.setState('waiting_user');
+      return;
+    }
     this.setState(this.currentTurn ? 'thinking' : 'listening');
+  }
+
+  private clearPlaybackIdleWait(): void {
+    this.awaitingPlaybackIdle = false;
+    if (this.playbackIdleTimer) {
+      clearTimeout(this.playbackIdleTimer);
+      this.playbackIdleTimer = undefined;
+    }
   }
 
   private onTurnFinished(turnId: string): void {
@@ -2914,6 +3064,7 @@ export class VoiceCallSession {
     if (this.currentTurn?.turnId === turnId) {
       this.currentTurn = undefined;
       this.bargeInDuringTurn = false;
+      this.suppressTurnSpeech = false;
     }
     if (this.disposed) return;
     this.ttsQueue.endAnswer();
@@ -2927,8 +3078,9 @@ export class VoiceCallSession {
       this.setState('waiting_user');
       return;
     }
-    if (this.state === 'speaking' && this.ttsQueue.isActive()) {
-      // Let the queue's idle callback move the state once audio finishes.
+    if (this.state === 'speaking' && (this.ttsQueue.isActive() || this.awaitingPlaybackIdle)) {
+      // Let the queue's idle callback (or the client's playback.idle) move the
+      // state once audible audio finishes.
       return;
     }
     this.setState('listening');
@@ -3269,6 +3421,8 @@ export class VoiceCallSession {
     this.clearIdleTimer();
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
+    this.clearPlaybackIdleWait();
+    this.suppressTurnSpeech = false;
     this.resetSpeculativePartialProgress();
     const speculative = this.speculativeTurn;
     if (speculative) {

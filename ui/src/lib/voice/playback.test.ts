@@ -36,6 +36,30 @@ class FakeAudioContext {
     this.sources.push(source);
     return source;
   });
+  gains: Array<{
+    connect: ReturnType<typeof vi.fn>;
+    disconnect: ReturnType<typeof vi.fn>;
+    gain: {
+      value: number;
+      cancelScheduledValues: ReturnType<typeof vi.fn>;
+      setValueAtTime: ReturnType<typeof vi.fn>;
+      linearRampToValueAtTime: ReturnType<typeof vi.fn>;
+    };
+  }> = [];
+  createGain = vi.fn(() => {
+    const gain = {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      gain: {
+        value: 1,
+        cancelScheduledValues: vi.fn(),
+        setValueAtTime: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+      },
+    };
+    this.gains.push(gain);
+    return gain;
+  });
 }
 
 describe('VoicePlaybackQueue.isPlaying', () => {
@@ -196,4 +220,82 @@ it('only ends the segment matching endSegment and clears answer suppression on f
   queue.pushChunk(oneSecond);
   expect(queue.activeSourceCount).toBe(1);
   expect(queue.isPlaying()).toBe(true);
+});
+
+it('interrupts the previous reply with a short fade when a new answer segment starts', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  const oneSecond = new Uint8Array(48_000);
+
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  const sounding = context.sources[0]!;
+  const unstarted = context.sources[1]!;
+  const soundingGain = context.gains[0]!;
+  expect(context.sources).toHaveLength(2);
+
+  // New reply starts while a1 is still audible (t=0.5 of a 0.99 s second chunk
+  // and a chunk scheduled at 0.99).
+  context.currentTime = 0.5;
+  queue.beginSegment({ segmentId: 'a2', kind: 'answer', sampleRate: 24_000 });
+  expect(soundingGain.gain.linearRampToValueAtTime).toHaveBeenCalledWith(0, expect.any(Number));
+  expect(sounding.stop).toHaveBeenCalledWith(expect.any(Number));
+  expect(unstarted.stop).toHaveBeenCalledTimes(1);
+  expect(unstarted.disconnect).toHaveBeenCalled();
+
+  queue.pushChunk(oneSecond);
+  const newSource = context.sources[context.sources.length - 1]!;
+  const newStart = newSource.start.mock.calls[0]![0] as number;
+  // The new reply starts right after the ~35 ms fade instead of queueing
+  // behind the interrupted reply's remaining audio.
+  expect(newStart).toBeGreaterThanOrEqual(0.5);
+  expect(newStart).toBeLessThan(0.6);
+  expect(queue.activeSourceCount).toBe(1);
+});
+
+it('lets a new turn filler cut off the previous reply audio tail', () => {
+  const context = new FakeAudioContext();
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
+  const oneSecond = new Uint8Array(48_000);
+
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+  queue.endSegment('a1');
+  const old = context.sources[0]!;
+  context.currentTime = 0.3;
+
+  queue.beginSegment({ segmentId: 'f1', kind: 'filler', sampleRate: 24_000 });
+  expect(old.stop).toHaveBeenCalledWith(expect.any(Number));
+  queue.pushChunk(oneSecond);
+  const filler = context.sources[context.sources.length - 1]!;
+  expect(filler.start.mock.calls[0]![0] as number).toBeGreaterThanOrEqual(0.3);
+  expect(filler.start.mock.calls[0]![0] as number).toBeLessThan(0.4);
+});
+
+it('reports playback idle once the queue fully drains and names segments in backpressure hints', () => {
+  const context = new FakeAudioContext();
+  const idles: Array<string | undefined> = [];
+  const hints: Array<{ paused: boolean; segmentId?: string }> = [];
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext, {
+    onIdle: (segmentId) => idles.push(segmentId),
+    onBackpressure: (paused, segmentId) => hints.push({ paused, segmentId }),
+  });
+  const oneSecond = new Uint8Array(48_000);
+
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  queue.pushChunk(oneSecond);
+  expect(hints).toContainEqual({ paused: true, segmentId: 'a1' });
+  queue.endSegment('a1');
+  expect(idles).toHaveLength(0);
+
+  for (const source of context.sources) {
+    source.onended?.();
+  }
+  expect(idles).toEqual(['a1']);
+  // No duplicate idle notifications while already idle.
+  queue.flush();
+  expect(idles).toHaveLength(1);
 });

@@ -848,6 +848,68 @@ describe('VoiceCallSession output & barge-in', () => {
     ttsProvider.gateResolve?.();
     await settle();
   });
+
+  it('holds speaking after TTS sends finish until the client reports playback.idle', async () => {
+    const { session, ws, runner } = makeSession();
+    await session.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: INPUT_FORMAT,
+      outputFormat: OUTPUT_FORMAT,
+      playbackAck: true,
+    });
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '你好。' });
+    req.onEvent({ type: 'done' });
+    runner.finish();
+    await settle(30);
+
+    // TTS finished sending, but the client has not drained its audible queue.
+    expect(ws.messagesOfType('audio.end').length).toBeGreaterThan(0);
+    expect(session.getState()).toBe('speaking');
+    expect(ws.messagesOfType('state').at(-1)).toEqual({ type: 'state', state: 'speaking' });
+    const segment = ws.messagesOfType('audio.start').at(-1) as { segmentId?: string };
+    expect(segment.segmentId).toBeTruthy();
+
+    // A stale idle naming an earlier segment must not release the hold.
+    await session.handleJson({ type: 'playback.idle', segmentId: 'stale-segment' });
+    await settle(20);
+    expect(session.getState()).toBe('speaking');
+
+    await session.handleJson({ type: 'playback.idle', segmentId: segment.segmentId });
+    await vi.waitFor(() => expect(session.getState()).toBe('listening'));
+  });
+
+  it('flushes the previous reply audio when a new user turn starts', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    // Agent turn finished, but the gated TTS tail is still streaming/playing.
+    runner.finish();
+    await settle(20);
+    expect(session.getState()).toBe('speaking');
+    const flushesBefore = ws.messagesOfType('audio.flush').length;
+
+    await session.handleJson({ type: 'text', text: '第二个问题' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(2));
+    expect(ws.messagesOfType('audio.flush').length).toBeGreaterThan(flushesBefore);
+    expect(ttsProvider.calls[0]?.cancel).toHaveBeenCalled();
+    ttsProvider.gateResolve?.();
+    await settle();
+    runner.finish(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1814,6 +1876,72 @@ describe('VoiceCallSession barge-in ordering', () => {
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     expect(ws.messagesOfType('caption').length).toBeGreaterThanOrEqual(captionsBefore + 2);
     runner.finish();
+  });
+
+  it('suppresses the old turn remaining text after a mid-turn barge-in until the new input is steered', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+
+    await session.handleJson({ type: 'barge_in' });
+    const captionsBefore = ws.messagesOfType('caption').length;
+    const startsBefore = ws.messagesOfType('audio.start').length;
+
+    // The still-running old turn streams more answer text while the user is
+    // talking; it must not restart speech over the user.
+    req.onEvent({ type: 'text_delta', data: '旧的剩余内容。' });
+    await settle(30);
+    expect(ws.messagesOfType('caption').length).toBe(captionsBefore);
+    expect(ws.messagesOfType('audio.start').length).toBe(startsBefore);
+    expect(ttsProvider.calls).toHaveLength(1);
+
+    // An accepted steer is the new input boundary: the new reply speaks again.
+    await session.handleJson({ type: 'text', text: '帮我查一下明天的天气' });
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    // Release the gated old provider stream so its pump can settle.
+    ttsProvider.gateResolve?.();
+    await settle(20);
+    req.onEvent({ type: 'text_delta', data: '新的回答。' });
+    await vi.waitFor(() => expect(ttsProvider.calls.length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(ttsProvider.calls.at(-1)?.text).toContain('新的回答'));
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
+  it('clears mid-turn speech suppression when the interrupting utterance yields an empty final', async () => {
+    const { session, ws, sttProvider, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+
+    await session.handleJson({ type: 'barge_in' });
+    req.onEvent({ type: 'text_delta', data: '噪声期间的旧文本。' });
+    await settle(20);
+    expect(ttsProvider.calls).toHaveLength(1);
+
+    // Empty final (cough/noise): no new utterance was accepted, so the old
+    // turn's remaining reply must be allowed to speak again.
+    sttProvider.session.emitFinal('   ', 'utt-noise');
+    ttsProvider.gateResolve?.();
+    await settle(20);
+    req.onEvent({ type: 'text_delta', data: '恢复回答。' });
+    await vi.waitFor(() => expect(ttsProvider.calls.length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(ttsProvider.calls.at(-1)?.text).toContain('恢复回答'));
+    ttsProvider.gateResolve?.();
+    await settle();
   });
 
   it('tracks barge-in during the TTS tail after the turn finished and drops backchannels', async () => {

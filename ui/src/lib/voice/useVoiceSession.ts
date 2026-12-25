@@ -360,7 +360,11 @@ export function useVoiceSession({
     bargeInSentRef.current = false;
     const gate = uplinkGateRef.current;
     const preroll = gate?.beginUtterance() ?? [];
+    // Send ptt.start before flushing locally: the server must see the hold
+    // while it still believes it is speaking so its barge-in window opens;
+    // a playback.idle sent first could make it leave `speaking` prematurely.
     sendClientMessage({ type: 'ptt.start' });
+    if (playbackRef.current?.isBusy()) playbackRef.current.flush();
     for (const frame of preroll) sendBinary(frame);
   }, [sendBinary, sendClientMessage]);
 
@@ -444,9 +448,31 @@ export function useVoiceSession({
 
   const handleVadEvent = useCallback(
     (event: VadEvent) => {
-      // Server VAD and PTT are authoritative; the local RMS detector must not
-      // open a duplicate client-gated utterance.
-      if (serverVadRef.current || pushToTalkRef.current) return;
+      // PTT is authoritative while held; the hold owns its own start/end.
+      if (pushToTalkRef.current) return;
+      if (serverVadRef.current) {
+        // Server VAD owns the uplink/endpointing, but local playback can
+        // outlive the server's `speaking` state (buffered lookahead / tail
+        // after the TTS pump drained). A local speech onset must still stop
+        // the old audio so the user is not talked over and the next reply is
+        // not queued behind it. Tell the server to flush its TTS queue too.
+        if (mutedRef.current) return;
+        if (event.type === 'speech.start') {
+          if (playbackRef.current?.isBusy()) {
+            // Only open a server barge-in while the server still thinks it is
+            // speaking; if server VAD already barged in, just stop local tail.
+            const serverSpeaking = serverStateRef.current === 'speaking';
+            if (serverSpeaking && !bargeInSentRef.current) {
+              bargeInSentRef.current = true;
+              sendClientMessage({ type: 'barge_in' });
+            }
+            flushPlayback();
+          }
+        } else if (event.type === 'speech.end') {
+          bargeInSentRef.current = false;
+        }
+        return;
+      }
       if (mutedRef.current) {
         if (event.type === 'speech.end' && speechStartSentRef.current) {
           stopUplink();
@@ -488,8 +514,11 @@ export function useVoiceSession({
         if (serverSpeaking) {
           if (!bargeInSentRef.current) {
             bargeInSentRef.current = true;
-            flushPlayback();
+            // barge_in first: a playback.idle from flushPlayback() must not
+            // make the server leave `speaking` before the barge-in window is
+            // recorded (tail-window backchannels would no longer be filtered).
             sendClientMessage({ type: 'barge_in' });
+            flushPlayback();
           }
           // Start the interrupting utterance immediately after barge_in:
           // sending speech.start + the local pre-roll now avoids dropping the
@@ -577,7 +606,9 @@ export function useVoiceSession({
           }
         }
       }
-      if (!serverVadRef.current && !pushToTalkRef.current) {
+      // The local RMS detector also runs in server-VAD mode: it never opens a
+      // duplicate uplink there, but its onset stops stale local playback.
+      if (!pushToTalkRef.current) {
         for (const event of events) handleVadEvent(event);
       }
     },
@@ -916,10 +947,14 @@ export function useVoiceSession({
           const state = activeContext.state as AudioContextState | 'interrupted';
           if (state === 'running') {
             applyAudioInterrupted(false);
+            playbackRef.current?.notifyContextState();
             return;
           }
           if (state === 'interrupted' || state === 'suspended') {
             applyAudioInterrupted(true);
+            // A lookahead pause becomes a suspended one: tell the server now
+            // instead of leaving the TTS pump waiting on a paused context.
+            playbackRef.current?.notifyContextState();
           }
         };
         context.addEventListener('statechange', handleContextState);
@@ -930,7 +965,25 @@ export function useVoiceSession({
         // Browser scheduling can run far ahead of audible playback when the
         // gateway streams TTS faster than realtime. Pause/resume the server's
         // TTS pump around a small lookahead instead of dropping audio.
-        onBackpressure: (paused) => sendClientMessage({ type: 'playback.state', paused }),
+        onBackpressure: (paused, segmentId) => {
+          // Distinguish healthy lookahead flow control from a suspended
+          // AudioContext (Safari/iOS background): the server must never drop
+          // a reply for the former, only bound the latter.
+          const suspended = (contextRef.current?.state ?? 'running') !== 'running';
+          sendClientMessage({
+            type: 'playback.state',
+            paused,
+            ...(segmentId ? { segmentId } : {}),
+            ...(paused ? { reason: suspended ? 'suspended' : 'lookahead' } : {}),
+          });
+        },
+        // Audible playback drained: the server holds `speaking` until this
+        // arrives so barge-in/state match what the user actually hears.
+        onIdle: (segmentId) =>
+          sendClientMessage({
+            type: 'playback.idle',
+            ...(segmentId ? { segmentId } : {}),
+          }),
       });
       resamplerRef.current = new StreamingResampler(context.sampleRate, VOICE_INPUT_SAMPLE_RATE);
       assemblerRef.current = new PcmFrameAssembler(VOICE_FRAME_SAMPLES);

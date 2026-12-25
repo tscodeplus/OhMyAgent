@@ -118,6 +118,8 @@ export interface VoiceCallStartMessage {
   voice?: string;
   /** Optional resume echo: the existing callId this connection is reattaching to. */
   callId?: string;
+  /** Client sends `playback.idle` when audible playback drains. */
+  playbackAck?: boolean;
 }
 
 export interface VoiceSpeechStartMessage {
@@ -146,6 +148,16 @@ export interface VoiceMuteMessage {
 export interface VoicePlaybackStateMessage {
   type: 'playback.state';
   paused: boolean;
+  /** Segment the pause refers to, so stale pauses cannot gate a new reply. */
+  segmentId?: string;
+  /** `lookahead` = healthy buffering; `suspended` = AudioContext stalled. */
+  reason?: 'lookahead' | 'suspended';
+}
+
+/** Client audible playback drained (no open segment, no scheduled audio). */
+export interface VoicePlaybackIdleMessage {
+  type: 'playback.idle';
+  segmentId?: string;
 }
 
 /** Server-to-client authoritative mute state (e.g. after a spoken mute command). */
@@ -175,6 +187,7 @@ export type VoiceClientMessage =
   | VoiceTextMessage
   | VoiceMuteMessage
   | VoicePlaybackStateMessage
+  | VoicePlaybackIdleMessage
   | VoicePttStartMessage
   | VoicePttEndMessage
   | VoiceCallEndMessage;

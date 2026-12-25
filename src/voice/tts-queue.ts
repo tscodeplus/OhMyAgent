@@ -9,6 +9,9 @@
 import type { TTSProvider } from '../media-providers/tts/types.js';
 import type { AudioFormat, VoiceAudioKind, VoiceLogger, VoiceServerMessage } from './types.js';
 
+/** A healthy lookahead pause drains in ~1.5 s; cap pathological waits. */
+const LOOKAHEAD_PAUSE_DROP_MS = 15_000;
+
 export interface TtsQueueItem {
   kind: VoiceAudioKind;
   text: string;
@@ -143,6 +146,10 @@ export class TtsQueue {
   private disposed = false;
   /** Client playback lookahead hit its high-water mark: stop sending PCM. */
   private playbackPaused = false;
+  /** Segment that requested the pause (absent for legacy clients). */
+  private playbackPausedSegment?: string;
+  /** `lookahead` pauses never drop a reply; stalled contexts stay bounded. */
+  private playbackPauseReason?: 'lookahead' | 'suspended';
   private idleNotified = true;
   private segmentSeq = 0;
 
@@ -179,8 +186,38 @@ export class TtsQueue {
   }
 
   /** Pause/resume PCM output based on browser playback lookahead. */
-  setPlaybackPaused(paused: boolean): void {
-    this.playbackPaused = paused;
+  setPlaybackPaused(
+    paused: boolean,
+    opts: { segmentId?: string; reason?: 'lookahead' | 'suspended' } = {},
+  ): void {
+    if (paused) {
+      this.playbackPaused = true;
+      this.playbackPausedSegment = opts.segmentId;
+      this.playbackPauseReason = opts.reason;
+      return;
+    }
+    // Ignore a stale unpause that names a different segment than the one that
+    // paused us, unless it is the segment currently streaming.
+    const named = opts.segmentId;
+    const activeSegment = this.active?.item.segmentId;
+    if (
+      named &&
+      this.playbackPausedSegment &&
+      named !== this.playbackPausedSegment &&
+      named !== activeSegment
+    ) {
+      return;
+    }
+    this.playbackPaused = false;
+    this.playbackPausedSegment = undefined;
+    this.playbackPauseReason = undefined;
+  }
+
+  /** True when the client's pause hint applies to this queue item. */
+  private isPlaybackPausedFor(item: TtsQueueItem): boolean {
+    if (!this.playbackPaused) return false;
+    if (this.playbackPausedSegment === undefined) return true;
+    return this.playbackPausedSegment === item.segmentId;
   }
 
   /**
@@ -191,6 +228,8 @@ export class TtsQueue {
   notifySocketReattached(): void {
     if (this.disposed) return;
     this.playbackPaused = false;
+    this.playbackPausedSegment = undefined;
+    this.playbackPauseReason = undefined;
     const active = this.active;
     if (!active?.started) return;
     this.safeSendJson({
@@ -327,6 +366,8 @@ export class TtsQueue {
     this.active = undefined;
     this.queue = [];
     this.playbackPaused = false;
+    this.playbackPausedSegment = undefined;
+    this.playbackPauseReason = undefined;
     try {
       stream?.cancel();
     } catch (err) {
@@ -342,6 +383,8 @@ export class TtsQueue {
     if (this.disposed) return;
     this.disposed = true;
     this.playbackPaused = false;
+    this.playbackPausedSegment = undefined;
+    this.playbackPauseReason = undefined;
     this.closeAnswerSource();
     this.generation++;
     const stream = this.active?.stream;
@@ -404,7 +447,7 @@ export class TtsQueue {
             const chunkBytes = 8000;
             for (let offset = 0; offset < cached.length; offset += chunkBytes) {
               if (this.disposed || gen !== this.generation) break;
-              const allowed = await this.waitForCapacity(gen);
+              const allowed = await this.waitForCapacity(gen, item);
               if (!allowed || this.disposed || gen !== this.generation) break;
               const cachedChunk = cached.subarray(
                 offset,
@@ -456,7 +499,7 @@ export class TtsQueue {
             if (this.disposed || gen !== this.generation) break;
             const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
             if (chunk.length === 0) continue;
-            const allowed = await this.waitForCapacity(gen);
+            const allowed = await this.waitForCapacity(gen, item);
             if (!allowed || this.disposed || gen !== this.generation) break;
             announceStart();
             this.safeSendBinary(chunk);
@@ -524,8 +567,9 @@ export class TtsQueue {
     }
   }
 
-  private async waitForCapacity(gen: number): Promise<boolean> {
+  private async waitForCapacity(gen: number, item: TtsQueueItem): Promise<boolean> {
     let waited = 0;
+    let lookaheadWaited = 0;
     // Bursty local engines must not be paused by client playback high-water:
     // pausing provider reads stalls their whole-utterance synthesis and
     // guarantees a multi-second gap on resume (underrun crackle on iOS PWA).
@@ -534,14 +578,27 @@ export class TtsQueue {
     const honorPlaybackPaused = this.provider.deliveryProfile !== 'burst';
     for (;;) {
       if (this.disposed || gen !== this.generation) return false;
-      if (this.playbackPaused && honorPlaybackPaused) {
-        // An abandoned/paused client must not stall the provider stream
-        // forever: paused time counts against the same backpressure budget.
-        if (waited >= this.maxBackpressureWaitMs) {
-          return this.dropBackpressureSegment(0, true);
+      if (this.isPlaybackPausedFor(item) && honorPlaybackPaused) {
+        // Healthy lookahead pauses are flow control, not a broken client: the
+        // browser drains ahead and unpauses within seconds, so never drop a
+        // reply for them. Suspended/legacy pauses stay bounded.
+        if (this.playbackPauseReason !== 'lookahead') {
+          // An abandoned/paused client must not stall the provider stream
+          // forever: paused time counts against the same backpressure budget.
+          if (waited >= this.maxBackpressureWaitMs) {
+            return this.dropBackpressureSegment(0, true);
+          }
+          waited += this.pollIntervalMs;
+        } else {
+          // A healthy lookahead pause drains in ~1.5 s; a much longer one
+          // means a suspended/frozen client we were not told about. Keep the
+          // segment bounded instead of stalling the turn forever.
+          if (lookaheadWaited >= LOOKAHEAD_PAUSE_DROP_MS) {
+            return this.dropBackpressureSegment(0, true);
+          }
+          lookaheadWaited += this.pollIntervalMs;
         }
         await sleep(this.pollIntervalMs);
-        waited += this.pollIntervalMs;
         continue;
       }
       const buffered = this.getBufferedAmount?.() ?? 0;

@@ -91,6 +91,56 @@ describe('TtsQueue paused backpressure budget', () => {
     expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'paused-2' });
     expect(ctx.json.some((msg) => msg.type === 'audio.flush')).toBe(false);
   });
+
+  it('never drops a segment for a healthy lookahead pause, only for a stalled context', async () => {
+    const provider = new InstantTtsProvider();
+    const ctx = makeQueue(provider, {
+      pollIntervalMs: 5,
+      maxBackpressureWaitMs: 20,
+    });
+    ctx.queue.setPlaybackPaused(true, { segmentId: 'look-1', reason: 'lookahead' });
+    ctx.queue.enqueue({ kind: 'answer', text: '前瞻缓冲', segmentId: 'look-1' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(ctx.binary).toHaveLength(0);
+    expect(provider.cancelSpies).toHaveLength(1);
+    expect(provider.cancelSpies[0]).not.toHaveBeenCalled();
+
+    ctx.queue.setPlaybackPaused(false, { segmentId: 'look-1' });
+    await ctx.queue.drain();
+    expect(ctx.binary.map((chunk) => chunk.toString())).toEqual(['audio:前瞻缓冲']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'look-1' });
+    expect(ctx.json.some((msg) => msg.type === 'audio.flush')).toBe(false);
+  });
+
+  it('drops a suspended-context pause once the budget expires', async () => {
+    const provider = new InstantTtsProvider();
+    const ctx = makeQueue(provider, {
+      pollIntervalMs: 5,
+      maxBackpressureWaitMs: 30,
+    });
+    ctx.queue.setPlaybackPaused(true, { segmentId: 'susp-1', reason: 'suspended' });
+    ctx.queue.enqueue({ kind: 'answer', text: '挂起上下文', segmentId: 'susp-1' });
+    await ctx.queue.drain();
+
+    expect(ctx.binary).toHaveLength(0);
+    expect(provider.cancelSpies[0]).toHaveBeenCalled();
+    expect(ctx.json).toContainEqual({ type: 'audio.flush', segmentId: 'susp-1' });
+  });
+
+  it('ignores a stale pause scoped to a different segment so a new reply is not blocked', async () => {
+    const provider = new InstantTtsProvider();
+    const ctx = makeQueue(provider, {
+      pollIntervalMs: 5,
+      maxBackpressureWaitMs: 30,
+    });
+    ctx.queue.setPlaybackPaused(true, { segmentId: 'old-reply', reason: 'lookahead' });
+    ctx.queue.enqueue({ kind: 'answer', text: '新回复', segmentId: 'new-reply' });
+    await ctx.queue.drain();
+
+    expect(ctx.binary.map((chunk) => chunk.toString())).toEqual(['audio:新回复']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'new-reply' });
+    expect(ctx.json.some((msg) => msg.type === 'audio.flush')).toBe(false);
+  });
 });
 
 describe('TtsQueue answer source cleanup on segment errors', () => {
