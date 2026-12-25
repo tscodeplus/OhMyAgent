@@ -44,7 +44,7 @@ export type ClientVoiceMessage =
   | { type: 'speech.end' }
   | { type: 'barge_in' }
   | { type: 'ptt.start' }
-  | { type: 'ptt.end'; source?: string }
+  | { type: 'ptt.end' }
   | { type: 'text'; text: string }
   | { type: 'mute'; muted: boolean }
   | { type: 'playback.state'; paused: boolean }

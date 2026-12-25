@@ -780,11 +780,7 @@ export class VoiceCallSession {
         return;
       case 'ptt.end': {
         if (!this.requireStarted()) return;
-        // Diagnostic release source from the held button (pointerup /
-        // pointercancel / pointerleave / lostpointercapture / blur / keyup).
-        // Older clients omit it; undefined means a programmatic/legacy release.
-        const source = typeof raw.source === 'string' ? raw.source : undefined;
-        this.endPushToTalk(source);
+        this.endPushToTalk();
         return;
       }
       case 'barge_in':
@@ -1975,22 +1971,10 @@ export class VoiceCallSession {
     this.armUtteranceTimer();
   }
 
-  private endPushToTalk(source?: string): void {
+  private endPushToTalk(): void {
     if (!this.pttActive) return;
-    const releaseSource = source ?? 'client';
-    const heldMs = this.utteranceStartedAt ? Date.now() - this.utteranceStartedAt : undefined;
     this.pttActive = false;
     this.speechEndTs = Date.now();
-    // Info-level with the source in the message text: on-device Termux logs
-    // (svlogd + pino) are the only view for a phone PWA with no devtools, and
-    // debug structured fields are not reliably rendered through svlogd.
-    this.logger?.info?.(`voice PTT end source=${releaseSource} heldMs=${heldMs ?? '?'}`, {
-      source: releaseSource,
-      heldMs,
-      serverVad: this.serverVadActive,
-      heldChars: this.pttHeldText.length,
-      state: this.state,
-    });
     if (this.serverVadActive) {
       this.finalizeServerUtterance('ptt');
       this.emitSpeechEnd('ptt');
@@ -3217,7 +3201,7 @@ export class VoiceCallSession {
         // A held PTT must be released too, otherwise the next VAD/PTT onset
         // stays gated by pttActive. endPushToTalk emits speech.end so the
         // client can release its held button/UI state as well.
-        this.endPushToTalk('max_utterance_timeout');
+        this.endPushToTalk();
         return;
       }
       if (this.serverVadActive) {

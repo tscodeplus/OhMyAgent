@@ -89,7 +89,7 @@ interface VoiceCallSurfaceProps {
   onStart?: () => void;
   onTogglePttMode?: () => void;
   onPttStart?: () => void;
-  onPttEnd?: (source?: string) => void;
+  onPttEnd?: () => void;
 }
 
 /** Errors that a manual retry cannot fix; they stay informational. */
@@ -324,26 +324,20 @@ export default function VoiceCallSurface({
                 } catch (err) {
                   console.warn('[voice] hold setPointerCapture failed', err);
                 }
-                console.debug('[voice] hold pointerdown → pttStart');
                 onPttStart?.();
               }}
-              onPointerUp={() => {
-                console.debug('[voice] hold pointerup → pttEnd');
-                onPttEnd?.('pointerup');
-              }}
+              onPointerUp={() => onPttEnd?.()}
               onPointerCancel={() => {
                 // Browser/gesture interruption (system gesture, scroll, focus
-                // loss) cancels the hold without a pointerup; log it because it
-                // is a prime suspect for "releases by itself while still held".
-                console.warn('[voice] hold pointercancel → pttEnd (browser interrupted the hold)');
-                onPttEnd?.('pointercancel');
+                // loss) cancels the hold without a pointerup.
+                onPttEnd?.();
               }}
               onPointerLeave={(event) => {
                 // pointerleave is not a reliable release while holding. On
                 // touch/PWA the browser fires it spuriously with the finger
                 // still down (implicit + explicit pointer capture, a small
                 // slide, or the orb re-rendering); ending here cut holds at
-                // <1s (Termux logs: source=pointerleave heldMs~250-1300).
+                // <1s even while the finger remains pressed.
                 // Real releases arrive via pointerup and interruptions via
                 // pointercancel / lostpointercapture / blur / keyup, so ignore
                 // leave while the hold is active, a button is still pressed,
@@ -355,16 +349,10 @@ export default function VoiceCallSurface({
                 ) {
                   return;
                 }
-                onPttEnd?.('pointerleave');
+                onPttEnd?.();
               }}
-              onLostPointerCapture={() => {
-                console.debug('[voice] hold lostpointercapture → pttEnd');
-                onPttEnd?.('lostpointercapture');
-              }}
-              onBlur={() => {
-                console.debug('[voice] hold blur → pttEnd');
-                onPttEnd?.('blur');
-              }}
+              onLostPointerCapture={() => onPttEnd?.()}
+              onBlur={() => onPttEnd?.()}
               onKeyDown={(event) => {
                 if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
                   event.preventDefault();
@@ -374,7 +362,7 @@ export default function VoiceCallSurface({
               onKeyUp={(event) => {
                 if (event.key === ' ' || event.key === 'Enter') {
                   event.preventDefault();
-                  onPttEnd?.('keyup');
+                  onPttEnd?.();
                 }
               }}
               onContextMenu={(event) => event.preventDefault()}

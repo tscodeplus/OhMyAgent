@@ -274,6 +274,6 @@ describe('VoiceCallSurface', () => {
     // The real release is pointerup.
     fireEvent.pointerUp(hold, { pointerId: 1, buttons: 0 });
     expect(onPttEnd).toHaveBeenCalledTimes(1);
-    expect(onPttEnd).toHaveBeenCalledWith('pointerup');
+    expect(onPttEnd).toHaveBeenCalledWith();
   });
 });

@@ -336,20 +336,13 @@ export function useVoiceSession({
     sendClientMessage({ type: 'speech.end' });
   }, [sendClientMessage]);
 
-  const pttEnd = useCallback(
-    (source?: string) => {
-      if (!pttActiveRef.current) return;
-      const releaseSource = source ?? 'client';
-      pttActiveRef.current = false;
-      if (mountedRef.current) setPttActiveState(false);
-      uplinkGateRef.current?.endUtterance();
-      // Only attach the diagnostic source when the UI supplied one, so a plain
-      // programmatic release keeps the exact legacy { type: 'ptt.end' } payload.
-      sendClientMessage(source ? { type: 'ptt.end', source } : { type: 'ptt.end' });
-      console.debug('[voice] pttEnd → ptt.end sent', { source: releaseSource });
-    },
-    [sendClientMessage],
-  );
+  const pttEnd = useCallback(() => {
+    if (!pttActiveRef.current) return;
+    pttActiveRef.current = false;
+    if (mountedRef.current) setPttActiveState(false);
+    uplinkGateRef.current?.endUtterance();
+    sendClientMessage({ type: 'ptt.end' });
+  }, [sendClientMessage]);
 
   const pttStart = useCallback(() => {
     if (
@@ -369,7 +362,6 @@ export function useVoiceSession({
     const preroll = gate?.beginUtterance() ?? [];
     sendClientMessage({ type: 'ptt.start' });
     for (const frame of preroll) sendBinary(frame);
-    console.debug('[voice] pttStart → ptt.start sent', { prerollFrames: preroll.length });
   }, [sendBinary, sendClientMessage]);
 
   const setPushToTalk = useCallback(
@@ -661,10 +653,6 @@ export function useVoiceSession({
             const source = message.source;
             const reason = message.reason;
             if (pttActiveRef.current && (source === 'ptt' || reason === 'muted')) {
-              console.warn('[voice] server ended PTT while button held; releasing', {
-                source,
-                reason,
-              });
               pttEnd();
             }
           }
