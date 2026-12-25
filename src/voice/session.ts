@@ -422,6 +422,13 @@ interface CapturedInputAudio {
   capturedAt: number;
 }
 
+interface InputPrerollChunk {
+  seq: number;
+  pcm: Buffer;
+  /** False while the chunk is still queued behind the server VAD chain. */
+  processed: boolean;
+}
+
 interface ReplyAudioCapture {
   turnKey: string;
   turnId?: string;
@@ -455,6 +462,12 @@ const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
 const INPUT_PREROLL_MS = 350;
+/**
+ * Hard ceiling for frames held while the server VAD chain is still behind.
+ * Isolation bursts and slow Termux workers can lag by hundreds of ms; frames
+ * awaiting VAD must survive eviction or the utterance start is lost.
+ */
+const MAX_VAD_BACKLOG_MS = 10_000;
 /** Extra allowed duration beyond `maxUtteranceMs` for capture safety. */
 const INPUT_CAPTURE_GRACE_MS = 2000;
 const MAX_CAPTURED_UTTERANCES = 4;
@@ -492,8 +505,9 @@ export class VoiceCallSession {
   private ttsVoice?: string;
 
   private sttSession?: StreamingSTTSession;
-  private inputPrerollChunks: Buffer[] = [];
+  private inputPrerollChunks: InputPrerollChunk[] = [];
   private inputPrerollBytes = 0;
+  private inputChunkSeq = 0;
   private inputRecording = false;
   private inputUtteranceChunks: Buffer[] = [];
   private inputUtteranceBytes = 0;
@@ -912,12 +926,21 @@ export class VoiceCallSession {
       // Keep every frame in the pre-roll ring until the server VAD reports an
       // onset; utterance frames are captured by beginInputUtterance(). Once an
       // utterance (or PTT) is open, live frames also stream to STT.
-      this.captureInputChunk(chunk);
+      const seq = this.captureInputChunk(chunk, Boolean(this.vadSession));
       if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
       if (!this.vadSession) return;
       const vad = this.vadSession;
       const push = this.vadChain.then(async () => {
-        const transitions = await vad.pushPcm(chunk);
+        let transitions: VadTransition[] = [];
+        try {
+          transitions = await vad.pushPcm(chunk);
+        } finally {
+          // Mark before running transitions so the pre-roll ring is anchored
+          // to this chunk's end: frames that arrived while VAD lagged stay in
+          // the ring and are flushed with the onset instead of being evicted.
+          this.markInputChunkProcessed(seq);
+          this.trimInputPreroll();
+        }
         for (const transition of transitions) this.handleVadTransition(transition);
       });
       // In-process WASM VAD runs on the event-loop thread. A queued chain of
@@ -1776,7 +1799,10 @@ export class VoiceCallSession {
       this.latestSttPartial = '';
       this.lastPrefetchText = '';
       this.resetSpeculativePartialProgress();
-      const initial = this.beginInputUtterance();
+      // PTT has an explicit onset, so it only needs the newest pre-roll; the
+      // server-VAD path consumes the whole retained ring because unprocessed
+      // frames may sit after the reported onset.
+      const initial = this.beginInputUtterance(source === 'ptt');
       this.serverSttOpen = true;
       this.armUtteranceTimer();
       for (const chunk of initial) this.pushSttChunk(chunk);
@@ -3133,50 +3159,136 @@ export class VoiceCallSession {
     return Math.max(0, Math.round((prerollMs / 1000) * sampleRate * 2));
   }
 
-  private captureInputChunk(chunk: Buffer): void {
+  private maxPrerollBacklogBytes(): number {
+    const sampleRate = this.inputFormat.sampleRate || 16000;
+    return Math.max(1, Math.round((MAX_VAD_BACKLOG_MS / 1000) * sampleRate * 2));
+  }
+
+  private captureInputChunk(chunk: Buffer, awaitingVad = false): number {
+    const seq = ++this.inputChunkSeq;
     if (this.inputRecording) {
-      if (this.inputUtteranceBytes >= this.maxInputCaptureBytes()) return;
+      if (this.inputUtteranceBytes >= this.maxInputCaptureBytes()) return seq;
       const room = this.maxInputCaptureBytes() - this.inputUtteranceBytes;
       const piece =
         chunk.length <= room ? Buffer.from(chunk) : Buffer.from(chunk.subarray(0, room));
-      if (piece.length === 0) return;
+      if (piece.length === 0) return seq;
       this.inputUtteranceChunks.push(piece);
       this.inputUtteranceBytes += piece.length;
-      return;
+      return seq;
     }
-    const limit = this.maxPrerollBytes();
-    if (limit <= 0) {
-      // No pre-roll history, but keep the newest frame: it becomes the onset
-      // frame when the server VAD reports speech on this chunk.
-      this.inputPrerollChunks = [Buffer.from(chunk)];
-      this.inputPrerollBytes = chunk.length;
-      return;
-    }
-    this.inputPrerollChunks.push(Buffer.from(chunk));
+    this.inputPrerollChunks.push({
+      seq,
+      pcm: Buffer.from(chunk),
+      processed: !awaitingVad,
+    });
     this.inputPrerollBytes += chunk.length;
-    while (this.inputPrerollChunks.length > 1 && this.inputPrerollBytes > limit) {
-      const dropped = this.inputPrerollChunks.shift();
-      if (dropped) this.inputPrerollBytes -= dropped.length;
-    }
-    if (this.inputPrerollChunks.length === 1 && this.inputPrerollBytes > limit) {
-      const only = this.inputPrerollChunks[0]!;
-      const kept = only.subarray(only.length - limit);
-      this.inputPrerollChunks[0] = kept;
-      this.inputPrerollBytes = kept.length;
+    this.trimInputPreroll();
+    return seq;
+  }
+
+  private markInputChunkProcessed(seq: number): void {
+    for (const entry of this.inputPrerollChunks) {
+      if (entry.seq === seq) {
+        entry.processed = true;
+        return;
+      }
     }
   }
 
-  private beginInputUtterance(): Buffer[] {
+  /**
+   * Keep the configured pre-roll window ending at the newest VAD-processed
+   * chunk, plus every chunk still waiting behind the async VAD chain. Without
+   * retaining those unprocessed chunks a burst (isolation output) or slow VAD
+   * worker lets newer frames evict the true onset before it is reported.
+   */
+  private trimInputPreroll(): void {
+    const entries = this.inputPrerollChunks;
+    if (entries.length === 0) {
+      this.inputPrerollBytes = 0;
+      return;
+    }
+    const limit = this.maxPrerollBytes();
+    let firstPending = entries.findIndex((entry) => !entry.processed);
+    if (firstPending < 0) firstPending = entries.length;
+
+    let keepFrom = firstPending;
+    let processedBytes = 0;
+    if (firstPending > 0) {
+      if (limit <= 0) {
+        // No pre-roll history, but keep the newest processed frame: it becomes
+        // the onset frame when the server VAD reports speech on this chunk.
+        keepFrom = firstPending - 1;
+        processedBytes = entries[keepFrom]!.pcm.length;
+      } else {
+        for (let i = firstPending - 1; i >= 0; i -= 1) {
+          if (processedBytes >= limit) break;
+          const entry = entries[i]!;
+          keepFrom = i;
+          processedBytes += entry.pcm.length;
+        }
+      }
+    }
+    let pendingBytes = 0;
+    for (let i = firstPending; i < entries.length; i += 1) {
+      pendingBytes += entries[i]!.pcm.length;
+    }
+    const excess = limit > 0 && processedBytes > limit ? processedBytes - limit : 0;
+    if (excess > 0 && keepFrom < firstPending) {
+      const first = entries[keepFrom]!;
+      first.pcm = first.pcm.subarray(excess);
+      processedBytes -= excess;
+    }
+
+    const kept = entries.slice(keepFrom);
+    let totalBytes = processedBytes + pendingBytes;
+    const maxTotal = Math.max(limit, processedBytes) + this.maxPrerollBacklogBytes();
+    let drop = 0;
+    while (drop < kept.length && totalBytes > maxTotal) {
+      totalBytes -= kept[drop]!.pcm.length;
+      drop += 1;
+    }
+    this.inputPrerollChunks = drop > 0 ? kept.slice(drop) : kept;
+    this.inputPrerollBytes = totalBytes;
+  }
+
+  private beginInputUtterance(tailOnly = false): Buffer[] {
     if (this.inputRecording) return [];
     this.resetSpeculativePartialProgress();
     this.utteranceStartedAt = Date.now();
     this.inputRecording = true;
-    const initial = this.inputPrerollChunks;
+    const selected = tailOnly
+      ? this.takeInputPrerollTail(this.inputPrerollChunks)
+      : this.inputPrerollChunks;
+    const initial = selected.map((entry) => entry.pcm);
     this.inputUtteranceChunks = initial;
-    this.inputUtteranceBytes = this.inputPrerollBytes;
+    this.inputUtteranceBytes = initial.reduce((total, chunk) => total + chunk.length, 0);
     this.inputPrerollChunks = [];
     this.inputPrerollBytes = 0;
     return initial;
+  }
+
+  /** Select the configured pre-roll window from the newest arrived chunk. */
+  private takeInputPrerollTail(entries: InputPrerollChunk[]): InputPrerollChunk[] {
+    if (entries.length <= 1) return entries;
+    const limit = this.maxPrerollBytes();
+    if (limit <= 0) return entries.slice(-1);
+    let start = entries.length;
+    let bytes = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (bytes >= limit) break;
+      const entry = entries[i]!;
+      start = i;
+      bytes += entry.pcm.length;
+    }
+    const selected = entries.slice(start);
+    const excess = bytes - limit;
+    if (excess > 0 && selected[0]) {
+      selected[0] = {
+        ...selected[0],
+        pcm: selected[0].pcm.subarray(excess),
+      };
+    }
+    return selected;
   }
 
   private finishInputUtterance(): void {

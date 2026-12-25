@@ -415,6 +415,70 @@ describe('server VAD mode', () => {
     expect(stt.session.pushed.at(-1)?.[0]).toBe(9);
   });
 
+  it('retains audio awaiting a lagging VAD chain so an onset burst keeps its first frames', async () => {
+    const { session, vad, stt, ws } = makeCall();
+    await start(session);
+    const held: Array<(transitions: VadTransition[]) => void> = [];
+    vad.pushPcm = () =>
+      new Promise<VadTransition[]>((resolve) => {
+        held.push(resolve);
+      });
+    // A 1.2 s burst arrives before VAD has run on any of it (e.g. isolation
+    // draining a backlog on Termux). 30 x 40 ms frames with distinct bytes.
+    const frames = Array.from({ length: 30 }, (_, i) => Buffer.alloc(1280, i + 1));
+    for (const frame of frames) session.handleBinary(frame);
+    await tick(0);
+    // The first queued frame is processed late and confirms onset on itself.
+    expect(held).toHaveLength(1);
+    held.shift()!([
+      {
+        type: 'speech.start',
+        timeMs: 128,
+        probability: 0.9,
+        mode: 'normal',
+        reason: 'min_speech',
+      },
+    ]);
+    await tick();
+    expect(ws.ofType('speech.start')).toHaveLength(1);
+    // Every frame from the onset chunk onward is flushed to STT instead of
+    // only the newest 320 ms (8 frames) already sitting in the old ring.
+    expect(stt.session.pushed).toHaveLength(frames.length);
+    expect(stt.session.pushed[0]?.[0]).toBe(1);
+    expect(stt.session.pushed.at(-1)?.[0]).toBe(30);
+    // Drain the rest of the deferred VAD chain cleanly.
+    for (let i = 0; i < frames.length + 2 && held.length > 0; i += 1) {
+      held.shift()!([]);
+      await tick(0);
+    }
+  });
+
+  it('limits a PTT onset to the newest pre-roll while server VAD is still behind', async () => {
+    const { session, vad, stt, ws } = makeCall();
+    await start(session);
+    const held: Array<(transitions: VadTransition[]) => void> = [];
+    vad.pushPcm = () =>
+      new Promise<VadTransition[]>((resolve) => {
+        held.push(resolve);
+      });
+    // 30 pending 40 ms frames before the button press; only the 320 ms tail
+    // (8 frames) may join the PTT utterance, not the whole VAD backlog.
+    const frames = Array.from({ length: 30 }, (_, i) => Buffer.alloc(1280, i + 1));
+    for (const frame of frames) session.handleBinary(frame);
+    await tick(0);
+    await session.handleJson({ type: 'ptt.start' });
+    expect(ws.ofType('speech.start').at(-1)).toMatchObject({ source: 'ptt' });
+    expect(stt.session.pushed).toHaveLength(8);
+    expect(stt.session.pushed[0]?.[0]).toBe(23);
+    expect(stt.session.pushed.at(-1)?.[0]).toBe(30);
+    await session.handleJson({ type: 'ptt.end' });
+    expect(stt.session.endCalls).toBe(1);
+    for (let i = 0; i < frames.length + 4 && held.length > 0; i += 1) {
+      held.shift()!([]);
+      await tick(0);
+    }
+  });
+
   it('resets a held PTT when the socket drops and reattaches so ptt.start works again', async () => {
     const { session, ws, stt, runner } = makeCall({ reconnectGraceMs: 5000 });
     await start(session);
