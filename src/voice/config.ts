@@ -38,7 +38,7 @@ const ttsSectionSchema = z
 export const fillerKindsSchema = z.object({
   /** Thinking/reasoning fillers (e.g. "嗯，我想一下"). */
   thinking: z.boolean().default(true),
-  /** Tool-start fillers (search/shell/screen/generic). */
+  /** Tool-start fillers (search/shell/screen/file/memory/media/generic). */
   tool: z.boolean().default(true),
   /** Periodic "still working" progress fillers during tool execution. */
   progress: z.boolean().default(true),

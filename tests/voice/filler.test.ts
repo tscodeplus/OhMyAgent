@@ -16,17 +16,29 @@ describe('filler catalog', () => {
     expect(FILLER_CATALOG['zh-CN'].thinking.length).toBeGreaterThan(1);
     expect(FILLER_CATALOG.en.thinking.length).toBeGreaterThan(1);
     expect(FILLER_CATALOG['zh-CN'].thinking[0]).not.toBe(FILLER_CATALOG.en.thinking[0]);
+    for (const key of Object.keys(FILLER_CATALOG['zh-CN']) as FillerKey[]) {
+      const zh = FILLER_CATALOG['zh-CN'][key];
+      const en = FILLER_CATALOG.en[key];
+      expect(zh.length).toBeGreaterThanOrEqual(4);
+      expect(en.length).toBeGreaterThanOrEqual(3);
+      expect(new Set(zh).size).toBe(zh.length);
+      expect(new Set(en).size).toBe(en.length);
+    }
   });
 
   it('classifies tool categories without leaking tool names', () => {
     expect(classifyToolFiller('web_search')).toBe('tool_search');
     expect(classifyToolFiller('bash')).toBe('tool_shell');
     expect(classifyToolFiller('computer_use')).toBe('tool_screen');
+    expect(classifyToolFiller('read_file')).toBe('tool_file');
+    expect(classifyToolFiller('memory_search')).toBe('tool_memory');
+    expect(classifyToolFiller('image_ocr')).toBe('tool_media');
     expect(classifyToolFiller('mystery_tool')).toBe('tool_generic');
     for (const key of Object.keys(FILLER_CATALOG['zh-CN']) as FillerKey[]) {
       for (const phrase of FILLER_CATALOG['zh-CN'][key]) {
         expect(phrase).not.toContain('web_search');
         expect(phrase).not.toContain('computer_use');
+        expect(phrase).not.toContain('memory_search');
       }
     }
   });
@@ -80,6 +92,24 @@ describe('FillerScheduler', () => {
     expect(emitted).toHaveLength(1);
     expect(emitted[0].reason).toBe('thinking');
     expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].thinking[0]);
+  });
+
+  it('rotates across turns and honors a per-call seed', () => {
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900);
+    expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].thinking[0]);
+    scheduler.onTurnEnd();
+    scheduler.startTurn();
+    vi.advanceTimersByTime(900);
+    expect(emitted[1].text).toBe(FILLER_CATALOG['zh-CN'].thinking[1]);
+    scheduler.dispose();
+
+    emitted = [];
+    const seeded = makeScheduler({ rotationSeed: 2 });
+    scheduler = seeded;
+    seeded.startTurn();
+    vi.advanceTimersByTime(900);
+    expect(emitted[0].text).toBe(FILLER_CATALOG['zh-CN'].thinking[2]);
   });
 
   it('cancels the first filler when speakable answer text arrives first', () => {

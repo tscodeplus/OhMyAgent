@@ -128,6 +128,8 @@ export class VoiceService {
   private vadWorker?: ServerVadWorkerClient;
   private vadPrewarmStarted = false;
   private isolationProvider?: AlkoveIsolationProvider;
+  /** Round-robin seed so each new call starts with a different filler variant. */
+  private nextFillerSeed = 0;
 
   constructor(private readonly deps: VoiceServiceDeps) {
     this.turnRunner = deps.turnRunner;
@@ -390,8 +392,10 @@ export class VoiceService {
       : undefined;
 
     const callId = randomUUID();
+    const fillerSeed = this.nextFillerSeed++;
     const session = new VoiceCallSession({
       callId,
+      fillerSeed,
       projectId: options.projectId,
       sessionId: options.sessionId,
       ws,

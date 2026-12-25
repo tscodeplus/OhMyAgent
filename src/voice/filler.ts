@@ -1,16 +1,29 @@
 /**
  * Filler phrases (zh-CN / en) and the turn-scoped filler scheduler.
  *
- * Shared phrases are selected by phase/tool category, deduped within a turn
- * and capped by `maxPerTurn`. Nothing here hardcodes a provider or model.
+ * Shared phrases are selected by phase/tool category, rotated across turns
+ * (and across calls via a seed), deduped within a turn and capped by
+ * `maxPerTurn`. Nothing here hardcodes a provider or model.
  */
 
 import type { VoiceLogger } from './types.js';
 
 export type FillerLanguage = 'zh-CN' | 'en';
 
-export type FillerKey =
-  'thinking' | 'tool_search' | 'tool_shell' | 'tool_screen' | 'tool_generic' | 'progress' | 'retry';
+export const FILLER_KEYS = [
+  'thinking',
+  'tool_search',
+  'tool_shell',
+  'tool_screen',
+  'tool_file',
+  'tool_memory',
+  'tool_media',
+  'tool_generic',
+  'progress',
+  'retry',
+] as const;
+
+export type FillerKey = (typeof FILLER_KEYS)[number];
 
 export type FillerReason = 'thinking' | 'tool' | 'progress' | 'retry';
 export type FillerKind = FillerReason;
@@ -38,22 +51,120 @@ export function fillerKindOf(key: FillerKey): FillerKind {
 
 export const FILLER_CATALOG: Record<FillerLanguage, Record<FillerKey, readonly string[]>> = {
   'zh-CN': {
-    thinking: ['嗯，我想一下', '我看一下', '嗯，稍等'],
-    tool_search: ['我调工具查一下', '我搜索一下', '我找一下'],
-    tool_shell: ['我执行一下', '我运行一下', '我处理一下'],
-    tool_screen: ['我看一下屏幕', '我看一下界面', '我看一下当前屏幕'],
-    tool_generic: ['我处理一下', '我看一下', '我操作一下'],
-    progress: ['还在处理，稍等', '还在进行中，请稍等', '可能还要一会儿，好了我告诉你'],
-    retry: ['稍等，我换个方式试试'],
+    thinking: ['嗯，我想一下', '我看一下', '嗯，稍等', '让我想想', '稍等，我理一下'],
+    tool_search: [
+      '我调工具查一下',
+      '我搜索一下',
+      '我找一下',
+      '我帮你查查',
+      '我去搜搜看',
+      '稍等，我查一下资料',
+    ],
+    tool_shell: ['我执行一下', '我运行一下', '我跑一下看看', '稍等，我试一下', '我来处理一下'],
+    tool_screen: [
+      '我看一下屏幕',
+      '我看一下界面',
+      '我看一下当前屏幕',
+      '我瞄一眼画面',
+      '我操作一下界面',
+    ],
+    tool_file: [
+      '我翻一下文件',
+      '我读一下内容',
+      '我查一下文档',
+      '我整理一下资料',
+      '稍等，我看下文件',
+    ],
+    tool_memory: [
+      '我翻一下记录',
+      '我回忆一下',
+      '我查一下之前的记录',
+      '我找一下备忘',
+      '我想想之前说过的',
+    ],
+    tool_media: [
+      '我看一下图片',
+      '我识别一下内容',
+      '我看一眼这张图',
+      '我处理一下这个素材',
+      '稍等，我看下画面',
+    ],
+    tool_generic: ['我处理一下', '我看看', '我操作一下', '我来处理', '稍等，我弄一下'],
+    progress: [
+      '还在处理，稍等',
+      '还在进行中，请稍等',
+      '可能还要一会儿，好了我告诉你',
+      '还需要一点时间，请稍等',
+      '我还在处理，稍等一下',
+    ],
+    retry: [
+      '稍等，我换个方式试试',
+      '刚才没成功，我再试一次',
+      '稍等，我重新试一下',
+      '我换条路再试一下',
+    ],
   },
   en: {
-    thinking: ['Hmm, let me think.', 'Let me take a look.', 'One moment.'],
-    tool_search: ['Let me search for that.', 'Let me look that up.'],
-    tool_shell: ['Let me run that.', 'Let me execute that.'],
-    tool_screen: ['Let me check the screen.', 'Let me look at the screen.'],
-    tool_generic: ['Let me take care of that.', 'Let me look into it.'],
-    progress: ['Still working on it, one moment.', 'Still in progress, please hold on.'],
-    retry: ['One moment, let me try another way.'],
+    thinking: [
+      'Hmm, let me think.',
+      'Let me take a look.',
+      'One moment.',
+      'Just a second.',
+      'Let me think about that.',
+    ],
+    tool_search: [
+      'Let me search for that.',
+      'Let me look that up.',
+      'Let me check that for you.',
+      'Searching for it now.',
+    ],
+    tool_shell: [
+      'Let me run that.',
+      'Let me execute that.',
+      'Running that now.',
+      'Let me try that.',
+    ],
+    tool_screen: [
+      'Let me check the screen.',
+      'Let me look at the screen.',
+      'Checking the screen now.',
+      'Let me take a quick look.',
+    ],
+    tool_file: [
+      'Let me check the file.',
+      'Let me take a look at the document.',
+      'Let me read that.',
+      'Going through the file now.',
+    ],
+    tool_memory: [
+      'Let me check my notes.',
+      'Let me recall that.',
+      'Looking back at our notes.',
+      'Let me check what we had before.',
+    ],
+    tool_media: [
+      'Let me look at the image.',
+      'Let me check the picture.',
+      'Looking at the media now.',
+      'Let me take a look at that.',
+    ],
+    tool_generic: [
+      'Let me take care of that.',
+      'Let me look into it.',
+      'Let me handle this.',
+      'I will take a look.',
+    ],
+    progress: [
+      'Still working on it, one moment.',
+      'Still in progress, please hold on.',
+      'Still working on it, thanks for waiting.',
+      'Just a little longer, please hold on.',
+    ],
+    retry: [
+      'One moment, let me try another way.',
+      'That did not work, let me try again.',
+      'Let me try a different way.',
+    ],
   },
 };
 
@@ -65,22 +176,66 @@ export function resolveFillerLanguage(language?: string): FillerLanguage {
 export function classifyToolFiller(toolName?: string): FillerKey {
   const name = (toolName ?? '').toLowerCase();
   if (!name) return 'tool_generic';
+  if (/memory|note|remember|recall|history|log|schedule|cron|remind|calendar|todo/.test(name)) {
+    return 'tool_memory';
+  }
+  if (/image|vision|photo|ocr|video|audio|media|tts|speech|draw|paint/.test(name)) {
+    return 'tool_media';
+  }
+  if (
+    /file|read|write|edit|glob|ls|dir|folder|document|doc|pdf|excel|sheet|csv|attach|upload|download/.test(
+      name,
+    )
+  ) {
+    return 'tool_file';
+  }
   if (/search|web|query|grep|find|lookup|fetch|browse|research/.test(name)) return 'tool_search';
   if (/bash|shell|exec|terminal|command|cmd|run|code|script/.test(name)) return 'tool_shell';
-  if (/computer|screen|desktop|ui|click|browser|vision|window/.test(name)) return 'tool_screen';
+  if (/computer|screen|desktop|ui|click|window|browser|page|mouse|keyboard/.test(name)) {
+    return 'tool_screen';
+  }
   return 'tool_generic';
 }
 
-/** First phrase for `key` not yet used this turn; undefined when exhausted. */
+export interface FillerSelection {
+  text: string;
+  /** Cursor to use for the next selection of this key. */
+  nextCursor: number;
+}
+
+/**
+ * Pick the next unused phrase for `key`, starting at `cursor` and rotating
+ * modulo the catalog length. Returns the next cursor so callers can vary the
+ * phrase across turns/calls instead of always replaying the first entry.
+ */
+export function selectFillerWithCursor(
+  language: FillerLanguage | string,
+  key: FillerKey,
+  used?: ReadonlySet<string>,
+  cursor = 0,
+): FillerSelection | undefined {
+  const lang = resolveFillerLanguage(language);
+  const catalog = FILLER_CATALOG[lang] ?? FILLER_CATALOG['zh-CN'];
+  const phrases = catalog[key] ?? catalog.tool_generic;
+  if (phrases.length === 0) return undefined;
+  const start = ((Math.trunc(cursor) % phrases.length) + phrases.length) % phrases.length;
+  for (let offset = 0; offset < phrases.length; offset++) {
+    const index = (start + offset) % phrases.length;
+    const phrase = phrases[index];
+    if (used?.has(phrase)) continue;
+    return { text: phrase, nextCursor: (index + 1) % phrases.length };
+  }
+  return undefined;
+}
+
+/** First phrase for `key` not yet used this turn (cursor defaults to 0). */
 export function selectFiller(
   language: FillerLanguage | string,
   key: FillerKey,
   used?: ReadonlySet<string>,
+  cursor = 0,
 ): string | undefined {
-  const lang = resolveFillerLanguage(language);
-  const catalog = FILLER_CATALOG[lang] ?? FILLER_CATALOG['zh-CN'];
-  const phrases = catalog[key] ?? catalog.tool_generic;
-  return phrases.find((phrase) => !used?.has(phrase));
+  return selectFillerWithCursor(language, key, used, cursor)?.text;
 }
 
 export type RetryFillerReason = 'timeout' | 'rate_limit' | 'transient';
@@ -102,6 +257,8 @@ export interface FillerSchedulerOptions {
   /** Per-type switches; omitted types default to enabled. */
   kinds?: FillerKindSwitches;
   language?: string;
+  /** Starting phrase index per key; lets separate calls vary first filler. */
+  rotationSeed?: number;
   onFiller: (text: string, key: FillerKey, reason: FillerReason) => void;
   logger?: VoiceLogger;
 }
@@ -118,6 +275,7 @@ export class FillerScheduler {
   private readonly progressIntervalMs: number;
   private readonly maxPerTurn: number;
   private readonly kinds: Required<FillerKindSwitches>;
+  private readonly rotationSeed: number;
   private readonly onFiller: (text: string, key: FillerKey, reason: FillerReason) => void;
   private readonly logger?: VoiceLogger;
 
@@ -125,6 +283,8 @@ export class FillerScheduler {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private progressTimer?: ReturnType<typeof setInterval>;
   private used = new Set<string>();
+  private phraseCursor = new Map<FillerKey, number>();
+  private turnStartCursor = new Map<FillerKey, number>();
   private count = 0;
   private firstDelivered = false;
   private firstEmittedThisTurn = false;
@@ -144,6 +304,10 @@ export class FillerScheduler {
     this.retryDelayMs = options.retryDelayMs ?? 1500;
     this.progressIntervalMs = options.progressIntervalMs;
     this.maxPerTurn = options.maxPerTurn;
+    this.rotationSeed = (() => {
+      const seed = options.rotationSeed;
+      return typeof seed === 'number' && Number.isFinite(seed) ? Math.trunc(seed) : 0;
+    })();
     this.kinds = {
       thinking: options.kinds?.thinking ?? true,
       tool: options.kinds?.tool ?? true,
@@ -161,6 +325,7 @@ export class FillerScheduler {
   startTurn(): void {
     this.clearTimers();
     this.used = new Set();
+    this.turnStartCursor = new Map(this.phraseCursor);
     this.count = 0;
     this.firstDelivered = false;
     this.firstEmittedThisTurn = false;
@@ -245,10 +410,13 @@ export class FillerScheduler {
     this.retryTimer.unref?.();
   }
 
-  /** Barge-in: reset counts/dedupe and timers but leave already-spoken text alone. */
+  /** Barge-in: reset counts/dedupe/cursors/timers but leave already-spoken text alone. */
   onBargeIn(): void {
     this.clearTimers();
     this.used = new Set();
+    // Replay the same phrase this turn would have used first, so a retried
+    // turn after barge-in is stable (cross-turn/call variety resumes later).
+    this.phraseCursor = new Map(this.turnStartCursor);
     this.count = 0;
     this.firstDelivered = false;
     this.firstEmittedThisTurn = false;
@@ -359,12 +527,14 @@ export class FillerScheduler {
     if (!this.enabled || this.paused || !this.turnActive || this.answerStarted) return false;
     if (!this.isKindEnabled(key)) return false;
     if (this.count >= this.maxPerTurn) return false;
-    const text = selectFiller(this.language, key, this.used);
-    if (!text) return false;
-    this.used.add(text);
+    const cursor = this.phraseCursor.get(key) ?? this.rotationSeed;
+    const selection = selectFillerWithCursor(this.language, key, this.used, cursor);
+    if (!selection) return false;
+    this.phraseCursor.set(key, selection.nextCursor);
+    this.used.add(selection.text);
     this.count++;
     try {
-      this.onFiller(text, key, reason);
+      this.onFiller(selection.text, key, reason);
     } catch (err) {
       this.logger?.warn?.('voice filler sink failed', err);
     }

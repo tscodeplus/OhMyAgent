@@ -14,6 +14,8 @@ import { z } from 'zod';
 import { voiceSectionSchema } from '../../src/voice/config.js';
 import { FillerAudioCache } from '../../src/voice/filler-cache.js';
 import { FILLER_CATALOG } from '../../src/voice/filler.js';
+
+const ALL_FILLER_KEY_COUNT = Object.keys(FILLER_CATALOG['zh-CN']).length;
 import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
 import type { VoiceEvalSample } from '../../src/voice/eval-samples.js';
 import {
@@ -1575,8 +1577,8 @@ describe('VoiceCallSession filler kinds', () => {
     await startCall(session);
     await settle(20);
     // Thinking prewarm is disabled, but the other filler categories are
-    // prewarmed (one phrase per key: 4 tool keys + progress + retry).
-    expect(ttsProvider.calls).toHaveLength(6);
+    // prewarmed (one phrase per key: 7 tool keys + progress + retry).
+    expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT - 1);
     expect(ttsProvider.calls.some((c) => c.text.includes('想一下'))).toBe(false);
 
     await session.handleJson({ type: 'text', text: '查一下' });
@@ -1608,15 +1610,15 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
       outputFormat: OUTPUT_FORMAT,
       voice: 'override-voice',
     });
-    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(7));
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
     expect(ttsProvider.calls.every((call) => call.opts.voice === 'override-voice')).toBe(true);
   });
 
   it('uses pre-synthesized filler PCM without starting a second provider task', async () => {
     const { session, ttsProvider, ws, runner } = makeSession({}, { prewarmFiller: true });
     await startCall(session);
-    // One prewarmed clip per filler key: thinking + 4 tool keys + progress + retry = 7.
-    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(7));
+    // One prewarmed clip per filler key: thinking + 7 tool keys + progress + retry.
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
     expect(ttsProvider.calls[0].text).toBe('嗯，我想一下');
     const prewarmedCallCount = ttsProvider.calls.length;
     await settle(20);
@@ -2235,9 +2237,11 @@ describe('VoiceCallSession persistent filler cache', () => {
       ttsProvider: firstTts,
     });
     await startCall(first.session);
-    await vi.waitFor(() => expect(firstTts.calls).toHaveLength(7));
+    await vi.waitFor(() => expect(firstTts.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
     await vi.waitFor(() =>
-      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(7),
+      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(
+        ALL_FILLER_KEY_COUNT,
+      ),
     );
     expect(readdirSync(baseDir).some((name) => name.endsWith('.tmp'))).toBe(false);
     await first.session.dispose('test_call_ended');
@@ -2420,6 +2424,47 @@ describe('VoiceCallSession persistent filler cache', () => {
     );
     expect(tts.calls).toHaveLength(2);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
+  });
+
+  it('rotates a new call with fillerSeed and reuses the live-synthesized variant later', async () => {
+    const baseDir = makeFillerCacheDir();
+    const config = {
+      tts: { provider: 'fake-tts', model: 'fake-model', voice: 'speaker-a' },
+      ...THINKING_ONLY_FILLER,
+    };
+    const phrase = FILLER_CATALOG['zh-CN'].thinking[1]!;
+    const firstTts = new FakePcmTtsProvider();
+    const first = makeSession(config, {
+      prewarmFiller: false,
+      fillerSeed: 1,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: firstTts,
+    });
+    await startCall(first.session);
+    await triggerThinkingFiller(first);
+    await vi.waitFor(() =>
+      expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm(phrase)))).toBe(true),
+    );
+    expect(firstTts.calls).toHaveLength(1);
+    expect(firstTts.calls[0].text).toBe(phrase);
+    await vi.waitFor(() =>
+      expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(1),
+    );
+    await first.session.dispose('test_call_ended');
+
+    const secondTts = new FakePcmTtsProvider();
+    const second = makeSession(config, {
+      prewarmFiller: false,
+      fillerSeed: 1,
+      fillerCache: new FillerAudioCache({ baseDir }),
+      ttsProvider: secondTts,
+    });
+    await startCall(second.session);
+    await triggerThinkingFiller(second);
+    await vi.waitFor(() =>
+      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm(phrase)))).toBe(true),
+    );
+    expect(secondTts.calls).toHaveLength(0);
   });
 
   it('persists a live-synthesized filler clip and reuses it on later calls', async () => {

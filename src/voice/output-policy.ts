@@ -46,6 +46,8 @@ export interface VoiceOutputPolicyOptions {
   sink?: VoiceOutputSink;
   logger?: VoiceLogger;
   segmentIdPrefix?: string;
+  /** Starting filler phrase index; lets separate calls vary first filler. */
+  fillerSeed?: number;
 }
 
 interface PolicyCopy {
@@ -171,6 +173,7 @@ export class VoiceOutputPolicy {
       maxPerTurn: this.output.filler.maxPerTurn,
       kinds: this.output.filler.kinds,
       language: this.language,
+      rotationSeed: options.fillerSeed,
       onFiller: (text, key, reason) => this.handleFiller(text, key, reason),
       logger: this.logger,
     });

@@ -80,6 +80,8 @@ export interface VoiceCallSessionDeps {
   logger?: VoiceLogger;
   /** Pre-synthesize the first filler clip in the background (default true). */
   prewarmFiller?: boolean;
+  /** Starting filler phrase index; lets separate calls vary first filler. */
+  fillerSeed?: number;
   /** Persistent filler clip cache; defaults to `<agent data>/voice-fillers`. */
   fillerCache?: FillerAudioCache;
   /** Optional archive writer for user/reply audio clips shown in WebUI history. */
@@ -647,6 +649,7 @@ export class VoiceCallSession {
       language: deps.config.language,
       logger: this.logger,
       segmentIdPrefix: `seg-${deps.callId}`,
+      fillerSeed: deps.fillerSeed ?? 0,
       sink: (delta) => this.handlePolicyOutput(delta),
     });
 
@@ -1190,7 +1193,15 @@ export class VoiceCallSession {
     const keys: FillerKey[] = [];
     if (kinds?.thinking !== false) keys.push('thinking');
     if (kinds?.tool !== false) {
-      keys.push('tool_search', 'tool_shell', 'tool_screen', 'tool_generic');
+      keys.push(
+        'tool_search',
+        'tool_shell',
+        'tool_screen',
+        'tool_file',
+        'tool_memory',
+        'tool_media',
+        'tool_generic',
+      );
     }
     if (kinds?.progress !== false) keys.push('progress');
     if (kinds?.retry !== false) keys.push('retry');
@@ -1262,8 +1273,8 @@ export class VoiceCallSession {
       // Prewarm the first missing catalog phrase per filler key
       // (thinking/tool_*/progress/retry): enough to cover every category without
       // opening a dozen TTS sockets on every call. Other cached phrases are
-      // loaded above, and a phrase synthesized live once is persisted for later
-      // calls (see handleSynthesizedFiller).
+      // loaded above, and any rotated variant synthesized live once is persisted
+      // for later calls/calls (see handleSynthesizedFiller).
       const text = selectFiller(lang, key);
       if (!text) continue;
       const input = this.fillerClipKey(text);

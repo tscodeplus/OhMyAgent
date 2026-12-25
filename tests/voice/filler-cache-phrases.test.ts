@@ -58,15 +58,18 @@ describe('filler audio cache multiple phrases per key', () => {
 
   it('bounds phrase operations to the per-key ceiling and dedupes repeated inputs', () => {
     const cache = new FillerAudioCache({ baseDir });
-    const inputs = ['一', '二', '三', '四'].map(phraseKey);
+    const inputs = Array.from({ length: MAX_FILLER_PHRASES_PER_KEY + 2 }, (_, i) =>
+      phraseKey(`phrase-${i}`),
+    );
     const entries = inputs.map((input) => ({ input, pcm: pcmFor(input.text) }));
 
-    expect(MAX_FILLER_PHRASES_PER_KEY).toBe(3);
     expect(cache.storeMany(entries)).toBe(MAX_FILLER_PHRASES_PER_KEY);
-    expect(existsSync(cache.filePath(inputs[3]!))).toBe(false);
+    expect(existsSync(cache.filePath(inputs[MAX_FILLER_PHRASES_PER_KEY]!))).toBe(false);
 
     const loaded = cache.loadMany([inputs[0]!, inputs[0]!, ...inputs.slice(1)]);
-    expect(loaded.map((entry) => entry.input.text)).toEqual(['一', '二', '三']);
+    expect(loaded.map((entry) => entry.input.text)).toEqual(
+      inputs.slice(0, MAX_FILLER_PHRASES_PER_KEY).map((input) => input.text),
+    );
     expect(cache.loadMany([inputs[0]!, inputs[1]!, ...inputs.slice(1)], 1)).toHaveLength(1);
 
     const boundedCache = new FillerAudioCache({ baseDir: path.join(baseDir, 'bounded') });

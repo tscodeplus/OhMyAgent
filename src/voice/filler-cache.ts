@@ -24,8 +24,8 @@ export const FILLER_PCM_FORMAT = 'pcm_s16le';
 /** Hard ceiling for one filler clip; far above any catalog phrase. */
 export const DEFAULT_MAX_FILLER_CLIP_BYTES = 2 * 1024 * 1024;
 
-/** Bound on catalog phrases cached per filler key (the fixed catalog has at most 3). */
-export const MAX_FILLER_PHRASES_PER_KEY = 3;
+/** Bound on catalog phrases cached per filler key (far above the current catalog max). */
+export const MAX_FILLER_PHRASES_PER_KEY = 12;
 
 export interface FillerClipKey {
   /** Configured TTS provider id. */

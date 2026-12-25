@@ -347,12 +347,20 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   plus TTS first chunk (0.3–0.8 s); enable `filler.kinds.thinking` and/or a
   faster `voiceModelRef` if that gap feels long.
 - **Fillers**: `voice.output.filler.firstDelayMs` (default 500) controls when a
-  short "hold on" clip starts while the Agent is still thinking. Right after
-  `ready`, the server pre-synthesizes the first thinking filler in the
-  background and caches its PCM for the call (skipped when `kinds.thinking` is
-  false), so the first filler sound starts without paying another TTS WebSocket
-  handshake/synthesis; `TtsQueue` streams cached PCM directly and still
-  serializes it with answer audio. Per-type switches live under
+  short "hold on" clip starts while the Agent is still thinking. The fixed
+  catalog is split by scenario (`thinking`, `tool_search`, `tool_shell`,
+  `tool_screen`, `tool_file`, `tool_memory`, `tool_media`, `tool_generic`,
+  `progress`, `retry`) with 4–6 zh-CN and 3–5 en variants per scenario; tool
+  names are classified into a natural category, never spoken. Phrases rotate
+  within a call (and start from a per-call seed on new calls) while staying
+  deduped within one turn and capped by `maxPerTurn`. Right after `ready`, the
+  server pre-synthesizes the first missing clip per enabled category in the
+  background and caches its PCM under `<agent data>/voice-fillers/` (skipped
+  when that kind is false); `TtsQueue` streams cached PCM directly and still
+  serializes it with answer audio. The cache holds up to 12 clips per key:
+  rotated variants synthesized live once are persisted and reused on later
+  calls, so the catalog fills progressively without opening dozens of local
+  TTS sockets at startup. Per-type switches live under
   `voice.output.filler.kinds` (`thinking`, `tool`, `progress`, `retry`, all
   default `true`); set `thinking: false` to keep tool/progress fillers while
   removing "嗯，我想一下". With the local stack the prewarmed clip is ready at
