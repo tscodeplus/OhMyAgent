@@ -8,6 +8,7 @@ import {
   Workflow,
   Share2,
   Globe,
+  Mic,
   Image as ImageIcon,
   Monitor,
   Wrench,
@@ -28,6 +29,7 @@ import ChannelsSettings from './tabs/ChannelsSettings';
 import AgentSettings from './tabs/AgentSettings';
 import ToolsPolicySettings from './tabs/ToolsPolicySettings';
 import WebSearchSettings from './tabs/WebSearchSettings';
+import VoiceSettings from './tabs/VoiceSettings';
 import MemorySettings from './tabs/MemorySettings';
 import MultimodalSettings from './tabs/MultimodalSettings';
 import ComputerUseSettings from './tabs/ComputerUseSettings';
@@ -116,6 +118,7 @@ export const SETTINGS_GROUPS: readonly SettingsTabDef[] = [
   // ── 🔌 集成 ──
   { id: 'channels', labelKey: 'settings.groups.channels', group: 'integration', icon: Share2 },
   { id: 'websearch', labelKey: 'settings.groups.websearch', group: 'integration', icon: Globe },
+  { id: 'voice', labelKey: 'settings.groups.voice', group: 'integration', icon: Mic },
   {
     id: 'multimodal',
     labelKey: 'settings.groups.multimodal',
@@ -526,6 +529,11 @@ export default function SettingsModal({ onClose, initialTab, initialSubTab }: Se
             {mountedTabs.has('websearch') && (
               <div style={{ display: activeGroup === 'websearch' ? undefined : 'none' }}>
                 <WebSearchSettings {...tabProps} />
+              </div>
+            )}
+            {mountedTabs.has('voice') && (
+              <div style={{ display: activeGroup === 'voice' ? undefined : 'none' }}>
+                <VoiceSettings {...tabProps} />
               </div>
             )}
             {mountedTabs.has('memory') && (

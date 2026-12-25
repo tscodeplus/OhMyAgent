@@ -119,6 +119,22 @@ export const SEARCH_INDEX: SearchEntry[] = [
   // Web Search
   { tabId: 'websearch', labelKey: 'settings.websearch.title' },
 
+  // Voice (realtime dialogue)
+  { tabId: 'voice', labelKey: 'settings.voice.title' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.general' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.stt' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.tts' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.vad' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.output' },
+  { tabId: 'voice', labelKey: 'settings.voice.tabs.advanced' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.sttPrimary' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.ttsPrimary' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.vad' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.turn' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.isolation' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.filler' },
+  { tabId: 'voice', labelKey: 'settings.voice.groups.rateLimit' },
+
   // Memory
   { tabId: 'memory', labelKey: 'settings.memory.title' },
 
