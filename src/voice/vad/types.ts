@@ -44,7 +44,11 @@ export interface VadWorkerStats {
 export interface ServerVadSession {
   /** True when inference runs on the gateway thread and must yield between chunks. */
   readonly inProcess?: boolean;
+  /** True when native inference can run synchronously without a worker/RPC hop. */
+  readonly syncInference?: boolean;
   pushPcm(frame: Buffer): Promise<VadTransition[]>;
+  /** Optional synchronous native path (Termux addon); avoids async backlog. */
+  pushPcmSync?(frame: Buffer): VadTransition[];
   setMode(mode: 'normal' | 'bargeIn'): Promise<void> | void;
   reset(): Promise<void> | void;
   close(): Promise<void> | void;

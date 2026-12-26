@@ -16,6 +16,8 @@ export type SileroBackend = 'native' | 'wasm';
 export interface SileroEngine {
   readonly backend: SileroBackend;
   runFrame(input: Float32Array, state: Float32Array, sampleRate: number): Promise<number>;
+  /** Native addon only: synchronous frame inference (no Promise/microtask hop). */
+  runFrameSync?(input: Float32Array, state: Float32Array, sampleRate: number): number;
   close(): Promise<void>;
 }
 
@@ -223,6 +225,9 @@ export async function createSileroEngine(options: SileroEngineOptions): Promise<
               addon.runFrame(engine, input, state, Math.trunc(sampleRate || 16000)),
             );
           },
+          runFrameSync(input, state, sampleRate) {
+            return addon.runFrame(engine, input, state, Math.trunc(sampleRate || 16000));
+          },
           async close() {
             try {
               addon.destroyEngine?.(engine);
@@ -304,6 +309,42 @@ export class SileroFrameProcessor {
     return probabilities;
   }
 
+  pushPcmSync(frame: Buffer | Uint8Array): number[] {
+    const syncRun = this.engine.runFrameSync;
+    if (!syncRun) throw new Error('Silero engine does not support synchronous inference');
+    const chunk = Buffer.isBuffer(frame) ? frame : Buffer.from(frame);
+    if (chunk.length === 0) return [];
+    const data = this.leftover.length > 0 ? Buffer.concat([this.leftover, chunk]) : chunk;
+    const probabilities: number[] = [];
+    let offset = 0;
+    try {
+      while (data.length - offset >= VAD_FRAME_BYTES) {
+        const input = new Float32Array(VAD_FRAME_SAMPLES);
+        for (let i = 0; i < VAD_FRAME_SAMPLES; i++) {
+          input[i] = data.readInt16LE(offset + i * 2) / 32768;
+        }
+        const withContext = new Float32Array(CONTEXT_SAMPLES + VAD_FRAME_SAMPLES);
+        withContext.set(this.context, 0);
+        withContext.set(input, CONTEXT_SAMPLES);
+        this.context.set(input.subarray(VAD_FRAME_SAMPLES - CONTEXT_SAMPLES));
+        offset += VAD_FRAME_BYTES;
+        const started = performance.now();
+        const probability = syncRun(withContext, this.state, this.sampleRate);
+        const elapsed = performance.now() - started;
+        this.frames++;
+        this.totalInferenceMs += elapsed;
+        this.lastInferenceMs = elapsed;
+        probabilities.push(probability);
+      }
+    } catch (err) {
+      this.errors++;
+      throw err;
+    } finally {
+      this.leftover = offset >= data.length ? Buffer.alloc(0) : Buffer.from(data.subarray(offset));
+    }
+    return probabilities;
+  }
+
   reset(): void {
     this.state.fill(0);
     this.context.fill(0);
@@ -331,6 +372,7 @@ export class SileroFrameProcessor {
 /** In-process session used by embedded fallback and tests. */
 export class EmbeddedVadSession {
   readonly inProcess = true;
+  readonly syncInference: boolean;
   private readonly processor: SileroFrameProcessor;
   private readonly detector: VadStateMachine;
   private closed = false;
@@ -342,6 +384,7 @@ export class EmbeddedVadSession {
   ) {
     this.processor = new SileroFrameProcessor(engine);
     this.detector = new VadStateMachine(options);
+    this.syncInference = Boolean(engine.runFrameSync);
   }
 
   get isClosed(): boolean {
@@ -351,6 +394,16 @@ export class EmbeddedVadSession {
   async pushPcm(frame: Buffer): Promise<VadTransition[]> {
     if (this.closed) return [];
     const probs = await this.processor.pushPcm(frame);
+    const transitions: VadTransition[] = [];
+    for (const prob of probs) {
+      transitions.push(...this.detector.process(prob, VAD_FRAME_MS));
+    }
+    return transitions;
+  }
+
+  pushPcmSync(frame: Buffer): VadTransition[] {
+    if (this.closed) return [];
+    const probs = this.processor.pushPcmSync(frame);
     const transitions: VadTransition[] = [];
     for (const prob of probs) {
       transitions.push(...this.detector.process(prob, VAD_FRAME_MS));

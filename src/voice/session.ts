@@ -997,6 +997,22 @@ export class VoiceCallSession {
       if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
       if (!this.vadSession) return;
       const vad = this.vadSession;
+      if (vad.syncInference && vad.pushPcmSync) {
+        // Native in-process VAD is ~0.3-1 ms per chunk: process synchronously
+        // so isolation output bursts cannot pile up behind an async chain or
+        // skip frames before the worker RPC resolves.
+        let transitions: VadTransition[] = [];
+        try {
+          transitions = vad.pushPcmSync(chunk);
+        } catch (err) {
+          this.logger?.warn?.('voice server VAD push failed', err);
+          this.metrics.recordError('vad_error');
+        }
+        this.markInputChunkProcessed(seq);
+        this.trimInputPreroll();
+        for (const transition of transitions) this.handleVadTransition(transition);
+        return;
+      }
       if (this.vadBacklog >= MAX_VAD_BACKLOG_FRAMES) {
         // VAD inference is behind realtime. Skip feeding this frame to VAD so
         // transitions cannot lag seconds behind the audio; the pre-roll ring,

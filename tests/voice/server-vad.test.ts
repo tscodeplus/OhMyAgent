@@ -801,6 +801,42 @@ describe('server VAD mode', () => {
     expect(session.getState()).toBe('thinking');
   });
 
+  it('processes native-sync VAD frames synchronously without backlog drops', async () => {
+    const vad = new FakeVad();
+    let syncCalls = 0;
+    const pushPcmSync = vi.fn((_frame: Buffer): VadTransition[] => {
+      syncCalls++;
+      return syncCalls === 1
+        ? [
+            {
+              type: 'speech.start',
+              timeMs: 32,
+              probability: 0.9,
+              mode: 'normal',
+              reason: 'min_speech',
+            },
+          ]
+        : [];
+    });
+    const asyncPush = vi.spyOn(vad, 'pushPcm');
+    Object.assign(vad, { syncInference: true, pushPcmSync });
+    const metrics = new VoiceMetricsCollector();
+    const { session, ws, stt } = makeCall(
+      { turnDetection: { maxEndpointSilenceMs: 500 } },
+      { vadSession: vad as unknown as ServerVadSession, metrics },
+    );
+    await start(session);
+    const frames = Array.from({ length: 24 }, (_, i) => Buffer.alloc(1280, i + 1));
+    for (const frame of frames) session.handleBinary(frame);
+    expect(pushPcmSync).toHaveBeenCalledTimes(24);
+    expect(asyncPush).not.toHaveBeenCalled();
+    expect(metrics.snapshot().errors.vad_backlog_full).toBeUndefined();
+    // The onset transition is delivered in the same tick; all 24 frames,
+    // including those before/after the onset, reach STT without drops.
+    expect(ws.ofType('speech.start')).toHaveLength(1);
+    expect(stt.session.pushed.map((f) => f[0])).toEqual(frames.map((f) => f[0]));
+  });
+
   it('bounds the VAD chain backlog while keeping preroll and STT audio intact', async () => {
     const firstGate = deferred<void>();
     const pushFrames: Buffer[] = [];

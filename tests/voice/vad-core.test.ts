@@ -105,6 +105,43 @@ describe('SileroFrameProcessor framing and context', () => {
     expect(processor.stats().frames).toBe(2);
   });
 
+  it('supports synchronous native inference with the same framing and context as async', async () => {
+    const asyncEngine = fakeEngine(0.8);
+    const syncInputs: Float32Array[] = [];
+    const syncEngine: SileroEngine = {
+      backend: 'native',
+      async runFrame() {
+        throw new Error('async path should not be used');
+      },
+      runFrameSync(input, state) {
+        syncInputs.push(Float32Array.from(input));
+        expect(input.length).toBe(VAD_FRAME_SAMPLES + 64);
+        expect(state.length).toBe(256);
+        return 0.8;
+      },
+      async close() {},
+    };
+    const asyncProcessor = new SileroFrameProcessor(asyncEngine);
+    const syncProcessor = new SileroFrameProcessor(syncEngine);
+    const chunk = Buffer.alloc(VAD_FRAME_BYTES + 128 * 2);
+    for (let i = 0; i < chunk.length / 2; i++) chunk.writeInt16LE(i === 0 ? 16384 : 0, i * 2);
+    expect(await asyncProcessor.pushPcm(chunk)).toEqual([0.8]);
+    expect(syncProcessor.pushPcmSync(chunk)).toEqual([0.8]);
+    expect(syncInputs[0]).toEqual(asyncEngine.inputs[0]);
+
+    const chunk2 = Buffer.alloc(VAD_FRAME_BYTES);
+    expect(await asyncProcessor.pushPcm(chunk2)).toEqual([0.8]);
+    expect(syncProcessor.pushPcmSync(chunk2)).toEqual([0.8]);
+    expect(syncProcessor.stats().frames).toBe(asyncProcessor.stats().frames);
+
+    const session = new EmbeddedVadSession(syncEngine, options);
+    expect(session.syncInference).toBe(true);
+    expect(session.pushPcmSync(Buffer.alloc(VAD_FRAME_BYTES * 2))).toEqual([]);
+    expect(session.pushPcmSync(Buffer.alloc(VAD_FRAME_BYTES))).toHaveLength(1);
+    expect(session.getStats().frames).toBe(3);
+    expect(new EmbeddedVadSession(fakeEngine(0.01), options).syncInference).toBe(false);
+  });
+
   it('reports embedded session stats and silent input yields no transitions', async () => {
     const engine = fakeEngine(0.01);
     const session = new EmbeddedVadSession(engine, options);

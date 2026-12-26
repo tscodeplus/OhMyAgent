@@ -32,6 +32,7 @@ import {
   type ServerVadSession,
   type ServerVadWorkerClient,
 } from './vad/index.js';
+import { resolveVadAddonPath } from './vad/model-path.js';
 import { AlkoveIsolationProvider } from './isolation/index.js';
 import {
   verifyVoiceprintAgainstAudio,
@@ -192,7 +193,14 @@ export class VoiceService {
         }
       : undefined;
     const configured = voice ?? this.deps.getConfig().voice;
+    // On Termux with the native Silero addon, run VAD in-process so each
+    // chunk executes synchronously (~0.3-1 ms) as it arrives. Worker RPCs
+    // serialize behind the main event loop and can lose frames when Alkove
+    // isolation emits buffered output in a burst; the sync path has no async
+    // backlog to overflow. Other hosts keep the worker/WASM path.
+    const inProcess = Boolean(resolveVadAddonPath());
     this.vadWorker = createServerVadWorkerClient({
+      ...(inProcess ? { inProcess: true } : {}),
       ...(configured?.vad.modelPath ? { modelPath: configured.vad.modelPath } : {}),
       ...(vadLogger ? { logger: vadLogger } : {}),
     });
