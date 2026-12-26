@@ -33,6 +33,7 @@ import { migrateV45 } from './migration-v45.js';
 import { migrateV46 } from './migration-v46.js';
 import { migrateV47 } from './migration-v47.js';
 import { migrateV48 } from './migration-v48.js';
+import { migrateV49 } from './migration-v49.js';
 
 import { attachMemoryObservabilityDb } from './observability.js';
 import { resolveNativeBinding } from './sqlite-addon.js';
@@ -464,6 +465,17 @@ export function openDatabase(dbPath: string): Database.Database {
     }
   } catch (err) {
     logger.warn({ err }, '[V48] worker_jobs running-directory index failed — continuing');
+  }
+
+  // v49: `voiceprint_profiles` — the enrolled owner voiceprint (embedding
+  // JSON only) injected into Alkove Focus before VAD/STT.
+  try {
+    const v49Result = migrateV49(db);
+    if (v49Result.created) {
+      logger.info('[V49] Voiceprint profiles: created voiceprint_profiles');
+    }
+  } catch (err) {
+    logger.warn({ err }, '[V49] voiceprint_profiles migration failed — continuing');
   }
 
   // Backfill FTS index for memories that are missing from it (first-time

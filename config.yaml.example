@@ -788,6 +788,9 @@ channels:
 #     quietBypass: true             # skip inference for clearly quiet/silent frames (raw PCM passthrough)
 #     quietBypassThresholdDbfs: -55 # conservative RMS/peak threshold; quiet speech stays above
 #     quietBypassHangoverMs: 400    # keep trailing quiet on the model before bypass resumes
+#     voiceprint: false             # owner voiceprint recognition (off by default); enroll in WebUI Realtime Voice settings
+#     voiceprintVerify: true        # fallback per-utterance verify gate when voiceprint is enabled
+#     voiceprintVerifyLevel: balanced # lenient | balanced | strict
 #   latency:
 #     prewarmRuntime: true          # MCP + cold history/runtime warm-up on call.start
 #     prefetchOnPartial: true       # grouped memory recall warm-up from ASR partials

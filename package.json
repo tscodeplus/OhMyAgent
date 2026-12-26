@@ -25,6 +25,7 @@
     "eval:memory:public": "tsx scripts/eval-public-memory.ts",
     "eval:voice:local": "tsx scripts/eval-voice-local-stack.ts",
     "eval:voice:asr": "tsx scripts/eval-voice-asr-stream.ts",
+    "eval:voice:voiceprint": "tsx scripts/eval-voice-voiceprint.ts",
     "eval:voice:sim": "tsx scripts/voice-call-sim.ts",
     "verify:win-uia": "tsx scripts/verify-win-uia.ts",
     "memory:eval": "tsx src/memory/eval/eval-runner.ts",

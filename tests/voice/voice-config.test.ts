@@ -26,6 +26,10 @@ describe('voice config schema', () => {
     expect(parsed.isolation.quietBypass).toBe(true);
     expect(parsed.isolation.quietBypassThresholdDbfs).toBe(-55);
     expect(parsed.isolation.quietBypassHangoverMs).toBe(400);
+    // Voiceprint recognition is opt-in (off by default) with a balanced gate.
+    expect(parsed.isolation.voiceprint).toBe(false);
+    expect(parsed.isolation.voiceprintVerify).toBe(true);
+    expect(parsed.isolation.voiceprintVerifyLevel).toBe('balanced');
   });
 
   it('accepts an explicit stt finishTimeoutMs and keeps passthrough tuning fields', () => {

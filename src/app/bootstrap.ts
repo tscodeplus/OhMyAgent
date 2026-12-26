@@ -400,6 +400,7 @@ async function runBootstrap(): Promise<BootstrapResult> {
     config,
     logger,
     getConfig: () => loadConfig(),
+    db,
   });
 
   const policyServices = createPolicyServices(config, db);

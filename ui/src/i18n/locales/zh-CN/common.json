@@ -974,7 +974,31 @@
         "quietBypassHint": "对明显安静/静音的帧跳过 Alkove 推理，直接透传原始音频以降低开销。",
         "quietBypassDbfs": "安静阈值 (dBFS)",
         "quietBypassDbfsHint": "低于该响度的帧视为安静；普通说话通常高于 -55 dBFS。",
-        "quietBypassHangoverMs": "安静保持时长 (ms)"
+        "quietBypassHangoverMs": "安静保持时长 (ms)",
+        "voiceprintEnabled": "启用声纹识别",
+        "voiceprintEnabledHint": "默认关闭。开启后会使用已录入的声纹，只转录你的声音并过滤背景人声；需先在下方录入本人声纹。",
+        "voiceprintVerify": "逐句声纹校验",
+        "voiceprintVerifyHint": "兜底门控：录入声纹后，每句在提交识别前与声纹比对，丢弃非本人的语音（覆盖 Focus 模型加载失败或过载回退原声的情况）。",
+        "voiceprintVerifyLevel": "声纹匹配严格度",
+        "voiceprintVerifyLevelHint": "lenient 更宽松，strict 更严格地拒绝背景人声；默认 balanced。"
+      },
+      "voiceprint": {
+        "title": "我的声纹（仅本人）",
+        "hint": "录制或上传 6–10 秒本人说话。网关只保存声纹特征（不保存原始录音），用于本地 Alkove 模型在 VAD/识别前只保留你的声音。",
+        "statusEnrolled": "已录声纹 — 只会转录你的声音。",
+        "statusMissing": "尚未录声纹 — 当前隔离按响度/距离选择最近的人声。",
+        "profileMeta": "声纹信息",
+        "startRecord": "录制 8 秒",
+        "stopRecord": "停止并录入",
+        "recordingHint": "请用自然语速说中文（或你常用的语言），8 秒后自动结束并录入。",
+        "recordHint": "请在安静环境、正常麦克风距离下录制，或上传 16-bit PCM WAV 文件。",
+        "uploadWav": "上传 WAV",
+        "delete": "删除声纹",
+        "unsupported": "当前网关不支持声纹录入。",
+        "wavOnly": "请选择 .wav（16-bit PCM）文件。",
+        "recordFailed": "录制或上传声纹样本失败。",
+        "enrolledToast": "声纹已录入",
+        "deletedToast": "声纹已删除"
       },
       "output": {
         "maxSpeakChars": "单次播报最大字符数",

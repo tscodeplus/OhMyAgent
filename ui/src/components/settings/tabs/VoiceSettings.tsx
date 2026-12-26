@@ -17,6 +17,7 @@ import Toggle from '../../ui/Toggle';
 import Spinner from '../../ui/Spinner';
 import ModelRefInput from '../ModelRefInput';
 import { useConfiguredProviders } from '../useConfiguredProviders';
+import VoiceprintEnrollmentCard from '../../voice/VoiceprintEnrollmentCard';
 
 interface VoiceSettingsProps {
   tabId?: string;
@@ -823,6 +824,37 @@ export default function VoiceSettings({
                 vt('isolation.quietBypass'),
                 vt('isolation.quietBypassHint'),
               )}
+              {tog(
+                'voice.isolation.voiceprint',
+                iso.voiceprint,
+                false,
+                vt('isolation.voiceprintEnabled'),
+                vt('isolation.voiceprintEnabledHint'),
+              )}
+              {Boolean(gv('voice.isolation.voiceprint', iso.voiceprint, false)) ? (
+                <>
+                  {tog(
+                    'voice.isolation.voiceprintVerify',
+                    iso.voiceprintVerify,
+                    true,
+                    vt('isolation.voiceprintVerify'),
+                    vt('isolation.voiceprintVerifyHint'),
+                  )}
+                  {sel(
+                    'voice.isolation.voiceprintVerifyLevel',
+                    iso.voiceprintVerifyLevel,
+                    'balanced',
+                    vt('isolation.voiceprintVerifyLevel'),
+                    [
+                      opt('lenient', 'lenient'),
+                      opt('balanced', 'balanced'),
+                      opt('strict', 'strict'),
+                    ],
+                    vt('isolation.voiceprintVerifyLevelHint'),
+                  )}
+                  <VoiceprintEnrollmentCard />
+                </>
+              ) : null}
             </div>
           </AccordionItem>
         </div>

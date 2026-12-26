@@ -615,7 +615,8 @@ What it asserts, and why each line exists:
 - **migrations** — every table and column that only a migration can add is there:
   `messages_fts_jieba` (v10), `memory_sources` + `memories.embedding_status`
   (v13), `mcp_oauth_credentials` (v8), `notes`/`note_sources` (v31),
-  `persona_distillation_runs.input_memory_ids` (v16), and the v4/v9/v11/v12
+  `voiceprint_profiles` (v49), `persona_distillation_runs.input_memory_ids`
+  (v16), and the v4/v9/v11/v12
   `sessions` columns. A missing one means `openDatabase()` did not finish (the
   comment in `src/memory/db.ts` records what that failure mode looks like).
 - **messages_fts_jieba** — the row count equals the `messages` row count. This is

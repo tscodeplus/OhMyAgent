@@ -151,7 +151,10 @@ provider connection is created and `/ws/voice` refuses upgrades.
 Capability honesty: `capabilities.isolation` is `server` only when
 `voice.isolation.enabled` is true and `location: server` (the only implemented
 mode; `isolation.location: client` is rejected by config validation and is
-never advertised — status reports `off` for anything else). `output.voiceApproval`
+never advertised — status reports `off` for anything else). `capabilities.voiceprint`
+is `off` unless `voice.isolation.voiceprint` is true (default false), then
+`enrolled` or `missing` from the persisted owner profile; `voiceprintVerify`
+reports whether the fallback gate is active. `output.voiceApproval`
 is read from config so it is not stripped, but spoken approval is unsupported
 in the MVP; `/api/voice/status` keeps `capabilities.voiceApproval: false`
 (approvals stay on screen — see "Approvals stay on screen" below).
@@ -505,6 +508,22 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   with identical byte count in ~**798 ms** (WASM; Windows ~1.26 s including
   first-load) — usable for a single call but materially heavier than VAD, so
   it remains optional and PTT is the low-cost noisy-room fallback.
+- **Owner voiceprint (off by default):** `voice.isolation.voiceprint` enables
+  owner-only transcription using Alkove's already-vendored `Timbre` model
+  (`alkove-timbre-1.alk`, 0.8 MB — no extra download or sherpa model on Termux).
+  The owner records 8 s in Settings → Integrations → Realtime Voice (or uploads
+  a 16-bit PCM WAV); `POST /api/voice/voiceprint/enroll` decodes/resamples to
+  16 kHz and stores only the `VoiceprintJSON` embedding in SQLite
+  (`voiceprint_profiles`, migration v49); raw enrollment audio is never kept.
+  `GET /api/voice/voiceprint` returns metadata only and `DELETE` clears it.
+  When enabled with a profile, `VoiceCallSession` passes the print through
+  `focus.voiceprint` so Alkove Focus keeps that voice instead of the nearest/
+  loudest, and a fallback gate (`voice.isolation.voiceprintVerify`, level
+  `voiceprintVerifyLevel`) verifies each ≥0.5 s VAD utterance before committing
+  STT (this also covers Focus falling back to raw PCM when overloaded or
+  unavailable); mismatches are dropped with `cancelUtterance()` and
+  `voiceprint_rejected` in metrics. Model errors fail open (the user's speech is
+  never dropped by a harness fault).
 - **PTT:** server protocol accepts `ptt.start`/`ptt.end`; the UI adds a
   hold-to-talk toggle and accessible hold button (pointer/touch + Space/Enter).
   While held, PTT is authoritative (not gated by local VAD/state), streams
@@ -752,6 +771,9 @@ pnpm exec tsx scripts/eval-voice-local-stack.ts --max-clips 3 --out /tmp/local-s
 
 # Local ASR partial-strategy comparison (full / prefix / stream / stream-final)
 pnpm exec tsx scripts/eval-voice-asr-stream.ts --max-clips 3 --out /tmp/asr-stream.json
+
+# Voiceprint embedding/verify latency + same/cross-clip scores (local only)
+pnpm exec tsx scripts/eval-voice-voiceprint.ts --clips ~/voice-samples --max-clips 3 --out /tmp/voiceprint.json
 ```
 
 Manual E2E needs a real provider key and a browser with HTTPS/localhost:

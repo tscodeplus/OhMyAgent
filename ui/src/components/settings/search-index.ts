@@ -132,6 +132,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
   { tabId: 'voice', labelKey: 'settings.voice.groups.vad' },
   { tabId: 'voice', labelKey: 'settings.voice.groups.turn' },
   { tabId: 'voice', labelKey: 'settings.voice.groups.isolation' },
+  { tabId: 'voice', labelKey: 'settings.voice.voiceprint.title' },
   { tabId: 'voice', labelKey: 'settings.voice.groups.filler' },
   { tabId: 'voice', labelKey: 'settings.voice.groups.rateLimit' },
 

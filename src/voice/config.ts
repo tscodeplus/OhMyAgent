@@ -167,12 +167,26 @@ const isolationSectionSchema = z
     /** Only `server` (gateway Alkove) is implemented; `client` is rejected. */
     location: z.enum(['client', 'server']).default('server'),
     strength: z.coerce.number().min(0).max(1).default(0.5),
+    /**
+     * Owner voiceprint recognition (off by default). When enabled with an
+     * enrolled profile, the gateway injects `focus.voiceprint` into Alkove
+     * Focus and verifies utterances before committing STT.
+     */
+    voiceprint: z.boolean().default(false),
     /** Skip Alkove inference for clearly quiet/silent frames (raw PCM passthrough). */
     quietBypass: z.boolean().default(true),
     /** Conservative dBFS threshold; normal/quiet speech stays above this. */
     quietBypassThresholdDbfs: z.coerce.number().min(-100).max(0).default(-55),
     /** Silence kept on the model after any non-quiet frame before bypass resumes. */
     quietBypassHangoverMs: z.coerce.number().int().nonnegative().default(400),
+    /**
+     * Fallback gate: when an owner voiceprint is enrolled, verify each VAD
+     * utterance against it before committing STT and drop non-owner speech
+     * (covers Focus model load failure / overloaded raw-PCM degradation).
+     */
+    voiceprintVerify: z.boolean().default(true),
+    /** Alkove Timbre verify threshold preset used by the fallback gate. */
+    voiceprintVerifyLevel: z.enum(['lenient', 'balanced', 'strict']).default('balanced'),
     /** Keep `any` so new SDK/voiceprint options can be passed through config. */
     options: z.record(z.string(), z.unknown()).default({}),
   })

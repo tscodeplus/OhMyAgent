@@ -974,7 +974,31 @@
         "quietBypassHint": "Skip Alkove inference for clearly quiet/silent frames and pass raw PCM through to reduce cost.",
         "quietBypassDbfs": "Quiet threshold (dBFS)",
         "quietBypassDbfsHint": "Frames below this loudness are considered quiet; normal speech is usually above -55 dBFS.",
-        "quietBypassHangoverMs": "Quiet hangover (ms)"
+        "quietBypassHangoverMs": "Quiet hangover (ms)",
+        "voiceprintEnabled": "Enable voiceprint recognition",
+        "voiceprintEnabledHint": "Off by default. When on, use your enrolled voiceprint so only your voice is transcribed and background speakers are dropped. Requires enrolling your voice below.",
+        "voiceprintVerify": "Verify each utterance against my voiceprint",
+        "voiceprintVerifyHint": "Fallback gate: when a voiceprint is enrolled, verify each utterance before committing STT and drop other people's speech (covers Focus load failure or overload fallback).",
+        "voiceprintVerifyLevel": "Voiceprint match strictness",
+        "voiceprintVerifyLevelHint": "lenient accepts more variation, strict rejects more background voices; balanced is the default."
+      },
+      "voiceprint": {
+        "title": "My voiceprint (owner only)",
+        "hint": "Record or upload 6–10 seconds of your own voice. The gateway stores only an embedding (never raw audio) and uses it to keep only your voice before VAD/STT on the local Alkove model.",
+        "statusEnrolled": "Enrolled — only your voice will be transcribed.",
+        "statusMissing": "Not enrolled yet — isolation currently picks the nearest/loudest voice by loudness.",
+        "profileMeta": "Profile",
+        "startRecord": "Record 8 s",
+        "stopRecord": "Stop & enroll",
+        "recordingHint": "Speak naturally in Chinese (or your usual language); recording stops automatically after 8 seconds.",
+        "recordHint": "Record in a quiet room at your normal distance from the microphone, or upload a 16-bit PCM WAV file.",
+        "uploadWav": "Upload WAV",
+        "delete": "Delete voiceprint",
+        "unsupported": "Voiceprint enrollment is unavailable on this gateway.",
+        "wavOnly": "Please choose a .wav (16-bit PCM) file.",
+        "recordFailed": "Could not record or upload the voiceprint sample.",
+        "enrolledToast": "Voiceprint enrolled",
+        "deletedToast": "Voiceprint deleted"
       },
       "output": {
         "maxSpeakChars": "Max spoken characters per reply",

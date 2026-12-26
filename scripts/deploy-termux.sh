@@ -257,6 +257,7 @@ const REQUIRED_TABLES = [
   'messages_fts_jieba', // v10
   'notes', // v31
   'note_sources', // v31
+  'voiceprint_profiles', // v49
 ];
 const REQUIRED_COLUMNS = {
   sessions: ['project_id', 'channel', 'external_chat_id', 'title', 'archived_at', 'archive_exempt_until'], // v4/v9/v11/v12

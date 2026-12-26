@@ -33,6 +33,11 @@ import {
   type ServerVadWorkerClient,
 } from './vad/index.js';
 import { AlkoveIsolationProvider } from './isolation/index.js';
+import {
+  verifyVoiceprintAgainstAudio,
+  type VoiceprintStore,
+  type VoiceprintVerifyLevel,
+} from './voiceprint/index.js';
 
 /** Why `openCall()` refused to start a call (the route maps these to errors). */
 export type VoiceServiceErrorCode =
@@ -79,6 +84,8 @@ export interface VoiceServiceDeps {
   vadWorker?: ServerVadWorkerClient;
   /** Optional filler clip cache (tests inject a temp base dir). */
   fillerCache?: FillerAudioCache;
+  /** Persisted owner voiceprint store (injected by the app composer). */
+  voiceprintStore?: VoiceprintStore;
 }
 
 export interface OpenVoiceCallOptions {
@@ -195,6 +202,11 @@ export class VoiceService {
   /** Wire the WebUI turn runner after the WebUI stream hub exists. */
   setTurnRunner(turnRunner: VoiceTurnRunner): void {
     this.turnRunner = turnRunner;
+  }
+
+  /** Owner voiceprint persistence (used by the WebUI voiceprint routes). */
+  getVoiceprintStore(): VoiceprintStore | undefined {
+    return this.deps.voiceprintStore;
   }
 
   /** Wire the WebSocket notifier after the WebUI WebSocketManager exists. */
@@ -393,6 +405,15 @@ export class VoiceService {
 
     const callId = randomUUID();
     const fillerSeed = this.nextFillerSeed++;
+    const voiceprintEnabled = voice.isolation.voiceprint === true;
+    let voiceprint: ReturnType<VoiceprintStore['getActive']>;
+    try {
+      voiceprint = voiceprintEnabled ? this.deps.voiceprintStore?.getActive() : undefined;
+    } catch (err) {
+      this.deps.logger?.warn({ err }, '[voice] voiceprint lookup failed; continuing without it');
+    }
+    const gateLevel = (voice.isolation.voiceprintVerifyLevel ??
+      'balanced') as VoiceprintVerifyLevel;
     const session = new VoiceCallSession({
       callId,
       fillerSeed,
@@ -410,6 +431,13 @@ export class VoiceService {
       metrics: this.metrics,
       ...(vadSessionFactory ? { vadSessionFactory } : {}),
       ...(isolationProvider ? { isolationProvider } : {}),
+      ...(voiceprint ? { voiceprint: voiceprint.print } : {}),
+      ...(voiceprint && voice.isolation.voiceprintVerify !== false
+        ? {
+            voiceprintGate: (pcm: Buffer, sampleRate: number) =>
+              verifyVoiceprintAgainstAudio(voiceprint.print, pcm, sampleRate, gateLevel),
+          }
+        : {}),
       ...(this.deps.audioHistory ? { audioHistory: this.deps.audioHistory } : {}),
       onAudioSaved: (event) => {
         try {

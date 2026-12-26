@@ -1848,6 +1848,31 @@ describe('VoiceCallSession call.start lifecycle cleanup', () => {
     });
     expect(ws.messagesOfType('ready')[0]?.isolation).toBe('server');
   });
+
+  it('passes an enrolled owner voiceprint to isolation createSession', async () => {
+    const isolation = makeFakeIsolation();
+    const createSession = vi.fn(
+      async (_opts: AudioIsolationSessionOptions) => isolation as unknown as AudioIsolationSession,
+    );
+    const isolationProvider = {
+      id: 'fake-isolation',
+      createSession,
+    } as unknown as AudioIsolationProvider;
+    const print = {
+      alkove: 'voiceprint' as const,
+      model: 'alkove-timbre-1@test',
+      source: 'raw' as const,
+      centers: [{ embedding: [0.1, 0.2], id: [0.3, 0.4], seconds: 6 }],
+    };
+    const gate = vi.fn(async () => ({ same: true, score: 0.95 }));
+    const { session } = makeSession(
+      { isolation: { enabled: true, location: 'server', provider: 'alkove', voiceprint: true } },
+      { isolationProvider, voiceprint: print, voiceprintGate: gate },
+    );
+
+    await startCall(session);
+    expect(createSession.mock.calls[0]?.[0]).toMatchObject({ voiceprint: print });
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -13,7 +13,8 @@ import type { VoiceLogger } from '../types.js';
 export interface AudioIsolationSessionOptions {
   sampleRate: number;
   language?: string;
-  voiceprint?: string;
+  /** Enrolled voiceprint (Alkove `VoiceprintJSON` object or serialized JSON). */
+  voiceprint?: string | Record<string, unknown>;
   /**
    * Target-speaker separation strength (0..1). Providers map this to their
    * focus/denoise control; Alkove defaults to 0.5 when omitted.

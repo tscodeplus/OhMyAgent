@@ -100,6 +100,8 @@ interface AlkoveModule {
       options: AlkoveStreamOptions,
     ): AsyncGenerator<AlkoveStreamPart>;
   };
+  Timbre?: unknown;
+  Voiceprint?: unknown;
 }
 
 interface AlkoveModelAssets {
@@ -161,7 +163,12 @@ function loadModelAssets(): AlkoveModelAssets {
 
 let alkoveConfigured: Promise<AlkoveModule> | undefined;
 
-async function loadAlkove(logger?: VoiceLogger): Promise<AlkoveModule> {
+/**
+ * Lazily import `alkove` and configure the vendored WASM engine + model
+ * assets. Shared by Focus isolation and Timbre voiceprint enrollment/verify so
+ * the assets are configured exactly once.
+ */
+export async function loadAlkove(logger?: VoiceLogger): Promise<AlkoveModule> {
   if (!alkoveConfigured) {
     alkoveConfigured = (async () => {
       const imported = (await import('alkove')) as unknown as AlkoveModule;

@@ -53,6 +53,7 @@ import {
   type SpeculativeTurnConfig,
 } from './speculative-turn.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
+import type { VoiceprintJson } from './voiceprint/index.js';
 import type {
   AudioFormat,
   VoiceCallState,
@@ -94,6 +95,13 @@ export interface VoiceCallSessionDeps {
   vadSessionFactory?: () => Promise<ServerVadSession>;
   /** Optional target-speaker isolation provider (Alkove Focus). */
   isolationProvider?: AudioIsolationProvider;
+  /** Enrolled owner voiceprint passed to Alkove Focus (`focus.voiceprint`). */
+  voiceprint?: VoiceprintJson;
+  /**
+   * Fallback gate: verify an utterance's captured PCM against the enrolled
+   * voiceprint before committing STT; non-owner speech is dropped.
+   */
+  voiceprintGate?: (pcm: Buffer, sampleRate: number) => Promise<{ same: boolean; score: number }>;
   /** Metrics collector; defaults to the process-wide collector. */
   metrics?: VoiceMetricsCollector;
   /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
@@ -468,6 +476,8 @@ const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
 const INPUT_PREROLL_MS = 350;
+/** Fail-open timeout for the per-utterance voiceprint verification gate. */
+const VOICEPRINT_GATE_TIMEOUT_MS = 8_000;
 /**
  * Hard ceiling for frames held while the server VAD chain is still behind.
  * Isolation bursts and slow Termux workers can lag by hundreds of ms; frames
@@ -559,6 +569,14 @@ export class VoiceCallSession {
   private vadSession?: ServerVadSession;
   private isolationSession?: AudioIsolationSession;
   private isolationStats?: AudioIsolationStats;
+  private voiceprintGatePending = false;
+  private voiceprintGateToken = 0;
+  private voiceprintGateAudio?: CapturedInputAudio;
+  private deferredVadSpeechStart?: VadTransition;
+  private deferredVadSpeechEnd?: VadTransition;
+  private deferredClientSpeechStart = false;
+  private deferredClientSpeechEnd = false;
+  private deferredPttStart = false;
   private serverVadActive = false;
   private serverSttOpen = false;
   private pttActive = false;
@@ -840,6 +858,11 @@ export class VoiceCallSession {
           // client hint is accepted but never opens a second STT utterance.
           return;
         }
+        if (this.voiceprintGatePending) {
+          this.deferredClientSpeechStart = true;
+          this.deferredClientSpeechEnd = false;
+          return;
+        }
         if (this.state === 'speaking') this.handleBargeIn('speech.start');
         this.clearSemanticEndpointTimer();
         if (!this.muted) {
@@ -850,6 +873,10 @@ export class VoiceCallSession {
       case 'speech.end':
         if (!this.requireStarted()) return;
         if (this.serverVadActive) return;
+        if (this.voiceprintGatePending) {
+          if (this.deferredClientSpeechStart) this.deferredClientSpeechEnd = true;
+          return;
+        }
         this.speechEndTs = Date.now();
         this.scheduleClientSpeechEnd();
         return;
@@ -1022,8 +1049,11 @@ export class VoiceCallSession {
       });
       return;
     }
-    this.armUtteranceTimer();
     this.captureInputChunk(chunk);
+    // While the previous utterance's voiceprint gate is pending, keep frames in
+    // the pre-roll ring but do not push them to the provider or arm timers.
+    if (this.voiceprintGatePending) return;
+    this.armUtteranceTimer();
     this.pushSttChunk(chunk);
   }
 
@@ -1136,6 +1166,9 @@ export class VoiceCallSession {
               quietBypass: this.deps.config.isolation.quietBypass,
               quietBypassThresholdDbfs: this.deps.config.isolation.quietBypassThresholdDbfs,
               quietBypassHangoverMs: this.deps.config.isolation.quietBypassHangoverMs,
+              ...(this.deps.voiceprint
+                ? { voiceprint: this.deps.voiceprint as unknown as Record<string, unknown> }
+                : {}),
               options: this.deps.config.isolation.options,
               onAudio: (pcm: Buffer) => {
                 if (!this.disposed && !this.muted) this.processIncomingAudio(pcm);
@@ -1921,6 +1954,21 @@ export class VoiceCallSession {
     if (this.disposed || !this.started) return;
     // PTT is authoritative while held; VAD is reset on release.
     if (this.pttActive) return;
+    // A fallback voiceprint verification is settling the previous utterance:
+    // do not open a second utterance on the same provider session until it
+    // commits or cancels. Audio keeps flowing into the pre-roll ring so a new
+    // onset that starts during the short gate is not lost on commit.
+    if (this.voiceprintGatePending) {
+      if (transition.type === 'speech.start') {
+        if (!this.deferredVadSpeechStart) {
+          this.deferredVadSpeechStart = transition;
+          this.deferredVadSpeechEnd = undefined;
+        }
+      } else if (this.deferredVadSpeechStart) {
+        this.deferredVadSpeechEnd = transition;
+      }
+      return;
+    }
     if (transition.type === 'speech.start') {
       this.vadTransitions.starts++;
       this.metrics.inc('vadSpeechStarts');
@@ -2159,8 +2207,17 @@ export class VoiceCallSession {
     if (!this.serverSttOpen) return;
     this.clearSemanticEndpointTimer();
     this.serverSttOpen = false;
-    this.finishInputUtterance();
     this.clearUtteranceTimer();
+    this.finishInputUtterance();
+    const audio = this.latestCapturedInputAudio();
+    if (this.deps.voiceprintGate && this.isVoiceprintGateEligible(audio)) {
+      this.scheduleVoiceprintGate(audio, 'server', reason);
+      return;
+    }
+    this.commitServerUtterance(reason);
+  }
+
+  private commitServerUtterance(reason: string): void {
     try {
       this.sttSession?.endUtterance();
       if (this.sttSession) this.armAwaitingFinal();
@@ -2174,9 +2231,208 @@ export class VoiceCallSession {
 
   private finalizeClientUtterance(): void {
     this.clearSemanticEndpointTimer();
-    this.finishInputUtterance();
     this.clearUtteranceTimer();
+    this.finishInputUtterance();
+    const audio = this.latestCapturedInputAudio();
+    if (this.deps.voiceprintGate && this.isVoiceprintGateEligible(audio)) {
+      this.scheduleVoiceprintGate(audio, 'client', 'client-vad');
+      return;
+    }
     this.forceEndUtterance();
+  }
+
+  /** The most recently captured utterance audio (does not dequeue it). */
+  private latestCapturedInputAudio(): CapturedInputAudio | undefined {
+    return this.capturedInputAudios[this.capturedInputAudios.length - 1];
+  }
+
+  /** Minimum speech (0.5 s) needed for a meaningful Timbre verification. */
+  private isVoiceprintGateEligible(
+    audio: CapturedInputAudio | undefined,
+  ): audio is CapturedInputAudio {
+    if (!audio || audio.pcm16le.length === 0) return false;
+    const sampleRate = audio.sampleRate || 16000;
+    const durationMs = (audio.pcm16le.length / 2 / sampleRate) * 1000;
+    return durationMs >= 500;
+  }
+
+  private scheduleVoiceprintGate(
+    audio: CapturedInputAudio,
+    mode: 'server' | 'client',
+    reason: string,
+  ): void {
+    const gate = this.deps.voiceprintGate;
+    if (!gate) return;
+    const token = ++this.voiceprintGateToken;
+    this.voiceprintGatePending = true;
+    this.voiceprintGateAudio = audio;
+    this.deferredVadSpeechStart = undefined;
+    this.deferredVadSpeechEnd = undefined;
+    const run = async (): Promise<void> => {
+      let decision: { same: boolean; score: number } = { same: true, score: 0 };
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        let verdict: Promise<{ same: boolean; score: number }>;
+        try {
+          verdict = Promise.resolve(gate(audio.pcm16le, audio.sampleRate || 16000));
+        } catch (err) {
+          // Synchronous provider throws must fail open too.
+          this.logger?.warn?.('voice voiceprint verify failed; accepting utterance', err);
+          verdict = Promise.resolve({ same: true, score: 0 });
+        }
+        verdict = verdict.catch((err) => {
+          // Model/API failure must never drop the user's speech; fail open.
+          this.logger?.warn?.('voice voiceprint verify failed; accepting utterance', err);
+          return { same: true, score: 0 };
+        });
+        const timeout = new Promise<{ same: boolean; score: number }>((resolve) => {
+          timeoutId = setTimeout(() => {
+            this.logger?.warn?.('voice voiceprint verify timed out; accepting utterance');
+            resolve({ same: true, score: 0 });
+          }, VOICEPRINT_GATE_TIMEOUT_MS);
+          timeoutId.unref?.();
+        });
+        decision = await Promise.race([verdict, timeout]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
+      if (this.disposed || token !== this.voiceprintGateToken) return;
+      this.voiceprintGatePending = false;
+      this.voiceprintGateAudio = undefined;
+      try {
+        if (decision.same) {
+          if (mode === 'server') this.commitServerUtterance(reason);
+          else this.forceEndUtterance();
+        } else {
+          this.rejectVoiceprintedUtterance(audio, decision.score, mode);
+        }
+        this.resumeAfterVoiceprintGate();
+      } catch (err) {
+        this.logger?.warn?.('voice voiceprint gate follow-up failed', err);
+      }
+    };
+    void run().catch((err) => {
+      this.logger?.warn?.('voice voiceprint gate failed unexpectedly', err);
+    });
+  }
+
+  /** Drop an utterance whose voiceprint does not match the enrolled owner. */
+  private rejectVoiceprintedUtterance(
+    audio: CapturedInputAudio,
+    score: number,
+    mode: 'server' | 'client',
+  ): void {
+    try {
+      this.sttSession?.cancelUtterance();
+    } catch (err) {
+      this.logger?.warn?.('voice STT cancel after voiceprint rejection failed', err);
+    }
+    this.clearAwaitingFinal();
+    this.suppressNextProviderFinal = false;
+    this.resetSpeculativePartialProgress();
+    const speculative = this.speculativeTurn;
+    if (speculative) {
+      this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
+    }
+    const index = this.capturedInputAudios.indexOf(audio);
+    if (index >= 0) this.capturedInputAudios.splice(index, 1);
+    if (this.latestSttPartial) {
+      this.latestSttPartial = '';
+      this.sendJson({ type: 'asr.partial', text: '' });
+    }
+    this.lastPrefetchText = '';
+    this.cancelPendingBargeIn('voiceprint_rejected');
+    if (mode === 'server') this.metrics.inc('vadFalseStarts');
+    this.metrics.recordError('voiceprint_rejected');
+    const durationMs = Math.round((audio.pcm16le.length / 2 / (audio.sampleRate || 16000)) * 1000);
+    this.logger?.warn?.('voice voiceprint gate rejected utterance', {
+      score: Math.round(score * 1000) / 1000,
+      durationMs,
+      mode,
+    });
+    if (!this.currentTurn && this.state !== 'speaking') {
+      this.setState('listening');
+      this.armIdleTimer();
+    }
+  }
+
+  /** Resume an onset/PTT that arrived while the previous utterance was gated. */
+  private resumeAfterVoiceprintGate(): void {
+    const start = this.deferredVadSpeechStart;
+    const end = this.deferredVadSpeechEnd;
+    this.deferredVadSpeechStart = undefined;
+    this.deferredVadSpeechEnd = undefined;
+    if (start) {
+      if (end) {
+        // The whole next phrase started and ended inside the short gate
+        // window; reset the VAD so a fresh onset is emitted for the next one.
+        this.inputPrerollChunks = [];
+        this.inputPrerollBytes = 0;
+        const vad = this.vadSession;
+        if (vad) {
+          this.vadChain = this.vadChain
+            .then(async () => {
+              await vad.reset?.();
+              await vad.setMode?.('normal');
+            })
+            .catch(() => undefined);
+        }
+      } else if (!this.disposed && !this.muted && !this.pttActive && !this.serverSttOpen) {
+        // Replay through the normal transition path so barge-in, metrics and
+        // utterance setup stay identical to an un-gated onset.
+        this.handleVadTransition(start);
+      }
+    }
+    const clientStart = this.deferredClientSpeechStart;
+    const clientEnd = this.deferredClientSpeechEnd;
+    this.deferredClientSpeechStart = false;
+    this.deferredClientSpeechEnd = false;
+    if (clientStart && !this.disposed && !this.muted && !this.pttActive && !this.serverVadActive) {
+      this.touchActivity();
+      if (this.state === 'speaking') this.handleBargeIn('speech.start');
+      this.clearSemanticEndpointTimer();
+      // The previous utterance was committed just before resuming this one;
+      // its partial (and final) are still in flight and must not satisfy this
+      // utterance's endpoint evaluation.
+      if (this.latestSttPartial) {
+        this.latestSttPartial = '';
+        this.lastPrefetchText = '';
+        this.sendJson({ type: 'asr.partial', text: '' });
+      }
+      const initial = this.beginInputUtterance();
+      for (const chunk of initial) this.pushSttChunk(chunk);
+      this.armUtteranceTimer();
+      if (clientEnd) {
+        this.speechEndTs = Date.now();
+        this.scheduleClientSpeechEnd();
+      }
+    }
+    if (this.deferredPttStart) {
+      this.deferredPttStart = false;
+      if (!this.disposed && !this.muted && !this.pttActive) this.startPushToTalk();
+    }
+  }
+
+  private cancelVoiceprintGatePending(): void {
+    const audio = this.voiceprintGateAudio;
+    const wasPending = this.voiceprintGatePending;
+    this.voiceprintGateAudio = undefined;
+    this.voiceprintGateToken++;
+    this.voiceprintGatePending = false;
+    this.deferredVadSpeechStart = undefined;
+    this.deferredVadSpeechEnd = undefined;
+    this.deferredClientSpeechStart = false;
+    this.deferredClientSpeechEnd = false;
+    this.deferredPttStart = false;
+    if (wasPending && audio) {
+      const index = this.capturedInputAudios.indexOf(audio);
+      if (index >= 0) this.capturedInputAudios.splice(index, 1);
+      try {
+        this.sttSession?.cancelUtterance();
+      } catch (err) {
+        this.logger?.warn?.('voice STT cancel after voiceprint gate reset failed', err);
+      }
+    }
   }
 
   /**
@@ -2207,6 +2463,10 @@ export class VoiceCallSession {
 
   private startPushToTalk(): void {
     if (this.disposed || !this.started || this.muted || this.pttActive) return;
+    if (this.voiceprintGatePending) {
+      this.deferredPttStart = true;
+      return;
+    }
     this.pttActive = true;
     this.pttHeldText = '';
     this.pttCount++;
@@ -2242,7 +2502,12 @@ export class VoiceCallSession {
   }
 
   private endPushToTalk(): void {
-    if (!this.pttActive) return;
+    if (!this.pttActive) {
+      // A press deferred behind a pending voiceprint gate must not survive its
+      // release, or it would start a held PTT utterance after the gate clears.
+      this.deferredPttStart = false;
+      return;
+    }
     this.pttActive = false;
     this.speechEndTs = Date.now();
     if (this.serverVadActive) {
@@ -2272,11 +2537,17 @@ export class VoiceCallSession {
    * ghost final turn while disconnected. The UI resets its own PTT hold state.
    */
   private resetPushToTalkForTransport(reason: string): void {
-    if (!this.pttActive) return;
+    if (!this.pttActive) {
+      // Drop a PTT press that arrived during voiceprint gating; the old
+      // transport's release will never arrive.
+      this.deferredPttStart = false;
+      return;
+    }
     this.pttActive = false;
     this.pttHeldText = '';
     this.speechEndTs = Date.now();
     this.clearSemanticEndpointTimer();
+    this.cancelVoiceprintGatePending();
     const hadUtterance = this.serverSttOpen || this.inputRecording;
     this.serverSttOpen = false;
     if (hadUtterance) {
@@ -2478,6 +2749,7 @@ export class VoiceCallSession {
     this.muted = next;
     if (next && changed) {
       this.cancelPendingBargeIn('mute');
+      this.cancelVoiceprintGatePending();
       this.clearAwaitingFinal();
       this.suppressNextProviderFinal = false;
       this.resetSpeculativePartialProgress();
@@ -3558,7 +3830,13 @@ export class VoiceCallSession {
       this.inputPrerollBytes = 0;
       return;
     }
-    const limit = this.maxPrerollBytes();
+    const normalLimit = this.maxPrerollBytes();
+    // While voiceprint verification holds the next utterance back, retain the
+    // full VAD backlog window so its onset is not trimmed to the low-latency
+    // pre-roll before the gate resolves.
+    const limit = this.voiceprintGatePending
+      ? Math.max(normalLimit, this.maxPrerollBacklogBytes())
+      : normalLimit;
     let firstPending = entries.findIndex((entry) => !entry.processed);
     if (firstPending < 0) firstPending = entries.length;
 
@@ -3925,6 +4203,7 @@ export class VoiceCallSession {
     this.clearSemanticEndpointTimer();
     this.clearPlaybackIdleWait();
     this.clearPendingBargeIn('dispose');
+    this.cancelVoiceprintGatePending();
     this.clearAwaitingFinal();
     this.suppressNextProviderFinal = false;
     this.fillerPrewarmCancelled = true;

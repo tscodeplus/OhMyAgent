@@ -396,6 +396,7 @@ export async function registerWebUIRoutes(
   }
   registerVoiceRoutes(app, {
     voiceService,
+    voiceprintStore: voiceService?.getVoiceprintStore?.(),
     getConfig: () => cfg.getConfig(),
     projectStore,
     db: cfg.db,

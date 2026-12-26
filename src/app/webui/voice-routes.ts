@@ -44,6 +44,13 @@ import {
 } from '../../voice/audio-history.js';
 import { resolveClientIp, VoiceRateLimiter } from '../../voice/rate-limit.js';
 import { voiceMetrics } from '../../voice/metrics.js';
+import {
+  decodeEnrollmentAudio,
+  embedVoiceprintFromPcm16le,
+  VoiceprintStore,
+  VOICEPRINT_MAX_AUDIO_BYTES,
+  type VoiceprintJson,
+} from '../../voice/voiceprint/index.js';
 
 export const VOICE_WS_PATH = '/ws/voice';
 /** Control frames are small JSON; audio frames are ~1–2 KiB. 256 KiB is generous. */
@@ -134,8 +141,17 @@ export interface VoiceAudioProbe {
   ): Promise<VoiceAudioClipLocation | undefined>;
 }
 
+export type VoiceprintEmbedder = (
+  pcm16le: Buffer,
+  sampleRate: number,
+) => Promise<{ print: VoiceprintJson; seconds: number }>;
+
 export interface VoiceRouteConfig {
   voiceService?: VoiceService;
+  /** Owner voiceprint persistence; defaults to the voice service's store. */
+  voiceprintStore?: VoiceprintStore;
+  /** Override Alkove embedding (tests); defaults to real Timbre embed. */
+  voiceprintEmbedder?: VoiceprintEmbedder;
   /** Live config getter (`loadConfig()` in production). */
   getConfig: () => AppConfig;
   projectStore: ProjectStore;
@@ -261,6 +277,34 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
   const rateLimiter = new VoiceRateLimiter();
   const audioHistory = cfg.audioHistory ?? voiceAudioHistory;
   let warnedUnsupportedVoiceApproval = false;
+  // Voiceprint persistence: the caller/composer may inject a store, otherwise
+  // use the one owned by VoiceService, or lazily wrap `cfg.db` for standalone
+  // route mounts. Construction does not touch SQLite.
+  let fallbackVoiceprintStore: VoiceprintStore | undefined;
+  const resolveVoiceprintStore = (): VoiceprintStore | undefined => {
+    if (cfg.voiceprintStore) return cfg.voiceprintStore;
+    const fromService = cfg.voiceService?.getVoiceprintStore?.();
+    if (fromService) return fromService;
+    if (!fallbackVoiceprintStore && cfg.db) {
+      try {
+        fallbackVoiceprintStore = new VoiceprintStore(cfg.db);
+      } catch {
+        fallbackVoiceprintStore = undefined;
+      }
+    }
+    return fallbackVoiceprintStore;
+  };
+  const embedVoiceprint: VoiceprintEmbedder = cfg.voiceprintEmbedder ?? embedVoiceprintFromPcm16le;
+  const readVoiceprintStatus = () => {
+    const store = resolveVoiceprintStore();
+    if (!store) return { supported: false, enrolled: false };
+    try {
+      return store.getStatus();
+    } catch (err) {
+      safeWarn(logger, err, '[voice] Failed to read voiceprint status');
+      return { supported: false, enrolled: false };
+    }
+  };
 
   // ── Historical voice clips: authenticated, token-free metadata URL ──
   // Registered before the voice-enabled checks on purpose: past call audio
@@ -381,6 +425,13 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
       isolationProvider === 'alkove'
         ? 'server'
         : 'off';
+    const voiceprintStatus = readVoiceprintStatus();
+    const voiceprintMode =
+      voice?.isolation?.voiceprint === true
+        ? voiceprintStatus.enrolled
+          ? 'enrolled'
+          : 'missing'
+        : 'off';
     return reply.send({
       enabled,
       capabilities: {
@@ -401,6 +452,11 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
           voice?.vad?.location === 'server' ? (voice?.uplinkMode ?? 'continuous') : 'gated',
         ptt: true,
         isolation: isolationMode,
+        voiceprint: voiceprintMode,
+        voiceprintVerify:
+          voice?.isolation?.voiceprint === true
+            ? (voice?.isolation?.voiceprintVerify ?? true)
+            : false,
         prewarmRuntime: voice?.latency?.prewarmRuntime ?? true,
         prefetchOnPartial: voice?.latency?.prefetchOnPartial ?? true,
         speculativeTurn: voice?.latency?.speculativeTurn ?? false,
@@ -411,6 +467,131 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         reconnectGraceMs: voice?.reconnectGraceMs ?? 20_000,
       },
     });
+  });
+
+  // ── Owner voiceprint enrollment (used by Alkove Focus + fallback gate) ──
+  // No embedding bytes are returned to the browser; only profile metadata.
+  app.get('/api/voice/voiceprint', async (_request, reply) => {
+    return reply.send(readVoiceprintStatus());
+  });
+
+  app.post(
+    '/api/voice/voiceprint/enroll',
+    { bodyLimit: Math.ceil(VOICEPRINT_MAX_AUDIO_BYTES * 1.4) },
+    async (request, reply) => {
+      const store = resolveVoiceprintStore();
+      if (!store) {
+        return reply.status(503).send({
+          error: 'voiceprint_unavailable',
+          message: 'Voiceprint storage is unavailable',
+        });
+      }
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
+      if (!audioBase64) {
+        return reply.status(400).send({
+          error: 'bad_request',
+          message: 'audioBase64 is required',
+        });
+      }
+      if (audioBase64.length > Math.ceil(VOICEPRINT_MAX_AUDIO_BYTES * 1.4)) {
+        return reply.status(413).send({
+          error: 'payload_too_large',
+          message: 'Enrollment audio is too large',
+        });
+      }
+      const buffer = Buffer.from(audioBase64, 'base64');
+      if (buffer.length === 0) {
+        return reply.status(400).send({ error: 'bad_request', message: 'Audio payload is empty' });
+      }
+      const format = typeof body.format === 'string' ? body.format : undefined;
+      const sampleRateRaw = body.sampleRate;
+      let sampleRate: number | undefined;
+      if (sampleRateRaw !== undefined && sampleRateRaw !== null && sampleRateRaw !== '') {
+        const parsed =
+          typeof sampleRateRaw === 'number'
+            ? sampleRateRaw
+            : typeof sampleRateRaw === 'string' && sampleRateRaw.trim() !== ''
+              ? Number(sampleRateRaw)
+              : Number.NaN;
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          return reply.status(400).send({
+            error: 'invalid_audio',
+            message: 'sampleRate must be a positive number',
+          });
+        }
+        sampleRate = parsed;
+      }
+      let decoded: ReturnType<typeof decodeEnrollmentAudio>;
+      try {
+        decoded = decodeEnrollmentAudio({
+          format,
+          buffer,
+          ...(sampleRate !== undefined ? { sampleRate } : {}),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return reply.status(400).send({ error: 'invalid_audio', message });
+      }
+      let embedded: { print: VoiceprintJson; seconds: number };
+      try {
+        embedded = await embedVoiceprint(decoded.pcm16le, decoded.sampleRate);
+      } catch (err) {
+        safeWarn(logger, err, '[voice] Voiceprint embedding failed');
+        const message = err instanceof Error ? err.message : String(err);
+        return reply.status(503).send({
+          error: 'voiceprint_unavailable',
+          message: `Voiceprint embedding is unavailable: ${message}`,
+        });
+      }
+      const nameRaw = typeof body.name === 'string' ? body.name.trim() : '';
+      try {
+        const saved = store.save({
+          print: embedded.print,
+          seconds: embedded.seconds,
+          ...(nameRaw ? { name: nameRaw.slice(0, 80) } : {}),
+        });
+        logger?.info?.(
+          {
+            id: saved.id,
+            name: saved.name,
+            model: saved.model,
+            source: saved.source,
+            seconds: saved.seconds,
+            durationMs: decoded.durationMs,
+          },
+          '[voice] Owner voiceprint enrolled',
+        );
+        return reply.send(store.getStatus());
+      } catch (err) {
+        safeWarn(logger, err, '[voice] Failed to persist voiceprint');
+        return reply.status(500).send({
+          error: 'voiceprint_store_failed',
+          message: 'Failed to store voiceprint',
+        });
+      }
+    },
+  );
+
+  app.delete('/api/voice/voiceprint', async (_request, reply) => {
+    const store = resolveVoiceprintStore();
+    if (!store) {
+      return reply.status(503).send({
+        error: 'voiceprint_unavailable',
+        message: 'Voiceprint storage is unavailable',
+      });
+    }
+    try {
+      const removed = store.clear();
+      if (removed) logger?.info?.('[voice] Owner voiceprint deleted');
+      return reply.send(store.getStatus());
+    } catch (err) {
+      safeWarn(logger, err, '[voice] Failed to delete voiceprint');
+      return reply.status(500).send({
+        error: 'voiceprint_store_failed',
+        message: 'Failed to delete voiceprint',
+      });
+    }
   });
 
   // ── Voice observability: counters + latency/VAD histograms, no secrets ──
