@@ -58,7 +58,7 @@ class FakeTtsProvider implements TTSProvider {
 }
 
 function makeQueue(
-  provider: FakeTtsProvider,
+  provider: TTSProvider,
   overrides: Partial<ConstructorParameters<typeof TtsQueue>[0]> = {},
 ) {
   const json: VoiceServerMessage[] = [];
@@ -108,12 +108,13 @@ describe('TtsQueue', () => {
     await ctx.queue.drain();
 
     expect(provider.calls.map((c) => c.text)).toEqual(['你好', '提示']);
-    expect(provider.calls[0].opts).toEqual({
+    expect(provider.calls[0].opts).toMatchObject({
       voice: 'test-voice',
       sampleRate: 24000,
       channels: 1,
       format: 'pcm_s16le',
     });
+    expect(provider.calls[0].opts.signal).toBeInstanceOf(AbortSignal);
     const starts = ctx.json.filter((m) => m.type === 'audio.start');
     expect(starts).toEqual([
       {
@@ -199,7 +200,7 @@ describe('TtsQueue', () => {
     await ctx.queue.drain();
 
     expect(provider.cancelSpies[0]).toHaveBeenCalled();
-    expect(ctx.json).toContainEqual({ type: 'audio.flush', segmentId: 'a-1' });
+    expect(ctx.json).toContainEqual({ type: 'audio.flush' });
     expect(ctx.json).not.toContainEqual({ type: 'audio.end', segmentId: 'a-1' });
     expect(provider.calls.map((c) => c.text)).toEqual(['长回答']);
     expect(ctx.queue.isActive()).toBe(false);
@@ -393,5 +394,254 @@ describe('TtsQueue', () => {
     expect(provider.calls.map((c) => c.text)).toEqual(['答案']);
     expect(ctx.json.some((m) => m.type === 'audio.start' && m.kind === 'filler')).toBe(false);
     expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'a-1' });
+  });
+
+  it('holds active playback during barge-in and resumes it without canceling', async () => {
+    const provider = new FakeTtsProvider();
+    const gate = deferred();
+    provider.activeGate = gate;
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueue({ kind: 'answer', text: '长回答', segmentId: 'h-1' });
+    await vi.waitFor(() => {
+      expect(ctx.binary).toHaveLength(1);
+    });
+    ctx.queue.pauseForBargeIn();
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(ctx.binary).toHaveLength(1);
+    expect(ctx.json.some((m) => m.type === 'audio.end')).toBe(false);
+
+    ctx.queue.resumeFromBargeIn();
+    await ctx.queue.drain();
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['chunk1:长回答', 'chunk2:长回答']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'h-1' });
+    expect(provider.cancelSpies[0]).not.toHaveBeenCalled();
+  });
+
+  it('defers starting a queued item while held for barge-in', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.pauseForBargeIn();
+    ctx.queue.enqueue({ kind: 'answer', text: '暂停回复', segmentId: 'h-2' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(provider.calls).toHaveLength(0);
+    expect(ctx.binary).toHaveLength(0);
+
+    ctx.queue.resumeFromBargeIn();
+    await ctx.queue.drain();
+    expect(provider.calls.map((c) => c.text)).toEqual(['暂停回复']);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:暂停回复']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'h-2' });
+  });
+
+  it('flush clears a barge-in hold and emits audio.flush without segmentId', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.pauseForBargeIn();
+    ctx.queue.enqueue({ kind: 'answer', text: '放弃', segmentId: 'h-3' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    ctx.queue.flush();
+    await ctx.queue.drain();
+
+    expect(provider.calls).toHaveLength(0);
+    expect(ctx.binary).toHaveLength(0);
+    const flushes = ctx.json.filter((m) => m.type === 'audio.flush');
+    expect(flushes).toEqual([{ type: 'audio.flush' }]);
+    expect(flushes[0]).not.toHaveProperty('segmentId');
+  });
+
+  it('aborts a pending TTS handshake on flush and cancels the late stream quietly', async () => {
+    const signals: AbortSignal[] = [];
+    const cancelSpy = vi.fn();
+    let resolveStream!: (stream: TTSStream) => void;
+    const provider: TTSProvider = {
+      id: 'pending-tts',
+      synthesizeStream: (_text, opts) => {
+        if (opts.signal) signals.push(opts.signal);
+        return new Promise<TTSStream>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    };
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueue({ kind: 'answer', text: '握手', segmentId: 'ab-1' });
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    ctx.queue.flush();
+    expect(signals[0].aborted).toBe(true);
+
+    resolveStream({
+      chunks: (async function* () {
+        yield Buffer.from('late-chunk');
+      })(),
+      cancel: cancelSpy,
+    });
+    await ctx.queue.drain();
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(ctx.binary).toHaveLength(0);
+    expect(ctx.errors).toHaveLength(0);
+    expect(ctx.json.filter((m) => m.type === 'audio.flush')).toEqual([{ type: 'audio.flush' }]);
+    expect(ctx.json.some((m) => m.type === 'audio.start' || m.type === 'audio.end')).toBe(false);
+  });
+
+  it('treats a handshake rejection after abort as a silent cancel', async () => {
+    const provider: TTSProvider = {
+      id: 'abort-reject-tts',
+      synthesizeStream: (_text, opts) =>
+        new Promise<TTSStream>((_resolve, reject) => {
+          opts.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    };
+    const ctx = makeQueue(provider);
+    ctx.queue.enqueue({ kind: 'answer', text: '中止', segmentId: 'ab-2' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    ctx.queue.flush();
+    await ctx.queue.drain();
+
+    expect(ctx.errors).toHaveLength(0);
+    expect(ctx.json.filter((m) => m.type === 'audio.flush')).toEqual([{ type: 'audio.flush' }]);
+    expect(ctx.json.some((m) => m.type === 'audio.start' || m.type === 'audio.end')).toBe(false);
+  });
+
+  it('prewarms one answer stream and claims it for the first answer clause', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarm();
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].opts.signal).toBeInstanceOf(AbortSignal);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(ctx.binary).toHaveLength(0);
+    expect(ctx.json).toHaveLength(0);
+
+    ctx.queue.enqueueAnswer({ text: '预热', segmentId: 'pw-1' });
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].text).toBe('预热');
+    expect(ctx.json.filter((m) => m.type === 'audio.start')).toHaveLength(1);
+    expect(ctx.json.filter((m) => m.type === 'audio.end')).toEqual([
+      { type: 'audio.end', segmentId: 'pw-1' },
+    ]);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:预热']);
+    expect(ctx.errors).toHaveLength(0);
+  });
+
+  it('ignores prewarm while an answer run is active and keeps an unused prewarm idempotent', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarm();
+    ctx.queue.prewarm();
+    // A second prewarm before the stream is claimed must reuse the in-flight
+    // handshake instead of cancelling and reopening it (startAgentTurn +
+    // turn_start both request a pre-open).
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].opts.signal?.aborted).toBe(false);
+
+    ctx.queue.enqueueAnswer({ text: '首句', segmentId: 'pw-2' });
+    ctx.queue.prewarm();
+    expect(provider.calls).toHaveLength(1);
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].text).toBe('首句');
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:首句']);
+  });
+
+  it('cancels an unused prewarm on flush and starts a fresh stream for the next answer', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarm();
+    expect(provider.calls).toHaveLength(1);
+    ctx.queue.flush();
+    expect(provider.calls[0].opts.signal?.aborted).toBe(true);
+    await vi.waitFor(() => expect(provider.cancelSpies[0]).toHaveBeenCalled());
+
+    ctx.queue.enqueueAnswer({ text: '新回答', segmentId: 'pw-3' });
+    ctx.queue.endAnswer();
+    await ctx.queue.drain();
+    expect(provider.calls).toHaveLength(2);
+    expect(provider.calls[1].text).toBe('新回答');
+    expect(ctx.json.filter((m) => m.type === 'audio.flush')).toEqual([{ type: 'audio.flush' }]);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:新回答']);
+  });
+
+  it('swallows a prewarm failure quietly and falls back to a fresh stream', async () => {
+    const debug = vi.fn();
+    let attempt = 0;
+    const provider: TTSProvider = {
+      id: 'prewarm-fail-tts',
+      synthesizeStream: async () => {
+        attempt++;
+        if (attempt === 1) throw new Error('prewarm failed');
+        return {
+          chunks: (async function* () {
+            yield Buffer.from('fresh');
+          })(),
+          cancel: () => undefined,
+        };
+      },
+    };
+    const ctx = makeQueue(provider, { logger: { debug } });
+    ctx.queue.prewarm();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ctx.errors).toHaveLength(0);
+    expect(ctx.json).toHaveLength(0);
+    expect(debug).toHaveBeenCalled();
+
+    ctx.queue.enqueue({ kind: 'answer', text: '回退', segmentId: 'pw-4' });
+    await ctx.queue.drain();
+    expect(attempt).toBe(2);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['fresh']);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'pw-4' });
+  });
+
+  it('sends the first chunk immediately and coalesces later provider deltas', async () => {
+    const gate = deferred();
+    const first = Buffer.alloc(100, 1);
+    const parts = [
+      Buffer.alloc(1000, 2),
+      Buffer.alloc(1000, 2),
+      Buffer.alloc(900, 2),
+      Buffer.alloc(500, 3),
+    ];
+    const provider: TTSProvider = {
+      id: 'chunk-tts',
+      synthesizeStream: async () => ({
+        chunks: (async function* () {
+          yield first;
+          await gate.promise;
+          for (const part of parts) yield part;
+        })(),
+        cancel: () => undefined,
+      }),
+    };
+    const audioChunks: Buffer[] = [];
+    const firstAudio = vi.fn();
+    const fillerPcm: Buffer[] = [];
+    const ctx = makeQueue(provider, {
+      onAudioChunk: (chunk) => audioChunks.push(Buffer.from(chunk)),
+      onFirstAudioChunk: firstAudio,
+      onSynthesizedFiller: (_item, pcm) => fillerPcm.push(pcm),
+    });
+    ctx.queue.enqueue({ kind: 'filler', text: '合并测试', segmentId: 'co-1' });
+    await vi.waitFor(() => expect(ctx.binary).toHaveLength(1));
+    expect(ctx.binary[0].length).toBe(100);
+    expect(ctx.binary[0].equals(first)).toBe(true);
+    expect(firstAudio).toHaveBeenCalledTimes(1);
+    expect(ctx.json.some((m) => m.type === 'audio.end')).toBe(false);
+
+    gate.resolve();
+    await ctx.queue.drain();
+
+    // 24 kHz -> 60 ms = 2880 bytes: 1000+1000+900 = 2900 coalesces; 500 flushes at end.
+    expect(ctx.binary.map((b) => b.length)).toEqual([100, 2900, 500]);
+    expect(audioChunks.map((b) => b.length)).toEqual([100, 2900, 500]);
+    const recv = Buffer.concat(ctx.binary);
+    expect(recv.equals(Buffer.concat([first, ...parts]))).toBe(true);
+    expect(fillerPcm).toHaveLength(1);
+    expect(fillerPcm[0].equals(Buffer.concat([first, ...parts]))).toBe(true);
+    expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'co-1' });
+    expect(firstAudio).toHaveBeenCalledTimes(1);
   });
 });

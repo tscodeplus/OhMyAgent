@@ -151,4 +151,53 @@ describe('filler audio persistent cache', () => {
     expect(cache.load({ ...KEY, sampleRate: 16000 })).toBeUndefined();
     expect(cache.load(KEY)?.equals(PCM)).toBe(true);
   });
+
+  it('loads and validates clips asynchronously with the same corrupt cleanup', async () => {
+    const cache = new FillerAudioCache({ baseDir, maxClipBytes: 4 });
+    expect(await cache.loadAsync(KEY)).toBeUndefined();
+    expect(cache.store(KEY, PCM)).toBe(true);
+    expect((await cache.loadAsync(KEY))?.equals(PCM)).toBe(true);
+
+    const corrupt = { ...KEY, text: '坏文件' };
+    const corruptPath = cache.filePath(corrupt);
+    writeFileSync(corruptPath, Buffer.from([1, 2, 3]));
+    expect(await cache.loadAsync(corrupt)).toBeUndefined();
+    expect(existsSync(corruptPath)).toBe(false);
+
+    const empty = { ...KEY, text: '空文件' };
+    writeFileSync(cache.filePath(empty), Buffer.alloc(0));
+    expect(await cache.loadAsync(empty)).toBeUndefined();
+    expect(existsSync(cache.filePath(empty))).toBe(false);
+
+    const oversized = { ...KEY, text: '超大' };
+    writeFileSync(cache.filePath(oversized), Buffer.alloc(6, 1));
+    expect(await cache.loadAsync(oversized)).toBeUndefined();
+    expect(existsSync(cache.filePath(oversized))).toBe(false);
+  });
+
+  it('loadManyAsync keeps dedupe/bounds and skips missing or corrupt clips', async () => {
+    const cache = new FillerAudioCache({ baseDir, maxClipBytes: 4 });
+    const inputs = ['一', '二', '三'].map((text) => ({ ...KEY, text }));
+    expect(cache.store(inputs[0]!, PCM)).toBe(true);
+    expect(cache.store(inputs[2]!, PCM)).toBe(true);
+    writeFileSync(cache.filePath(inputs[2]!), Buffer.alloc(6, 2));
+
+    const loaded = await cache.loadManyAsync([inputs[0]!, inputs[0]!, inputs[1]!, inputs[2]!]);
+    expect(loaded.map((entry) => entry.input.text)).toEqual(['一']);
+    expect(existsSync(cache.filePath(inputs[2]!))).toBe(false);
+    expect(await cache.loadManyAsync([inputs[0]!, inputs[2]!], 1)).toHaveLength(1);
+  });
+
+  it('loadAsync never throws on a non-file entry or an unreadable base path', async () => {
+    const cache = new FillerAudioCache({ baseDir });
+    const filePath = cache.filePath(KEY);
+    mkdirSync(filePath);
+    expect(await cache.loadAsync(KEY)).toBeUndefined();
+    expect(statSync(filePath).isDirectory()).toBe(true);
+
+    const blocker = path.join(baseDir, 'not-a-directory');
+    writeFileSync(blocker, 'block');
+    const blocked = new FillerAudioCache({ baseDir: blocker });
+    expect(await blocked.loadAsync(KEY)).toBeUndefined();
+  });
 });

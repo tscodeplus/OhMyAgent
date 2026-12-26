@@ -83,6 +83,8 @@ interface VoiceCallSurfaceProps {
   audioInterrupted?: boolean;
   backgroundInterrupted?: boolean;
   pushToTalk?: boolean;
+  /** Server `ready.ptt` capability; hides the mode toggle when disabled. */
+  pttAvailable?: boolean;
   pttActive?: boolean;
   onResumeAudio?: () => void;
   onReconnect?: () => void;
@@ -120,6 +122,7 @@ export default function VoiceCallSurface({
   audioInterrupted = false,
   backgroundInterrupted = false,
   pushToTalk = false,
+  pttAvailable = true,
   pttActive = false,
   onResumeAudio,
   onReconnect,
@@ -201,7 +204,7 @@ export default function VoiceCallSurface({
           </span>
         </span>
         <div className="pointer-events-auto flex min-w-0 items-center gap-1">
-          {active && onTogglePttMode ? (
+          {active && pttAvailable && onTogglePttMode ? (
             <button
               type="button"
               onClick={onTogglePttMode}
@@ -413,6 +416,7 @@ export function VoiceCallSurfaceHost() {
       audioInterrupted={voice.audioInterrupted}
       backgroundInterrupted={voice.backgroundInterrupted}
       pushToTalk={voice.pushToTalk}
+      pttAvailable={voice.pttAvailable}
       pttActive={voice.pttActive}
       onResumeAudio={() => {
         voice.resumeAudio().catch(() => {

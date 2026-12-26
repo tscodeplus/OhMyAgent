@@ -73,4 +73,40 @@ describe('clause-splitter', () => {
     expect(clamped.push('一二三四五六七八九十')).toEqual(['一二三四五六七八']);
     expect(clamped.flush()).toEqual(['九十']);
   });
+
+  it('never emits punctuation-only clauses', () => {
+    const splitter = new ClauseSplitter({ maxChars: 8 });
+    expect(splitter.push('一二三四五六七八')).toEqual(['一二三四五六七八']);
+    // The comma arrives after the forced cut; merge it into the next clause
+    // instead of emitting a lone "，" segment.
+    const clauses = [...splitter.push('，世界。'), ...splitter.flush()];
+    expect(clauses).toEqual(['，世界。']);
+    for (const clause of clauses) {
+      expect(clause).not.toMatch(/^[，。！？；,.!?;\n]+$/);
+    }
+
+    const trailing = new ClauseSplitter({ maxChars: 8 });
+    expect(trailing.push('，')).toEqual([]);
+    expect(trailing.flush()).toEqual([]);
+
+    const consecutive = new ClauseSplitter({ maxChars: 16 });
+    expect(consecutive.push('你好！？')).toEqual(['你好！？']);
+  });
+
+  it('requires boundary context for ASCII periods and commas', () => {
+    for (const token of ['Node.js', 'v1.2', '3.14', 'e.g.', '1,000', 'a,b']) {
+      const splitter = new ClauseSplitter({ maxChars: 16 });
+      expect(splitter.push(token)).toEqual([]);
+      expect(splitter.flush()).toEqual([token]);
+    }
+
+    const number = new ClauseSplitter({ maxChars: 16 });
+    expect(number.push('圆周率是 3.14 左右')).toEqual([]);
+    expect(number.flush()).toEqual(['圆周率是 3.14 左右']);
+
+    // A comma followed by whitespace is a real clause boundary.
+    const spaced = new ClauseSplitter({ maxChars: 16 });
+    expect(spaced.push('hello, world')).toEqual(['hello,']);
+    expect(spaced.flush()).toEqual(['world']);
+  });
 });

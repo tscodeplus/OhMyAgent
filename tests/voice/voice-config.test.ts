@@ -28,6 +28,58 @@ describe('voice config schema', () => {
     expect(parsed.isolation.quietBypassHangoverMs).toBe(400);
   });
 
+  it('accepts an explicit stt finishTimeoutMs and keeps passthrough tuning fields', () => {
+    const parsed = voiceSectionSchema.parse({
+      stt: {
+        provider: 'dashscope',
+        model: 'qwen-audio-3.1-asr-flash-streaming',
+        finishTimeoutMs: 12000,
+        maxSentenceSilence: 900,
+      },
+    });
+    expect(parsed.stt?.finishTimeoutMs).toBe(12000);
+    expect(parsed.stt).toMatchObject({ maxSentenceSilence: 900 });
+    expect(
+      voiceSectionSchema.safeParse({
+        stt: { provider: 'dashscope', model: 'm', finishTimeoutMs: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      voiceSectionSchema.safeParse({
+        stt: { provider: 'dashscope', model: 'm', finishTimeoutMs: -5 },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('keeps production tuning values accepted while defaults stay backward compatible', () => {
+    const parsed = voiceSectionSchema.parse({
+      endpointSilenceMs: 600,
+      vad: { location: 'server', endpointSilenceMs: 600 },
+      uplinkMode: 'continuous',
+      turnDetection: { adaptiveInterruption: true },
+      isolation: { enabled: true, location: 'server', provider: 'alkove' },
+      latency: { prewarmFillers: true },
+      stt: { provider: 'dashscope', model: 'm', finishTimeoutMs: 12000 },
+      output: {
+        firstClauseMaxChars: 8,
+        filler: { firstDelayMs: 400, kinds: { thinking: true } },
+      },
+    });
+    expect(parsed.endpointSilenceMs).toBe(600);
+    expect(parsed.vad.endpointSilenceMs).toBe(600);
+    expect(parsed.turnDetection.adaptiveInterruption).toBe(true);
+    expect(parsed.isolation.enabled).toBe(true);
+    expect(parsed.latency.prewarmFillers).toBe(true);
+    expect(parsed.output.firstClauseMaxChars).toBe(8);
+    expect(parsed.output.filler.firstDelayMs).toBe(400);
+    expect(parsed.output.filler.kinds.thinking).toBe(true);
+
+    const defaults = voiceSectionSchema.parse({});
+    expect(defaults.turnDetection.adaptiveInterruption).toBe(false);
+    expect(defaults.output.firstClauseMaxChars).toBeUndefined();
+    expect(defaults.output.filler.firstDelayMs).toBe(500);
+  });
+
   it('accepts quiet isolation bypass overrides and rejects out-of-range values', () => {
     const parsed = voiceSectionSchema.parse({
       isolation: {

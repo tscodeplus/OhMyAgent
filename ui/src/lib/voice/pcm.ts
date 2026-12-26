@@ -91,38 +91,6 @@ export class Pcm16StreamDecoder {
 }
 
 /**
- * Resample a complete mono Float32 clip with linear interpolation. Used for
- * playback chunks (24k → AudioContext rate), where each PCM frame is an
- * independent clip and no cross-chunk phase is needed.
- */
-export function resampleLinear(
-  input: Float32Array,
-  inputRate: number,
-  outputRate: number,
-): Float32Array {
-  if (inputRate <= 0 || outputRate <= 0) {
-    throw new RangeError('sample rates must be positive');
-  }
-  if (input.length === 0) return new Float32Array(0);
-  if (inputRate === outputRate) return input.slice();
-
-  const outputLength = Math.max(1, Math.floor((input.length * outputRate) / inputRate));
-  const ratio = inputRate / outputRate;
-  const output = new Float32Array(outputLength);
-  const lastIndex = input.length - 1;
-
-  for (let i = 0; i < outputLength; i++) {
-    const position = Math.min(lastIndex, i * ratio);
-    const index = Math.floor(position);
-    const fraction = position - index;
-    const current = input[index] ?? 0;
-    const next = input[Math.min(lastIndex, index + 1)] ?? current;
-    output[i] = current + (next - current) * fraction;
-  }
-  return output;
-}
-
-/**
  * Stateful resampler for microphone blocks. Carries the interpolation phase
  * and the last input sample across blocks so block boundaries stay seamless.
  */
@@ -200,32 +168,6 @@ export class PcmFrameAssembler {
     }
     return frames;
   }
-
-  get pendingSamples(): number {
-    return this.pending.length;
-  }
-
-  reset(): void {
-    this.pending.length = 0;
-  }
-}
-
-/**
- * Apply a short linear fade at both ends of a clip to avoid clicks when
- * AudioBufferSourceNodes start/stop. Mutates and returns the same array.
- */
-export function fadeInOut(samples: Float32Array, sampleRate: number, fadeMs = 8): Float32Array {
-  const length = samples.length;
-  if (length < 2 || fadeMs <= 0 || sampleRate <= 0) return samples;
-  const fadeLength = Math.min(Math.floor((sampleRate * fadeMs) / 1000), Math.floor(length / 2));
-  if (fadeLength <= 0) return samples;
-  for (let i = 0; i < fadeLength; i++) {
-    const gain = i / fadeLength;
-    const tail = length - 1 - i;
-    samples[i] = (samples[i] ?? 0) * gain;
-    samples[tail] = (samples[tail] ?? 0) * gain;
-  }
-  return samples;
 }
 
 /** Apply a short fade-in only (segment start); no fade-out so streamed chunks stay seamless. */

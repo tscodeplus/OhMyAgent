@@ -16,6 +16,11 @@ const sttSectionSchema = z
     baseUrl: z.string().optional(),
     region: z.string().optional(),
     language: z.string().optional(),
+    /**
+     * Finalize (`finish-task`/commit) timeout; cloud ASR finalization can take
+     * several seconds. Adapters fall back to their own default when omitted.
+     */
+    finishTimeoutMs: z.coerce.number().int().positive().optional(),
   })
   // Keep adapter-specific tuning fields (timeouts, maxSentenceSilence, ...)
   // instead of stripping them; provider ids stay opaque strings.

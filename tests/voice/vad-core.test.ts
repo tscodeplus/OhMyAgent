@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import {
   createServerVadWorkerClient,
   createSileroEngine,
@@ -229,4 +230,75 @@ describe('Silero ONNX engine + worker client', () => {
     expect(stats?.backend).toBe('wasm');
     await client.dispose();
   }, 20_000);
+
+  it('times out stalled non-init requests, keeps a longer init budget, and rejects pending requests on any exit', async () => {
+    vi.useFakeTimers();
+    const fakeWorker = new EventEmitter() as EventEmitter & {
+      postMessage: ReturnType<typeof vi.fn>;
+      terminate: ReturnType<typeof vi.fn>;
+    };
+    fakeWorker.postMessage = vi.fn();
+    fakeWorker.terminate = vi.fn(async () => {});
+    const workerCtor = vi.fn(() => fakeWorker);
+    vi.doMock('node:worker_threads', () => ({ Worker: workerCtor }));
+    try {
+      vi.resetModules();
+      const { ServerVadWorkerClientImpl } = await import('../../src/voice/vad/worker-client.js');
+      const client = new ServerVadWorkerClientImpl({ forceBackend: 'wasm' });
+      const spawnPromise = (
+        client as unknown as { spawnWorker(modelPath: string): Promise<void> }
+      ).spawnWorker('silero_vad_v6.onnx');
+      await Promise.resolve();
+      expect(fakeWorker.postMessage).toHaveBeenCalledTimes(1);
+      const initRequest = fakeWorker.postMessage.mock.calls[0]![0] as {
+        id: number;
+        type: string;
+      };
+      expect(initRequest.type).toBe('init');
+
+      let initSettled = false;
+      spawnPromise.then(
+        () => {
+          initSettled = true;
+        },
+        () => {
+          initSettled = true;
+        },
+      );
+      // Model loading gets the longer init budget, not the inference timeout.
+      await vi.advanceTimersByTimeAsync(3_000);
+      await Promise.resolve();
+      expect(initSettled).toBe(false);
+      fakeWorker.emit('message', {
+        id: initRequest.id,
+        ok: true,
+        result: { backend: 'wasm' },
+      });
+      await spawnPromise;
+
+      // A per-frame inference request is bounded and removes its pending entry.
+      const stalled = client.requestForSession('push', {
+        callId: 'vad-1',
+        pcm: Buffer.alloc(4),
+      });
+      const stalledRejection = expect(stalled).rejects.toThrow(/timed out after \d+ ms/);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await stalledRejection;
+
+      // Any worker exit (including code 0) rejects pending work and clears timers.
+      const pending = client.requestForSession('push', {
+        callId: 'vad-1',
+        pcm: Buffer.alloc(4),
+      });
+      const exitRejection = expect(pending).rejects.toThrow(/exited unexpectedly with code 0/);
+      fakeWorker.emit('exit', 0);
+      await exitRejection;
+      expect(vi.getTimerCount()).toBe(0);
+      await client.dispose();
+    } finally {
+      vi.doUnmock('node:worker_threads');
+      vi.useRealTimers();
+      vi.resetModules();
+    }
+  });
 });

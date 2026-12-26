@@ -14,9 +14,21 @@ import type {
 import { resolveVadModelPath } from './model-path.js';
 import { createSileroEngine, EmbeddedVadSession, type SileroEngine } from './silero-runner.js';
 
+/** Default RPC budget for inference/control requests before falling back in-process. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 1_800;
+/** Model load (`init`) is slower than per-frame inference; keep a longer budget. */
+const INIT_REQUEST_TIMEOUT_MS = 10_000;
+
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+  /** Worker that owns this request so a late exit cannot reject a newer worker's work. */
+  worker: Worker;
+}
+
+function requestTimeoutMs(type: string): number {
+  return type === 'init' ? INIT_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
 }
 
 function errorMessage(err: unknown): string {
@@ -91,21 +103,32 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       const pending = this.pending.get(msg.id);
       if (!pending) return;
       this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
       if (msg.ok) pending.resolve(msg.result);
       else pending.reject(new Error(msg.error || 'VAD worker error'));
     });
     worker.on('error', (err) => {
       this.logger?.warn?.('Voice VAD worker error', err);
-      this.rejectAllPending(err instanceof Error ? err : new Error(String(err)));
-      if (this.worker === worker) this.worker = undefined;
-      this.initPromise = undefined;
+      this.rejectAllPending(err instanceof Error ? err : new Error(String(err)), worker);
+      if (this.worker === worker) {
+        this.worker = undefined;
+        this.initPromise = undefined;
+      }
     });
     worker.on('exit', (code) => {
-      if (this.worker === worker) this.worker = undefined;
-      this.initPromise = undefined;
-      if (code !== 0) {
-        this.rejectAllPending(new Error(`VAD worker exited with code ${code}`));
+      if (this.worker === worker) {
+        this.worker = undefined;
+        this.initPromise = undefined;
       }
+      // Exit with code 0 still strands every pending RPC forever; always reject.
+      this.rejectAllPending(
+        new Error(
+          code === 0
+            ? 'VAD worker exited unexpectedly with code 0'
+            : `VAD worker exited with code ${code}`,
+        ),
+        worker,
+      );
     });
     this.initPromise = (async () => {
       await this.request('init', {
@@ -125,20 +148,36 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
     const worker = this.worker;
     if (!worker) return Promise.reject(new Error('VAD worker is not running'));
     const id = this.nextRequestId++;
+    const timeoutMs = requestTimeoutMs(type);
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        pending.reject(new Error(`VAD worker request "${type}" timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer, worker });
       try {
         worker.postMessage({ id, type, ...payload });
       } catch (err) {
-        this.pending.delete(id);
+        const pending = this.pending.get(id);
+        if (pending) {
+          this.pending.delete(id);
+          clearTimeout(pending.timer);
+        }
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
 
-  private rejectAllPending(err: Error): void {
-    for (const pending of this.pending.values()) pending.reject(err);
-    this.pending.clear();
+  private rejectAllPending(err: Error, worker?: Worker): void {
+    for (const [id, pending] of this.pending) {
+      if (worker && pending.worker !== worker) continue;
+      this.pending.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
   }
 
   private async ensureEmbeddedEngine(modelPath: string): Promise<SileroEngine> {

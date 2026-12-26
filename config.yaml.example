@@ -752,7 +752,7 @@ channels:
 #   enabled: false
 #   mode: cascade                  # only cascade is implemented
 #   language: zh-CN
-#   endpointSilenceMs: 800          # trailing silence before speech.end
+#   endpointSilenceMs: 600          # trailing silence before speech.end (semantic wait bounded by maxEndpointSilenceMs)
 #   minSpeechMs: 200                # onset confirmation before speech.start
 #   uplinkPrerollMs: 320            # local pre-roll flushed on speech onset (no silent upload)
 #   uplinkMode: continuous          # server VAD requires continuous upload; gated = local RMS (server + gated is rejected)
@@ -763,7 +763,7 @@ channels:
 #     threshold: 0.5
 #     exitThreshold: 0.35
 #     minSpeechMs: 120
-#     endpointSilenceMs: 800
+#     endpointSilenceMs: 600
 #     prerollMs: 320
 #     bargeInThreshold: 0.65
 #     bargeInMinSpeechMs: 350
@@ -776,7 +776,7 @@ channels:
 #     interruptionMinDurationMs: 350
 #     interruptionMinChars: 2
 #     falseInterruptionTimeoutMs: 1200
-#     adaptiveInterruption: false   # opt-in: strong speech can barge in slightly earlier; weak/background/repeat-drift needs more evidence
+#     adaptiveInterruption: true    # opt-in (schema default false for old configs): strong speech can barge in slightly earlier; weak/background/repeat-drift needs more evidence
 #     evalSamplesEnabled: false     # opt-in: append decision samples to data/voice-eval/samples.jsonl (transcript excerpts, never audio)
 #     evalSampleLimit: 200          # max samples kept in data/voice-eval/samples.jsonl (0 disables)
 #     evalSampleMaxChars: 240       # transcript excerpt cap per sample
@@ -811,6 +811,7 @@ channels:
 #     apiKey: ${DASHSCOPE_API_KEY}
 #     region: cn-beijing           # or baseUrl: wss://<business-space-domain>/api-ws/v1/inference
 #     language: zh-CN
+#     finishTimeoutMs: 12000       # finalize timeout; cloud ASR finish often exceeds 3 s
 #   tts:
 #     provider: dashscope
 #     model: cosyvoice-v2
@@ -846,15 +847,16 @@ channels:
 #   output:
 #     filler:
 #       enabled: true
-#       firstDelayMs: 500             # pre-warmed short filler starts shortly after 500 ms
+#       firstDelayMs: 400             # pre-warmed short filler starts shortly after 400 ms
 #       retryDelayMs: 1500            # delay before "retry" filler; quick 429 retry stays silent
 #       progressIntervalMs: 12000
 #       maxPerTurn: 3
 #       kinds:                        # per-type switches (all default to true)
-#         thinking: false             # disable only thinking fillers like "嗯，我想一下"
+#         thinking: true              # cloud TTS: prewarmed "嗯，我想一下" covers the first-token gap; false for local CPU TTS
 #         tool: true                  # tool-start fillers
 #         progress: true              # periodic "still working" fillers
 #         retry: true                 # stream-retry filler
+#     firstClauseMaxChars: 8        # optional shorter first TTS clause (4–16 chars; unset keeps 14), cuts first-audio latency
 #     maxSpeakChars: 400            # hard spoken-text safety cap (prompt asks for 1–3 short sentences)
 #     speakQuestions: true
 #     speakApprovalNotice: true

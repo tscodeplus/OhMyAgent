@@ -288,6 +288,7 @@ describe('DashScope realtime STT adapter', () => {
     });
 
     try {
+      await waitFor(() => state.runTasks.length === 1);
       expect(state.auth[0]).toBe('Bearer test-key');
       expect(state.runTasks).toHaveLength(1);
       const runPayload = asRecord(state.runTasks[0].payload);
@@ -521,7 +522,7 @@ describe('DashScope realtime STT adapter', () => {
     }
   });
 
-  it('rejects initial open on connection close or task failure before task-started', async () => {
+  it('reports connection close or task failure before task-started as a runtime error after early open', async () => {
     const closingServer = await createTestServer((socket) => {
       socket.close();
     });
@@ -531,9 +532,14 @@ describe('DashScope realtime STT adapter', () => {
       openTimeoutMs: 2_000,
     });
     try {
-      await expect(providerA.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
-        /closed before task started/,
-      );
+      const errors: Error[] = [];
+      const session = await providerA.open(STT_OPEN_OPTS, {
+        onFinal: () => undefined,
+        onError: (err) => errors.push(err),
+      });
+      await waitFor(() => errors.length === 1);
+      expect(errors[0]!.message).toMatch(/connection closed before task started|task failed/i);
+      await session.close();
     } finally {
       await closingServer.close();
     }
@@ -559,9 +565,14 @@ describe('DashScope realtime STT adapter', () => {
       openTimeoutMs: 2_000,
     });
     try {
-      await expect(providerB.open(STT_OPEN_OPTS, { onFinal: () => undefined })).rejects.toThrow(
-        /InvalidApiKey/,
-      );
+      const errors: Error[] = [];
+      const session = await providerB.open(STT_OPEN_OPTS, {
+        onFinal: () => undefined,
+        onError: (err) => errors.push(err),
+      });
+      await waitFor(() => errors.length === 1);
+      expect(errors[0]!.message).toContain('InvalidApiKey');
+      await session.close();
     } finally {
       await failingServer.close();
     }
@@ -811,8 +822,9 @@ describe('DashScope TTS adapter', () => {
       yield '你好';
     }
     try {
-      await expect(providerA.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
-        /closed before task started/,
+      const streamA = await providerA.synthesizeStream(text(), TTS_STREAM_OPTS);
+      await expect(collectChunks(streamA.chunks)).rejects.toThrow(
+        /closed before task started|closed before task finished/,
       );
     } finally {
       await closingServer.close();
@@ -830,9 +842,8 @@ describe('DashScope TTS adapter', () => {
       openTimeoutMs: 50,
     });
     try {
-      await expect(providerB.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
-        /timed out/,
-      );
+      const streamB = await providerB.synthesizeStream(text(), TTS_STREAM_OPTS);
+      await expect(collectChunks(streamB.chunks)).rejects.toThrow(/timed out/);
     } finally {
       await silentServer.close();
     }
@@ -1674,9 +1685,8 @@ describe('Qwen realtime TTS adapter', () => {
       yield '你好';
     }
     try {
-      await expect(provider.synthesizeStream(text(), TTS_STREAM_OPTS)).rejects.toThrow(
-        /RateLimit: too many requests/,
-      );
+      const stream = await provider.synthesizeStream(text(), TTS_STREAM_OPTS);
+      await expect(collectChunks(stream.chunks)).rejects.toThrow(/RateLimit: too many requests/);
     } finally {
       await server.close();
     }

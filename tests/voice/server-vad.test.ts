@@ -115,7 +115,14 @@ class FakeRunner implements VoiceTurnRunner {
   requests: VoiceTurnRequest[] = [];
   prewarm = vi.fn(async () => {});
   prefetch = vi.fn(async () => {});
-  steer = vi.fn(async () => true);
+  steer = vi.fn(
+    async (
+      _sessionId: string,
+      _text: string,
+      _clientMsgId?: string,
+      _metadata?: Record<string, unknown>,
+    ) => true,
+  );
   abort = vi.fn(async () => {});
   isTurnActive = vi.fn(async () => this.active);
   resolveUserQuestion = vi.fn(async () => true);
@@ -182,6 +189,14 @@ async function start(session: VoiceCallSession): Promise<void> {
 }
 
 const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 afterEach(async () => {
   for (const s of sessions) await s.dispose('cleanup');
@@ -641,7 +656,8 @@ describe('server VAD mode', () => {
     await tick();
     expect(session.getState()).toBe('speaking');
 
-    // Server-side barge-in: the stricter VAD transition triggers flush.
+    // Server-side barge-in onset only pauses TTS (two-phase hold) while the
+    // transcript is assessed; nothing is flushed yet.
     vad.queue({
       type: 'speech.start',
       timeMs: 900,
@@ -651,12 +667,18 @@ describe('server VAD mode', () => {
     });
     session.handleBinary(Buffer.alloc(1280));
     await tick();
-    expect(ws.ofType('audio.flush').length).toBeGreaterThan(0);
+    expect(ws.ofType('barge_in.hold')).toHaveLength(1);
+    expect(ws.ofType('audio.flush')).toHaveLength(0);
     expect(ws.ofType('speech.start').at(-1)).toMatchObject({ source: 'server-vad' });
+    expect(session.getState()).toBe('speaking');
 
-    // Pure backchannel final within the false-interruption window is ignored.
+    // Pure backchannel final within the false-interruption window is ignored:
+    // the pending hold is cancelled and the old reply resumes.
     stt.session.final('嗯');
     await tick(30);
+    expect(ws.ofType('barge_in.cancel')).toHaveLength(1);
+    expect(ws.ofType('audio.flush')).toHaveLength(0);
+    expect(session.getState()).toBe('speaking');
     expect(runner.requests).toHaveLength(1);
     expect(runner.steer).not.toHaveBeenCalled();
     expect(metrics.snapshot().counters.falseBargeIns).toBe(1);
@@ -726,6 +748,101 @@ describe('server VAD mode', () => {
       vadLocation: 'server',
       maxEndpointSilenceMs: 500,
     });
+  });
+
+  it('commits an accepted server-VAD barge-in and flushes the old reply', async () => {
+    const { session, ws, vad, stt, runner } = makeCall({
+      turnDetection: { maxEndpointSilenceMs: 500, interruptionMinDurationMs: 0 },
+    });
+    await start(session);
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 100,
+      probability: 0.9,
+      mode: 'normal',
+      reason: 'min_speech',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    vad.queue({
+      type: 'speech.end',
+      timeMs: 400,
+      probability: 0.1,
+      mode: 'normal',
+      reason: 'endpoint_silence',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    stt.session.final('查天气');
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    runner.emit({ type: 'turn_start' });
+    runner.emit({ type: 'text_delta', delta: '好的。' });
+    await tick();
+    expect(session.getState()).toBe('speaking');
+
+    vad.queue({
+      type: 'speech.start',
+      timeMs: 900,
+      probability: 0.9,
+      mode: 'bargeIn',
+      reason: 'barge_in_confirmed',
+    });
+    session.handleBinary(Buffer.alloc(1280));
+    await tick();
+    expect(ws.ofType('barge_in.hold')).toHaveLength(1);
+    expect(ws.ofType('audio.flush')).toHaveLength(0);
+
+    stt.session.final('帮我查一下天气', 'utt-barge');
+    await vi.waitFor(() => expect(ws.ofType('audio.flush').length).toBeGreaterThan(0));
+    expect(runner.steer).toHaveBeenCalledTimes(1);
+    expect(runner.steer.mock.calls[0]?.[1]).toBe('帮我查一下天气');
+    expect(ws.ofType('barge_in.cancel')).toHaveLength(0);
+    await tick();
+    expect(session.getState()).toBe('thinking');
+  });
+
+  it('bounds the VAD chain backlog while keeping preroll and STT audio intact', async () => {
+    const firstGate = deferred<void>();
+    const pushFrames: Buffer[] = [];
+    const vad = new FakeVad();
+    vad.pushPcm = vi.fn(async (frame: Buffer): Promise<VadTransition[]> => {
+      pushFrames.push(frame);
+      if (pushFrames.length === 1) {
+        await firstGate.promise;
+        return [
+          {
+            type: 'speech.start',
+            timeMs: 100,
+            probability: 0.9,
+            mode: 'normal',
+            reason: 'min_speech',
+          } as VadTransition,
+        ];
+      }
+      return [];
+    });
+    const metrics = new VoiceMetricsCollector();
+    const warn = vi.fn();
+    const { session, ws, stt } = makeCall(
+      { turnDetection: { maxEndpointSilenceMs: 500 } },
+      { vadSession: vad as unknown as ServerVadSession, metrics, logger: { warn } },
+    );
+    await start(session);
+    const frames = Array.from({ length: 16 }, (_, i) => Buffer.alloc(1280, i + 1));
+    for (const frame of frames) session.handleBinary(frame);
+    // 12 frames are already pending in the VAD chain; the rest skip VAD.
+    await tick();
+    expect(pushFrames).toHaveLength(1);
+    expect(metrics.snapshot().errors.vad_backlog_full).toBe(1);
+
+    firstGate.resolve();
+    await vi.waitFor(() => expect(ws.ofType('speech.start')).toHaveLength(1));
+    // All 16 frames are replayed from the preroll ring to STT, including the
+    // frames skipped for VAD: STT audio is unaffected.
+    expect(stt.session.pushed).toHaveLength(16);
+    expect(stt.session.pushed.map((f) => f[0])).toEqual(frames.map((f) => f[0]));
+    await vi.waitFor(() => expect(pushFrames).toHaveLength(12));
+    expect(warn).toHaveBeenCalled();
   });
 });
 

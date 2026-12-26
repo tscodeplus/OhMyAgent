@@ -118,9 +118,18 @@ const BACKCHANNELS_EN: ReadonlySet<string> = new Set([
   'no worries',
 ]);
 
-/** Trailing Chinese words that strongly imply the speaker is still going. */
+/**
+ * Trailing Chinese words that strongly imply the speaker is still going.
+ * Bare single-character `我`/`你` and generic demonstratives `那个`/`这个`/`就是`
+ * are intentionally excluded: complete sentences ending in them must not pay
+ * the extra semantic-endpoint wait. Multi-word contextual phrases (`我想`,
+ * `帮我查`, `就是说`) and clear conjunctions still wait.
+ */
 const INCOMPLETE_TAIL_ZH_RE =
-  /(?:然后那个|就是说|怎么说呢|也就是说|或者说|然后呢|还有就是|我想问一下|我想说|我觉得|我想要|帮我查|帮我找|帮我看|帮我打开|帮我关|帮我发|帮我买|帮我订|帮我搜|帮我改|帮我删|帮我加|帮我设置|帮我提醒|帮我记|帮我说|请帮我|麻烦你|麻烦|能不能|可不可以|要不要|是不是|有没有|然后|但是|不过|因为|所以|还有|比如|例如|譬如|像是|就是|那个|这个|那个什么|以及|或者|而且|并且|同时|如果|要是|假如|虽然|尽管|首先|其次|另外|接着|接下来|我想问|我想|我要|请问|请你|请|帮我|我们|你们|我|你)$/;
+  /(?:然后那个|就是说|怎么说呢|也就是说|或者说|然后呢|还有就是|我想问一下|我想说|我觉得|我想要|帮我查|帮我找|帮我看|帮我打开|帮我关|帮我发|帮我买|帮我订|帮我搜|帮我改|帮我删|帮我加|帮我设置|帮我提醒|帮我记|帮我说|请帮我|麻烦你|麻烦|能不能|可不可以|要不要|是不是|有没有|然后|但是|不过|因为|所以|还有|比如|例如|譬如|像是|那个什么|以及|或者|而且|并且|同时|如果|要是|假如|虽然|尽管|首先|其次|另外|接着|接下来|我想问|我想|我要|请问|请你|请|帮我|我们|你们)$/;
+
+/** Trailing `的` only signals an unfinished modifier when nothing closed the utterance. */
+const INCOMPLETE_TAIL_ZH_WEAK_RE = /的$/;
 
 /** Trailing English words/phrases, with word boundaries so "idea" is not "a". */
 const INCOMPLETE_TAIL_EN_RE =
@@ -411,7 +420,10 @@ export function looksIncomplete(text: string): boolean {
   if (trailingContinuation(unwrapped)) return true;
   const tail = stripTrailingPunctuation(stripTrailingClosers(unwrapped));
   if (!tail) return false;
-  return incompleteTail(tail);
+  if (incompleteTail(tail)) return true;
+  // Complete answers commonly end in 的 ("这是对的。"); only wait on an
+  // open-ended 的 when no terminal punctuation closed the utterance.
+  return INCOMPLETE_TAIL_ZH_WEAK_RE.test(tail) && !endsWithTerminalPunctuation(unwrapped);
 }
 
 /**

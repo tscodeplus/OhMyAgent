@@ -101,6 +101,12 @@ describe('VoiceCallSurface', () => {
     expect(screen.getByRole('button', { name: 'Dismiss' })).toBeInTheDocument();
   });
 
+  it('hides the push-to-talk mode toggle when the server reports no ptt capability', () => {
+    const onTogglePttMode = vi.fn();
+    renderSurface({ pttAvailable: false, onTogglePttMode });
+    expect(screen.queryByRole('button', { name: 'Push to talk' })).toBeNull();
+  });
+
   it('renders push-to-talk hold, audio interruption and reconnect affordances', () => {
     const onTogglePttMode = vi.fn();
     const onPttStart = vi.fn();

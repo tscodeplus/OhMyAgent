@@ -12,6 +12,11 @@ import {
 } from './pcm-worklet';
 
 export type CaptureSampleCallback = (samples: Float32Array, sampleRate: number) => void;
+/** Called when the microphone stream disappears mid-call (track ended/mute, devicechange). */
+export type CaptureFailureCallback = (error: VoiceCaptureError) => void;
+
+/** Transient track `mute` (device switch/OS edit) is fatal only after this grace. */
+export const MICROPHONE_MUTE_GRACE_MS = 1500;
 
 export type VoiceCaptureErrorCode =
   'insecure_context' | 'mic_denied' | 'mic_unavailable' | 'audio_unsupported' | 'mic_failed';
@@ -47,6 +52,13 @@ function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   );
 }
 
+interface TrackListener {
+  track: MediaStreamTrack;
+  onEnded: () => void;
+  onMute: () => void;
+  onUnmute: () => void;
+}
+
 export class MicrophoneCapture {
   private stream: MediaStream | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
@@ -54,21 +66,35 @@ export class MicrophoneCapture {
   private scriptNode: ScriptProcessorNode | null = null;
   private silentGain: GainNode | null = null;
   private workletUrl: string | null = null;
+  private onFailure: CaptureFailureCallback | null = null;
+  private trackListeners: TrackListener[] = [];
+  private mediaDevicesCleanup: (() => void) | null = null;
+  private muteTimer: ReturnType<typeof setTimeout> | null = null;
+  private failed = false;
 
-  async start(context: AudioContext, onSamples: CaptureSampleCallback): Promise<void> {
+  async start(
+    context: AudioContext,
+    onSamples: CaptureSampleCallback,
+    onFailure?: CaptureFailureCallback,
+  ): Promise<void> {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       throw new VoiceCaptureError('audio_unsupported', 'getUserMedia is unavailable');
     }
 
+    this.failed = false;
+    this.onFailure = onFailure ?? null;
     let stream: MediaStream;
+    // `latency` is a valid MediaTrackConstraints member in browsers but is
+    // missing from some TypeScript DOM lib versions; keep it as an ideal hint.
+    const audioConstraints: MediaTrackConstraints & { latency?: { ideal?: number } } = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: { ideal: 1 },
+      latency: { ideal: 0 },
+    };
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
     } catch (error) {
       throw mapGetUserMediaError(error);
     }
@@ -88,6 +114,14 @@ export class MicrophoneCapture {
 
       const workletReady = await this.connectWorklet(context, source, silentGain, onSamples);
       if (!workletReady) this.connectScriptProcessor(context, source, silentGain, onSamples);
+      this.watchStream(stream);
+      this.watchDevices();
+      if (this.streamEnded(stream)) {
+        throw new VoiceCaptureError('mic_unavailable', 'microphone ended during startup');
+      }
+      if (this.streamMuted(stream)) {
+        this.scheduleMuteFailure('microphone muted');
+      }
     } catch (error) {
       this.stop();
       if (error instanceof VoiceCaptureError) throw error;
@@ -96,6 +130,98 @@ export class MicrophoneCapture {
         error instanceof Error ? error.message : 'audio capture failed',
       );
     }
+  }
+
+  private audioTracks(stream: MediaStream): MediaStreamTrack[] {
+    try {
+      if (typeof stream.getAudioTracks === 'function') return stream.getAudioTracks();
+      return stream.getTracks();
+    } catch {
+      return [];
+    }
+  }
+
+  private streamEnded(stream: MediaStream): boolean {
+    const tracks = this.audioTracks(stream);
+    if (tracks.length === 0) return true;
+    return tracks.every((track) => track.readyState === 'ended');
+  }
+
+  private streamMuted(stream: MediaStream): boolean {
+    const tracks = this.audioTracks(stream);
+    if (tracks.length === 0) return false;
+    return tracks.every(
+      (track) => (track as MediaStreamTrack & { muted?: boolean }).muted === true,
+    );
+  }
+
+  private watchStream(stream: MediaStream): void {
+    for (const track of this.audioTracks(stream)) {
+      if (typeof track.addEventListener !== 'function') continue;
+      const onEnded = () => this.handleTrackFailure('microphone ended');
+      const onMute = () => this.scheduleMuteFailure('microphone muted');
+      const onUnmute = () => this.clearMuteFailure();
+      track.addEventListener('ended', onEnded);
+      track.addEventListener('mute', onMute);
+      track.addEventListener('unmute', onUnmute);
+      this.trackListeners.push({ track, onEnded, onMute, onUnmute });
+    }
+  }
+
+  private clearMuteFailure(): void {
+    if (this.muteTimer !== null) {
+      clearTimeout(this.muteTimer);
+      this.muteTimer = null;
+    }
+  }
+
+  private scheduleMuteFailure(reason: string): void {
+    if (this.failed || !this.stream || this.muteTimer !== null) return;
+    this.muteTimer = setTimeout(() => {
+      this.muteTimer = null;
+      if (this.failed || !this.stream) return;
+      if (this.streamEnded(this.stream)) {
+        this.handleTrackFailure('microphone ended');
+        return;
+      }
+      if (!this.streamMuted(this.stream)) return;
+      this.handleTrackFailure(reason);
+    }, MICROPHONE_MUTE_GRACE_MS);
+  }
+
+  private watchDevices(): void {
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!mediaDevices || typeof mediaDevices.addEventListener !== 'function') return;
+    const onDeviceChange = () => {
+      const stream = this.stream;
+      if (!stream) return;
+      if (this.streamEnded(stream)) {
+        this.handleTrackFailure('microphone device disconnected');
+        return;
+      }
+      if (this.streamMuted(stream)) {
+        this.scheduleMuteFailure('microphone muted');
+      } else {
+        // A device switch restored live, unmuted audio: cancel any grace timer.
+        this.clearMuteFailure();
+      }
+    };
+    mediaDevices.addEventListener('devicechange', onDeviceChange);
+    this.mediaDevicesCleanup = () => {
+      try {
+        mediaDevices.removeEventListener?.('devicechange', onDeviceChange);
+      } catch {
+        /* already removed */
+      }
+    };
+  }
+
+  private handleTrackFailure(reason: string): void {
+    if (this.failed || !this.stream) return;
+    this.failed = true;
+    const callback = this.onFailure;
+    this.stop();
+    callback?.(new VoiceCaptureError('mic_unavailable', reason));
   }
 
   private async connectWorklet(
@@ -140,7 +266,7 @@ export class MicrophoneCapture {
     if (typeof context.createScriptProcessor !== 'function') {
       throw new VoiceCaptureError('audio_unsupported', 'no AudioWorklet or ScriptProcessor');
     }
-    const processor = context.createScriptProcessor(4096, 1, 1);
+    const processor = context.createScriptProcessor(1024, 1, 1);
     processor.onaudioprocess = (event: AudioProcessingEvent) => {
       const channel = event.inputBuffer.getChannelData(0);
       // inputBuffer is reused by the browser; copy before handing it across.
@@ -153,6 +279,21 @@ export class MicrophoneCapture {
   }
 
   stop(): void {
+    this.clearMuteFailure();
+    for (const listener of this.trackListeners) {
+      try {
+        listener.track.removeEventListener?.('ended', listener.onEnded);
+        listener.track.removeEventListener?.('mute', listener.onMute);
+        listener.track.removeEventListener?.('unmute', listener.onUnmute);
+      } catch {
+        /* listener already removed */
+      }
+    }
+    this.trackListeners = [];
+    const mediaDevicesCleanup = this.mediaDevicesCleanup;
+    this.mediaDevicesCleanup = null;
+    mediaDevicesCleanup?.();
+    this.onFailure = null;
     const worklet = this.worklet;
     if (worklet) {
       try {

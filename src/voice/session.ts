@@ -458,6 +458,12 @@ interface SpeculativeTurn {
   startedAt: number;
 }
 
+interface PendingBargeIn {
+  trigger: string;
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
@@ -476,6 +482,26 @@ const STALE_CAPTURED_AUDIO_MS = 60_000;
 const MAX_REPLY_AUDIO_BYTES = 24 * 1024 * 1024;
 /** Fallback when a playback-ack client never reports audible playback drained. */
 const PLAYBACK_IDLE_TIMEOUT_MS = 6000;
+/**
+ * Two-phase barge-in: how long a pending hold waits for the interrupting
+ * transcript before treating the onset as a false interruption and resuming
+ * the interrupted reply.
+ */
+const BARGE_IN_HOLD_TIMEOUT_MS = 8000;
+/**
+ * Salvage window for a provider final after `endUtterance()`. A resilient STT
+ * reconnect or lost task can otherwise leave the utterance without a final;
+ * after this bound the last partial (if any) is routed as the final.
+ */
+const STT_FINAL_WATCHDOG_MS = 13_000;
+/**
+ * Bound on server VAD work queued behind slow inference: when this many
+ * frames are already pending, new frames skip VAD (preroll/STT still get
+ * them) so the chain cannot lag seconds behind realtime audio.
+ */
+const MAX_VAD_BACKLOG_FRAMES = 12;
+/** Upper bound for `isolation.close()` during dispose before abandoning it. */
+const ISOLATION_CLOSE_TIMEOUT_MS = 1200;
 
 export class VoiceCallSession {
   private readonly deps: VoiceCallSessionDeps;
@@ -517,7 +543,9 @@ export class VoiceCallSession {
   /** Call-scoped PCM keyed by persistent cache hash (disk hits + prewarmed). */
   private readonly fillerAudioCache = new Map<string, Buffer>();
   private fillerPrewarmStarted = false;
+  private fillerPrewarmCancelled = false;
   private fillerPrewarmStream?: TTSStream;
+  private fillerCacheLoadPromise?: Promise<void>;
   private currentTurn?: CurrentTurn;
   private speculativeTurn?: SpeculativeTurn;
   private speculativePartial?: SpeculativePartialProgress;
@@ -539,9 +567,19 @@ export class VoiceCallSession {
   private latestSttPartial = '';
   private lastPrefetchText = '';
   private lastPrefetchAt = 0;
+  /** `endUtterance()` was sent; waiting for the provider final of that utterance. */
+  private awaitingSttFinal = false;
+  /** Last non-empty partial captured for the utterance awaiting its final. */
+  private awaitingFinalFallbackText = '';
+  private awaitingFinalTimer?: ReturnType<typeof setTimeout>;
+  /** After partial salvage, ignore a late duplicate provider final for that utterance. */
+  private suppressNextProviderFinal = false;
   private semanticEndpointTimer?: ReturnType<typeof setTimeout>;
   private semanticWaitStartedAt?: number;
   private vadChain: Promise<void> = Promise.resolve();
+  private vadBacklog = 0;
+  private vadBacklogDrops = 0;
+  private lastVadBacklogLogAt = 0;
   private vadTransitions = {
     starts: 0,
     ends: 0,
@@ -554,6 +592,12 @@ export class VoiceCallSession {
   private pttCount = 0;
   private lastBargeInAt = 0;
   private bargeInDuringTurn = false;
+  /** Barge-in onset recorded and TTS paused; awaiting transcript assessment. */
+  private pendingBargeIn?: PendingBargeIn;
+  /** A barge-in already flushed the interrupted reply; the next route must not flush twice. */
+  private bargeInFlushApplied = false;
+  /** A queue-idle callback fired while a barge-in hold was pending. */
+  private deferredQueueIdle = false;
   /** After a mid-turn barge-in, drop the old turn's remaining text until routed. */
   private suppressTurnSpeech = false;
   /** Client reports `playback.idle`; hold `speaking` until audible playback ends. */
@@ -875,13 +919,9 @@ export class VoiceCallSession {
         const text = typeof raw.text === 'string' ? raw.text.trim() : '';
         if (!text) return;
         const utteranceId = this.allocateUtteranceId(`text-${++this.utteranceSeq}`);
-        const tracked = this.handleRouteFailure(
-          this.enqueueRoute(text, utteranceId, { source: 'text' }),
-        ).finally(() => {
-          this.routeTasks.delete(tracked);
-        });
-        this.routeTasks.add(tracked);
-        await tracked;
+        // Do not await the route chain here: one slow speculative settle/turn
+        // call must not stall the socket's audio/control frames behind it.
+        this.trackRoute(this.enqueueRoute(text, utteranceId, { source: 'text' }));
         return;
       }
       case 'call.end':
@@ -930,7 +970,27 @@ export class VoiceCallSession {
       if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
       if (!this.vadSession) return;
       const vad = this.vadSession;
-      const push = this.vadChain.then(async () => {
+      if (this.vadBacklog >= MAX_VAD_BACKLOG_FRAMES) {
+        // VAD inference is behind realtime. Skip feeding this frame to VAD so
+        // transitions cannot lag seconds behind the audio; the pre-roll ring,
+        // utterance capture and STT push above are unaffected by the skip.
+        this.markInputChunkProcessed(seq);
+        this.trimInputPreroll();
+        this.vadBacklogDrops++;
+        const now = Date.now();
+        if (now - this.lastVadBacklogLogAt >= 1000) {
+          this.lastVadBacklogLogAt = now;
+          this.logger?.warn?.('voice VAD backlog full; skipping frames for VAD', {
+            pending: this.vadBacklog,
+            max: MAX_VAD_BACKLOG_FRAMES,
+            dropped: this.vadBacklogDrops,
+          });
+          this.metrics.recordError('vad_backlog_full');
+        }
+        return;
+      }
+      this.vadBacklog++;
+      const push = this.vadChain.then(async (): Promise<void> => {
         let transitions: VadTransition[] = [];
         try {
           transitions = await vad.pushPcm(chunk);
@@ -943,6 +1003,9 @@ export class VoiceCallSession {
         }
         for (const transition of transitions) this.handleVadTransition(transition);
       });
+      const settled = push.finally(() => {
+        this.vadBacklog = Math.max(0, this.vadBacklog - 1);
+      });
       // In-process WASM VAD runs on the event-loop thread. A queued chain of
       // promises resolving through WASM inference can starve timers and I/O
       // (including the semantic endpoint timer and provider responses); yield
@@ -951,8 +1014,8 @@ export class VoiceCallSession {
       // per chunk throttles VAD under heavy isolation CPU load and lets the
       // audio queue fall behind realtime (dropping late utterances on hangup).
       const paced = vad.inProcess
-        ? push.then(() => new Promise<void>((resolve) => setImmediate(resolve)))
-        : push;
+        ? settled.then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+        : settled;
       this.vadChain = paced.catch((err) => {
         this.logger?.warn?.('voice server VAD push failed', err);
         this.metrics.recordError('vad_error');
@@ -1010,9 +1073,9 @@ export class VoiceCallSession {
     this.ttsQueue.setSampleRate(ttsSampleRate);
     this.ttsVoice = validation.voice ?? this.deps.config.tts?.voice;
     this.ttsQueue.setVoice(this.ttsVoice);
-    // Load already-cached clips synchronously before any live synthesis so a
-    // warm cache never opens a TTS connection for a filler on this call.
-    this.loadCachedFillers();
+    // Load already-cached clips in the background before any live synthesis
+    // so a warm cache never opens a TTS connection for a filler on this call.
+    this.fillerCacheLoadPromise = this.loadCachedFillers();
 
     const callbacks: StreamingSTTCallbacks = {
       onPartial: (text) => this.onSttPartial(text),
@@ -1123,32 +1186,29 @@ export class VoiceCallSession {
     this.pttActive = false;
     this.latestSttPartial = '';
     this.metrics.inc('callsStarted');
-    if (this.vadSession) {
+    // VAD worker reset/setMode are worker RPCs; run them alongside the
+    // provider STT handshake so click-to-ready pays one worst-case latency
+    // instead of a serial sum.
+    const vadReadyPromise = (async (): Promise<void> => {
+      const vad = this.vadSession;
+      if (!vad) return;
       try {
-        await this.vadSession.reset?.();
-        if (this.disposed) {
-          closePendingStt();
-          return;
-        }
-        await this.vadSession.setMode?.('normal');
-        if (this.disposed) {
-          closePendingStt();
-          return;
-        }
+        await vad.reset?.();
+        if (this.disposed) return;
+        await vad.setMode?.('normal');
       } catch (err) {
         this.logger?.warn?.('voice server VAD reset failed', err);
       }
-    }
-    if (this.disposed) {
-      closePendingStt();
-      return;
-    }
+    })();
 
     let session: StreamingSTTSession;
     try {
       sttAwaitOwned = true;
-      session = await sttOpenPromise;
+      [session] = await Promise.all([sttOpenPromise, vadReadyPromise]);
     } catch (err) {
+      // Let the concurrent VAD reset/setMode settle before dispose closes the
+      // VAD session (it never rejects; failures are logged inside).
+      await vadReadyPromise.catch(() => undefined);
       this.logger?.error?.('voice STT open failed', err);
       if (!this.disposed) {
         this.sendError('asr_error', errorMessage(err) || this.copy.asrError, false);
@@ -1181,8 +1241,9 @@ export class VoiceCallSession {
       this.deps.config.output.filler.maxPerTurn > 0 &&
       this.deps.config.latency?.prewarmFillers !== false
     ) {
-      // Warm one cached clip per filler category in the background so the
-      // first thinking/tool/progress/retry filler does not pay a TTS handshake.
+      // Warm the two most likely filler categories (thinking when enabled,
+      // then the first enabled tool key) so the first filler does not pay a
+      // TTS handshake without opening a dozen sockets on every call.
       this.trackDetached(this.prewarmFillers());
     }
   }
@@ -1245,19 +1306,22 @@ export class VoiceCallSession {
 
   /**
    * Load every cached catalog phrase of the enabled filler categories from disk
-   * into the call's memory cache (bounded per key by the cache API). Corrupt/read
-   * failures are ignored (and corrupt files removed by the cache); missing keys
-   * stay absent for prewarm/live synthesis.
+   * into the call's memory cache (bounded per key by the cache API). Runs in
+   * the background at call start; corrupt/read failures are ignored (and
+   * corrupt files removed by the cache) while missing keys stay absent for
+   * prewarm/live synthesis. `getCachedFiller` keeps a synchronous fallback.
    */
-  private loadCachedFillers(): void {
+  private async loadCachedFillers(): Promise<void> {
     if (!this.fillerCacheEligible()) return;
     const lang = this.deps.config.language;
     const catalog = FILLER_CATALOG[resolveFillerLanguage(lang)];
     for (const key of this.enabledFillerKeys()) {
+      if (this.disposed) return;
       try {
         const phrases = catalog[key] ?? [];
         const inputs = phrases.map((text) => this.fillerClipKey(text));
-        for (const entry of this.fillerCache.loadMany(inputs)) {
+        for (const entry of await this.fillerCache.loadManyAsync(inputs)) {
+          if (this.disposed) return;
           this.fillerAudioCache.set(entry.cacheKey, entry.pcm);
         }
       } catch (err) {
@@ -1290,21 +1354,37 @@ export class VoiceCallSession {
   private async prewarmFillers(): Promise<void> {
     if (this.fillerPrewarmStarted || this.disposed) return;
     this.fillerPrewarmStarted = true;
+    // The disk preload runs concurrently with the ready handshake; wait for it
+    // so a warm cache counts as a hit and prewarm never re-synthesizes a clip
+    // the async loader is about to place in memory.
+    try {
+      await this.fillerCacheLoadPromise;
+    } catch {
+      // loadCachedFillers logs per-key failures and never rejects.
+    }
+    if (this.disposed) return;
     const lang = this.deps.config.language;
-    for (const key of this.enabledFillerKeys()) {
-      if (this.disposed) return;
-      // Prewarm the first missing catalog phrase per filler key
-      // (thinking/tool_*/progress/retry): enough to cover every category without
-      // opening a dozen TTS sockets on every call. Other cached phrases are
-      // loaded above, and any rotated variant synthesized live once is persisted
-      // for later calls/calls (see handleSynthesizedFiller).
-      const text = selectFiller(lang, key);
+    // Only the two most likely categories are prewarmed: thinking (when
+    // enabled) and the first enabled tool key, or the first two enabled keys
+    // when thinking is off. Other rotated phrases are cached on first live
+    // synthesis (see handleSynthesizedFiller).
+    const keys = this.enabledFillerKeys().slice(0, 2);
+    for (const key of keys) {
+      if (this.disposed || this.fillerPrewarmCancelled) return;
+      // Match the scheduler's rotation cursor so the prewarmed clip is the
+      // phrase this call will actually play first.
+      const text = selectFiller(lang, key, undefined, this.deps.fillerSeed);
       if (!text) continue;
       const input = this.fillerClipKey(text);
       const cacheKey = this.fillerCache.cacheKey(input);
       if (this.fillerAudioCache.has(cacheKey)) continue;
       await this.prewarmOneFiller(text, input, cacheKey);
     }
+  }
+
+  /** Stop queued filler prewarm work at turn start (in-progress clip finishes). */
+  private cancelFillerPrewarm(): void {
+    this.fillerPrewarmCancelled = true;
   }
 
   private async prewarmOneFiller(
@@ -1412,6 +1492,12 @@ export class VoiceCallSession {
     this.touchActivity();
     const changed = text !== this.latestSttPartial;
     this.latestSttPartial = text;
+    if (this.awaitingSttFinal && !this.serverSttOpen && !this.inputRecording) {
+      // Late partial for the utterance whose provider final is still pending:
+      // keep the salvage snapshot fresh (a new utterance stops updating it).
+      const trimmed = text.trim();
+      if (trimmed) this.awaitingFinalFallbackText = trimmed;
+    }
     if (changed) {
       this.metrics.inc('asrPartials');
       this.maybePrefetch(text);
@@ -1637,7 +1723,21 @@ export class VoiceCallSession {
 
   private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
     if (this.disposed || !this.started) return;
+    if (this.suppressNextProviderFinal) {
+      if (this.serverSttOpen || this.inputRecording || this.pttActive) {
+        // A new utterance is open; its final is not the salvaged one's duplicate.
+        this.suppressNextProviderFinal = false;
+      } else {
+        this.logger?.debug?.('voice ignoring late provider final after partial salvage', {
+          utteranceId: meta?.utteranceId,
+        });
+        return;
+      }
+    }
     const incoming = (text ?? '').trim();
+    // The provider final arrived (or a held PTT final): the awaiting-final
+    // watchdog/fallback for this utterance is done.
+    this.clearAwaitingFinal();
 
     // PTT held: the provider emitted an endpoint/final while the user is still
     // holding the talk button. Push-to-talk commits only on release (ptt.end);
@@ -1683,6 +1783,7 @@ export class VoiceCallSession {
     const normalizedFinal = normalizeSpeculativeText(finalText);
     const speculative = this.speculativeTurn;
     if (!finalText) {
+      this.cancelPendingBargeIn('empty_final');
       this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
@@ -1699,6 +1800,7 @@ export class VoiceCallSession {
       !this.pendingApproval &&
       !this.pendingQuestion
     ) {
+      this.cancelPendingBargeIn('particle_final');
       this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
@@ -1748,7 +1850,67 @@ export class VoiceCallSession {
       this.fireDispose('stt_open_failed');
       return;
     }
+    // The utterance already called endUtterance(); a non-initial runtime error
+    // (resilient reconnect in progress, dropped task) would otherwise lose its
+    // final silently. Route the last partial as the final exactly once.
+    if (this.awaitingSttFinal && this.salvageAwaitingFinal('stt_error')) return;
     this.sendError('asr_error', this.copy.asrError, true);
+  }
+
+  /** Arm the bounded wait for the provider final of an ended utterance. */
+  private armAwaitingFinal(): void {
+    this.clearAwaitingFinal();
+    this.awaitingSttFinal = true;
+    this.awaitingFinalFallbackText = this.latestSttPartial.trim();
+    if (!(STT_FINAL_WATCHDOG_MS > 0)) return;
+    const timer = setTimeout(() => {
+      if (this.awaitingFinalTimer !== timer) return;
+      this.awaitingFinalTimer = undefined;
+      if (this.disposed || !this.awaitingSttFinal) return;
+      this.salvageAwaitingFinal('final_timeout');
+    }, STT_FINAL_WATCHDOG_MS);
+    timer.unref?.();
+    this.awaitingFinalTimer = timer;
+  }
+
+  private clearAwaitingFinal(): void {
+    this.awaitingSttFinal = false;
+    this.awaitingFinalFallbackText = '';
+    if (this.awaitingFinalTimer) {
+      clearTimeout(this.awaitingFinalTimer);
+      this.awaitingFinalTimer = undefined;
+    }
+  }
+
+  /**
+   * The provider final never arrived (runtime error or watchdog): route the
+   * last captured partial as the final once, then clear awaiting state. Returns
+   * false when there is no partial to salvage.
+   */
+  private salvageAwaitingFinal(reason: 'stt_error' | 'final_timeout'): boolean {
+    if (!this.awaitingSttFinal) return false;
+    const fallback = (this.awaitingFinalFallbackText || this.latestSttPartial).trim();
+    this.clearAwaitingFinal();
+    if (fallback) {
+      this.metrics.inc('asrFallbacks');
+      this.logger?.warn?.('voice STT final missing; routing last partial as final', {
+        reason,
+        chars: fallback.length,
+      });
+      this.onSttFinal(fallback);
+      // A resilient wrapper may still deliver the recovered provider final
+      // for this same utterance; never route it as a second turn/steer.
+      this.suppressNextProviderFinal = true;
+      return true;
+    }
+    this.latestSttPartial = '';
+    this.lastPrefetchText = '';
+    this.suppressTurnSpeech = false;
+    this.logger?.warn?.('voice STT final missing with no partial to salvage', { reason });
+    if (!this.currentTurn && !this.speculativeTurn && this.state !== 'speaking') {
+      this.setState('listening');
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -1764,8 +1926,8 @@ export class VoiceCallSession {
       this.metrics.inc('vadSpeechStarts');
       this.touchActivity();
       const alreadyOpen = this.serverSttOpen || this.pttActive;
-      if (this.state === 'speaking' && !this.pttActive) {
-        this.vadTransitions.bargeIns++;
+      if (!this.pttActive && this.hasInterruptibleActivity()) {
+        if (!this.pendingBargeIn) this.vadTransitions.bargeIns++;
         this.handleBargeIn('server_vad');
       }
       if (this.muted) return;
@@ -1796,6 +1958,10 @@ export class VoiceCallSession {
   private beginServerUtterance(source: 'server-vad' | 'ptt', transition?: VadTransition): void {
     if (!this.sttSession || this.disposed || this.muted) return;
     if (!this.serverSttOpen) {
+      // A new utterance owns its own final: a previous utterance's salvage
+      // timer must never fire into this one (it would consume its audio/timer).
+      this.clearAwaitingFinal();
+      this.suppressNextProviderFinal = false;
       this.latestSttPartial = '';
       this.lastPrefetchText = '';
       this.resetSpeculativePartialProgress();
@@ -1997,6 +2163,7 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     try {
       this.sttSession?.endUtterance();
+      if (this.sttSession) this.armAwaitingFinal();
     } catch (err) {
       this.logger?.warn?.('voice STT endUtterance failed', err);
       this.metrics.recordError('asr_end_failed');
@@ -2045,6 +2212,9 @@ export class VoiceCallSession {
     this.pttCount++;
     this.metrics.inc('pttUtterances');
     this.touchActivity();
+    // A previous utterance's awaited-final salvage must not fire into this PTT
+    // utterance and consume its capture/timer.
+    this.clearAwaitingFinal();
     // Discard any normal/VAD utterance timer armed before the hold: free talk
     // may already have serverSttOpen plus a 60s timer running. Without this,
     // armUtteranceTimer() below no-ops on the existing timer and the held PTT
@@ -2056,7 +2226,8 @@ export class VoiceCallSession {
       serverVad: this.serverVadActive,
       state: this.state,
     });
-    if (this.state === 'speaking') this.handleBargeIn('ptt');
+    if (this.pendingBargeIn) this.commitPendingBargeIn('ptt');
+    else if (this.state === 'speaking') this.startImmediateBargeIn('ptt');
     this.clearSemanticEndpointTimer();
     if (this.serverVadActive) {
       if (!this.serverSttOpen) this.beginServerUtterance('ptt');
@@ -2114,6 +2285,7 @@ export class VoiceCallSession {
       } catch (err) {
         this.logger?.warn?.('voice STT cancel on transport reset failed', err);
       }
+      this.clearAwaitingFinal();
       this.clearUtteranceTimer();
       this.utteranceStartedAt = undefined;
       this.resetInputCapture();
@@ -2149,6 +2321,7 @@ export class VoiceCallSession {
     if (this.disposed || !this.sttSession) return;
     try {
       this.sttSession.endUtterance();
+      this.armAwaitingFinal();
     } catch (err) {
       this.logger?.warn?.('voice STT endUtterance failed', err);
       this.sendError('asr_error', this.copy.asrError, true);
@@ -2159,21 +2332,131 @@ export class VoiceCallSession {
   // Barge-in / mute / state helpers
   // -------------------------------------------------------------------------
 
+  private hasInterruptibleActivity(): boolean {
+    return Boolean(
+      this.currentTurn ||
+      this.state === 'speaking' ||
+      this.ttsQueue.isActive() ||
+      this.speculativeTurn,
+    );
+  }
+
+  /**
+   * Two-phase barge-in, phase 1: record the interruption and pause TTS output
+   * while the transcript is assessed. The reply stays intact so a rejected
+   * false interruption can resume it (`barge_in.hold` -> `barge_in.cancel`).
+   * Nothing is flushed, splitter-reset or suppressed until the interruption is
+   * accepted.
+   */
   private handleBargeIn(trigger: string): void {
     if (this.disposed) return;
+    if (this.pendingBargeIn) return;
+    if (!this.hasInterruptibleActivity()) return;
+    const now = Date.now();
     this.bargeInCount++;
-    this.lastBargeInAt = Date.now();
-    this.lastCaption = undefined;
+    this.lastBargeInAt = now;
     // A barge-in while the turn is still running or during the TTS tail after
     // the turn finished both start a false-interruption window.
-    this.bargeInDuringTurn = Boolean(this.currentTurn) || this.state === 'speaking';
+    this.bargeInDuringTurn =
+      Boolean(this.currentTurn) || this.state === 'speaking' || this.ttsQueue.isActive();
+    this.metrics.inc('bargeIns');
+    this.logger?.debug?.('voice barge-in hold', { trigger });
+    this.ttsQueue.pauseForBargeIn();
+    this.sendJson({ type: 'barge_in.hold' });
+    const timer = setTimeout(() => {
+      if (this.pendingBargeIn?.timer !== timer) return;
+      this.pendingBargeIn = undefined;
+      const deferredIdle = this.deferredQueueIdle;
+      this.deferredQueueIdle = false;
+      this.bargeInFlushApplied = false;
+      this.bargeInDuringTurn = false;
+      this.logger?.warn?.('voice pending barge-in timed out; resuming reply', { trigger });
+      this.ttsQueue.resumeFromBargeIn();
+      if (this.started && !this.disposed) this.sendJson({ type: 'barge_in.cancel' });
+      if (deferredIdle && this.state === 'speaking' && !this.ttsQueue.isActive()) {
+        this.handleQueueIdle();
+      }
+    }, BARGE_IN_HOLD_TIMEOUT_MS);
+    timer.unref?.();
+    this.pendingBargeIn = { trigger, startedAt: now, timer };
+  }
+
+  /**
+   * Phase 2 (accepted): clear the hold and drop the interrupted reply so the
+   * accepted steer/new turn owns playback and the old turn's remaining text.
+   */
+  private commitPendingBargeIn(trigger: string): boolean {
+    const pending = this.pendingBargeIn;
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingBargeIn = undefined;
+    this.deferredQueueIdle = false;
+    this.lastCaption = undefined;
+    this.logger?.debug?.('voice pending barge-in committed', {
+      trigger,
+      source: pending.trigger,
+      holdMs: Date.now() - pending.startedAt,
+    });
+    this.policy.onBargeIn();
+    this.ttsQueue.flush();
+    this.bargeInFlushApplied = true;
     // Mid-turn: silence the old turn's remaining text deltas until the new
     // utterance is routed (steer/new turn) or rejected as a backchannel.
     this.suppressTurnSpeech = Boolean(this.currentTurn);
+    this.setState('listening');
+    return true;
+  }
+
+  /** Phase 2 (rejected/cancelled): resume the paused interrupted reply. */
+  private cancelPendingBargeIn(reason: string): void {
+    // A cancelled/rejected hold never committed the interrupted reply's flush,
+    // and any older committed flag must not leak into a later turn route.
+    this.bargeInFlushApplied = false;
+    const pending = this.pendingBargeIn;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingBargeIn = undefined;
+    this.bargeInFlushApplied = false;
+    this.logger?.debug?.('voice pending barge-in cancelled', {
+      trigger: pending.trigger,
+      reason,
+      holdMs: Date.now() - pending.startedAt,
+    });
+    this.ttsQueue.resumeFromBargeIn();
+    if (this.started && !this.disposed) this.sendJson({ type: 'barge_in.cancel' });
+    if (this.deferredQueueIdle) {
+      this.deferredQueueIdle = false;
+      if (this.state === 'speaking' && !this.ttsQueue.isActive()) this.handleQueueIdle();
+    }
+  }
+
+  /** Drop a pending hold without touching TTS (a flush/dispose follows). */
+  private clearPendingBargeIn(reason: string): void {
+    this.bargeInFlushApplied = false;
+    const pending = this.pendingBargeIn;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingBargeIn = undefined;
+    this.deferredQueueIdle = false;
+    this.bargeInFlushApplied = false;
+    this.logger?.debug?.('voice pending barge-in cleared', { trigger: pending.trigger, reason });
+  }
+
+  /** Immediate single-phase barge-in (PTT start owns an explicit onset). */
+  private startImmediateBargeIn(trigger: string): void {
+    if (this.disposed) return;
+    this.clearPendingBargeIn('immediate');
+    this.bargeInCount++;
+    this.lastBargeInAt = Date.now();
+    this.lastCaption = undefined;
+    this.bargeInDuringTurn =
+      Boolean(this.currentTurn) || this.state === 'speaking' || this.ttsQueue.isActive();
     this.metrics.inc('bargeIns');
     this.logger?.debug?.('voice barge-in', { trigger });
     this.policy.onBargeIn();
     this.ttsQueue.flush();
+    this.bargeInFlushApplied = true;
+    this.suppressTurnSpeech = Boolean(this.currentTurn);
     this.setState('listening');
     // barge-in never aborts the Agent turn; it only stops playback.
   }
@@ -2194,6 +2477,9 @@ export class VoiceCallSession {
     const changed = this.muted !== next;
     this.muted = next;
     if (next && changed) {
+      this.cancelPendingBargeIn('mute');
+      this.clearAwaitingFinal();
+      this.suppressNextProviderFinal = false;
       this.resetSpeculativePartialProgress();
       const spec = this.speculativeTurn;
       // Serialize with the route chain so a final arriving right after mute
@@ -2324,7 +2610,12 @@ export class VoiceCallSession {
     if (current) {
       if (opts.adopt && current === opts.speculative) {
         const adopted = await this.adoptSpeculativeTurn(current, text, meta.audio);
-        if (adopted) return;
+        if (adopted) {
+          // The final confirmed the speculative turn itself; a barge-in hold
+          // recorded for its onset is not an interruption of an audible reply.
+          this.cancelPendingBargeIn('speculative_adopted');
+          return;
+        }
         if (this.disposed) return;
       } else {
         await this.discardSpeculativeTurn(current);
@@ -2333,12 +2624,16 @@ export class VoiceCallSession {
     }
     if (this.disposed) return;
     const trimmed = text.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      this.cancelPendingBargeIn('empty_route');
+      return;
+    }
     if (discardedSpeculative) {
       if (STOP_INTENT_RE.test(trimmed)) {
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
         this.bargeInDuringTurn = false;
+        this.clearPendingBargeIn('stop');
         this.ttsQueue.flush();
         this.setState('listening');
         this.armIdleTimer();
@@ -2355,6 +2650,7 @@ export class VoiceCallSession {
           await this.routeTranscript(trimmed, utteranceId, meta);
           return;
         }
+        this.cancelPendingBargeIn('backchannel');
         this.setState('listening');
         this.armIdleTimer();
         return;
@@ -2390,7 +2686,7 @@ export class VoiceCallSession {
     }
     const handle = spec.handle;
     spec.phase = 'adopting';
-    if (audio) await this.saveHistoryAudio('user', spec.turnKey, audio);
+    this.scheduleSaveHistoryAudio('user', spec.turnKey, audio);
     if (this.disposed) return false;
     let confirmed: boolean | void = undefined;
     try {
@@ -2412,6 +2708,7 @@ export class VoiceCallSession {
     spec.phase = 'adopted';
     this.speculativeTurn = undefined;
     this.suppressTurnSpeech = false;
+    this.cancelFillerPrewarm();
     this.currentTurn = {
       turnId: handle.turnId,
       utteranceId: spec.utteranceId,
@@ -2470,6 +2767,8 @@ export class VoiceCallSession {
     if (this.disposed) return;
     const trimmed = text.trim();
     if (!trimmed) {
+      this.cancelPendingBargeIn('empty_route');
+      this.bargeInFlushApplied = false;
       this.suppressTurnSpeech = false;
       return;
     }
@@ -2493,6 +2792,10 @@ export class VoiceCallSession {
     }
     if (control === 'mute' || control === 'unmute') {
       const nextMuted = control === 'mute';
+      // A control command is not a steer/new turn: cancel any pending hold so
+      // the interrupted reply resumes (mute flushes it right below).
+      this.cancelPendingBargeIn('control');
+      this.bargeInFlushApplied = false;
       this.suppressTurnSpeech = false;
       this.setMutedState(nextMuted, true);
       if (nextMuted) this.ttsQueue.flush();
@@ -2524,6 +2827,8 @@ export class VoiceCallSession {
       this.pendingQuestion = undefined;
       this.bargeInDuringTurn = false;
       this.suppressTurnSpeech = false;
+      this.clearPendingBargeIn('stop');
+      this.bargeInFlushApplied = false;
       this.ttsQueue.flush();
       this.setState('listening');
       this.armIdleTimer();
@@ -2537,6 +2842,8 @@ export class VoiceCallSession {
       this.pendingApproval &&
       (APPROVAL_CONSENT_RE.test(trimmed) || isBackchannel(trimmed, language))
     ) {
+      this.cancelPendingBargeIn('approval_reminder');
+      this.bargeInFlushApplied = false;
       this.suppressTurnSpeech = false;
       this.speakSystemNotice(this.copy.approvalReminder);
       return;
@@ -2544,6 +2851,8 @@ export class VoiceCallSession {
 
     const answerMode = this.deps.config.output.answerQuestionsByVoice;
     if (this.pendingQuestion && answerMode !== 'off') {
+      this.cancelPendingBargeIn('question_answer');
+      this.bargeInFlushApplied = false;
       this.suppressTurnSpeech = false;
       await this.handlePendingQuestionAnswer(trimmed);
       return;
@@ -2576,6 +2885,8 @@ export class VoiceCallSession {
         backgroundLikely: assessment.backgroundLikely,
       };
       if (!assessment.accepted) {
+        this.cancelPendingBargeIn('rejected');
+        this.bargeInFlushApplied = false;
         this.noteFalseInterruption();
         this.bargeInDuringTurn = false;
         // A false interruption (backchannel/filler) must not mute the rest of
@@ -2611,11 +2922,20 @@ export class VoiceCallSession {
         reason: 'accepted',
         ...sampleBase,
       });
+      // Accepted interruption: commit the hold (reset splitter/filler state,
+      // flush old TTS, suppress remaining old-turn text until routed).
+      this.commitPendingBargeIn('accepted');
     }
+
+    // The accepted barge-in route (or an immediate PTT barge-in) already
+    // flushed the old reply; do not emit a duplicate audio.flush while the
+    // canceled pump is still settling.
+    const skipBargeInFlush = this.bargeInFlushApplied;
+    this.bargeInFlushApplied = false;
 
     if (active) {
       const clientMsgId = voiceTurnKey(this.deps.callId, utteranceId);
-      await this.saveHistoryAudio('user', clientMsgId, meta.audio);
+      this.scheduleSaveHistoryAudio('user', clientMsgId, meta.audio);
       const steerMetadata = this.voiceMessageMetadata(utteranceId, meta.durationMs);
       let steered = false;
       try {
@@ -2651,8 +2971,13 @@ export class VoiceCallSession {
       this.suppressTurnSpeech = false;
       // The accepted new input interrupts any previous reply audio still
       // playing (typed steers never sent a barge_in).
-      if (this.ttsQueue.isActive() || this.state === 'speaking') this.ttsQueue.flush();
-      if (this.state === 'listening') this.setState('thinking');
+      if (!skipBargeInFlush && (this.ttsQueue.isActive() || this.state === 'speaking')) {
+        this.ttsQueue.flush();
+      }
+      // The steered turn keeps streaming into a fresh answer run; pre-open its
+      // TTS connection while the steer is acknowledged/processed.
+      this.ttsQueue.prewarm();
+      if (this.state === 'listening' || this.state === 'speaking') this.setState('thinking');
       this.armIdleTimer();
       return;
     }
@@ -2661,10 +2986,11 @@ export class VoiceCallSession {
     // false-interruption window so backchannels in the new turn are judged on
     // their own turn, not against the previous barge-in timestamp.
     this.bargeInDuringTurn = false;
-    await this.startAgentTurn(trimmed, utteranceId, meta);
+    await this.startAgentTurn(trimmed, utteranceId, meta, skipBargeInFlush);
   }
 
   private activeOrPendingBargeIn(): boolean {
+    if (this.pendingBargeIn) return true;
     if (!this.bargeInDuringTurn) return false;
     const windowMs = this.deps.config.turnDetection.falseInterruptionTimeoutMs;
     return this.lastBargeInAt > 0 && Date.now() - this.lastBargeInAt <= windowMs;
@@ -2704,6 +3030,7 @@ export class VoiceCallSession {
     transcript: string,
     utteranceId: string,
     meta: { source: 'stt' | 'text'; durationMs?: number; audio?: CapturedInputAudio },
+    skipBargeInFlush = false,
   ): Promise<void> {
     if (this.disposed) return;
     if (this.currentTurn) {
@@ -2711,13 +3038,20 @@ export class VoiceCallSession {
       return;
     }
     this.suppressTurnSpeech = false;
+    this.cancelFillerPrewarm();
     // A new turn's reply interrupts the previous reply: flush any still-queued
     // or streaming old TTS and tell the client to drop its buffered tail.
-    if (this.ttsQueue.isActive() || this.state === 'speaking') this.ttsQueue.flush();
+    if (!skipBargeInFlush && (this.ttsQueue.isActive() || this.state === 'speaking')) {
+      this.ttsQueue.flush();
+    }
+    // Open the answer TTS handshake now so it overlaps LLM TTFT instead of
+    // serializing after the first clause (L1).
+    this.ttsQueue.prewarm();
     const turnKey = voiceTurnKey(this.deps.callId, utteranceId);
-    // Persist the user's clip before the turn starts so the user row's
-    // `voiceTurnId` resolves immediately when history is fetched.
-    await this.saveHistoryAudio('user', turnKey, meta.audio);
+    // Persist the user's clip off the turn-start critical path: the WAV encode
+    // is synchronous and can take tens of ms for long clips. The deferred save
+    // still logs failures and fires `onAudioSaved` when it completes.
+    this.scheduleSaveHistoryAudio('user', turnKey, meta.audio);
     if (this.disposed) return;
     this.clearIdleTimer();
     this.turnStartTs = Date.now();
@@ -2918,6 +3252,7 @@ export class VoiceCallSession {
     // the open answer stream synchronously before we close its text source.
     if (evt.type === 'done' || evt.type === 'aborted' || evt.type === 'error') {
       this.ttsQueue.endAnswer();
+      this.ttsQueue.cancelPrewarm();
     }
 
     switch (evt.type) {
@@ -2925,7 +3260,11 @@ export class VoiceCallSession {
         // A new turn starts a new answer run; close any previous run so the
         // old reply's text cannot merge into the new reply's TTS stream.
         this.suppressTurnSpeech = false;
+        this.cancelFillerPrewarm();
         this.ttsQueue.endAnswer();
+        // Overlap the TTS handshake with the first LLM token (idempotent if
+        // startAgentTurn already pre-opened this turn's answer stream).
+        this.ttsQueue.prewarm();
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
         this.lastCaption = undefined;
@@ -2975,6 +3314,7 @@ export class VoiceCallSession {
         this.pendingApproval = undefined;
         this.pendingQuestion = undefined;
         this.suppressTurnSpeech = false;
+        this.clearPendingBargeIn('turn_aborted');
         this.ttsQueue.flush();
         this.setState('listening');
         break;
@@ -2985,6 +3325,7 @@ export class VoiceCallSession {
           this.pendingApproval = undefined;
           this.pendingQuestion = undefined;
           this.suppressTurnSpeech = false;
+          this.clearPendingBargeIn('turn_aborted');
           this.ttsQueue.flush();
           this.setState('listening');
         }
@@ -3043,6 +3384,12 @@ export class VoiceCallSession {
 
   private handleQueueIdle(): void {
     if (this.disposed) return;
+    if (this.pendingBargeIn) {
+      // The hold paused TTS output; decide idle only after the interruption is
+      // committed/cancelled instead of letting the paused call end early.
+      this.deferredQueueIdle = true;
+      return;
+    }
     if (this.state !== 'speaking') return;
     if (this.pendingApproval || this.pendingQuestion) {
       this.setState('waiting_user');
@@ -3067,6 +3414,9 @@ export class VoiceCallSession {
 
   private handlePlaybackIdle(segmentId?: string): void {
     if (this.disposed) return;
+    // While a barge-in hold is pending the client may have paused playback and
+    // reported idle; that does not mean the interrupted reply has drained.
+    if (this.pendingBargeIn) return;
     // Ignore a stale idle from an earlier segment: it raced with the start of
     // a newer reply and must not mark the new reply as audibly drained.
     if (
@@ -3081,9 +3431,10 @@ export class VoiceCallSession {
   }
 
   private finishQueueIdle(): void {
+    if (this.disposed) return;
+    if (this.pendingBargeIn) return;
     this.clearPlaybackIdleWait();
     this.playbackIdleReceived = false;
-    if (this.disposed) return;
     if (this.state !== 'speaking') return;
     if (this.pendingApproval || this.pendingQuestion) {
       this.setState('waiting_user');
@@ -3253,6 +3604,10 @@ export class VoiceCallSession {
 
   private beginInputUtterance(tailOnly = false): Buffer[] {
     if (this.inputRecording) return [];
+    // New utterance: drop any previous utterance's awaited-final watchdog so
+    // it cannot fire mid-utterance and consume this utterance's capture/timer.
+    this.clearAwaitingFinal();
+    this.suppressNextProviderFinal = false;
     this.resetSpeculativePartialProgress();
     this.utteranceStartedAt = Date.now();
     this.inputRecording = true;
@@ -3382,6 +3737,25 @@ export class VoiceCallSession {
         sampleRate: capture.sampleRate,
       }),
     );
+  }
+
+  private scheduleSaveHistoryAudio(
+    role: VoiceAudioRole,
+    turnId: string,
+    clip?: { pcm16le: Buffer; sampleRate: number },
+  ): void {
+    if (!this.deps.audioHistory || !clip || clip.pcm16le.length < 2) return;
+    const task = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        // saveHistoryAudio never throws; resolve either way so the tracked
+        // detached task always settles and errors are logged there.
+        this.saveHistoryAudio(role, turnId, clip).then(
+          () => resolve(),
+          () => resolve(),
+        );
+      });
+    });
+    this.trackDetached(task);
   }
 
   private async saveHistoryAudio(
@@ -3550,6 +3924,10 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     this.clearSemanticEndpointTimer();
     this.clearPlaybackIdleWait();
+    this.clearPendingBargeIn('dispose');
+    this.clearAwaitingFinal();
+    this.suppressNextProviderFinal = false;
+    this.fillerPrewarmCancelled = true;
     this.suppressTurnSpeech = false;
     this.resetSpeculativePartialProgress();
     const speculative = this.speculativeTurn;
@@ -3591,7 +3969,7 @@ export class VoiceCallSession {
         this.logger?.warn?.('voice isolation stats failed', err);
       }
       try {
-        await isolation.close();
+        await this.closeIsolationWithTimeout(isolation);
       } catch (err) {
         this.logger?.warn?.('voice isolation close failed', err);
       }
@@ -3650,6 +4028,38 @@ export class VoiceCallSession {
 
     await Promise.allSettled([...this.routeTasks]);
     this.logSummary(reason);
+  }
+
+  /**
+   * `isolation.close()` waits on its input consumer, which can stall on an SDK
+   * that never finishes after input close. Bound the wait so hangup/dispose is
+   * never blocked; Promise.race attaches handlers so a late rejection is not
+   * unhandled.
+   */
+  private async closeIsolationWithTimeout(
+    isolation: AudioIsolationSession,
+    timeoutMs: number = ISOLATION_CLOSE_TIMEOUT_MS,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      const outcome = await Promise.race([
+        Promise.resolve()
+          .then(() => isolation.close())
+          .then(() => 'closed' as const),
+        timeout,
+      ]);
+      if (outcome === 'timeout') {
+        this.logger?.warn?.('voice isolation close timed out; continuing dispose', {
+          timeoutMs,
+        });
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async safeIsTurnActive(): Promise<boolean> {
@@ -3733,6 +4143,7 @@ export class VoiceCallSession {
       pttCount: this.pttCount,
       vadStats: this.vadStats,
       isolationStats: this.isolationStats,
+      vadBacklogDrops: this.vadBacklogDrops,
     };
     this.metrics.inc('callsEnded');
     if (this.errorCodes.length > 0) this.metrics.inc('callsFailed');

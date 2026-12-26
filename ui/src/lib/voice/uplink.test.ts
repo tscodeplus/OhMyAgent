@@ -21,25 +21,26 @@ describe('VoiceUplinkGate', () => {
     for (let i = 1; i <= 5; i++) {
       expect(gate.acceptFrame(frame(i), true)).toBe(false);
     }
-    expect(gate.isStreaming).toBe(false);
-    expect(gate.bufferedFrameCount).toBe(3);
-
     expect(gate.beginUtterance()).toEqual([frame(3), frame(4), frame(5)]);
-    expect(gate.isStreaming).toBe(true);
-    expect(gate.bufferedFrameCount).toBe(0);
     // A second onset (duplicate VAD transition) must not flush stale frames.
     expect(gate.beginUtterance()).toEqual([]);
+
+    // Leaving the utterance resumes buffering for the next onset.
+    gate.endUtterance();
+    expect(gate.acceptFrame(frame(6), true)).toBe(false);
+    expect(gate.beginUtterance()).toEqual([frame(6)]);
   });
 
   it('sends live frames immediately while streaming and drops them when not sendable', () => {
     const gate = new VoiceUplinkGate(2);
     gate.acceptFrame(frame(1), false);
-    gate.beginUtterance();
+    expect(gate.beginUtterance()).toEqual([frame(1)]);
 
     expect(gate.acceptFrame(frame(2), true)).toBe(true);
     expect(gate.acceptFrame(frame(3), false)).toBe(false);
-    expect(gate.bufferedFrameCount).toBe(0);
-    expect(gate.isStreaming).toBe(true);
+    // Dropped streaming frames are not retained in the pre-roll ring.
+    gate.endUtterance();
+    expect(gate.beginUtterance()).toEqual([]);
   });
 
   it('ends the utterance, discards preroll and resets for a new call', () => {
@@ -47,18 +48,15 @@ describe('VoiceUplinkGate', () => {
     gate.acceptFrame(frame(1), false);
     gate.beginUtterance();
     gate.endUtterance();
-    expect(gate.isStreaming).toBe(false);
 
     gate.acceptFrame(frame(2), false);
     gate.reset();
-    expect(gate.bufferedFrameCount).toBe(0);
     expect(gate.beginUtterance()).toEqual([]);
   });
 
   it('supports disabling the pre-roll (0 ms)', () => {
     const gate = new VoiceUplinkGate(prerollFrameCount(0));
     gate.acceptFrame(frame(1), true);
-    expect(gate.bufferedFrameCount).toBe(0);
     expect(gate.beginUtterance()).toEqual([]);
   });
 });

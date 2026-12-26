@@ -222,14 +222,16 @@ function sendErrorFrameAndClose(
   }
 }
 
-function toBuffer(data: unknown): Buffer {
+type RawVoiceMessageData = Buffer | ArrayBuffer | Buffer[] | ArrayBufferView | string;
+
+function toBuffer(data: RawVoiceMessageData): Buffer {
   if (Buffer.isBuffer(data)) return data;
-  if (Array.isArray(data)) return Buffer.concat(data as Buffer[]);
+  if (Array.isArray(data)) return Buffer.concat(data);
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   if (ArrayBuffer.isView(data)) {
     return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
   }
-  return Buffer.from(String(data));
+  return Buffer.from(data, 'utf8');
 }
 
 /** Validate the session row exists under the requested project (no cross-project injection). */
@@ -688,8 +690,10 @@ function wireVoiceSocket(ws: WebSocket, call: VoiceCallHandle, logger?: VoiceSer
   ws.on('message', (data, isBinary) => {
     if (!call.isCurrentSocket(ws as unknown as VoiceSocketLike)) return;
     if (isBinary) {
-      // Copy now: the frame is processed later on the ordered chain.
-      const frame = Buffer.from(toBuffer(data));
+      // ws delivers one immutable Buffer per message; the ordered chain only
+      // reads it, so pass it through without a second per-frame copy. RawData
+      // arrays/ArrayBuffers are normalized to a Buffer by toBuffer().
+      const frame = toBuffer(data);
       enqueue('binary', () => call.handleBinary(frame));
       return;
     }

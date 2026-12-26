@@ -39,6 +39,7 @@ interface SherpaLocalTTSDeps {
   sid: number;
   speed: number;
   text: AsyncIterable<string>;
+  signal?: AbortSignal;
 }
 
 export class SherpaLocalTTSProvider implements TTSProvider {
@@ -52,6 +53,8 @@ export class SherpaLocalTTSProvider implements TTSProvider {
 
   async synthesizeStream(text: AsyncIterable<string>, opts: TTSStreamOptions): Promise<TTSStream> {
     validateSherpaLocalTTSConfig(this.config);
+    const signal = (opts as TTSStreamOptions & { signal?: AbortSignal }).signal;
+    if (signal?.aborted) throw new Error('sherpa-local TTS stream aborted');
     const sampleRate = opts.sampleRate || this.config.sampleRate || DEFAULT_SAMPLE_RATE;
 
     // MeloTTS zh_en is single-speaker (sid 0). A numeric `sid` (or a numeric
@@ -71,6 +74,7 @@ export class SherpaLocalTTSProvider implements TTSProvider {
       sid,
       speed,
       text,
+      signal,
     });
   }
 }
@@ -87,7 +91,15 @@ class SherpaLocalTTSStream implements TTSStream {
     this.chunks = {
       [Symbol.asyncIterator]: () => {
         const source = deps.text[Symbol.asyncIterator]();
+        const signal = deps.signal;
         return (async function* (): AsyncGenerator<Buffer> {
+          const onAbort = (): void => {
+            self.cancel();
+          };
+          if (signal) {
+            if (signal.aborted) self.cancel();
+            else signal.addEventListener('abort', onAbort, { once: true });
+          }
           try {
             while (!isCanceled()) {
               const next = await source.next();
@@ -161,6 +173,7 @@ class SherpaLocalTTSStream implements TTSStream {
               }
             }
           } finally {
+            if (signal) signal.removeEventListener('abort', onAbort);
             if (isCanceled() && typeof source.return === 'function') {
               try {
                 await source.return();

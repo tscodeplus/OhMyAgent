@@ -26,17 +26,8 @@ describe('buildCallStartMessage', () => {
     expect(VOICE_OUTPUT_FORMAT.sampleRate).toBe(VOICE_OUTPUT_SAMPLE_RATE);
   });
 
-  it('passes an optional voice only when set', () => {
-    expect(buildCallStartMessage('alloy')).toMatchObject({ voice: 'alloy' });
-    expect(buildCallStartMessage('')).not.toHaveProperty('voice');
-  });
-
   it('echoes an optional reconnect callId on call.start', () => {
-    expect(buildCallStartMessage('alloy', 'call-1')).toMatchObject({
-      voice: 'alloy',
-      callId: 'call-1',
-    });
-    expect(buildCallStartMessage(undefined, 'call-1')).toMatchObject({ callId: 'call-1' });
+    expect(buildCallStartMessage('call-1')).toMatchObject({ callId: 'call-1' });
     expect(buildCallStartMessage()).not.toHaveProperty('callId');
   });
 });
@@ -110,6 +101,8 @@ describe('parseServerVoiceMessage', () => {
       ],
       [JSON.stringify({ type: 'audio.end', segmentId: 'seg1' }), 'audio.end'],
       [JSON.stringify({ type: 'audio.flush' }), 'audio.flush'],
+      [JSON.stringify({ type: 'barge_in.hold' }), 'barge_in.hold'],
+      [JSON.stringify({ type: 'barge_in.cancel' }), 'barge_in.cancel'],
       [JSON.stringify({ type: 'caption', text: 'hello', final: true }), 'caption'],
       [
         JSON.stringify({ type: 'error', code: 'asr_error', message: 'bad', recoverable: true }),
@@ -165,6 +158,18 @@ describe('parseServerVoiceMessage', () => {
   it('normalizes missing optional fields', () => {
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'audio.flush' }))).toEqual({
       type: 'audio.flush',
+    });
+    expect(
+      parseServerVoiceMessage(JSON.stringify({ type: 'audio.flush', segmentId: 's1' })),
+    ).toEqual({
+      type: 'audio.flush',
+      segmentId: 's1',
+    });
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'barge_in.hold' }))).toEqual({
+      type: 'barge_in.hold',
+    });
+    expect(parseServerVoiceMessage(JSON.stringify({ type: 'barge_in.cancel' }))).toEqual({
+      type: 'barge_in.cancel',
     });
     expect(parseServerVoiceMessage(JSON.stringify({ type: 'error', code: 'busy' }))).toEqual({
       type: 'error',

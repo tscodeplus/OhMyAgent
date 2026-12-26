@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
+  AudioIsolationDegradeReason,
   AudioIsolationProvider,
   AudioIsolationSession,
   AudioIsolationSessionOptions,
@@ -22,6 +23,14 @@ const SAMPLE_RATE = 16000;
 const DEFAULT_FOCUS_STRENGTH = 0.5;
 /** Bound the input queue to ~5 s of 16 kHz mono audio so stalled inference cannot grow memory unbounded. */
 const MAX_QUEUED_SAMPLES = SAMPLE_RATE * 5;
+/**
+ * Degrade early once model output falls ~2 frames (80 ms) behind the input so
+ * isolation latency stays bounded to the realtime path instead of waiting for
+ * the 5 s memory guard. The missing tail is spliced raw in input order.
+ */
+const MAX_BACKLOG_SAMPLES = Math.round((SAMPLE_RATE * 80) / 1000);
+/** Bound `close()` when an SDK stream ignores input closure and never settles. */
+const CLOSE_TIMEOUT_MS = 1000;
 /** Released raw input placeholder once a segment's model output is complete or spliced. */
 const EMPTY_PCM = Buffer.alloc(0);
 const DEFAULT_QUIET_BYPASS = true;
@@ -78,16 +87,18 @@ interface AlkoveStreamOptions {
   rate?: number;
 }
 
+interface AlkoveStreamPart {
+  audio?: Float32Array;
+  speech?: Array<{ start: number; end: number }>;
+}
+
 interface AlkoveModule {
   Alkove: {
     configure(config: { models?: Record<string, Uint8Array> }): void;
     stream(
       source: AsyncIterable<Float32Array>,
       options: AlkoveStreamOptions,
-    ): AsyncGenerator<{
-      audio?: Float32Array;
-      speech?: Array<{ start: number; end: number }>;
-    }>;
+    ): AsyncGenerator<AlkoveStreamPart>;
   };
 }
 
@@ -381,6 +392,8 @@ class AlkoveIsolationSession implements AudioIsolationSession {
   private seenNonQuiet = false;
   private closed = false;
   private degraded = false;
+  private degradeReason?: AudioIsolationDegradeReason;
+  private activeStream?: AsyncGenerator<AlkoveStreamPart>;
   private stats = {
     framesIn: 0,
     framesOut: 0,
@@ -433,6 +446,17 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       queuedFrames,
       queuedSamples,
       maxQueuedSamples: MAX_QUEUED_SAMPLES,
+    });
+    this.emitRawOrdered(frame);
+  }
+
+  private degradeBacklogAndEmitRaw(frame: Buffer, pendingSamples: number): void {
+    const pendingFrames = this.processedOpenSegments.length;
+    this.splicePendingTail();
+    this.degrade('backlog', {
+      pendingFrames,
+      pendingSamples,
+      maxBacklogSamples: MAX_BACKLOG_SAMPLES,
     });
     this.emitRawOrdered(frame);
   }
@@ -529,6 +553,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
   private async consume(alkove: AlkoveModule): Promise<void> {
     try {
       const stream = alkove.Alkove.stream(this.input, buildAlkoveStreamOptions(this.options));
+      this.activeStream = stream;
       for await (const part of stream) {
         if (this.degraded) break;
         const audio = part.audio;
@@ -540,12 +565,14 @@ class AlkoveIsolationSession implements AudioIsolationSession {
         this.degrade('stream', { error: err });
       }
     }
+    this.activeStream = undefined;
     this.drainSegments();
   }
 
-  private degrade(reason: 'stream' | 'overflow', details?: Record<string, unknown>): void {
+  private degrade(reason: AudioIsolationDegradeReason, details?: Record<string, unknown>): void {
     if (this.degraded) return;
     this.degraded = true;
+    this.degradeReason = reason;
     this.input.discard();
     this.processedOpenSegments.length = 0;
     this.discardOutputSamples = 0;
@@ -561,13 +588,43 @@ class AlkoveIsolationSession implements AudioIsolationSession {
         'Alkove isolation stream failed; falling back to raw PCM',
         details?.error,
       );
-    } else {
+    } else if (reason === 'overflow') {
       this.options.logger?.warn?.(
         'Alkove isolation input queue overflow; falling back to raw PCM',
         details,
       );
+    } else if (reason === 'backlog') {
+      this.options.logger?.warn?.(
+        'Alkove isolation model backlog exceeded; falling back to raw PCM',
+        details,
+      );
+    } else {
+      this.options.logger?.warn?.(
+        'Alkove isolation close timed out waiting for the stream; forwarding pending raw PCM',
+        details,
+      );
     }
     this.drainSegments();
+  }
+
+  /** Best-effort stop the SDK stream after close timed out. */
+  private stopActiveStream(): void {
+    const stream = this.activeStream;
+    this.activeStream = undefined;
+    if (!stream) return;
+    try {
+      stream.return(undefined).catch((err) => {
+        this.options.logger?.warn?.(
+          'Alkove isolation stream return failed during close timeout',
+          err,
+        );
+      });
+    } catch (err) {
+      this.options.logger?.warn?.(
+        'Alkove isolation stream return failed during close timeout',
+        err,
+      );
+    }
   }
 
   private emitRawOrdered(frame: Buffer): void {
@@ -594,6 +651,12 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     this.stats.bytesIn += frame.length;
     if (this.degraded) {
       this.emitRawOrdered(frame);
+      return;
+    }
+    if (frame.length < 2) return;
+    const pendingSamples = this.pendingProcessedSamples();
+    if (pendingSamples > MAX_BACKLOG_SAMPLES) {
+      this.degradeBacklogAndEmitRaw(frame, pendingSamples);
       return;
     }
     const samples = pcm16ToFloat32(frame);
@@ -673,10 +736,36 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     if (this.closed) return;
     this.closed = true;
     this.input.close();
-    try {
-      await this.consumer;
-    } catch {
-      /* consume already logged */
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'timeout'>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve('timeout'), CLOSE_TIMEOUT_MS);
+      timeoutHandle.unref?.();
+    });
+    const settledConsumer = this.consumer.then(
+      () => 'settled' as const,
+      () => 'settled' as const,
+    );
+    const outcome = await Promise.race([settledConsumer, timeoutPromise]);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    if (outcome === 'timeout') {
+      this.input.discard();
+      this.stopActiveStream();
+      const missingSamples = this.pendingProcessedSamples();
+      this.splicePendingTail();
+      if (this.degraded) {
+        this.options.logger?.warn?.(
+          'Alkove isolation close timed out waiting for the stream; forwarding pending raw PCM',
+          { timeoutMs: CLOSE_TIMEOUT_MS, missingSamples },
+        );
+      } else {
+        this.degrade('close_timeout', {
+          timeoutMs: CLOSE_TIMEOUT_MS,
+          missingSamples,
+          queuedFrames: this.segments.length,
+        });
+      }
+      this.drainSegments();
+      return;
     }
     const remaining = this.pendingProcessedSamples();
     if (remaining > 0) {
@@ -694,6 +783,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       provider: 'alkove',
       ...this.stats,
       degraded: this.degraded,
+      ...(this.degradeReason ? { degradeReason: this.degradeReason } : {}),
     };
   }
 }

@@ -61,6 +61,66 @@ describe('semantic endpoint / interruption policy', () => {
     expect(looksIncomplete('(然后)')).toBe(true);
   });
 
+  it('does not wait on bare 我/你 or generic demonstratives, but keeps clear incomplete tails', () => {
+    expect(looksIncomplete('我')).toBe(false);
+    expect(looksIncomplete('你')).toBe(false);
+    expect(looksIncomplete('那个')).toBe(false);
+    expect(looksIncomplete('就是')).toBe(false);
+    expect(looksIncomplete('这个')).toBe(false);
+    expect(looksIncomplete('这个问题问我')).toBe(false);
+    expect(looksIncomplete('先这样吧')).toBe(false);
+
+    expect(looksIncomplete('因为')).toBe(true);
+    expect(looksIncomplete('但是')).toBe(true);
+    expect(looksIncomplete('然后')).toBe(true);
+    expect(looksIncomplete('我想要红色的')).toBe(true);
+    expect(looksIncomplete('这是对的')).toBe(true);
+    expect(looksIncomplete('这是对的。')).toBe(false);
+    // Contextual multi-word forms still wait.
+    expect(looksIncomplete('我想')).toBe(true);
+    expect(looksIncomplete('我就是说')).toBe(true);
+    expect(looksIncomplete('那个什么')).toBe(true);
+  });
+
+  it('finalizes complete sentences ending in 我/那个/就是 instead of waiting', () => {
+    const base = { silenceMs: 300, config: cfg, language: 'zh-CN' };
+    expect(evaluateEndpoint({ ...base, text: '这个问题问我' })).toEqual({
+      action: 'finalize',
+      reason: 'complete',
+    });
+    expect(evaluateEndpoint({ ...base, text: '我选那个' })).toEqual({
+      action: 'finalize',
+      reason: 'complete',
+    });
+    expect(evaluateEndpoint({ ...base, text: '答案就是' })).toEqual({
+      action: 'finalize',
+      reason: 'complete',
+    });
+    expect(evaluateEndpoint({ ...base, text: '因为' })).toEqual({
+      action: 'wait',
+      reason: 'incomplete_connector',
+    });
+    expect(evaluateEndpoint({ ...base, text: '但是' })).toEqual({
+      action: 'wait',
+      reason: 'incomplete_connector',
+    });
+    expect(evaluateEndpoint({ ...base, text: '我想要红色的' })).toEqual({
+      action: 'wait',
+      reason: 'incomplete_connector',
+    });
+    expect(evaluateEndpoint({ ...base, text: '这是对的。' })).toEqual({
+      action: 'finalize',
+      reason: 'terminal',
+    });
+    expect(
+      evaluateEndpoint({
+        ...base,
+        text: '因为',
+        config: { ...cfg, adaptiveInterruption: true },
+      }),
+    ).toEqual({ action: 'wait', reason: 'incomplete_connector' });
+  });
+
   it('finalizes terminal/control/complete text and delays incomplete partials', () => {
     const base = { silenceMs: 300, config: cfg, language: 'zh-CN' };
     expect(evaluateEndpoint({ ...base, text: '帮我查一下天气。' })).toEqual({

@@ -11,7 +11,10 @@ const mockState = vi.hoisted(() => ({
   captureStart: vi.fn(),
   captureStop: vi.fn(),
   captureStartImpl: null as null | (() => Promise<void>),
+  captureOnFailure: undefined as ((error: Error) => void) | undefined,
   playbackFlush: vi.fn(),
+  playbackHold: vi.fn(),
+  playbackResume: vi.fn(),
   playbackBusy: false,
   playbackOptions: null as null | {
     onBackpressure?: (paused: boolean, segmentId?: string) => void;
@@ -36,8 +39,10 @@ vi.mock('./audio-capture', () => {
     async start(
       _context: unknown,
       onSamples: (samples: Float32Array, sampleRate: number) => void,
+      onFailure?: (error: Error) => void,
     ): Promise<void> {
       mockState.onSamples = onSamples;
+      mockState.captureOnFailure = onFailure;
       mockState.captureStart();
       if (mockState.captureStartImpl) await mockState.captureStartImpl();
     }
@@ -85,8 +90,14 @@ vi.mock('./playback', () => ({
     pushChunk(chunk: unknown): void {
       mockState.playbackPush(chunk);
     }
-    flush(): void {
-      mockState.playbackFlush();
+    flush(segmentId?: string): void {
+      mockState.playbackFlush(segmentId);
+    }
+    holdForBargeIn(): void {
+      mockState.playbackHold();
+    }
+    resumeFromBargeIn(): void {
+      mockState.playbackResume();
     }
     isBusy(): boolean {
       return mockState.playbackBusy;
@@ -94,7 +105,6 @@ vi.mock('./playback', () => ({
     isPlaying(): boolean {
       return mockState.playbackBusy;
     }
-    activeSourceCount = 0;
   },
 }));
 
@@ -121,6 +131,7 @@ class FakeAudioContext {
   static initialState: AudioContextState = 'running';
   static resumeImpl: (() => Promise<void>) | null = null;
   sampleRate = 48_000;
+  options?: AudioContextOptions;
   state: AudioContextState = 'running';
   currentTime = 0;
   destination = {};
@@ -133,7 +144,8 @@ class FakeAudioContext {
   addEventListener = vi.fn();
   removeEventListener = vi.fn();
 
-  constructor() {
+  constructor(options?: AudioContextOptions) {
+    this.options = options;
     this.state = FakeAudioContext.initialState;
     FakeAudioContext.instances.push(this);
   }
@@ -203,6 +215,7 @@ const originalAudioContext = window.AudioContext;
 const originalWebSocket = globalThis.WebSocket;
 
 afterEach(() => {
+  vi.useRealTimers();
   window.AudioContext = originalAudioContext;
   globalThis.WebSocket = originalWebSocket;
   FakeWebSocket.instances = [];
@@ -217,8 +230,12 @@ afterEach(() => {
   mockState.captureStart.mockClear();
   mockState.captureStop.mockClear();
   mockState.captureStartImpl = null;
+  mockState.captureOnFailure = undefined;
   mockState.playbackFlush.mockClear();
+  mockState.playbackHold.mockClear();
+  mockState.playbackResume.mockClear();
   mockState.playbackBusy = false;
+  localStorage.removeItem('oma-voice-push-to-talk');
   mockState.playbackOptions = null;
   mockState.playbackBegin.mockClear();
   mockState.playbackEnd.mockClear();
@@ -420,21 +437,23 @@ describe('useVoiceSession reconnect', () => {
     });
   });
 
-  it('reuses microphone capture and AudioContext across a reconnect', async () => {
+  it('releases microphone capture and AudioContext on disconnect and re-acquires them on reconnect', async () => {
     const { result, unmount, first } = await startActive();
     const context = FakeAudioContext.instances[0]!;
     expect(mockState.captureStart).toHaveBeenCalledTimes(1);
+    expect(context.options).toEqual({ latencyHint: 'interactive' });
 
     act(() => {
       first.serverClose();
     });
-    expect(mockState.captureStop).not.toHaveBeenCalled();
-    expect(context.close).not.toHaveBeenCalled();
+    // Socket loss never leaves the microphone capture graph alive in idle.
+    expect(mockState.captureStop).toHaveBeenCalledTimes(1);
+    expect(context.close).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       await result.current.reconnect();
     });
-    expect(FakeAudioContext.instances).toHaveLength(1);
+    expect(FakeAudioContext.instances).toHaveLength(2);
     const second = FakeWebSocket.instances[1]!;
     await act(async () => {
       second.open();
@@ -449,16 +468,14 @@ describe('useVoiceSession reconnect', () => {
         }),
       );
     });
-    expect(mockState.captureStart).toHaveBeenCalledTimes(1);
-    expect(mockState.captureStop).not.toHaveBeenCalled();
-    expect(context.close).not.toHaveBeenCalled();
+    expect(mockState.captureStart).toHaveBeenCalledTimes(2);
     expect(result.current.status).toBe('active');
 
     act(() => {
       result.current.hangup();
     });
-    expect(mockState.captureStop).toHaveBeenCalledTimes(1);
-    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(mockState.captureStop).toHaveBeenCalledTimes(2);
+    expect(FakeAudioContext.instances[1]!.close).toHaveBeenCalledTimes(1);
     await act(async () => {
       unmount();
     });
@@ -659,7 +676,7 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     });
   });
 
-  it('sends barge_in before flushing on a server-VAD onset while the server is still speaking', async () => {
+  it('does not send barge_in or flush on a local RMS onset while authoritative server VAD is speaking', async () => {
     const { unmount, socket } = await startSession();
     await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
     await act(async () => {
@@ -669,9 +686,34 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
     mockState.assemblerFrames.push(frame(1));
     act(() => sample(mockState.onSamples!));
-    expect(sentTypes(socket)).toContain('barge_in');
-    expect(mockState.playbackFlush).toHaveBeenCalled();
+    expect(sentTypes(socket)).not.toContain('barge_in');
+    expect(mockState.playbackFlush).not.toHaveBeenCalled();
+    expect(mockState.playbackHold).not.toHaveBeenCalled();
     expect(sentTypes(socket)).not.toContain('speech.start');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('routes server barge_in.hold/cancel to playback hold/resume and resets bargeInSent', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'barge_in.hold' }));
+    });
+    expect(mockState.playbackHold).toHaveBeenCalledTimes(1);
+    expect(mockState.playbackFlush).not.toHaveBeenCalled();
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'barge_in.cancel' }));
+    });
+    expect(mockState.playbackResume).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'audio.flush', segmentId: 'seg-9' }));
+    });
+    expect(mockState.playbackFlush).toHaveBeenCalledWith('seg-9');
     await act(async () => {
       unmount();
     });
@@ -743,19 +785,21 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     });
   });
 
-  it('clears the push-to-talk preference and hold state across a reconnect teardown', async () => {
+  it('keeps the persisted push-to-talk preference across teardown while resetting hold and mute state', async () => {
     const { result, unmount, socket } = await startSession();
     await sendReady(socket);
     act(() => result.current.setPushToTalk(true));
     act(() => result.current.pttStart());
     expect(result.current.pushToTalk).toBe(true);
     expect(result.current.pttActive).toBe(true);
+    expect(localStorage.getItem('oma-voice-push-to-talk')).toBe('true');
 
     act(() => {
       socket.serverClose();
     });
-    expect(result.current.pushToTalk).toBe(false);
+    expect(result.current.pushToTalk).toBe(true);
     expect(result.current.pttActive).toBe(false);
+    expect(result.current.muted).toBe(false);
 
     await act(async () => {
       await result.current.reconnect();
@@ -766,36 +810,178 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     });
     await sendReady(second);
     expect(result.current.status).toBe('active');
-    expect(result.current.pushToTalk).toBe(false);
+    expect(result.current.pushToTalk).toBe(true);
     expect(result.current.pttActive).toBe(false);
+
+    act(() => result.current.toggleMute());
+    expect(result.current.muted).toBe(true);
+    act(() => result.current.setPushToTalk(false));
+    expect(localStorage.getItem('oma-voice-push-to-talk')).toBe('false');
+    act(() => result.current.hangup());
+    expect(result.current.muted).toBe(false);
+    expect(result.current.pushToTalk).toBe(false);
     await act(async () => {
       unmount();
     });
   });
+
+  it('restores the persisted push-to-talk preference on start', async () => {
+    localStorage.setItem('oma-voice-push-to-talk', 'true');
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    expect(result.current.pushToTalk).toBe(true);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('releases an active push-to-talk hold on window blur and page visibility hidden', async () => {
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let visibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    try {
+      const { result, unmount, socket } = await startSession();
+      await sendReady(socket);
+      act(() => result.current.setPushToTalk(true));
+      act(() => result.current.pttStart());
+      expect(result.current.pttActive).toBe(true);
+      act(() => {
+        window.dispatchEvent(new Event('blur'));
+      });
+      expect(result.current.pttActive).toBe(false);
+      expect(sentTypes(socket).at(-1)).toBe('ptt.end');
+
+      act(() => result.current.pttStart());
+      expect(result.current.pttActive).toBe(true);
+      visibility = 'hidden';
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(result.current.pttActive).toBe(false);
+      expect(sentTypes(socket).filter((type) => type === 'ptt.end')).toHaveLength(2);
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      if (visibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', visibilityDescriptor);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
 });
 
 describe('useVoiceSession client-VAD flows', () => {
-  it('flushes playback and sends barge_in then speech.start on onset while the server is speaking', async () => {
+  it('sends barge_in, optimistically holds playback and starts uplink on client-VAD onset while speaking', async () => {
     const { result, unmount, socket } = await startSession();
     await sendReady(socket);
     await act(async () => {
       socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
     });
     expect(result.current.voiceState).toBe('speaking');
+    mockState.playbackBusy = true;
 
     mockState.assemblerFrames.push(frame(1));
     mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
     act(() => sample(mockState.onSamples!));
-    expect(mockState.playbackFlush).toHaveBeenCalled();
+    expect(mockState.playbackFlush).not.toHaveBeenCalled();
+    expect(mockState.playbackHold).toHaveBeenCalledTimes(1);
     const afterStart = sentTypes(socket);
     expect(afterStart).toContain('barge_in');
     expect(afterStart).toContain('speech.start');
     expect(afterStart.indexOf('barge_in')).toBeLessThan(afterStart.indexOf('speech.start'));
     expect(sentBinaryTags(socket)).toEqual([1]);
 
+    // B5: frames keep flowing after speech.start even while the server still
+    // reports speaking/playback busy (before its `listening` state arrives).
+    mockState.assemblerFrames.push(frame(2));
+    act(() => sample(mockState.onSamples!));
+    expect(sentBinaryTags(socket)).toEqual([1, 2]);
+
     mockState.vadEvents.push({ type: 'speech.end', timeMs: 60 });
     act(() => sample(mockState.onSamples!));
     expect(sentTypes(socket).at(-1)).toBe('speech.end');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('releases an optimistic barge-in hold when the server leaves speaking without a hold/cancel/flush', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    mockState.playbackBusy = true;
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(mockState.playbackHold).toHaveBeenCalledTimes(1);
+
+    // Server had already drained and ignored barge_in (no hold reply); the
+    // state frame must release the optimistic hold instead of buffering the
+    // next reply forever.
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'listening' }));
+    });
+    expect(mockState.playbackFlush).toHaveBeenCalled();
+    expect(mockState.playbackResume).not.toHaveBeenCalled();
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('resumes held playback on barge_in.cancel and allows the next onset to send barge_in again', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    mockState.playbackBusy = true;
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(mockState.playbackHold).toHaveBeenCalledTimes(1);
+    expect(mockState.playbackResume).not.toHaveBeenCalled();
+
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'barge_in.cancel' }));
+    });
+    expect(mockState.playbackResume).toHaveBeenCalledTimes(1);
+    expect(mockState.playbackFlush).not.toHaveBeenCalled();
+
+    // The rejected barge-in resets bargeInSent so a following onset can send
+    // barge_in again even before the server's state frame changes.
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 80 });
+    act(() => sample(mockState.onSamples!));
+    const barges = sentTypes(socket).filter((type) => type === 'barge_in');
+    expect(barges).toHaveLength(2);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('clears held playback on an accepted audio.flush(segmentId)', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    mockState.playbackBusy = true;
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(mockState.playbackHold).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'audio.flush', segmentId: 'seg-answer' }));
+    });
+    expect(mockState.playbackFlush).toHaveBeenCalledWith('seg-answer');
+    expect(mockState.playbackResume).not.toHaveBeenCalled();
     await act(async () => {
       unmount();
     });
@@ -816,6 +1002,29 @@ describe('useVoiceSession client-VAD flows', () => {
     mockState.vadEvents.push({ type: 'speech.start', timeMs: 20 });
     act(() => sample(mockState.onSamples!));
     expect(sentTypes(socket)).toContain('speech.start');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('ends an open client-VAD utterance when switching to push-to-talk', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+    expect(sentTypes(socket)).toContain('speech.start');
+    expect(mockState.vadReset).not.toHaveBeenCalled();
+
+    act(() => result.current.setPushToTalk(true));
+    expect(sentTypes(socket).at(-1)).toBe('speech.end');
+    expect(mockState.vadReset).toHaveBeenCalledTimes(1);
+    expect(result.current.pushToTalk).toBe(true);
+
+    act(() => result.current.pttStart());
+    expect(sentTypes(socket).at(-1)).toBe('ptt.start');
+    expect(sentTypes(socket).filter((type) => type === 'speech.start')).toHaveLength(1);
+    expect(sentTypes(socket).filter((type) => type === 'speech.end')).toHaveLength(1);
     await act(async () => {
       unmount();
     });
@@ -1002,6 +1211,8 @@ describe('useVoiceSession lifecycle and failures', () => {
       });
       expect(result.current.backgroundInterrupted).toBe(false);
       expect(request.mock.calls.length).toBeGreaterThanOrEqual(2);
+      // Re-requesting the wake lock releases the previous lock first.
+      expect(release.mock.calls.length).toBeGreaterThanOrEqual(1);
 
       act(() => result.current.hangup());
       await act(async () => {
@@ -1021,6 +1232,52 @@ describe('useVoiceSession lifecycle and failures', () => {
         Object.defineProperty(document, 'visibilityState', visibilityDescriptor);
       }
     }
+  });
+
+  it('surfaces mic_unavailable and tears the call down when the capture graph reports a dead device', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    expect(result.current.status).toBe('active');
+
+    act(() => {
+      mockState.captureOnFailure?.(new VoiceCaptureError('mic_unavailable', 'track ended'));
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({
+      code: 'mic_unavailable',
+      message: 'track ended',
+      recoverable: false,
+    });
+    expect(sentTypes(socket)).toContain('call.end');
+    expect(socket.readyState).toBe(FakeWebSocket.CLOSED);
+    expect(mockState.captureStop).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('dismissing a recoverable error drops the stale callId instead of preserving it', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket, { callId: 'call-1' });
+    act(() => {
+      socket.serverClose();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({ code: 'connection_lost', recoverable: true });
+
+    act(() => {
+      result.current.dismissError();
+    });
+    expect(result.current.error).toBeNull();
+
+    await act(async () => {
+      await result.current.reconnect();
+    });
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
   });
 
   it('tears the call down cleanly when the session changes', async () => {
@@ -1142,6 +1399,28 @@ describe('useVoiceSession lifecycle and failures', () => {
     expect(FakeAudioContext.instances[0]!.close).toHaveBeenCalled();
   });
 
+  it('hides the push-to-talk capability when the server ready frame reports ptt: false', async () => {
+    const { result, unmount, socket } = await startSession();
+    expect(result.current.pttAvailable).toBe(true);
+    await sendReady(socket, { ptt: false });
+    expect(result.current.pttAvailable).toBe(false);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('forces runtime push-to-talk off when ready reports ptt:false but keeps the stored preference', async () => {
+    localStorage.setItem('oma-voice-push-to-talk', 'true');
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket, { ptt: false });
+    expect(result.current.pushToTalk).toBe(false);
+    expect(result.current.pttAvailable).toBe(false);
+    expect(localStorage.getItem('oma-voice-push-to-talk')).toBe('true');
+    await act(async () => {
+      unmount();
+    });
+  });
+
   it('reports insecure_context without opening a socket', async () => {
     const descriptor = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
     Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
@@ -1183,6 +1462,135 @@ describe('useVoiceSession lifecycle and failures', () => {
     });
     const second = FakeWebSocket.instances[1]!;
     expect(second.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+describe('useVoiceSession pre-ready bounds', () => {
+  it('replays only the last ~2 s (50 frames) of pre-ready audio into server VAD', async () => {
+    const { unmount, socket } = await startSession();
+    const tags = Array.from({ length: 60 }, (_, index) => index + 1);
+    mockState.assemblerFrames.push(...tags.map((tag) => frame(tag)));
+    act(() => sample(mockState.onSamples!));
+
+    await sendReady(socket, { vadLocation: 'server', uplinkMode: 'continuous' });
+    expect(sentBinaryTags(socket)).toEqual(tags.slice(-50));
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('trims a pre-ready client-VAD utterance to the last ~4 s (100 frames)', async () => {
+    const { unmount, socket } = await startSession();
+    mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
+    act(() => sample(mockState.onSamples!));
+
+    act(() => {
+      for (let tag = 2; tag <= 121; tag++) {
+        mockState.assemblerFrames.push(frame(tag));
+        sample(mockState.onSamples!);
+      }
+    });
+
+    await sendReady(socket);
+    expect(sentTypes(socket)).toContain('speech.start');
+    const tags = sentBinaryTags(socket);
+    expect(tags).toHaveLength(100);
+    expect(tags[0]).toBe(22);
+    expect(tags.at(-1)).toBe(121);
+    await act(async () => {
+      unmount();
+    });
+  });
+});
+
+describe('useVoiceSession Blob frame decoding', () => {
+  class ControlledBlob extends Blob {
+    private readonly decode: () => Promise<ArrayBuffer>;
+
+    constructor(decode: () => Promise<ArrayBuffer>) {
+      super([]);
+      this.decode = decode;
+    }
+
+    override arrayBuffer(): Promise<ArrayBuffer> {
+      return this.decode();
+    }
+  }
+
+  async function flushDecode(): Promise<void> {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  it('serializes Blob.arrayBuffer decodes in arrival order across segments', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    let resolveFirst!: (buffer: ArrayBuffer) => void;
+    const first = new ControlledBlob(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const secondDecode = vi.fn(async () => Uint8Array.from([3, 4]).buffer);
+    const second = new ControlledBlob(secondDecode);
+
+    act(() => {
+      socket.serverSend(first);
+      socket.serverSend(second);
+    });
+    await act(async () => {
+      await flushDecode();
+    });
+    expect(secondDecode).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveFirst(Uint8Array.from([1, 2]).buffer);
+      await flushDecode();
+    });
+    expect(secondDecode).toHaveBeenCalledTimes(1);
+    expect(
+      mockState.playbackPush.mock.calls.map((call) => Array.from(call[0] as Uint8Array)),
+    ).toEqual([
+      [1, 2],
+      [3, 4],
+    ]);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('drops a Blob decode that resolves after the call was torn down', async () => {
+    const { unmount, socket } = await startSession();
+    await sendReady(socket);
+    let resolveStale!: (buffer: ArrayBuffer) => void;
+    const stale = new ControlledBlob(
+      () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+
+    act(() => {
+      socket.serverSend(stale);
+    });
+    await act(async () => {
+      await flushDecode();
+    });
+    act(() => {
+      socket.serverClose();
+    });
+
+    await act(async () => {
+      resolveStale(Uint8Array.from([9, 9]).buffer);
+      await flushDecode();
+    });
+    expect(mockState.playbackPush).not.toHaveBeenCalled();
     await act(async () => {
       unmount();
     });

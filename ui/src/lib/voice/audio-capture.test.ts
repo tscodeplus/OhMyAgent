@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MicrophoneCapture, VoiceCaptureError } from './audio-capture';
+import { MICROPHONE_MUTE_GRACE_MS, MicrophoneCapture, VoiceCaptureError } from './audio-capture';
 
 const mediaDevicesDescriptor = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
 const createObjectUrlDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
@@ -12,10 +12,43 @@ function setMediaDevices(getUserMedia: unknown): void {
   });
 }
 
-function makeStream(): { stream: MediaStream; track: { stop: ReturnType<typeof vi.fn> } } {
-  const track = { stop: vi.fn() };
+interface FakeTrack {
+  stop: ReturnType<typeof vi.fn>;
+  readyState: 'live' | 'ended';
+  muted: boolean;
+  addEventListener: ReturnType<typeof vi.fn>;
+  removeEventListener: ReturnType<typeof vi.fn>;
+  emit: (type: string) => void;
+}
+
+function makeTrack(): FakeTrack {
+  const listeners = new Map<string, Set<() => void>>();
+  const track: FakeTrack = {
+    stop: vi.fn(() => {
+      track.readyState = 'ended';
+    }),
+    readyState: 'live',
+    muted: false,
+    addEventListener: vi.fn((type: string, listener: () => void) => {
+      const set = listeners.get(type) ?? new Set<() => void>();
+      set.add(listener);
+      listeners.set(type, set);
+    }),
+    removeEventListener: vi.fn((type: string, listener: () => void) => {
+      listeners.get(type)?.delete(listener);
+    }),
+    emit: (type: string) => {
+      for (const listener of listeners.get(type) ?? []) listener();
+    },
+  };
+  return track;
+}
+
+function makeStream(): { stream: MediaStream; track: FakeTrack } {
+  const track = makeTrack();
   const stream = {
     getTracks: () => [track],
+    getAudioTracks: () => [track],
   };
   return { stream: stream as unknown as MediaStream, track };
 }
@@ -89,6 +122,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   if (mediaDevicesDescriptor) {
@@ -158,7 +192,13 @@ describe('MicrophoneCapture graph setup', () => {
     await capture.start(context, onSamples);
 
     expect(getUserMedia).toHaveBeenCalledWith({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+        latency: { ideal: 0 },
+      },
     });
     const node = FakeAudioWorkletNode.instances[0]!;
     expect(source.connect).toHaveBeenCalledWith(node);
@@ -200,7 +240,7 @@ describe('MicrophoneCapture graph setup', () => {
     const createScriptProcessor = (
       context as unknown as { createScriptProcessor: ReturnType<typeof vi.fn> }
     ).createScriptProcessor;
-    expect(createScriptProcessor).toHaveBeenCalledWith(4096, 1, 1);
+    expect(createScriptProcessor).toHaveBeenCalledWith(1024, 1, 1);
     expect(typeof processor.onaudioprocess).toBe('function');
     processor.onaudioprocess?.({
       inputBuffer: { getChannelData: () => Float32Array.from([0.5, -0.5]) },
@@ -263,5 +303,151 @@ describe('MicrophoneCapture graph setup', () => {
       message: 'gain failed',
     });
     expect(track.stop).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MicrophoneCapture device monitoring', () => {
+  async function startWorkletCapture(onFailure: (error: VoiceCaptureError) => void): Promise<{
+    capture: MicrophoneCapture;
+    track: FakeTrack;
+    context: AudioContext;
+  }> {
+    const { stream, track } = makeStream();
+    setMediaDevices(vi.fn(async () => stream));
+    vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode);
+    const { context } = makeContext({
+      audioWorklet: { addModule: vi.fn(async () => {}) },
+    });
+    const capture = new MicrophoneCapture();
+    await capture.start(context, vi.fn(), onFailure);
+    return { capture, track, context };
+  }
+
+  it('surfaces mic_unavailable immediately when a live track ends', async () => {
+    const onFailure = vi.fn();
+    const { track } = await startWorkletCapture(onFailure);
+    expect(track.addEventListener).toHaveBeenCalledWith('ended', expect.any(Function));
+    expect(track.addEventListener).toHaveBeenCalledWith('mute', expect.any(Function));
+
+    track.emit('ended');
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]![0]).toMatchObject({ code: 'mic_unavailable' });
+    expect(track.stop).toHaveBeenCalledTimes(1);
+
+    // Listeners were removed during stop so a late event cannot re-fire.
+    track.emit('ended');
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits through a transient track mute and recovers on unmute', async () => {
+    vi.useFakeTimers();
+    const onFailure = vi.fn();
+    const { track } = await startWorkletCapture(onFailure);
+    expect(track.addEventListener).toHaveBeenCalledWith('unmute', expect.any(Function));
+
+    track.muted = true;
+    track.emit('mute');
+    await vi.advanceTimersByTimeAsync(MICROPHONE_MUTE_GRACE_MS - 1);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    track.muted = false;
+    track.emit('unmute');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(onFailure).not.toHaveBeenCalled();
+
+    // A later persistent mute still fails after the grace window.
+    track.muted = true;
+    track.emit('mute');
+    await vi.advanceTimersByTimeAsync(MICROPHONE_MUTE_GRACE_MS);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]![0]).toMatchObject({ code: 'mic_unavailable' });
+  });
+
+  it('surfaces mic_unavailable when a mute persists beyond the grace window', async () => {
+    vi.useFakeTimers();
+    const onFailure = vi.fn();
+    const { track } = await startWorkletCapture(onFailure);
+    track.muted = true;
+    track.emit('mute');
+    await vi.advanceTimersByTimeAsync(MICROPHONE_MUTE_GRACE_MS - 1);
+    expect(onFailure).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]![0]).toMatchObject({ code: 'mic_unavailable' });
+    expect(track.stop).toHaveBeenCalledTimes(1);
+
+    track.emit('mute');
+    expect(onFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces mic_unavailable when devicechange leaves every track ended', async () => {
+    const { stream, track } = makeStream();
+    const listeners = new Map<string, () => void>();
+    const mediaDevices = {
+      getUserMedia: vi.fn(async () => stream),
+      addEventListener: vi.fn((type: string, listener: () => void) => {
+        listeners.set(type, listener);
+      }),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: mediaDevices,
+    });
+    vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode);
+    const { context } = makeContext({
+      audioWorklet: { addModule: vi.fn(async () => {}) },
+    });
+    const onFailure = vi.fn();
+    const capture = new MicrophoneCapture();
+    await capture.start(context, vi.fn(), onFailure);
+    expect(mediaDevices.addEventListener).toHaveBeenCalledWith(
+      'devicechange',
+      expect.any(Function),
+    );
+
+    // Healthy devicechange leaves the call alone.
+    listeners.get('devicechange')?.();
+    expect(onFailure).not.toHaveBeenCalled();
+
+    track.readyState = 'ended';
+    listeners.get('devicechange')?.();
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0]![0]).toMatchObject({ code: 'mic_unavailable' });
+    expect(mediaDevices.removeEventListener).toHaveBeenCalledWith(
+      'devicechange',
+      expect.any(Function),
+    );
+  });
+
+  it('removes track and devicechange listeners in stop', async () => {
+    const { stream, track } = makeStream();
+    const mediaDevices = {
+      getUserMedia: vi.fn(async () => stream),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: mediaDevices,
+    });
+    vi.stubGlobal('AudioWorkletNode', FakeAudioWorkletNode);
+    const { context } = makeContext({
+      audioWorklet: { addModule: vi.fn(async () => {}) },
+    });
+    const onFailure = vi.fn();
+    const capture = new MicrophoneCapture();
+    await capture.start(context, vi.fn(), onFailure);
+
+    capture.stop();
+    expect(track.removeEventListener).toHaveBeenCalledWith('ended', expect.any(Function));
+    expect(track.removeEventListener).toHaveBeenCalledWith('mute', expect.any(Function));
+    expect(track.removeEventListener).toHaveBeenCalledWith('unmute', expect.any(Function));
+    expect(mediaDevices.removeEventListener).toHaveBeenCalledWith(
+      'devicechange',
+      expect.any(Function),
+    );
+    track.emit('ended');
+    expect(onFailure).not.toHaveBeenCalled();
   });
 });

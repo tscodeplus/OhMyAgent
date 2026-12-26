@@ -32,10 +32,14 @@ import {
 import { VoiceActivityDetector, type VadEvent } from './vad';
 import { DEFAULT_UPLINK_PREROLL_MS, VoiceUplinkGate, prerollFrameCount } from './uplink';
 
-/** Keep up to 15 s of speech captured while the gateway is still starting. */
-const MAX_PRE_READY_FRAMES = Math.max(1, Math.ceil(15_000 / VOICE_FRAME_MS));
+/** Server VAD pre-ready replay keeps only the last ~2 s (50 frames). */
+const MAX_SERVER_VAD_PRE_READY_FRAMES = Math.max(1, Math.ceil(2_000 / VOICE_FRAME_MS));
+/** Client-VAD pending utterance captured before `ready` keeps the last ~4 s. */
+const MAX_PENDING_UTTERANCE_FRAMES = Math.max(1, Math.ceil(4_000 / VOICE_FRAME_MS));
 /** Silence inserted between utterances merged before `ready` (320 ms). */
 const PRE_READY_UTTERANCE_GAP_FRAMES = 8;
+/** Persisted push-to-talk preference (kept across teardown, restored on start). */
+const PUSH_TO_TALK_STORAGE_KEY = 'oma-voice-push-to-talk';
 
 interface PendingClientUtterance {
   frames: ArrayBuffer[];
@@ -45,7 +49,27 @@ interface PendingClientUtterance {
 function appendPreReadyFrames(target: ArrayBuffer[], frames: readonly ArrayBuffer[]): void {
   for (const frame of frames) {
     target.push(frame);
-    if (target.length > MAX_PRE_READY_FRAMES) target.shift();
+    if (target.length > MAX_PENDING_UTTERANCE_FRAMES) target.shift();
+  }
+}
+
+function readPushToTalkPreference(): boolean | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const stored = localStorage.getItem(PUSH_TO_TALK_STORAGE_KEY);
+    if (stored === null) return null;
+    return stored === 'true';
+  } catch {
+    return null;
+  }
+}
+
+function writePushToTalkPreference(enabled: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(PUSH_TO_TALK_STORAGE_KEY, String(enabled));
+  } catch {
+    /* storage unavailable (private mode / quota) */
   }
 }
 
@@ -75,12 +99,6 @@ export interface UseVoiceSessionParams {
   uplinkPrerollMs?: number;
   /** Status hints before the server's authoritative `ready` frame arrives. */
   vadLocation?: 'server' | 'client';
-  /**
-   * Kept for callers/tests that still pass the status hint; the server's
-   * `ready` frame is authoritative (server VAD ⇒ continuous, client ⇒ gated).
-   */
-  uplinkMode?: 'continuous' | 'gated';
-  ptt?: boolean;
 }
 
 function canUploadAudio(state: VoiceServerState | null): boolean {
@@ -98,6 +116,8 @@ export interface VoiceSessionController {
   backgroundInterrupted: boolean;
   /** User preference for hold-to-talk mode. */
   pushToTalk: boolean;
+  /** Server `ready.ptt` capability; hides the mode toggle when disabled. */
+  pttAvailable: boolean;
   /** PTT button is currently held / stream is open. */
   pttActive: boolean;
   start: () => Promise<void>;
@@ -126,6 +146,7 @@ export function useVoiceSession({
   const [audioInterrupted, setAudioInterrupted] = useState(false);
   const [backgroundInterrupted, setBackgroundInterrupted] = useState(false);
   const [pushToTalk, setPushToTalkState] = useState(false);
+  const [pttAvailable, setPttAvailable] = useState(true);
   const [pttActive, setPttActiveState] = useState(false);
 
   const mountedRef = useRef(true);
@@ -146,11 +167,18 @@ export function useVoiceSession({
   const mutedRef = useRef(false);
   const speechStartSentRef = useRef(false);
   const bargeInSentRef = useRef(false);
+  /** Server acknowledged a two-phase barge-in hold (waits for cancel/flush). */
+  const serverHoldActiveRef = useRef(false);
+  /** Client optimistically held playback before the server answered barge_in. */
+  const optimisticHoldRef = useRef(false);
   const serverVadRef = useRef(false);
   const pushToTalkRef = useRef(false);
   const pttActiveRef = useRef(false);
   const audioInterruptedRef = useRef(false);
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
+  const wakeLockSeqRef = useRef(0);
+  const blobDecodeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const blobGenerationRef = useRef(0);
   const contextStateHandlerRef = useRef<(() => void) | null>(null);
   const errorRef = useRef<VoiceSessionError | null>(null);
   const callTargetRef = useRef<string | null>(null);
@@ -185,6 +213,8 @@ export function useVoiceSession({
     (sendEnd: boolean, options: TeardownOptions = {}) => {
       const preserveAudio = options.preserveAudio === true;
       startSeqRef.current += 1;
+      blobGenerationRef.current += 1;
+      blobDecodeQueueRef.current = Promise.resolve();
       preReadyFramesRef.current = [];
       pendingClientUtteranceRef.current = null;
       const ws = wsRef.current;
@@ -246,11 +276,13 @@ export function useVoiceSession({
       uplinkGateRef.current = null;
       speechStartSentRef.current = false;
       bargeInSentRef.current = false;
+      serverHoldActiveRef.current = false;
+      optimisticHoldRef.current = false;
       mutedRef.current = false;
       serverVadRef.current = false;
-      pushToTalkRef.current = false;
       pttActiveRef.current = false;
       audioInterruptedRef.current = false;
+      wakeLockSeqRef.current += 1;
       const wakeLock = wakeLockRef.current;
       wakeLockRef.current = null;
       if (wakeLock?.release) {
@@ -266,7 +298,9 @@ export function useVoiceSession({
         setMuted(false);
         setAudioInterrupted(false);
         setBackgroundInterrupted(false);
-        setPushToTalkState(false);
+        // Keep the user's push-to-talk preference across reconnects; muted
+        // and the held-button state reset above with the call.
+        setPttAvailable(true);
         setPttActiveState(false);
       }
       applyVoiceState(null);
@@ -371,14 +405,23 @@ export function useVoiceSession({
   const setPushToTalk = useCallback(
     (enabled: boolean) => {
       if (pushToTalkRef.current === enabled) return;
-      if (!enabled) {
+      if (enabled && speechStartSentRef.current) {
+        // Switching to hold-to-talk mid-utterance must close the open client-VAD
+        // utterance; otherwise handleVadEvent early-returns and the server keeps
+        // it open until its max-utterance timeout.
+        stopUplink();
+        uplinkGateRef.current?.reset();
+        vadRef.current?.reset();
+        pendingClientUtteranceRef.current = null;
+      } else if (!enabled) {
         pttEnd();
         uplinkGateRef.current?.endUtterance();
       }
       pushToTalkRef.current = enabled;
+      writePushToTalkPreference(enabled);
       if (mountedRef.current) setPushToTalkState(enabled);
     },
-    [pttEnd],
+    [pttEnd, stopUplink],
   );
 
   const resumeAudio = useCallback(async () => {
@@ -426,10 +469,18 @@ export function useVoiceSession({
       }
     ).wakeLock;
     if (!wakeLock?.request) return;
+    const seq = ++wakeLockSeqRef.current;
+    const previous = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (previous?.release) {
+      previous.release().catch(() => {
+        /* already released */
+      });
+    }
     wakeLock
       .request('screen')
       .then((lock) => {
-        if (statusRef.current === 'idle') {
+        if (statusRef.current === 'idle' || seq !== wakeLockSeqRef.current) {
           lock.release?.().catch(() => {
             /* already released */
           });
@@ -446,28 +497,25 @@ export function useVoiceSession({
     playbackRef.current?.flush();
   }, []);
 
+  const holdPlayback = useCallback(() => {
+    playbackRef.current?.holdForBargeIn();
+  }, []);
+
   const handleVadEvent = useCallback(
     (event: VadEvent) => {
       // PTT is authoritative while held; the hold owns its own start/end.
       if (pushToTalkRef.current) return;
       if (serverVadRef.current) {
-        // Server VAD owns the uplink/endpointing, but local playback can
-        // outlive the server's `speaking` state (buffered lookahead / tail
-        // after the TTS pump drained). A local speech onset must still stop
-        // the old audio so the user is not talked over and the next reply is
-        // not queued behind it. Tell the server to flush its TTS queue too.
+        // Server VAD is authoritative while it believes it is speaking: it
+        // opens the soft barge-in window (barge_in.hold / barge_in.cancel) and
+        // the client must neither send a duplicate barge_in nor drop audio the
+        // server may still resume. Only when the server already left `speaking`
+        // does a local onset flush the remaining local lookahead/tail.
         if (mutedRef.current) return;
         if (event.type === 'speech.start') {
-          if (playbackRef.current?.isBusy()) {
-            // Only open a server barge-in while the server still thinks it is
-            // speaking; if server VAD already barged in, just stop local tail.
-            const serverSpeaking = serverStateRef.current === 'speaking';
-            if (serverSpeaking && !bargeInSentRef.current) {
-              bargeInSentRef.current = true;
-              sendClientMessage({ type: 'barge_in' });
-            }
-            flushPlayback();
-          }
+          if (!playbackRef.current?.isBusy()) return;
+          if (serverStateRef.current === 'speaking') return;
+          flushPlayback();
         } else if (event.type === 'speech.end') {
           bargeInSentRef.current = false;
         }
@@ -514,11 +562,16 @@ export function useVoiceSession({
         if (serverSpeaking) {
           if (!bargeInSentRef.current) {
             bargeInSentRef.current = true;
-            // barge_in first: a playback.idle from flushPlayback() must not
-            // make the server leave `speaking` before the barge-in window is
-            // recorded (tail-window backchannels would no longer be filtered).
+            // barge_in first: the server decides whether the interruption is
+            // accepted (audio.flush) or rejected (barge_in.cancel). Hold local
+            // playback optimistically only when there is audio to preserve, so
+            // a server-ignored barge_in (stale client `speaking` state) cannot
+            // leave a hold with no audio and mute the next reply.
             sendClientMessage({ type: 'barge_in' });
-            flushPlayback();
+            if (playbackRef.current?.isBusy()) {
+              optimisticHoldRef.current = true;
+              holdPlayback();
+            }
           }
           // Start the interrupting utterance immediately after barge_in:
           // sending speech.start + the local pre-roll now avoids dropping the
@@ -551,7 +604,7 @@ export function useVoiceSession({
         uplinkGateRef.current?.endUtterance();
       }
     },
-    [flushPlayback, sendClientMessage, startUplink, stopUplink],
+    [flushPlayback, holdPlayback, sendClientMessage, startUplink, stopUplink],
   );
 
   const handleCaptureSamples = useCallback(
@@ -578,7 +631,7 @@ export function useVoiceSession({
           const preReady = preReadyFramesRef.current;
           for (const frame of frames) {
             preReady.push(frame);
-            if (preReady.length > MAX_PRE_READY_FRAMES) preReady.shift();
+            if (preReady.length > MAX_SERVER_VAD_PRE_READY_FRAMES) preReady.shift();
           }
         }
         if (serverVadRef.current && !pushToTalkRef.current) {
@@ -595,7 +648,11 @@ export function useVoiceSession({
             for (const frame of frames) gate.acceptFrame(frame, false);
           }
         } else {
-          const sendNow = canSendAudioNow();
+          // Once speech.start is out the utterance is already accepted locally;
+          // frames must flow before the server's `listening` state arrives (or
+          // during playback we just barged in) instead of being dropped for a
+          // whole RTT.
+          const sendNow = canSendAudioNow() || speechStartSentRef.current;
           for (const frame of frames) {
             const shouldSend = gate.acceptFrame(frame, sendNow);
             if (!readyRef.current && !pushToTalkRef.current) {
@@ -624,6 +681,15 @@ export function useVoiceSession({
           serverVadRef.current = message.vadLocation === 'server';
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
+          const pttSupported = message.ptt !== false;
+          if (mountedRef.current) setPttAvailable(pttSupported);
+          if (!pttSupported && pushToTalkRef.current) {
+            // A server without PTT would leave the hidden mode active with no
+            // usable uplink path; force free-talk for this call (keep the
+            // stored preference for a future PTT-capable server).
+            pushToTalkRef.current = false;
+            if (mountedRef.current) setPushToTalkState(false);
+          }
           requestWakeLock();
           const preReady = preReadyFramesRef.current;
           const pendingUtterance = pendingClientUtteranceRef.current;
@@ -638,7 +704,9 @@ export function useVoiceSession({
               // a server turn before the user holds the button; the local
               // pre-roll ring is kept for the first hold instead.
               uplinkGateRef.current?.reset();
-              for (const frame of preReady) sendBinary(frame);
+              for (const frame of preReady.slice(-MAX_SERVER_VAD_PRE_READY_FRAMES)) {
+                sendBinary(frame);
+              }
             }
           } else if (pendingUtterance && !pushToTalkRef.current) {
             // Client-VAD audio completed or still in progress before the ready
@@ -663,7 +731,18 @@ export function useVoiceSession({
           return;
         case 'state':
           applyVoiceState(message.state);
-          if (message.state !== 'speaking') bargeInSentRef.current = false;
+          if (message.state !== 'speaking') {
+            // If the server moved on without acknowledging our optimistic
+            // barge_in (no hold/cancel/flush), release the local hold so it
+            // cannot buffer the next reply forever. Drop the stale tail: the
+            // user is already speaking and the server no longer owns it.
+            if (optimisticHoldRef.current && !serverHoldActiveRef.current) {
+              optimisticHoldRef.current = false;
+              playbackRef.current?.flush();
+            }
+            serverHoldActiveRef.current = false;
+            bargeInSentRef.current = false;
+          }
           if (
             !serverVadRef.current &&
             !pushToTalkRef.current &&
@@ -681,6 +760,7 @@ export function useVoiceSession({
           // or transport reset) and emits speech.end source=ptt / reason=muted.
           // If the local button is still held, release UI + uplink to stay in sync.
           if (message.type === 'speech.end') {
+            bargeInSentRef.current = false;
             const source = message.source;
             const reason = message.reason;
             if (pttActiveRef.current && (source === 'ptt' || reason === 'muted')) {
@@ -731,7 +811,20 @@ export function useVoiceSession({
           playbackRef.current?.endSegment(message.segmentId);
           return;
         case 'audio.flush':
-          playbackRef.current?.flush();
+          serverHoldActiveRef.current = false;
+          optimisticHoldRef.current = false;
+          playbackRef.current?.flush(message.segmentId);
+          return;
+        case 'barge_in.hold':
+          serverHoldActiveRef.current = true;
+          optimisticHoldRef.current = false;
+          playbackRef.current?.holdForBargeIn();
+          return;
+        case 'barge_in.cancel':
+          serverHoldActiveRef.current = false;
+          optimisticHoldRef.current = false;
+          playbackRef.current?.resumeFromBargeIn();
+          bargeInSentRef.current = false;
           return;
         case 'error':
           console.warn('[voice] server error frame', {
@@ -778,14 +871,22 @@ export function useVoiceSession({
         return;
       }
       if (typeof Blob !== 'undefined' && data instanceof Blob) {
-        data
-          .arrayBuffer()
-          .then((buffer) => {
+        // Blob decoding is async and some WebView/proxy stacks deliver Blobs
+        // even with binaryType='arraybuffer'. Serialize decodes so chunks keep
+        // arrival order, and drop them if the call was torn down/restarted
+        // while the decode was in flight.
+        const blob = data;
+        const generation = blobGenerationRef.current;
+        blobDecodeQueueRef.current = blobDecodeQueueRef.current.then(async () => {
+          if (blobGenerationRef.current !== generation) return;
+          try {
+            const buffer = await blob.arrayBuffer();
+            if (blobGenerationRef.current !== generation) return;
             playbackRef.current?.pushChunk(new Uint8Array(buffer));
-          })
-          .catch(() => {
+          } catch {
             /* malformed binary frame */
-          });
+          }
+        });
       }
     },
     [handleServerMessage],
@@ -824,9 +925,13 @@ export function useVoiceSession({
     readyRef.current = false;
     speechStartSentRef.current = false;
     bargeInSentRef.current = false;
+    serverHoldActiveRef.current = false;
+    optimisticHoldRef.current = false;
     preReadyFramesRef.current = [];
     pendingClientUtteranceRef.current = null;
     serverVadRef.current = vadLocation === 'server';
+    const storedPtt = readPushToTalkPreference();
+    if (storedPtt !== null) pushToTalkRef.current = storedPtt;
     callTargetRef.current = `${projectId}:${sessionId}`;
     const resumeCallId = callIdRef.current;
     const resumingCall = Boolean(resumeCallId);
@@ -834,6 +939,8 @@ export function useVoiceSession({
       setMuted(false);
       setAudioInterrupted(false);
       setBackgroundInterrupted(false);
+      setPttAvailable(true);
+      setPushToTalkState(pushToTalkRef.current);
       setPttActiveState(false);
     }
 
@@ -859,7 +966,7 @@ export function useVoiceSession({
       socket.onopen = () => {
         if (wsRef.current !== socket) return;
         try {
-          socket.send(JSON.stringify(buildCallStartMessage(undefined, resumeCallId ?? undefined)));
+          socket.send(JSON.stringify(buildCallStartMessage(resumeCallId ?? undefined)));
         } catch {
           try {
             socket.close();
@@ -882,8 +989,11 @@ export function useVoiceSession({
         const wasLive = wasActive || statusRef.current === 'starting';
         const readyReached = readyRef.current;
         const mapped = voiceErrorForCloseCode((event as { code?: number } | undefined)?.code);
-        // A dropped live call keeps its callId (and live audio graph) so the
-        // next start/reconnect resumes the same server call without call.end.
+        // A dropped live call keeps its callId so the next start/reconnect
+        // resumes the same server call without call.end. The microphone and
+        // AudioContext are never preserved across a disconnect: a dead socket
+        // must not keep the mic capture graph running (indicator + battery)
+        // while the UI is idle; reconnect re-runs getUserMedia.
         // A resume attempt that never reached `ready` (HTTP upgrade rejected,
         // expired call, transient 5xx) leaves a dead callId behind: drop it so
         // the next explicit start opens a fresh call instead of wedging on the
@@ -897,7 +1007,7 @@ export function useVoiceSession({
           keepCallId,
           mapped: mapped?.code ?? null,
         });
-        teardown(false, { preserveCallId: keepCallId, preserveAudio: wasActive });
+        teardown(false, { preserveCallId: keepCallId, preserveAudio: false });
         if (wasLive && !errorRef.current) {
           applyError(mapped ?? { code: 'connection_lost', recoverable: true });
         }
@@ -923,7 +1033,7 @@ export function useVoiceSession({
             /* already closed */
           });
         }
-        context = new AudioCtor();
+        context = new AudioCtor({ latencyHint: 'interactive' });
         contextRef.current = context;
         requestContextResume(context);
       }
@@ -998,9 +1108,23 @@ export function useVoiceSession({
       if (!reusedAudio) {
         capture = new MicrophoneCapture();
         captureRef.current = capture;
-        await capture.start(context, (samples, sampleRate) => {
-          captureSamplesRef.current(samples, sampleRate);
-        });
+        const activeCapture = capture;
+        await capture.start(
+          context,
+          (samples, sampleRate) => {
+            captureSamplesRef.current(samples, sampleRate);
+          },
+          (failure) => {
+            if (captureRef.current !== activeCapture || startSeqRef.current !== startSeq) return;
+            if (statusRef.current === 'idle') return;
+            teardown(true);
+            applyError({
+              code: failure.code,
+              ...(failure.message ? { message: failure.message } : {}),
+              recoverable: false,
+            });
+          },
+        );
         if (!isCurrentCall() || wsRef.current !== socket) {
           capture.stop();
           if (contextRef.current === context) {
@@ -1086,13 +1210,12 @@ export function useVoiceSession({
   const dismissError = useCallback(() => {
     applyError(null);
     if (statusRef.current !== 'idle') return;
-    const hasPreservedAudio = captureRef.current !== null || contextRef.current !== null;
-    if (hasPreservedAudio || callIdRef.current !== null) {
-      // Release any preserved mic/audio graph. Keep the callId only while a
-      // preserved live audio graph backs it (the server call may still be in
-      // its reconnect grace); a callId without live audio is stale and must not
-      // wedge the next Start/Reconnect.
-      teardownRef.current(false, { preserveCallId: hasPreservedAudio });
+    const hasAudioGraph = captureRef.current !== null || contextRef.current !== null;
+    if (hasAudioGraph || callIdRef.current !== null) {
+      // Release any leftover mic/audio graph and always drop the callId: a
+      // dismissed error never keeps a stale callId that could wedge the next
+      // Start/Reconnect on a call the server already expired.
+      teardownRef.current(false, { preserveCallId: false });
     }
   }, [applyError]);
 
@@ -1101,20 +1224,31 @@ export function useVoiceSession({
   // the screen wake lock. It never promises a background call.
   useEffect(() => {
     const handleVisibility = () => {
-      if (statusRef.current === 'idle') return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        // A backgrounded/locked page may never receive pointerup; release any
+        // held push-to-talk button so the server does not keep the hold open.
+        if (pttActiveRef.current) pttEnd();
+        if (statusRef.current === 'idle') return;
         if (mountedRef.current) setBackgroundInterrupted(true);
         return;
       }
+      if (statusRef.current === 'idle') return;
       if (mountedRef.current) setBackgroundInterrupted(false);
       resumeAudio().catch(() => {
         /* resume requires a later user gesture */
       });
       requestWakeLock();
     };
+    const handleWindowBlur = () => {
+      if (pttActiveRef.current) pttEnd();
+    };
     document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [resumeAudio, requestWakeLock]);
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [pttEnd, resumeAudio, requestWakeLock]);
 
   // Page unload cannot wait for React cleanup: best-effort `call.end` + close.
   useEffect(() => {
@@ -1155,6 +1289,7 @@ export function useVoiceSession({
     audioInterrupted,
     backgroundInterrupted,
     pushToTalk,
+    pttAvailable,
     pttActive,
     start,
     hangup,

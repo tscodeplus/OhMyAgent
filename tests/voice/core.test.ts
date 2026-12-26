@@ -15,7 +15,7 @@ import { voiceSectionSchema } from '../../src/voice/config.js';
 import { FillerAudioCache } from '../../src/voice/filler-cache.js';
 import { FILLER_CATALOG } from '../../src/voice/filler.js';
 
-const ALL_FILLER_KEY_COUNT = Object.keys(FILLER_CATALOG['zh-CN']).length;
+const PREWARMED_FILLER_KEY_COUNT = 2;
 import { VoiceMetricsCollector } from '../../src/voice/metrics.js';
 import type { VoiceEvalSample } from '../../src/voice/eval-samples.js';
 import {
@@ -150,7 +150,7 @@ class FakeTtsProvider implements TTSProvider {
     const cancel = vi.fn();
     const call: RecordedTtsCall = { text: '', opts, cancel };
     this.calls.push(call);
-    const gate = this.gate;
+    const provider = this;
     const chunks: AsyncIterable<Buffer> = {
       [Symbol.asyncIterator]() {
         return (async function* () {
@@ -160,6 +160,9 @@ class FakeTtsProvider implements TTSProvider {
             full += part;
             call.text = full;
             if (cancel.mock.calls.length > 0) return;
+            // Resolve the gate at first-audio time so a test can gate an
+            // answer stream even after a prewarm opened it at turn start.
+            const gate = provider.gate;
             if (gate && !gated) {
               gated = true;
               yield Buffer.from(`audio:${part}`);
@@ -180,6 +183,11 @@ class FakeTtsProvider implements TTSProvider {
 function fakeFillerPcm(text: string): Buffer {
   const raw = Buffer.from(`pcm:${text}`);
   return raw.length % 2 === 0 ? raw : Buffer.concat([raw, Buffer.from([0])]);
+}
+
+/** Provider calls that actually received text (ignores idle answer prewarms). */
+function callsWithText(provider: { calls: RecordedTtsCall[] }): RecordedTtsCall[] {
+  return provider.calls.filter((call) => call.text.trim().length > 0);
 }
 
 class FakePcmTtsProvider implements TTSProvider {
@@ -338,6 +346,11 @@ async function startCall(session: VoiceCallSession): Promise<void> {
 
 function settle(ms = 15): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Flush pending microtasks (e.g. the non-awaited text route chain). */
+async function flushAsync(rounds = 12): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
 }
 
 function deferred<T>() {
@@ -672,8 +685,8 @@ describe('VoiceCallSession routing', () => {
     const { session, ws, runner } = makeSession();
     await startCall(session);
     await session.handleJson({ type: 'text', text: '打字输入' });
+    await vi.waitFor(() => expect(runner.startTurn).toHaveBeenCalledTimes(1));
 
-    expect(runner.startTurn).toHaveBeenCalledTimes(1);
     expect(runner.requests[0].transcript).toBe('打字输入');
     expect(runner.requests[0].utteranceId).toBe('text-1');
     expect(ws.messagesOfType('asr.final')).toHaveLength(0);
@@ -683,9 +696,10 @@ describe('VoiceCallSession routing', () => {
   it('aborts an active turn for every stop phrase and never starts a new turn', async () => {
     const { session, runner } = makeSession();
     await startCall(session);
-    for (const phrase of ['停', '别说了', '取消', '算了', 'stop', 'cancel']) {
+    for (const [index, phrase] of ['停', '别说了', '取消', '算了', 'stop', 'cancel'].entries()) {
       runner.active = true;
       await session.handleJson({ type: 'text', text: phrase });
+      await vi.waitFor(() => expect(runner.abort).toHaveBeenCalledTimes(index + 1));
     }
     expect(runner.abort.mock.calls.map((call) => call[0])).toEqual([
       'sess-1',
@@ -705,8 +719,8 @@ describe('VoiceCallSession routing', () => {
     await startCall(session);
     runner.active = true;
     await session.handleJson({ type: 'text', text: '补充一下' });
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
 
-    expect(runner.steer).toHaveBeenCalledTimes(1);
     expect(runner.steer.mock.calls[0]).toEqual([
       'sess-1',
       '补充一下',
@@ -730,8 +744,8 @@ describe('VoiceCallSession routing', () => {
     const busyErr = Object.assign(new Error('Session busy'), { name: 'SessionBusyError' });
     busy.runner.startTurnError = busyErr;
     await busy.session.handleJson({ type: 'text', text: '补充' });
+    await vi.waitFor(() => expect(busy.runner.steer).toHaveBeenCalledTimes(1));
     expect(busy.runner.startTurn).toHaveBeenCalledTimes(1);
-    expect(busy.runner.steer).toHaveBeenCalledTimes(1);
     expect(busy.runner.steer.mock.calls[0][3]).toMatchObject({
       modality: 'voice',
       voiceCallId: 'call-1',
@@ -744,6 +758,9 @@ describe('VoiceCallSession routing', () => {
     await startCall(failing.session);
     failing.runner.startTurnError = new Error('agent exploded');
     await failing.session.handleJson({ type: 'text', text: '触发失败' });
+    await vi.waitFor(() =>
+      expect(failing.ws.messagesOfType('error').some((m) => m.code === 'agent_error')).toBe(true),
+    );
     const error = failing.ws.messagesOfType('error')[0];
     expect(error).toMatchObject({ code: 'agent_error', recoverable: true });
     expect(failing.session.getState()).toBe('listening');
@@ -784,7 +801,7 @@ describe('VoiceCallSession output & barge-in', () => {
     await vi.waitFor(() => {
       expect(ttsProvider.calls.map((c) => c.text)).toEqual(['答案，结束。']);
     });
-    expect(ttsProvider.calls[0].opts).toEqual({
+    expect(ttsProvider.calls[0].opts).toMatchObject({
       voice: undefined,
       sampleRate: 24000,
       channels: 1,
@@ -805,8 +822,8 @@ describe('VoiceCallSession output & barge-in', () => {
     await vi.waitFor(() => expect(session.getState()).toBe('listening'));
   });
 
-  it('barge_in cancels TTS, sends audio.flush, returns to listening and never aborts the turn', async () => {
-    const { session, ws, ttsProvider, runner } = makeSession();
+  it('barge_in holds paused TTS, and an accepted interruption flushes while never aborting the turn', async () => {
+    const { session, ws, ttsProvider, sttProvider, runner } = makeSession();
     await startCall(session);
     await session.handleJson({ type: 'text', text: '开始' });
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
@@ -818,19 +835,29 @@ describe('VoiceCallSession output & barge-in', () => {
     await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
 
     await session.handleJson({ type: 'barge_in' });
+    // Phase 1: hold only — nothing flushed/cancelled/reset yet.
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(ttsProvider.calls[0].cancel).not.toHaveBeenCalled();
+    expect(session.getState()).toBe('speaking');
+
+    // An accepted transcript commits the hold: old reply flushed and steered.
+    sttProvider.session.emitFinal('帮我查一下明天的天气', 'utt-barge-accepted');
+    await vi.waitFor(() => expect(ws.messagesOfType('audio.flush')).toHaveLength(1));
+    expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(0);
     expect(ttsProvider.calls[0].cancel).toHaveBeenCalled();
-    expect(ws.messagesOfType('audio.flush')).toHaveLength(1);
-    expect(ws.messagesOfType('state').at(-1)).toEqual({ type: 'state', state: 'listening' });
-    expect(session.getState()).toBe('listening');
+    expect(session.getState()).toBe('thinking');
     expect(runner.abort).not.toHaveBeenCalled();
-    await Promise.resolve();
+    expect(runner.steer).toHaveBeenCalledTimes(1);
     ttsProvider.gateResolve?.();
     await settle();
     expect(runner.abort).not.toHaveBeenCalled();
   });
 
-  it('speech.start while speaking triggers the same barge-in path', async () => {
-    const { session, ws, ttsProvider, runner } = makeSession();
+  it('speech.start while speaking enters the same two-phase barge-in path', async () => {
+    const { session, ws, ttsProvider, sttProvider, runner } = makeSession({
+      turnDetection: { interruptionMinDurationMs: 0 },
+    });
     await startCall(session);
     await session.handleJson({ type: 'text', text: '开始' });
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
@@ -843,9 +870,14 @@ describe('VoiceCallSession output & barge-in', () => {
     expect(session.getState()).toBe('speaking');
 
     await session.handleJson({ type: 'speech.start' });
-    expect(session.getState()).toBe('listening');
-    expect(ws.messagesOfType('audio.flush')).toHaveLength(1);
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(session.getState()).toBe('speaking');
+
+    sttProvider.session.emitFinal('帮我查一下明天的天气', 'utt-speech-barge');
+    await vi.waitFor(() => expect(ws.messagesOfType('audio.flush')).toHaveLength(1));
     expect(ttsProvider.calls[0].cancel).toHaveBeenCalled();
+    expect(runner.steer).toHaveBeenCalledTimes(1);
     expect(runner.abort).not.toHaveBeenCalled();
     ttsProvider.gateResolve?.();
     await settle();
@@ -979,7 +1011,7 @@ describe('VoiceCallSession approval & questions', () => {
     ).toBe(true);
 
     await session.handleJson({ type: 'text', text: '选第二个' });
-    expect(runner.resolveUserQuestion).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runner.resolveUserQuestion).toHaveBeenCalledTimes(1));
     expect(runner.resolveUserQuestion.mock.calls[0]).toEqual(['sess-1', 'q-1', 'sh']);
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     expect(runner.steer).not.toHaveBeenCalled();
@@ -1012,17 +1044,20 @@ describe('VoiceCallSession approval & questions', () => {
     });
 
     await session.handleJson({ type: 'text', text: '北京' });
+    await vi.waitFor(() => expect(session.getState()).toBe('waiting_user'));
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => expect(session.getState()).toBe('waiting_user'));
 
     await session.handleJson({ type: 'text', text: '火星' });
+    await flushAsync();
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
 
     // Still able to answer with a letter once the prompt has been repeated.
     await session.handleJson({ type: 'text', text: 'A' });
-    expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-2', 'bj1');
+    await vi.waitFor(() =>
+      expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-2', 'bj1'),
+    );
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     runner.finish();
   });
@@ -1043,8 +1078,9 @@ describe('VoiceCallSession approval & questions', () => {
       options: [{ label: '是', value: 'yes' }],
     });
     await session.handleJson({ type: 'text', text: 'A' });
-
-    expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-old', 'yes');
+    await vi.waitFor(() =>
+      expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-old', 'yes'),
+    );
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => {
       expect(
@@ -1073,7 +1109,9 @@ describe('VoiceCallSession approval & questions', () => {
     });
 
     await session.handleJson({ type: 'text', text: '小明' });
-    expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-free', '小明');
+    await vi.waitFor(() =>
+      expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-free', '小明'),
+    );
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     runner.finish();
   });
@@ -1096,8 +1134,8 @@ describe('VoiceCallSession approval & questions', () => {
     runner.active = true;
 
     await session.handleJson({ type: 'text', text: 'A' });
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
-    expect(runner.steer).toHaveBeenCalledTimes(1);
     runner.finish();
   });
 });
@@ -1193,7 +1231,7 @@ describe('VoiceCallSession reconnect', () => {
     const { session, ws, runner, sttProvider } = makeSession({ reconnectGraceMs: 5000 });
     await startCall(session);
     await session.handleJson({ type: 'text', text: '开始' });
-    expect(runner.requests).toHaveLength(1);
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
     runner.emit({ type: 'turn_start' });
     runner.emit({ type: 'approval_required', requestId: 'approval-1' });
     await vi.waitFor(() => expect(session.getState()).toBe('waiting_user'));
@@ -1257,7 +1295,7 @@ describe('VoiceCallSession reconnect', () => {
     await startCall(session);
     ttsProvider.setGate();
     await session.handleJson({ type: 'text', text: '开始' });
-    expect(runner.requests).toHaveLength(1);
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
     runner.emit({ type: 'turn_start' });
     runner.emit({ type: 'text_delta', data: '第一段。' });
     await vi.waitFor(() =>
@@ -1283,6 +1321,8 @@ describe('VoiceCallSession reconnect', () => {
     expect(ws.binary()).toHaveLength(oldBinaryCount);
 
     // Future audio from the still-running turn flows to the new socket only.
+    // Close the answer run so the TtsQueue flush-coalescing remainder is sent.
+    runner.emit({ type: 'done' });
     ttsProvider.gateResolve?.();
     await vi.waitFor(() => expect(nextWs.binary().length).toBeGreaterThan(0));
     expect(ws.binary()).toHaveLength(oldBinaryCount);
@@ -1293,6 +1333,7 @@ describe('VoiceCallSession reconnect', () => {
     const expired = makeSession({ reconnectGraceMs: 2000, onHangup: 'abort' });
     await startCall(expired.session);
     await expired.session.handleJson({ type: 'text', text: '开始' });
+    await flushAsync();
     expect(expired.runner.requests).toHaveLength(1);
     expired.session.handleSocketDrop(expired.ws, 'ws_close');
     expect(expired.session.canReattach()).toBe(true);
@@ -1429,7 +1470,7 @@ describe('VoiceCallSession voice control commands', () => {
     await startCall(session);
     runner.active = true;
     await session.handleJson({ type: 'text', text: '取消' });
-    expect(runner.abort).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runner.abort).toHaveBeenCalledTimes(1));
     expect(ws.messagesOfType('call.end')).toHaveLength(0);
 
     await session.handleJson({ type: 'text', text: '开始' });
@@ -1461,8 +1502,8 @@ describe('VoiceCallSession stop intent edge cases (review fixes)', () => {
     runner.active = true;
     await session.handleJson({ type: 'text', text: '停车场在哪' });
     await session.handleJson({ type: 'text', text: '取消订单' });
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(2));
     expect(runner.abort).not.toHaveBeenCalled();
-    expect(runner.steer).toHaveBeenCalledTimes(2);
   });
 
   it('allows a whole-utterance 取消 to abort while a user question is pending', async () => {
@@ -1481,9 +1522,9 @@ describe('VoiceCallSession stop intent edge cases (review fixes)', () => {
     expect(session.getState()).toBe('waiting_user');
 
     await session.handleJson({ type: 'text', text: '取消' });
-    expect(runner.abort).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runner.abort).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(session.getState()).toBe('listening'));
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
-    expect(session.getState()).toBe('listening');
   });
 });
 
@@ -1499,7 +1540,7 @@ describe('VoiceCallSession approval consent edge cases (review fix)', () => {
     expect(session.getState()).toBe('waiting_user');
 
     await session.handleJson({ type: 'text', text: '不同意' });
-    expect(runner.steer).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
     expect(runner.steer.mock.calls[0][1]).toBe('不同意');
   });
 });
@@ -1533,6 +1574,7 @@ describe('VoiceCallSession history audio capture', () => {
     sttProvider.session.emitFinal('你好', 'utt-42');
 
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    await vi.waitFor(() => expect(saved.some((item) => item.role === 'user')).toBe(true));
     const userSave = saved.find((item) => item.role === 'user');
     expect(userSave).toMatchObject({
       sessionId: 'sess-1',
@@ -1566,6 +1608,53 @@ describe('VoiceCallSession history audio capture', () => {
       ]),
     );
   });
+
+  it('starts the turn before a blocked user-clip save finishes and still notifies onAudioSaved', async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const saved: Array<{ sessionId: string; turnId: string; role: string }> = [];
+    const audioHistory = {
+      save: vi.fn(
+        async (input: { sessionId: string; turnId: string; role: string }): Promise<void> => {
+          await saveGate;
+          saved.push(input);
+        },
+      ),
+    };
+    const onAudioSaved = vi.fn();
+    const { session, sttProvider, runner } = makeSession(
+      {},
+      { audioHistory: audioHistory as never, onAudioSaved },
+    );
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(Buffer.alloc(640, 5));
+    await session.handleJson({ type: 'speech.end' });
+    sttProvider.session.emitFinal('在吗', 'utt-deferred');
+
+    // The turn starts while the deferred clip save is still blocked on disk.
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    await vi.waitFor(() => expect(audioHistory.save).toHaveBeenCalledTimes(1));
+    expect(saved).toHaveLength(0);
+    expect(onAudioSaved).not.toHaveBeenCalled();
+
+    releaseSave();
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({
+      sessionId: 'sess-1',
+      turnId: 'voice-call-1-utt-deferred',
+      role: 'user',
+    });
+    await vi.waitFor(() =>
+      expect(onAudioSaved).toHaveBeenCalledWith({
+        sessionId: 'sess-1',
+        turnId: 'voice-call-1-utt-deferred',
+        role: 'user',
+      }),
+    );
+  });
 });
 
 describe('VoiceCallSession filler kinds', () => {
@@ -1575,10 +1664,9 @@ describe('VoiceCallSession filler kinds', () => {
       { prewarmFiller: true },
     );
     await startCall(session);
-    await settle(20);
-    // Thinking prewarm is disabled, but the other filler categories are
-    // prewarmed (one phrase per key: 7 tool keys + progress + retry).
-    expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT - 1);
+    // Thinking prewarm is disabled; only the two most likely enabled keys are
+    // prewarmed (the first two tool keys: tool_search + tool_shell).
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(PREWARMED_FILLER_KEY_COUNT));
     expect(ttsProvider.calls.some((c) => c.text.includes('想一下'))).toBe(false);
 
     await session.handleJson({ type: 'text', text: '查一下' });
@@ -1610,15 +1698,15 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
       outputFormat: OUTPUT_FORMAT,
       voice: 'override-voice',
     });
-    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(PREWARMED_FILLER_KEY_COUNT));
     expect(ttsProvider.calls.every((call) => call.opts.voice === 'override-voice')).toBe(true);
   });
 
   it('uses pre-synthesized filler PCM without starting a second provider task', async () => {
     const { session, ttsProvider, ws, runner } = makeSession({}, { prewarmFiller: true });
     await startCall(session);
-    // One prewarmed clip per filler key: thinking + 7 tool keys + progress + retry.
-    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
+    // Two prewarmed clips: thinking then the first enabled tool key (tool_search).
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(PREWARMED_FILLER_KEY_COUNT));
     expect(ttsProvider.calls[0].text).toBe('嗯，我想一下');
     const prewarmedCallCount = ttsProvider.calls.length;
     await settle(20);
@@ -1633,7 +1721,9 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
     await vi.waitFor(() =>
       expect(ws.binary().map((b) => b.toString())).toContain('audio:嗯，我想一下'),
     );
-    expect(ttsProvider.calls).toHaveLength(prewarmedCallCount);
+    await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(prewarmedCallCount + 1));
+    expect(callsWithText(ttsProvider)).toHaveLength(prewarmedCallCount);
+    expect(ttsProvider.calls.filter((call) => call.text.length === 0)).toHaveLength(1);
   });
 });
 
@@ -1767,12 +1857,14 @@ describe('VoiceCallSession call.start lifecycle cleanup', () => {
 describe('VoiceCallSession cross-channel steer refusal', () => {
   it('surfaces busy, restores listening and re-arms the idle timer when steer is refused', async () => {
     vi.useFakeTimers();
-    const { session, ws, runner } = makeSession({ idleTimeoutSec: 1 });
+    const { session, ws, runner, ttsProvider } = makeSession({ idleTimeoutSec: 1 });
     await startCall(session);
     runner.active = true;
     runner.steerResult = false;
+    ttsProvider.setGate();
 
     await session.handleJson({ type: 'text', text: '补充一下' });
+    await flushAsync();
 
     expect(runner.steer).toHaveBeenCalledTimes(1);
     // The audible busy notice transitions to speaking while it plays.
@@ -1787,19 +1879,23 @@ describe('VoiceCallSession cross-channel steer refusal', () => {
     ).toBe(true);
     await vi.advanceTimersByTimeAsync(1000);
     expect(ws.messagesOfType('call.end')[0]?.reason).toBe('idle_timeout');
+    ttsProvider.gateResolve?.();
+    await flushAsync();
   });
 
   it('restores listening/idle timer when SessionBusy fallback steer is refused', async () => {
     vi.useFakeTimers();
-    const { session, ws, runner } = makeSession({ idleTimeoutSec: 1 });
+    const { session, ws, runner, ttsProvider } = makeSession({ idleTimeoutSec: 1 });
     await startCall(session);
     runner.active = false;
     runner.steerResult = false;
     runner.startTurnError = Object.assign(new Error('Session busy'), {
       name: 'SessionBusyError',
     });
+    ttsProvider.setGate();
 
     await session.handleJson({ type: 'text', text: '补充一下' });
+    await flushAsync();
 
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     expect(runner.steer).toHaveBeenCalledTimes(1);
@@ -1812,6 +1908,8 @@ describe('VoiceCallSession cross-channel steer refusal', () => {
     expect(ws.messagesOfType('error').some((m) => m.code === 'busy')).toBe(true);
     await vi.advanceTimersByTimeAsync(1000);
     expect(ws.messagesOfType('call.end')[0]?.reason).toBe('idle_timeout');
+    ttsProvider.gateResolve?.();
+    await flushAsync();
   });
 });
 
@@ -1836,8 +1934,10 @@ describe('VoiceCallSession barge-in ordering', () => {
     await session.handleJson({ type: 'barge_in' });
 
     await session.handleJson({ type: 'text', text: '好的' });
+    await vi.waitFor(() =>
+      expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-backchannel', 'yes'),
+    );
 
-    expect(runner.resolveUserQuestion).toHaveBeenCalledWith('sess-1', 'q-backchannel', 'yes');
     expect(runner.steer).not.toHaveBeenCalled();
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     runner.finish();
@@ -1855,8 +1955,8 @@ describe('VoiceCallSession barge-in ordering', () => {
     await session.handleJson({ type: 'barge_in' });
 
     await session.handleJson({ type: 'text', text: '取消' });
+    await vi.waitFor(() => expect(runner.abort).toHaveBeenCalledTimes(1));
 
-    expect(runner.abort).toHaveBeenCalledTimes(1);
     expect(runner.steer).not.toHaveBeenCalled();
     expect(runner.resolveUserQuestion).not.toHaveBeenCalled();
   });
@@ -1873,14 +1973,16 @@ describe('VoiceCallSession barge-in ordering', () => {
 
     await session.handleJson({ type: 'text', text: '好的' });
     await session.handleJson({ type: 'text', text: '可以' });
+    await vi.waitFor(() =>
+      expect(ws.messagesOfType('caption').length).toBeGreaterThanOrEqual(captionsBefore + 2),
+    );
 
     expect(runner.steer).not.toHaveBeenCalled();
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
-    expect(ws.messagesOfType('caption').length).toBeGreaterThanOrEqual(captionsBefore + 2);
     runner.finish();
   });
 
-  it('suppresses the old turn remaining text after a mid-turn barge-in until the new input is steered', async () => {
+  it('suppresses the old turn remaining text once a mid-turn barge-in is accepted by a steer', async () => {
     const { session, ws, ttsProvider, runner } = makeSession();
     await startCall(session);
     await session.handleJson({ type: 'text', text: '开始' });
@@ -1891,33 +1993,40 @@ describe('VoiceCallSession barge-in ordering', () => {
     req.onEvent({ type: 'turn_start' });
     req.onEvent({ type: 'text_delta', data: '正在说。' });
     await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    const binaryBefore = ws.binary().length;
 
     await session.handleJson({ type: 'barge_in' });
-    const captionsBefore = ws.messagesOfType('caption').length;
-    const startsBefore = ws.messagesOfType('audio.start').length;
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
 
-    // The still-running old turn streams more answer text while the user is
-    // talking; it must not restart speech over the user.
+    // While the hold is pending the old turn keeps streaming into the paused
+    // queue, but no further audio is sent to the client.
     req.onEvent({ type: 'text_delta', data: '旧的剩余内容。' });
     await settle(30);
-    expect(ws.messagesOfType('caption').length).toBe(captionsBefore);
-    expect(ws.messagesOfType('audio.start').length).toBe(startsBefore);
+    expect(ws.binary().length).toBe(binaryBefore);
     expect(ttsProvider.calls).toHaveLength(1);
+    expect(session.getState()).toBe('speaking');
 
-    // An accepted steer is the new input boundary: the new reply speaks again.
+    // An accepted steer is the new input boundary: it commits the hold, flushes
+    // every old clause and lets only the new reply speak.
     await session.handleJson({ type: 'text', text: '帮我查一下明天的天气' });
-    expect(runner.steer).toHaveBeenCalledTimes(1);
-    // Release the gated old provider stream so its pump can settle.
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(session.getState()).toBe('thinking'));
+    expect(ws.messagesOfType('audio.flush').length).toBeGreaterThan(0);
+    expect(ttsProvider.calls[0].cancel).toHaveBeenCalled();
+    // Release the gated old provider stream so its canceled pump can settle.
     ttsProvider.gateResolve?.();
     await settle(20);
     req.onEvent({ type: 'text_delta', data: '新的回答。' });
     await vi.waitFor(() => expect(ttsProvider.calls.length).toBeGreaterThan(1));
     await vi.waitFor(() => expect(ttsProvider.calls.at(-1)?.text).toContain('新的回答'));
+    // The old reply clause captured while held is flushed, not synthesized.
+    expect(ttsProvider.calls.some((c) => c.text.includes('旧的剩余内容'))).toBe(false);
     ttsProvider.gateResolve?.();
     await settle();
   });
 
-  it('clears mid-turn speech suppression when the interrupting utterance yields an empty final', async () => {
+  it('resumes the paused old reply on an empty final without flushing', async () => {
     const { session, ws, sttProvider, ttsProvider, runner } = makeSession();
     await startCall(session);
     await session.handleJson({ type: 'text', text: '开始' });
@@ -1928,21 +2037,26 @@ describe('VoiceCallSession barge-in ordering', () => {
     req.onEvent({ type: 'turn_start' });
     req.onEvent({ type: 'text_delta', data: '正在说。' });
     await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+    const binaryBefore = ws.binary().length;
 
     await session.handleJson({ type: 'barge_in' });
-    req.onEvent({ type: 'text_delta', data: '噪声期间的旧文本。' });
-    await settle(20);
-    expect(ttsProvider.calls).toHaveLength(1);
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
 
-    // Empty final (cough/noise): no new utterance was accepted, so the old
-    // turn's remaining reply must be allowed to speak again.
+    // Empty final (cough/noise): no interruption accepted, so the paused reply
+    // resumes and its provider stream is never flushed/cancelled.
     sttProvider.session.emitFinal('   ', 'utt-noise');
+    await vi.waitFor(() => expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(1));
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(ttsProvider.calls[0].cancel).not.toHaveBeenCalled();
+    expect(session.getState()).toBe('speaking');
+
+    // Finish the old reply so the coalesced resumed audio reaches the client.
+    req.onEvent({ type: 'done' });
     ttsProvider.gateResolve?.();
-    await settle(20);
-    req.onEvent({ type: 'text_delta', data: '恢复回答。' });
-    await vi.waitFor(() => expect(ttsProvider.calls.length).toBeGreaterThan(1));
-    await vi.waitFor(() => expect(ttsProvider.calls.at(-1)?.text).toContain('恢复回答'));
-    ttsProvider.gateResolve?.();
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(binaryBefore));
+    expect(ttsProvider.calls).toHaveLength(1);
+    expect(runner.abort).not.toHaveBeenCalled();
     await settle();
   });
 
@@ -1964,10 +2078,16 @@ describe('VoiceCallSession barge-in ordering', () => {
     expect(session.getState()).toBe('speaking');
 
     await session.handleJson({ type: 'barge_in' });
-    expect(session.getState()).toBe('listening');
-    await session.handleJson({ type: 'text', text: '嗯' });
-    await settle(30);
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(session.getState()).toBe('speaking');
 
+    // A backchannel final rejects the pending barge-in: the old reply resumes
+    // and no new turn/steer happens.
+    await session.handleJson({ type: 'text', text: '嗯' });
+    await vi.waitFor(() => expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(1));
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(session.getState()).toBe('speaking');
     expect(runner.startTurn).toHaveBeenCalledTimes(1);
     expect(runner.steer).not.toHaveBeenCalled();
     ttsProvider.gateResolve?.();
@@ -1996,7 +2116,7 @@ describe('VoiceCallSession barge-in ordering', () => {
     // A backchannel right after the new turn started must be treated as normal
     // in-turn input (steered), not discarded against the previous barge-in.
     await session.handleJson({ type: 'text', text: '嗯' });
-    expect(runner.steer).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
     expect(runner.steer.mock.calls[0]![1]).toBe('嗯');
     ttsProvider.gateResolve?.();
     await settle();
@@ -2237,10 +2357,10 @@ describe('VoiceCallSession persistent filler cache', () => {
       ttsProvider: firstTts,
     });
     await startCall(first.session);
-    await vi.waitFor(() => expect(firstTts.calls).toHaveLength(ALL_FILLER_KEY_COUNT));
+    await vi.waitFor(() => expect(firstTts.calls).toHaveLength(PREWARMED_FILLER_KEY_COUNT));
     await vi.waitFor(() =>
       expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(
-        ALL_FILLER_KEY_COUNT,
+        PREWARMED_FILLER_KEY_COUNT,
       ),
     );
     expect(readdirSync(baseDir).some((name) => name.endsWith('.tmp'))).toBe(false);
@@ -2254,7 +2374,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     });
     await startCall(second.session);
     await settle(30);
-    expect(secondTts.calls).toHaveLength(0);
+    expect(callsWithText(secondTts)).toHaveLength(0);
 
     await triggerThinkingFiller(second);
     await vi.waitFor(() =>
@@ -2262,7 +2382,7 @@ describe('VoiceCallSession persistent filler cache', () => {
         true,
       ),
     );
-    expect(secondTts.calls).toHaveLength(0);
+    expect(callsWithText(secondTts)).toHaveLength(0);
   });
 
   it('re-synthesizes when live provider, model, sampleRate or effective voice changes', async () => {
@@ -2357,7 +2477,7 @@ describe('VoiceCallSession persistent filler cache', () => {
       { prewarmFiller: true, fillerCache: cache, ttsProvider: tts },
     );
     await startCall(ctx.session);
-    await vi.waitFor(() => expect(tts.calls).toHaveLength(1));
+    await vi.waitFor(() => expect(callsWithText(tts)).toHaveLength(1));
     await vi.waitFor(() =>
       expect(readFileSync(filePath).equals(fakeFillerPcm('嗯，我想一下'))).toBe(true),
     );
@@ -2365,7 +2485,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() =>
       expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
     );
-    expect(tts.calls).toHaveLength(1);
+    expect(callsWithText(tts)).toHaveLength(1);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
   });
 
@@ -2386,12 +2506,12 @@ describe('VoiceCallSession persistent filler cache', () => {
       },
     );
     await startCall(ctx.session);
-    await vi.waitFor(() => expect(tts.calls).toHaveLength(1));
+    await vi.waitFor(() => expect(callsWithText(tts)).toHaveLength(1));
     await triggerThinkingFiller(ctx);
     await vi.waitFor(() =>
       expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
     );
-    expect(tts.calls).toHaveLength(1);
+    expect(callsWithText(tts)).toHaveLength(1);
     expect(ctx.ws.messagesOfType('error')).toHaveLength(0);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
   });
@@ -2422,7 +2542,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() =>
       expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
     );
-    expect(tts.calls).toHaveLength(2);
+    expect(callsWithText(tts).map((call) => call.text)).toEqual(['嗯，我想一下']);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
   });
 
@@ -2445,8 +2565,8 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() =>
       expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm(phrase)))).toBe(true),
     );
-    expect(firstTts.calls).toHaveLength(1);
-    expect(firstTts.calls[0].text).toBe(phrase);
+    expect(callsWithText(firstTts)).toHaveLength(1);
+    expect(callsWithText(firstTts)[0]?.text).toBe(phrase);
     await vi.waitFor(() =>
       expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(1),
     );
@@ -2464,7 +2584,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() =>
       expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm(phrase)))).toBe(true),
     );
-    expect(secondTts.calls).toHaveLength(0);
+    expect(callsWithText(secondTts)).toHaveLength(0);
   });
 
   it('persists a live-synthesized filler clip and reuses it on later calls', async () => {
@@ -2484,7 +2604,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() =>
       expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
     );
-    expect(firstTts.calls).toHaveLength(1);
+    expect(callsWithText(firstTts)).toHaveLength(1);
     await vi.waitFor(() =>
       expect(readdirSync(baseDir).filter((name) => name.endsWith('.pcm'))).toHaveLength(1),
     );
@@ -2498,14 +2618,14 @@ describe('VoiceCallSession persistent filler cache', () => {
     });
     await startCall(second.session);
     await settle(30);
-    expect(secondTts.calls).toHaveLength(0);
+    expect(callsWithText(secondTts)).toHaveLength(0);
     await triggerThinkingFiller(second);
     await vi.waitFor(() =>
       expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(
         true,
       ),
     );
-    expect(secondTts.calls).toHaveLength(0);
+    expect(callsWithText(secondTts)).toHaveLength(0);
   });
 
   it('preloads every cached catalog phrase for an enabled filler key', async () => {
@@ -2576,5 +2696,345 @@ describe('VoiceCallSession persistent filler cache', () => {
     );
     await vi.waitFor(() => expect(ctx.ws.messagesOfType('audio.end').length).toBeGreaterThan(0));
     expect(existsSync(baseDir) ? readdirSync(baseDir) : []).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Barge-in hold watchdog / playback-idle guard / final salvage / startup latency
+// ---------------------------------------------------------------------------
+
+describe('VoiceCallSession two-phase barge-in lifecycle', () => {
+  it('watchdog cancels a pending barge-in after ~8s and resumes the old reply', async () => {
+    vi.useFakeTimers();
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await flushAsync();
+    expect(runner.requests).toHaveLength(1);
+    const req = runner.requests[0];
+
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await flushAsync(30);
+    expect(ttsProvider.calls).toHaveLength(1);
+    expect(session.getState()).toBe('speaking');
+
+    await session.handleJson({ type: 'barge_in' });
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(ttsProvider.calls[0].cancel).not.toHaveBeenCalled();
+    expect(session.getState()).toBe('speaking');
+    ttsProvider.gateResolve?.();
+    await flushAsync();
+  });
+
+  it('clears a pending barge-in hold when the active turn is aborted', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+
+    await session.handleJson({ type: 'barge_in' });
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    runner.emit({ type: 'error', error: 'Aborted' }, 0);
+    await settle(10);
+    expect(ws.messagesOfType('audio.flush').length).toBeGreaterThan(0);
+
+    // The stale hold must not block a fresh onset behind pendingBargeIn.
+    await session.handleJson({ type: 'barge_in' });
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(2);
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
+  it('ignores playback.idle while a barge-in hold is pending and honors it after cancel', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await session.handleJson({
+      type: 'call.start',
+      protocol: 1,
+      mode: 'cascade',
+      inputFormat: INPUT_FORMAT,
+      outputFormat: OUTPUT_FORMAT,
+      playbackAck: true,
+    });
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '你好。' });
+    req.onEvent({ type: 'done' });
+    runner.finish();
+    await settle(30);
+    expect(session.getState()).toBe('speaking');
+    const segment = ws.messagesOfType('audio.start').at(-1) as { segmentId?: string };
+    expect(segment.segmentId).toBeTruthy();
+
+    await session.handleJson({ type: 'barge_in' });
+    expect(ws.messagesOfType('barge_in.hold')).toHaveLength(1);
+    // The client paused/drained its buffer during the hold; this must not end
+    // the interrupted reply while the interruption is still undecided.
+    await session.handleJson({ type: 'playback.idle', segmentId: segment.segmentId });
+    await settle(20);
+    expect(session.getState()).toBe('speaking');
+
+    sttProvider.session.emitFinal('   ', 'utt-empty-during-hold');
+    await vi.waitFor(() => expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(1));
+    expect(session.getState()).toBe('speaking');
+    // After the hold is cancelled, a fresh playback.idle ends the reply.
+    await session.handleJson({ type: 'playback.idle', segmentId: segment.segmentId });
+    await vi.waitFor(() => expect(session.getState()).toBe('listening'));
+  });
+
+  it('cancels a pending barge-in hold on mute without flushing the resumed reply', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '正在说。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+
+    await session.handleJson({ type: 'barge_in' });
+    await session.handleJson({ type: 'mute', muted: true });
+    expect(ws.messagesOfType('barge_in.cancel')).toHaveLength(1);
+    expect(ws.messagesOfType('audio.flush')).toHaveLength(0);
+    expect(ttsProvider.calls[0].cancel).not.toHaveBeenCalled();
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+});
+
+describe('VoiceCallSession awaiting-final salvage (B3/B2 session fallback)', () => {
+  it('routes the last partial as final exactly once when STT errors after endUtterance', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitPartial('帮我查一下天气');
+    await session.handleJson({ type: 'speech.end' });
+    expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1);
+
+    sttProvider.session.emitError(new Error('ws disconnected'));
+    await vi.waitFor(() => expect(runner.startTurn).toHaveBeenCalledTimes(1));
+    expect(runner.requests[0].transcript).toBe('帮我查一下天气');
+    expect(ws.messagesOfType('asr.final').map((m) => m.text)).toEqual(['帮我查一下天气']);
+    expect(ws.messagesOfType('error')).toHaveLength(0);
+
+    // A late provider final recovered by the resilient wrapper for the same
+    // utterance must not route a second turn.
+    sttProvider.session.emitFinal('帮我查一下天气', 'late-provider-final');
+    await settle(20);
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(ws.messagesOfType('asr.final')).toHaveLength(1);
+
+    // Duplicate errors cannot route a second final/turn for the same utterance.
+    sttProvider.session.emitError(new Error('ws disconnected again'));
+    await settle(20);
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(ws.messagesOfType('asr.final')).toHaveLength(1);
+    expect(ws.messagesOfType('error')).toHaveLength(1);
+    expect(ws.messagesOfType('error')[0]).toMatchObject({ code: 'asr_error', recoverable: true });
+
+    // A new utterance clears the late-final guard and routes normally.
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitFinal('第二句话', 'utt-second');
+    await vi.waitFor(() => expect(runner.steer).toHaveBeenCalledTimes(1));
+    expect(runner.steer.mock.calls[0]![1]).toBe('第二句话');
+  });
+
+  it('salvages the last partial as final when the provider final watchdog expires', async () => {
+    vi.useFakeTimers();
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitPartial('帮我查一下天气');
+    await session.handleJson({ type: 'speech.end' });
+    await flushAsync();
+    expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(12_999);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await flushAsync(30);
+    expect(runner.startTurn).toHaveBeenCalledTimes(1);
+    expect(runner.requests[0].transcript).toBe('帮我查一下天气');
+    expect(ws.messagesOfType('asr.final')).toHaveLength(1);
+    expect(ws.messagesOfType('asr.final')[0]).toMatchObject({ text: '帮我查一下天气' });
+  });
+
+  it('does not salvage the previous utterance after a new utterance has opened', async () => {
+    vi.useFakeTimers();
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitPartial('第一句话');
+    await session.handleJson({ type: 'speech.end' });
+    await flushAsync();
+    expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1);
+
+    // U2 opens before U1's provider final/watchdog; U1's fallback must not fire
+    // into U2 and consume its capture/timer.
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitPartial('第二句话');
+    await vi.advanceTimersByTimeAsync(13_000);
+    await flushAsync(30);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(ws.messagesOfType('asr.final')).toHaveLength(0);
+
+    await session.handleJson({ type: 'speech.end' });
+    sttProvider.session.emitFinal('第二句话', 'u2-provider-final');
+    await vi.waitFor(() => expect(runner.startTurn).toHaveBeenCalledTimes(1));
+    expect(runner.requests[0]?.transcript).toBe('第二句话');
+    expect(ws.messagesOfType('asr.final').map((m) => m.text)).toEqual(['第二句话']);
+  });
+
+  it('clears the awaiting-final state on mute so a later error is only a recoverable error', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    sttProvider.session.emitPartial('帮我查一下天气');
+    await session.handleJson({ type: 'speech.end' });
+    expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1);
+
+    await session.handleJson({ type: 'mute', muted: true });
+    sttProvider.session.emitError(new Error('ws disconnected'));
+    await settle(20);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(ws.messagesOfType('asr.final')).toHaveLength(0);
+    expect(ws.messagesOfType('error')[0]).toMatchObject({ code: 'asr_error', recoverable: true });
+  });
+});
+
+describe('VoiceCallSession startup latency fixes (L2/L4/L8)', () => {
+  it('runs server VAD reset/setMode concurrently with the STT open handshake', async () => {
+    const openGate = deferred<StreamingSTTSession>();
+    const open = vi.fn(async () => openGate.promise);
+    const sttProvider = { id: 'deferred-stt', open } as unknown as StreamingSTTProvider;
+    const baseVad = makeFakeVad();
+    const reset = vi.fn(async () => {});
+    const setMode = vi.fn(async (_mode: 'normal' | 'bargeIn') => {});
+    const ctx = makeSession(
+      { vad: { location: 'server' } },
+      {
+        sttProvider,
+        vadSession: { ...baseVad, reset, setMode } as unknown as ServerVadSession,
+      },
+    );
+
+    const startPromise = startCall(ctx.session);
+    // VAD setup completes while the STT handshake is still pending.
+    await vi.waitFor(() => expect(setMode).toHaveBeenCalledWith('normal'));
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(ctx.ws.messagesOfType('ready')).toHaveLength(0);
+
+    const sttSession = new FakeSttSession();
+    openGate.resolve(sttSession);
+    await startPromise;
+    expect(ctx.ws.messagesOfType('ready')).toHaveLength(1);
+  });
+
+  it('sends ready without waiting for the async filler cache preload', async () => {
+    const baseDir = makeFillerCacheDir();
+    const cache = new FillerAudioCache({ baseDir });
+    const loadGate = deferred<Awaited<ReturnType<FillerAudioCache['loadManyAsync']>>>();
+    const spy = vi.spyOn(cache, 'loadManyAsync').mockReturnValue(loadGate.promise);
+    const ctx = makeSession({}, { fillerCache: cache, prewarmFiller: false });
+
+    await startCall(ctx.session);
+    expect(ctx.ws.messagesOfType('ready')).toHaveLength(1);
+    expect(spy).toHaveBeenCalled();
+    loadGate.resolve([]);
+    await flushAsync();
+  });
+
+  it('prewarms the phrase matching this call fillerSeed so the first filler is cached', async () => {
+    const baseDir = makeFillerCacheDir();
+    const phrase = FILLER_CATALOG['zh-CN'].thinking[1]!;
+    const tts = new FakePcmTtsProvider();
+    const ctx = makeSession(
+      {
+        tts: { provider: 'fake-tts', model: 'fake-model', voice: 'speaker-a' },
+        ...THINKING_ONLY_FILLER,
+      },
+      {
+        prewarmFiller: true,
+        fillerSeed: 1,
+        fillerCache: new FillerAudioCache({ baseDir }),
+        ttsProvider: tts,
+      },
+    );
+    await startCall(ctx.session);
+    await vi.waitFor(() => expect(callsWithText(tts)).toHaveLength(1));
+    expect(callsWithText(tts)[0]?.text).toBe(phrase);
+
+    await triggerThinkingFiller(ctx);
+    await vi.waitFor(() =>
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm(phrase)))).toBe(true),
+    );
+    expect(callsWithText(tts)).toHaveLength(1);
+  });
+
+  it('stops queued filler prewarm at the first turn start but lets the in-progress clip finish', async () => {
+    const { session, ws, ttsProvider, runner } = makeSession(
+      { output: { filler: { firstDelayMs: 10 } } },
+      { prewarmFiller: true },
+    );
+    ttsProvider.setGate();
+    await startCall(session);
+    await vi.waitFor(() => expect(callsWithText(ttsProvider)).toHaveLength(1));
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+
+    // The first prewarm clip is still in progress; releasing it must not start
+    // the queued second key because the first turn already began.
+    ttsProvider.gateResolve?.();
+    await settle(30);
+    expect(callsWithText(ttsProvider)).toHaveLength(1);
+    expect(callsWithText(ttsProvider)[0]?.text).toBe('嗯，我想一下');
+    expect(ws.messagesOfType('error')).toHaveLength(0);
+  });
+
+  it('bounds a hanging isolation close during dispose and keeps disposing', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const isolation = makeFakeIsolation();
+    isolation.close = vi.fn(() => new Promise<void>(() => {}));
+    const isolationProvider = {
+      id: 'fake-isolation',
+      createSession: vi.fn(async () => isolation as unknown as AudioIsolationSession),
+    } as unknown as AudioIsolationProvider;
+    const { session, ws, sttProvider } = makeSession(
+      { isolation: { enabled: true, location: 'server' } },
+      { isolationProvider, logger: { warn } },
+    );
+    await startCall(session);
+
+    const disposePromise = session.dispose('client_hangup');
+    await flushAsync();
+    expect(isolation.close).toHaveBeenCalledTimes(1);
+    expect(ws.messagesOfType('call.end')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(ws.messagesOfType('call.end')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await disposePromise;
+
+    expect(ws.messagesOfType('call.end')[0]?.reason).toBe('client_hangup');
+    expect(sttProvider.session.close).toHaveBeenCalledTimes(1);
+    expect(
+      warn.mock.calls.some((call) => String(call[0]).includes('isolation close timed out')),
+    ).toBe(true);
   });
 });

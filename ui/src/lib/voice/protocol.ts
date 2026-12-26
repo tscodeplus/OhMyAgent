@@ -29,7 +29,6 @@ export interface CallStartMessage {
   mode: 'cascade';
   inputFormat: PcmAudioFormat;
   outputFormat: PcmAudioFormat;
-  voice?: string;
   /** Existing callId echoed when reattaching to a call after reconnect. */
   callId?: string;
   /** Client reports audible playback drain so the server can hold `speaking`. */
@@ -99,6 +98,8 @@ export type ServerVoiceMessage =
   | { type: 'audio.flush'; segmentId?: string }
   | { type: 'caption'; text: string; final?: boolean }
   | { type: 'error'; code: string; message?: string; recoverable?: boolean }
+  | { type: 'barge_in.hold' }
+  | { type: 'barge_in.cancel' }
   | { type: 'call.end'; reason?: string };
 
 export const VOICE_INPUT_FORMAT: PcmAudioFormat = {
@@ -113,7 +114,7 @@ export const VOICE_OUTPUT_FORMAT: PcmAudioFormat = {
   channels: VOICE_CHANNELS,
 };
 
-export function buildCallStartMessage(voice?: string, callId?: string): CallStartMessage {
+export function buildCallStartMessage(callId?: string): CallStartMessage {
   const message: CallStartMessage = {
     type: 'call.start',
     protocol: VOICE_PROTOCOL_VERSION,
@@ -121,7 +122,6 @@ export function buildCallStartMessage(voice?: string, callId?: string): CallStar
     inputFormat: VOICE_INPUT_FORMAT,
     outputFormat: VOICE_OUTPUT_FORMAT,
   };
-  if (voice) message.voice = voice;
   if (callId) message.callId = callId;
   message.playbackAck = true;
   return message;
@@ -334,6 +334,10 @@ export function parseServerVoiceMessage(raw: string): ServerVoiceMessage | null 
         ...(typeof parsed.recoverable === 'boolean' ? { recoverable: parsed.recoverable } : {}),
       };
     }
+    case 'barge_in.hold':
+      return { type: 'barge_in.hold' };
+    case 'barge_in.cancel':
+      return { type: 'barge_in.cancel' };
     case 'call.end': {
       const reason = optionalString(parsed.reason);
       return { type: 'call.end', ...(reason ? { reason } : {}) };

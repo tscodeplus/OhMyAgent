@@ -27,14 +27,6 @@ export class VoiceUplinkGate {
     private readonly maxPrerollFrames: number = prerollFrameCount(DEFAULT_UPLINK_PREROLL_MS),
   ) {}
 
-  get isStreaming(): boolean {
-    return this.streaming;
-  }
-
-  get bufferedFrameCount(): number {
-    return this.preroll.length;
-  }
-
   /**
    * Account for one assembled 40 ms frame.
    * @param sendNow whether the hook can send binary audio right now

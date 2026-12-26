@@ -180,7 +180,7 @@ describe('VoiceCallProvider', () => {
     await waitFor(() => expect(mocks.controller.start).toHaveBeenCalledTimes(2));
   });
 
-  it('keeps the trigger and an active surface available when a capability refetch fails', async () => {
+  it('keeps the trigger and an active surface available when a capability fetch for another project fails', async () => {
     mocks.controller.status = 'active';
     mocks.controller.voiceState = 'listening';
     const { rerender } = render(
@@ -195,13 +195,91 @@ describe('VoiceCallProvider', () => {
 
     mocks.apiRequestShared.mockRejectedValue(new Error('network down'));
     rerender(
-      <VoiceCallProvider projectId="p1" sessionId="s2">
+      <VoiceCallProvider projectId="p2" sessionId="s2">
         <Harness />
       </VoiceCallProvider>,
     );
     await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(2));
     expect(screen.getByRole('button', { name: 'Return to call' })).toBeInTheDocument();
     expect(screen.getByTestId('surface').textContent).toBe('true');
+  });
+
+  it('caches /api/voice/status per project for 60 s and does not refetch across session switches', async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const { rerender } = render(
+        <VoiceCallProvider projectId="p1" sessionId="s1">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(1));
+
+      // Same project, new session: cached, no refetch.
+      rerender(
+        <VoiceCallProvider projectId="p1" sessionId="s2">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await Promise.resolve();
+      expect(mocks.apiRequestShared).toHaveBeenCalledTimes(1);
+
+      // Different project: fetched once, then cached when switching back.
+      rerender(
+        <VoiceCallProvider projectId="p2" sessionId="s2">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(2));
+      rerender(
+        <VoiceCallProvider projectId="p1" sessionId="s2">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await Promise.resolve();
+      expect(mocks.apiRequestShared).toHaveBeenCalledTimes(2);
+
+      // After the 60 s TTL expires, both cached projects refetch on switch.
+      now += 60_001;
+      rerender(
+        <VoiceCallProvider projectId="p2" sessionId="s2">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(3));
+      rerender(
+        <VoiceCallProvider projectId="p1" sessionId="s2">
+          <Harness />
+        </VoiceCallProvider>,
+      );
+      await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(4));
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('does not cache status fetch failures so a later project switch retries', async () => {
+    mocks.apiRequestShared
+      .mockRejectedValueOnce(new Error('first failure'))
+      .mockResolvedValue({ enabled: true });
+    const { rerender } = render(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(1));
+    rerender(
+      <VoiceCallProvider projectId="p2" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(2));
+    rerender(
+      <VoiceCallProvider projectId="p1" sessionId="s1">
+        <Harness />
+      </VoiceCallProvider>,
+    );
+    await waitFor(() => expect(mocks.apiRequestShared).toHaveBeenCalledTimes(3));
   });
 
   it('keeps the trigger visible for an active call even when status starts as unavailable', async () => {

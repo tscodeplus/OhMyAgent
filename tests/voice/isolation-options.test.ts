@@ -65,7 +65,7 @@ describe('Alkove isolation options and queue bounds', () => {
     expect(outputs).toHaveLength(1);
   });
 
-  it('degrades to raw PCM passthrough when the input queue overflows', async () => {
+  it('degrades early to raw PCM passthrough when the model backlog exceeds the small bound', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -87,17 +87,17 @@ describe('Alkove isolation options and queue bounds', () => {
     });
 
     const frame = Buffer.alloc(1280, 3); // 640 samples at 16 kHz
-    const frames = 200; // 128,000 samples > 5 s (80,000 samples) bound
+    const frames = 200; // would exceed the old 5 s queue bound without early backlog degrade
     for (let i = 0; i < frames; i++) session.pushPcm(frame);
 
     const stats = session.getStats?.();
     expect(stats?.degraded).toBe(true);
+    expect(stats?.degradeReason).toBe('backlog');
     expect(stats?.framesIn).toBe(frames);
-    expect(warnings.some((message) => message.includes('overflow'))).toBe(true);
-    // Queued audio was discarded rather than growing unbounded; the overflow
-    // frame and subsequent frames passed through raw.
-    expect(outputs.length).toBeGreaterThan(0);
-    expect(outputs.length).toBeLessThan(frames);
+    expect(warnings.some((message) => message.includes('backlog'))).toBe(true);
+    // The pending tail is spliced raw in input order and the overflow frame is
+    // passed through untouched, then every subsequent frame follows.
+    expect(outputs).toHaveLength(frames);
     expect(outputs.every((out) => out.equals(frame))).toBe(true);
 
     release();

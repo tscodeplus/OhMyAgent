@@ -38,6 +38,32 @@ const DEFAULT_HOLD_PREFIXES: readonly string[] = [
 
 const CLAUSE_SEPARATORS = new Set(['，', '。', '！', '？', '；', ',', '.', '!', '?', ';', '\n']);
 
+const PUNCTUATION_ONLY_RE = /^[，。！？；,.!?;\n]+$/;
+
+function isAsciiAlnumChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9]/.test(ch);
+}
+
+function isPunctuationOnlyClause(clause: string): boolean {
+  return PUNCTUATION_ONLY_RE.test(clause);
+}
+
+/**
+ * ASCII `.`/`,` only split with boundary context: not between two
+ * alphanumerics (`3.14`, `Node.js`, `v1.2`, `e.g.`, `1,000`) and only once a
+ * following character is available to inspect (end of buffer waits for the
+ * next delta or flush).
+ */
+function asciiSeparatorSplits(safe: string, index: number): boolean {
+  const ch = safe[index];
+  if (ch !== '.' && ch !== ',') return true;
+  const prev = index > 0 ? safe[index - 1] : undefined;
+  const next = index + 1 < safe.length ? safe[index + 1] : undefined;
+  if (next === undefined) return false;
+  if (isAsciiAlnumChar(prev) && isAsciiAlnumChar(next)) return false;
+  return true;
+}
+
 /**
  * Longest trailing suffix of `text` that is a proper prefix of one of `tokens`.
  * Mirrors EventBridge.trailingTagPrefix: `"…</pl"` is held until the rest of
@@ -94,14 +120,14 @@ export class ClauseSplitter {
     const text = held ? this.buffer.slice(0, -held.length) : this.buffer;
     this.buffer = '';
     const trimmed = text.trim();
-    if (!trimmed) return [];
+    if (!trimmed || isPunctuationOnlyClause(trimmed)) return [];
     // Guarantee the max-length bound even for an unpunctuated tail.
     const out: string[] = [];
     let rest = trimmed;
     let lim = this.limit();
     while (rest.length > lim) {
       const piece = rest.slice(0, lim).trim();
-      if (piece) {
+      if (piece && !isPunctuationOnlyClause(piece)) {
         out.push(piece);
         this.emitted += 1;
       }
@@ -109,7 +135,7 @@ export class ClauseSplitter {
       lim = this.limit();
     }
     const last = rest.trim();
-    if (last) {
+    if (last && !isPunctuationOnlyClause(last)) {
       out.push(last);
       this.emitted += 1;
     }
@@ -131,25 +157,30 @@ export class ClauseSplitter {
 
     const emit = (raw: string): void => {
       const clause = raw.trim();
-      if (!clause) return;
+      if (!clause || isPunctuationOnlyClause(clause)) return;
       out.push(clause);
       this.emitted += 1;
     };
 
     for (let i = 0; i < safe.length; i++) {
-      const ch = safe[i];
+      const ch = safe[i]!;
       current += ch;
 
-      if (CLAUSE_SEPARATORS.has(ch)) {
+      if (CLAUSE_SEPARATORS.has(ch) && asciiSeparatorSplits(safe, i)) {
         const clause = current.trim();
         if (clause.length >= this.minChars) {
-          // Attach consecutive punctuation to the previous clause instead of
-          // emitting a bare "!?" fragment.
-          if (/^[，。！？；,.!?;\n]+$/.test(clause) && out.length > 0) {
-            out[out.length - 1] += ch === '\n' ? '' : ch;
-          } else {
-            emit(clause);
+          if (isPunctuationOnlyClause(clause)) {
+            if (out.length > 0) {
+              // Attach consecutive punctuation to the previous clause instead
+              // of emitting a bare "!?" fragment.
+              out[out.length - 1] += ch === '\n' ? '' : ch;
+              current = '';
+            }
+            // With no preceding clause in this batch, keep the punctuation
+            // attached to the following text (never emit punctuation alone).
+            continue;
           }
+          emit(clause);
           current = '';
         }
         continue;

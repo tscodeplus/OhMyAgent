@@ -336,8 +336,8 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 - **Endpointing**: `voice.endpointSilenceMs` (client VAD trailing silence before
   `speech.end`, default 500) trades endpoint latency against cutting off a
   speaker who pauses mid-sentence; `voice.vad.endpointSilenceMs` is the
-  authoritative server-VAD equivalent (default 300, current tuning 800 to keep
-  short mid-sentence pauses in the same utterance). `voice.minSpeechMs` (onset
+  authoritative server-VAD equivalent (default 300, production tuning 600 to
+  trim endpoint latency while the semantic wait still caps at 1500 ms). `voice.minSpeechMs` (onset
   confirmation before `speech.start`, default 200) filters short clicks; for
   faster turn-taking use 120–150 ms. `voice.uplinkPrerollMs` (default 320 ms)
   is the local pre-roll uploaded when an utterance starts; silence before/after
@@ -346,8 +346,8 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   dominant perceived delay is usually the chat model's first token (1.8–3.5 s)
   plus TTS first chunk (0.3–0.8 s); enable `filler.kinds.thinking` and/or a
   faster `voiceModelRef` if that gap feels long.
-- **Fillers**: `voice.output.filler.firstDelayMs` (default 500) controls when a
-  short "hold on" clip starts while the Agent is still thinking. The fixed
+- **Fillers**: `voice.output.filler.firstDelayMs` (default 500, production 400)
+  controls when a short "hold on" clip starts while the Agent is still thinking. The fixed
   catalog is split by scenario (`thinking`, `tool_search`, `tool_shell`,
   `tool_screen`, `tool_file`, `tool_memory`, `tool_media`, `tool_generic`,
   `progress`, `retry`) with 4–6 zh-CN and 3–5 en variants per scenario; tool
@@ -367,7 +367,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `firstDelayMs` while the first answer token usually arrives later, so
   `thinking` fires on nearly every turn; keep `kinds.thinking: false` there
   (tool/progress/retry fillers still speak only when a tool is running, a long
-  tool/progress wait occurs, or a retry happens). Retry fillers use neutral wording ("稍等，我换个方式
+  tool/progress wait occurs, or a retry happens). With cloud TTS the prewarmed
+  thinking clip covers the 1.8–3.5 s first-token gap, so production enables
+  `kinds.thinking: true` (and `firstClauseMaxChars: 8` shortens the first TTS
+  clause). Retry fillers use neutral wording ("稍等，我换个方式
   试试" / "One moment, let me try another way."), are suppressed for a fast
   first-attempt upstream 429, and otherwise wait `voice.output.filler.retryDelayMs`
   (default 1500 ms) before speaking; answer text, turn end or a pause cancels
@@ -416,9 +419,9 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 - **Shared worker:** `src/voice/vad/worker.ts` loads ONE engine/session per
   process and creates only per-call hidden state, PCM leftover, context and
   detector state. The worker is prewarmed at startup when voice + server VAD
-  are enabled; crash/error handling rejects pending requests, and the session
-  degrades to the in-process engine (`inProcess` shared engine) instead of
-  taking the call down.
+  are enabled; worker exit (including code 0), error and per-request timeouts
+  reject pending requests, and the session degrades to the in-process engine
+  (`inProcess` shared engine) instead of taking the call down.
 - **Config (`config.yaml`):**
   ```yaml
   voice:
@@ -431,7 +434,7 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
       threshold: 0.5
       exitThreshold: 0.35
       minSpeechMs: 120
-      endpointSilenceMs: 800
+      endpointSilenceMs: 600
       prerollMs: 320
       bargeInThreshold: 0.65
       bargeInMinSpeechMs: 350
@@ -495,7 +498,10 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 - Isolation is push-based (`src/voice/isolation/alkove.ts`): raw PCM chunks go
   in, processed PCM16 chunks come out in order; `VoiceCallSession` feeds the
   isolated stream to both server VAD and STT and falls back to raw audio on
-  stream failure. Termux test on the same 1.84 s clip produced 47 output chunks
+  stream failure. When model output falls more than ~2 frames (80 ms) behind
+  input it degrades early to ordered raw passthrough (`degradeReason: backlog`,
+  splicing the pending tail raw instead of waiting for the 5 s memory guard),
+  and `close()` is bounded to ~1 s before forwarding any remaining tail. Termux test on the same 1.84 s clip produced 47 output chunks
   with identical byte count in ~**798 ms** (WASM; Windows ~1.26 s including
   first-load) — usable for a single call but materially heavier than VAD, so
   it remains optional and PTT is the low-cost noisy-room fallback.
@@ -523,7 +529,9 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   preserves the open utterance.
 - Config: `voice.turnDetection.{semantic, maxEndpointSilenceMs,
 minSpeechChars, minSpeechWords, interruptionMinDurationMs,
-interruptionMinChars, falseInterruptionTimeoutMs}`; defaults are enabled.
+interruptionMinChars, falseInterruptionTimeoutMs, adaptiveInterruption}`;
+  defaults are enabled (`adaptiveInterruption` schema default false, opt-in in
+  production).
 
 ### 5. Latency and reliability
 

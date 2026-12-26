@@ -164,7 +164,15 @@ describe('DashScope realtime STT failed background reopen', () => {
     const server = await createTestServer((socket) => {
       const connectionIndex = state.connections++;
       if (connectionIndex === 1) {
-        socket.close();
+        // Warm pre-open after cancel fails while the next utterance is being
+        // queued; close slightly later so the queued frame arrives first.
+        setTimeout(() => {
+          try {
+            socket.close();
+          } catch {
+            // Already closed.
+          }
+        }, 200);
         return;
       }
       let taskId = '';
@@ -203,6 +211,8 @@ describe('DashScope realtime STT failed background reopen', () => {
       await waitFor(() => state.runTasks === 1);
       session.cancelUtterance();
       await waitFor(() => state.finishTasks === 1);
+      // cancelUtterance pre-opens a fresh warm task on connection 2.
+      await waitFor(() => state.connections === 2);
 
       session.pushPcm(Buffer.from([3, 4]));
       await waitFor(() => errors.length === 1);

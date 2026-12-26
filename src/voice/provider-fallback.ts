@@ -33,6 +33,24 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+/** Sleep that wakes immediately when the signal aborts (cancellation). */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -108,7 +126,14 @@ class ResilientSttSession implements StreamingSTTSession {
   private generation = 0;
   private pending: Buffer[] = [];
   private pendingBytes = 0;
+  /** An endUtterance() was issued and its provider final has not arrived yet. */
   private endPending = false;
+  /** The active provider session already received endUtterance() for this utterance. */
+  private endSentToActive = false;
+  private lastPartial = '';
+  private fallbackFinalSeq = 0;
+  /** After a local fallback final, swallow a duplicate late provider final. */
+  private suppressLateFinal = false;
   private replaying = false;
   private readonly delayMs: number;
 
@@ -132,10 +157,21 @@ class ResilientSttSession implements StreamingSTTSession {
     const wrapped: StreamingSTTCallbacks = {
       onPartial: (text) => {
         if (this.closed || gen !== this.generation) return;
+        // A partial proves a live utterance; it is not a stale duplicate final.
+        this.lastPartial = text;
+        this.suppressLateFinal = false;
         this.callbacks.onPartial?.(text);
       },
       onFinal: (text, meta) => {
         if (this.closed || gen !== this.generation) return;
+        if (this.suppressLateFinal && !this.endPending) {
+          this.suppressLateFinal = false;
+          return;
+        }
+        this.endPending = false;
+        this.endSentToActive = false;
+        this.lastPartial = '';
+        this.suppressLateFinal = false;
         this.callbacks.onFinal(text, meta);
       },
       onOpen: () => {
@@ -294,6 +330,8 @@ class ResilientSttSession implements StreamingSTTSession {
 
   private activateSession(session: StreamingSTTSession): Error | undefined {
     this.active = session;
+    // A fresh provider session has not received the pending endUtterance.
+    this.endSentToActive = false;
     this.clearReconnectTimer();
     const flushError = this.flushPending();
     // A session that immediately rejects replayed audio is not a successful
@@ -415,12 +453,41 @@ class ResilientSttSession implements StreamingSTTSession {
           return errorFrom(err);
         }
       }
-      if (this.endPending) {
-        this.endPending = false;
+      if (this.endPending && !this.endSentToActive) {
+        if (frames.length === 0 && this.lastPartial.trim().length > 0) {
+          // All audio for the ended utterance reached the retired provider but
+          // its final was lost. A fresh session has no audio to finalize, so
+          // report the last partial as the final instead of ending empty.
+          const fallbackText = this.lastPartial;
+          this.endPending = false;
+          this.endSentToActive = false;
+          this.lastPartial = '';
+          this.suppressLateFinal = true;
+          this.options.metrics?.inc('asrFallbacks');
+          this.options.logger?.warn?.(
+            'voice STT final missing after reconnect; using last partial',
+            {
+              chars: fallbackText.length,
+            },
+          );
+          try {
+            this.callbacks.onFinal(fallbackText, {
+              utteranceId: `stt-fallback-${++this.fallbackFinalSeq}`,
+            });
+          } catch (callbackErr) {
+            this.options.logger?.warn?.('voice STT onFinal callback failed', {
+              err: errorMessage(callbackErr),
+            });
+          }
+          return undefined;
+        }
+        // Re-send endUtterance after replaying audio; keep endPending set until
+        // the provider final arrives so another outage can still recover it.
+        this.endSentToActive = true;
         try {
           this.active.endUtterance();
         } catch (err) {
-          this.endPending = true;
+          this.endSentToActive = false;
           return errorFrom(err);
         }
       }
@@ -432,15 +499,21 @@ class ResilientSttSession implements StreamingSTTSession {
 
   endUtterance(): void {
     if (this.closed) return;
+    // The utterance is sealed from the caller's perspective even when we
+    // forward endUtterance to a live session: the provider final is still
+    // owed, and a runtime error before it must recover the final.
+    this.endPending = true;
+    this.endSentToActive = false;
+    this.suppressLateFinal = false;
     if (!this.active || this.reconnecting) {
-      this.endPending = true;
       this.maybeReconnect();
       return;
     }
+    this.endSentToActive = true;
     try {
       this.active.endUtterance();
     } catch (err) {
-      this.endPending = true;
+      this.endSentToActive = false;
       this.runReconnect(this.handleRuntimeError(err, this.activeIndex));
     }
   }
@@ -449,6 +522,9 @@ class ResilientSttSession implements StreamingSTTSession {
     this.pending = [];
     this.pendingBytes = 0;
     this.endPending = false;
+    this.endSentToActive = false;
+    this.lastPartial = '';
+    this.suppressLateFinal = false;
     this.clearReconnectTimer();
     try {
       this.active?.cancelUtterance();
@@ -464,6 +540,9 @@ class ResilientSttSession implements StreamingSTTSession {
     this.pending = [];
     this.pendingBytes = 0;
     this.endPending = false;
+    this.endSentToActive = false;
+    this.lastPartial = '';
+    this.suppressLateFinal = false;
     const session = this.active;
     this.active = undefined;
     try {
@@ -521,10 +600,19 @@ class ReplayableText implements AsyncIterable<string> {
   }
 }
 
+function ttsAbortSignal(opts: TTSStreamOptions): AbortSignal | undefined {
+  // The TTS stream contract exposes an optional AbortSignal for callers that
+  // can cancel a handshake before synthesizeStream resolves.
+  return (opts as TTSStreamOptions & { signal?: AbortSignal }).signal;
+}
+
 class ResilientTtsStream implements TTSStream {
   private canceled = false;
   private active?: TTSStream;
   private readonly replay: ReplayableText;
+  private readonly signal?: AbortSignal;
+  private abortListener?: () => void;
+  private readonly sleepAbort = new AbortController();
 
   constructor(
     private readonly candidates: TtsCandidate[],
@@ -533,6 +621,15 @@ class ResilientTtsStream implements TTSStream {
     private readonly options: ProviderResilienceOptions,
   ) {
     this.replay = new ReplayableText(text);
+    this.signal = ttsAbortSignal(opts);
+    if (this.signal) {
+      if (this.signal.aborted) {
+        this.canceled = true;
+      } else {
+        this.abortListener = () => this.cancel();
+        this.signal.addEventListener('abort', this.abortListener, { once: true });
+      }
+    }
     this.chunks = {
       [Symbol.asyncIterator]: () => this.iterateCandidates()[Symbol.asyncIterator](),
     };
@@ -540,74 +637,106 @@ class ResilientTtsStream implements TTSStream {
 
   readonly chunks: AsyncIterable<Buffer>;
 
+  private isCanceled(): boolean {
+    return this.canceled || this.signal?.aborted === true;
+  }
+
+  private detachAbortListener(): void {
+    if (this.abortListener && this.signal) {
+      this.signal.removeEventListener('abort', this.abortListener);
+    }
+    this.abortListener = undefined;
+  }
+
+  private cancelUnderlying(stream: TTSStream): void {
+    try {
+      stream.cancel();
+    } catch {
+      /* already closed */
+    }
+  }
+
   private async *iterateCandidates(): AsyncGenerator<Buffer> {
-    let lastErr: unknown;
-    for (const candidate of this.candidates) {
-      const attempts = candidate.fallback ? 1 : 2;
-      for (let attempt = 1; attempt <= attempts; attempt++) {
-        let yielded = false;
-        let stream: TTSStream | undefined;
-        try {
-          stream = await candidate.provider.synthesizeStream(this.replay, this.opts);
-          this.active = stream;
-          if (this.canceled) {
-            stream.cancel();
-            return;
-          }
-          for await (const chunk of stream.chunks) {
-            if (this.canceled) {
-              stream.cancel();
+    try {
+      let lastErr: unknown;
+      for (const candidate of this.candidates) {
+        if (this.isCanceled()) return;
+        const attempts = candidate.fallback ? 1 : 2;
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+          if (this.isCanceled()) return;
+          let yielded = false;
+          let stream: TTSStream | undefined;
+          try {
+            stream = await candidate.provider.synthesizeStream(this.replay, this.opts);
+            if (this.isCanceled()) {
+              this.cancelUnderlying(stream);
               return;
             }
-            if (chunk.length > 0) {
-              yielded = true;
-              yield chunk;
+            this.active = stream;
+            for await (const chunk of stream.chunks) {
+              if (this.isCanceled()) {
+                if (this.active === stream) {
+                  this.cancelUnderlying(stream);
+                  this.active = undefined;
+                }
+                return;
+              }
+              if (chunk.length > 0) {
+                yielded = true;
+                yield chunk;
+              }
             }
-          }
-          this.active = undefined;
-          return;
-        } catch (err) {
-          lastErr = err;
-          stream?.cancel();
-          this.active = undefined;
-          this.options.metrics?.recordError('tts_stream_failed');
-          this.options.logger?.warn?.('voice TTS stream failed', {
-            provider: candidate.id,
-            attempt,
-            yielded,
-            err: errorMessage(err),
-          });
-          if (yielded) throw err;
-          if (attempt < attempts) {
-            if (!candidate.fallback) this.options.metrics?.inc('ttsRetries');
-            const delay = Math.max(0, this.options.retryDelayMs ?? RETRY_DELAY_MS);
-            if (delay > 0) await sleep(delay);
-            continue;
-          }
-          if (!candidate.fallback && attempt < attempts) continue;
-          if (!candidate.fallback && this.candidates.length > 1) {
-            this.options.metrics?.inc('ttsFallbacks');
-            this.options.logger?.warn?.('voice TTS falling back', {
-              from: candidate.id,
-              to: this.candidates[1]!.id,
+            if (this.active === stream) this.active = undefined;
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (stream && this.active === stream) {
+              this.cancelUnderlying(stream);
+            }
+            this.active = undefined;
+            if (this.isCanceled()) return;
+            this.options.metrics?.recordError('tts_stream_failed');
+            this.options.logger?.warn?.('voice TTS stream failed', {
+              provider: candidate.id,
+              attempt,
+              yielded,
+              err: errorMessage(err),
             });
-            break;
+            if (yielded) throw err;
+            if (attempt < attempts) {
+              if (!candidate.fallback) this.options.metrics?.inc('ttsRetries');
+              if (this.isCanceled()) return;
+              const delay = Math.max(0, this.options.retryDelayMs ?? RETRY_DELAY_MS);
+              if (delay > 0) await abortableSleep(delay, this.sleepAbort.signal);
+              if (this.isCanceled()) return;
+              continue;
+            }
+            if (!candidate.fallback && this.candidates.length > 1) {
+              if (this.isCanceled()) return;
+              this.options.metrics?.inc('ttsFallbacks');
+              this.options.logger?.warn?.('voice TTS falling back', {
+                from: candidate.id,
+                to: this.candidates[1]!.id,
+              });
+              break;
+            }
           }
         }
       }
+      if (this.isCanceled()) return;
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'TTS unavailable'));
+    } finally {
+      this.detachAbortListener();
     }
-    if (this.canceled) return;
-    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? 'TTS unavailable'));
   }
 
   cancel(): void {
     this.canceled = true;
-    try {
-      this.active?.cancel();
-    } catch {
-      /* already closed */
-    }
+    this.detachAbortListener();
+    this.sleepAbort.abort();
+    const active = this.active;
     this.active = undefined;
+    if (active) this.cancelUnderlying(active);
   }
 }
 

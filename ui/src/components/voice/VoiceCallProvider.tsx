@@ -42,6 +42,19 @@ const disabledUi: VoiceCallUi = {
 const VoiceCallUiContext = createContext<VoiceCallUi>(disabledUi);
 const VoiceCallControllerContext = createContext<VoiceSessionController | null>(null);
 
+interface VoiceStatusResponse {
+  enabled?: boolean;
+  capabilities?: {
+    endpointSilenceMs?: number;
+    minSpeechMs?: number;
+    uplinkPrerollMs?: number;
+    vadLocation?: 'server' | 'client';
+  };
+}
+
+/** Per-project capability cache TTL; errors never enter the cache. */
+const VOICE_STATUS_CACHE_TTL_MS = 60_000;
+
 interface VoiceCallProviderProps {
   projectId?: string;
   sessionId?: string;
@@ -77,47 +90,49 @@ export function VoiceCallProvider({
     minSpeechMs?: number;
     uplinkPrerollMs?: number;
     vadLocation?: 'server' | 'client';
-    uplinkMode?: 'continuous' | 'gated';
-    ptt?: boolean;
   }>({});
   const [surfaceOpen, setSurfaceOpen] = useState(false);
+  const statusCacheRef = useRef(
+    new Map<string, { fetchedAt: number; response: VoiceStatusResponse }>(),
+  );
   const voice = useVoiceSession({ projectId, sessionId, ...vad });
 
   useEffect(() => {
+    const cacheKey = projectId ?? '';
+    const apply = (data: VoiceStatusResponse | undefined) => {
+      setAvailable(data?.enabled === true);
+      const caps = data?.capabilities;
+      setVad({
+        ...(typeof caps?.endpointSilenceMs === 'number' && caps.endpointSilenceMs > 0
+          ? { endpointSilenceMs: caps.endpointSilenceMs }
+          : {}),
+        ...(typeof caps?.minSpeechMs === 'number' && caps.minSpeechMs >= 0
+          ? { minSpeechMs: caps.minSpeechMs }
+          : {}),
+        ...(typeof caps?.uplinkPrerollMs === 'number' && caps.uplinkPrerollMs >= 0
+          ? { uplinkPrerollMs: caps.uplinkPrerollMs }
+          : {}),
+        ...(caps?.vadLocation === 'server' || caps?.vadLocation === 'client'
+          ? { vadLocation: caps.vadLocation }
+          : {}),
+      });
+    };
+    const cached = statusCacheRef.current.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < VOICE_STATUS_CACHE_TTL_MS) {
+      apply(cached.response);
+      return;
+    }
     let cancelled = false;
-    apiRequestShared<{
-      enabled?: boolean;
-      capabilities?: {
-        endpointSilenceMs?: number;
-        minSpeechMs?: number;
-        uplinkPrerollMs?: number;
-        vadLocation?: 'server' | 'client';
-        uplinkMode?: 'continuous' | 'gated';
-        ptt?: boolean;
-      };
-    }>('/api/voice/status')
+    apiRequestShared<VoiceStatusResponse>('/api/voice/status')
       .then((data) => {
         if (cancelled) return;
-        setAvailable(data?.enabled === true);
-        const caps = data?.capabilities;
-        setVad({
-          ...(typeof caps?.endpointSilenceMs === 'number' && caps.endpointSilenceMs > 0
-            ? { endpointSilenceMs: caps.endpointSilenceMs }
-            : {}),
-          ...(typeof caps?.minSpeechMs === 'number' && caps.minSpeechMs >= 0
-            ? { minSpeechMs: caps.minSpeechMs }
-            : {}),
-          ...(typeof caps?.uplinkPrerollMs === 'number' && caps.uplinkPrerollMs >= 0
-            ? { uplinkPrerollMs: caps.uplinkPrerollMs }
-            : {}),
-          ...(caps?.vadLocation === 'server' || caps?.vadLocation === 'client'
-            ? { vadLocation: caps.vadLocation }
-            : {}),
-          ...(caps?.uplinkMode === 'continuous' || caps?.uplinkMode === 'gated'
-            ? { uplinkMode: caps.uplinkMode }
-            : {}),
-          ...(typeof caps?.ptt === 'boolean' ? { ptt: caps.ptt } : {}),
+        // Only successful responses are cached; a transient failure stays
+        // non-sticky so the next project/session mount retries the fetch.
+        statusCacheRef.current.set(cacheKey, {
+          fetchedAt: Date.now(),
+          response: data ?? {},
         });
+        apply(data);
       })
       .catch(() => {
         // Keep the last known availability: a transient status fetch failure
@@ -127,7 +142,7 @@ export function VoiceCallProvider({
     return () => {
       cancelled = true;
     };
-  }, [projectId, sessionId]);
+  }, [projectId]);
 
   // The trigger is shown whenever voice is configured for the selected
   // project, including the pre-session welcome composer. Starting such a call

@@ -15,6 +15,11 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  readFile as readFileAsync,
+  stat as statAsync,
+  unlink as unlinkAsync,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath } from '../shared/agent-home.js';
 import type { VoiceLogger } from './types.js';
@@ -136,6 +141,36 @@ export class FillerAudioCache {
   }
 
   /**
+   * Asynchronous read/validate variant of {@link load}. Same validation and
+   * corrupt-file cleanup, but never blocks the event loop (startup/first-turn
+   * paths read many clips). Never throws.
+   */
+  async loadAsync(input: FillerClipKey): Promise<Buffer | undefined> {
+    const filePath = this.filePath(input);
+    try {
+      const stats = await statAsync(filePath);
+      if (!stats.isFile()) {
+        this.logger?.warn?.('voice filler cache entry is not a file', { filePath });
+        return undefined;
+      }
+      if (stats.size <= 0 || stats.size % 2 !== 0 || stats.size > this.maxClipBytes) {
+        await this.removeCorruptAsync(filePath, `invalid size ${stats.size}`);
+        return undefined;
+      }
+      const pcm = await readFileAsync(filePath);
+      if (!isValidFillerPcm(pcm, this.maxClipBytes)) {
+        await this.removeCorruptAsync(filePath, 'invalid PCM payload');
+        return undefined;
+      }
+      return pcm;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      this.logger?.warn?.('voice filler cache read failed', { filePath, err });
+      return undefined;
+    }
+  }
+
+  /**
    * Validate and atomically persist one clip (temp file in the same directory +
    * rename). Returns false on validation or I/O failure; never throws, so a
    * cache write can never fail a voice call.
@@ -188,6 +223,30 @@ export class FillerAudioCache {
   }
 
   /**
+   * Asynchronous variant of {@link loadMany}: same dedupe/bound and validation
+   * rules, reading clips without blocking the event loop.
+   */
+  async loadManyAsync(
+    inputs: readonly FillerClipKey[],
+    maxPhrases: number = MAX_FILLER_PHRASES_PER_KEY,
+  ): Promise<FillerClipCacheEntry[]> {
+    const limit = resolvePhraseLimit(maxPhrases);
+    const seen = new Set<string>();
+    const entries: FillerClipCacheEntry[] = [];
+    let attempted = 0;
+    for (const input of inputs) {
+      if (attempted >= limit) break;
+      const cacheKey = fillerClipCacheKey(input);
+      if (seen.has(cacheKey)) continue;
+      seen.add(cacheKey);
+      attempted++;
+      const pcm = await this.loadAsync(input);
+      if (pcm) entries.push({ input, cacheKey, pcm });
+    }
+    return entries;
+  }
+
+  /**
    * Persist up to `maxPhrases` clips, each validated and written atomically
    * through `store`. Returns how many clips were stored; never throws.
    */
@@ -213,6 +272,17 @@ export class FillerAudioCache {
   private removeCorrupt(filePath: string, reason: string): void {
     try {
       unlinkSync(filePath);
+      this.logger?.warn?.('voice filler cache removed corrupt clip', { filePath, reason });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.logger?.warn?.('voice filler cache corrupt clip cleanup failed', { filePath, err });
+      }
+    }
+  }
+
+  private async removeCorruptAsync(filePath: string, reason: string): Promise<void> {
+    try {
+      await unlinkAsync(filePath);
       this.logger?.warn?.('voice filler cache removed corrupt clip', { filePath, reason });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {

@@ -29,6 +29,46 @@ describe('speech-sanitizer', () => {
     expect(link.text.trim()).toBe('文档');
   });
 
+  it('preserves ordinary characters that resemble Markdown markers', () => {
+    const result = sanitizeForSpeech(
+      '我用 C# 写了 3*4 和 snake_case，还有 #1 与 a > b，数组[0] 和 a | b 也一样',
+    );
+    expect(result.text).toContain('C#');
+    expect(result.text).toContain('3*4');
+    expect(result.text).toContain('snake_case');
+    expect(result.text).toContain('#1');
+    expect(result.text).toContain('a > b');
+    expect(result.text).toContain('数组[0]');
+    expect(result.text).toContain('a | b');
+  });
+
+  it('strips paired emphasis with non-alphanumeric boundaries only', () => {
+    const result = sanitizeForSpeech('**加粗**和 _斜体_，单星*号与 3*4、snake_case');
+    expect(result.text).toContain('加粗和');
+    expect(result.text).toContain('斜体');
+    expect(result.text).not.toContain('**');
+    expect(result.text).toContain('单星*号');
+    expect(result.text).toContain('3*4');
+    expect(result.text).toContain('snake_case');
+  });
+
+  it('cleans real Markdown links while keeping literal brackets', () => {
+    const result = sanitizeForSpeech('看 [文档](https://example.com/path) 和 数组[0]');
+    expect(result.text).toContain('看 文档 和 数组[0]');
+    expect(result.text).not.toContain('http');
+    expect(result.text).not.toContain('](http');
+  });
+
+  it('ends a URL at CJK text and keeps the text after it', () => {
+    const result = sanitizeForSpeech('访问https://a.com获取数据');
+    expect(result.text).toBe('访问获取数据');
+  });
+
+  it('keeps the remainder after an unmatched inline backtick', () => {
+    const result = sanitizeForSpeech('前半`后半内容');
+    expect(result.text).toBe('前半后半内容');
+  });
+
   it('strips emoji', () => {
     const result = sanitizeForSpeech('你好😀世界🎉👍');
     expect(result.text).toBe('你好世界');
@@ -140,8 +180,129 @@ describe('speech-sanitizer', () => {
         .filter((p) => p.type === 'text')
         .map((p) => p.text)
         .join('');
-      expect(text).not.toContain('仍不读');
-      expect(parts.some((p) => p.type === 'notice' && p.reason === 'code')).toBe(true);
+      expect(text).toContain('前');
+      expect(text).toContain('仍不读');
+      expect(parts.filter((p) => p.type === 'notice' && p.reason === 'code')).toHaveLength(1);
+    });
+
+    it('emits one code notice when an unclosed fence follows a closed one', () => {
+      const sanitizer = new SpeechSanitizer();
+      const parts = [
+        ...sanitizer.push('前\n```js\nsecret()\n```\n中\n```\n尾部'),
+        ...sanitizer.flush(),
+      ];
+      const text = parts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text)
+        .join('');
+      expect(text).toContain('前');
+      expect(text).toContain('中');
+      expect(text).toContain('尾部');
+      expect(text).not.toContain('secret');
+      expect(parts.filter((p) => p.type === 'notice' && p.reason === 'code')).toHaveLength(1);
+    });
+
+    it('drops an unmatched inline backtick on flush without dropping the rest', () => {
+      const sanitizer = new SpeechSanitizer();
+      const parts = [...sanitizer.push('前半`后半'), ...sanitizer.flush()];
+      const text = parts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text)
+        .join('');
+      expect(text).toBe('前半后半');
+    });
+
+    it('holds a delta-ending URL letter for at most one delta', () => {
+      const sanitizer = new SpeechSanitizer();
+      const first = sanitizer.push('搜索h');
+      expect(
+        first
+          .filter((p) => p.type === 'text')
+          .map((p) => p.text)
+          .join(''),
+      ).toBe('搜索');
+      const second = sanitizer.push('t');
+      expect(
+        second
+          .filter((p) => p.type === 'text')
+          .map((p) => p.text)
+          .join(''),
+      ).toBe('ht');
+      const rest = sanitizer.flush();
+      expect(
+        rest
+          .filter((p) => p.type === 'text')
+          .map((p) => p.text)
+          .join(''),
+      ).toBe('');
+
+      const w = new SpeechSanitizer();
+      expect(w.push('w').filter((p) => p.type === 'text')).toEqual([]);
+      expect(
+        w
+          .push('w')
+          .filter((p) => p.type === 'text')
+          .map((p) => p.text)
+          .join(''),
+      ).toBe('w');
+      expect(
+        w
+          .flush()
+          .filter((p) => p.type === 'text')
+          .map((p) => p.text)
+          .join(''),
+      ).toBe('w');
+    });
+
+    it('still strips a URL split across more than two deltas', () => {
+      const sanitizer = new SpeechSanitizer();
+      const parts = [
+        ...sanitizer.push('看 https'),
+        ...sanitizer.push(':'),
+        ...sanitizer.push('/'),
+        ...sanitizer.push('/'),
+        ...sanitizer.push('example.com 完'),
+        ...sanitizer.flush(),
+      ];
+      const text = parts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text)
+        .join('');
+      expect(text).toContain('看');
+      expect(text).toContain('完');
+      expect(text).not.toContain('example');
+      expect(text).not.toContain('https');
+
+      const http = new SpeechSanitizer();
+      const httpParts = [
+        ...http.push('打开 http'),
+        ...http.push('s'),
+        ...http.push('://a.test/x 好'),
+        ...http.flush(),
+      ];
+      const httpText = httpParts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text)
+        .join('');
+      expect(httpText).toContain('打开');
+      expect(httpText).toContain('好');
+      expect(httpText).not.toContain('a.test');
+    });
+
+    it('still strips a URL split across deltas', () => {
+      const sanitizer = new SpeechSanitizer();
+      const parts = [
+        ...sanitizer.push('看 https'),
+        ...sanitizer.push('://example.com 完'),
+        ...sanitizer.flush(),
+      ];
+      const text = parts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text)
+        .join('');
+      expect(text).toContain('看');
+      expect(text).toContain('完');
+      expect(text).not.toContain('example');
     });
 
     it('resets between turns', () => {

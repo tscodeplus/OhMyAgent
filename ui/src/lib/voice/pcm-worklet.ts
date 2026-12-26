@@ -11,12 +11,34 @@
 export const VOICE_CAPTURE_WORKLET_NAME = 'voice-capture-processor';
 
 export const VOICE_CAPTURE_WORKLET_SOURCE = `
+const VOICE_CAPTURE_CHUNK_FRAMES =
+  typeof sampleRate === 'number' && sampleRate > 0
+    ? Math.max(1, Math.round(sampleRate * 0.02))
+    : 1024;
+
 class VoiceCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buffer = null;
+    this.offset = 0;
+  }
+
   process(inputs) {
     const channel = inputs[0] && inputs[0][0];
-    if (channel && channel.length > 0) {
-      const copy = new Float32Array(channel);
-      this.port.postMessage(copy, [copy.buffer]);
+    if (!channel || channel.length === 0) return true;
+    let read = 0;
+    while (read < channel.length) {
+      if (!this.buffer) this.buffer = new Float32Array(VOICE_CAPTURE_CHUNK_FRAMES);
+      const take = Math.min(this.buffer.length - this.offset, channel.length - read);
+      this.buffer.set(channel.subarray(read, read + take), this.offset);
+      this.offset += take;
+      read += take;
+      if (this.offset >= this.buffer.length) {
+        const out = this.buffer;
+        this.buffer = null;
+        this.offset = 0;
+        this.port.postMessage(out, [out.buffer]);
+      }
     }
     return true;
   }

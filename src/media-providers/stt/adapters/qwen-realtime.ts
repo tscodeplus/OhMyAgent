@@ -39,7 +39,9 @@ const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
 // the second+ on a reused session). 5s cut off valid finals and forced a
 // reconnect; leave room for provider latency before recovering.
 const DEFAULT_FINISH_TIMEOUT_MS = 12_000;
-const DEFAULT_CHUNK_MS = 40;
+// Batch appended PCM into ~60 ms chunks: fewer JSON+base64 frames (about 16/s
+// at 16 kHz) while keeping append cadence well under the 100 ms frame budget.
+const DEFAULT_CHUNK_MS = 60;
 
 interface SttConnection {
   ws: WebSocket;

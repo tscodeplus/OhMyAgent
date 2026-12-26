@@ -10,6 +10,8 @@ export interface TTSStreamOptions {
   sampleRate: number;
   channels: 1;
   format: 'pcm_s16le';
+  /** Aborts a pending handshake/stream so callers can cancel before it resolves. */
+  signal?: AbortSignal;
 }
 
 export interface TTSStream {

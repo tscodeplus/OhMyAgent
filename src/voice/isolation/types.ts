@@ -6,6 +6,8 @@
  * model lookahead) but must preserve sample rate/length semantics.
  */
 
+export type AudioIsolationDegradeReason = 'stream' | 'overflow' | 'backlog' | 'close_timeout';
+
 import type { VoiceLogger } from '../types.js';
 
 export interface AudioIsolationSessionOptions {
@@ -50,6 +52,8 @@ export interface AudioIsolationStats {
   bytesIn: number;
   bytesOut: number;
   degraded: boolean;
+  /** Why the provider switched to raw passthrough, once it has degraded. */
+  degradeReason?: AudioIsolationDegradeReason;
   /** Frames forwarded raw without inference by the quiet bypass (optional). */
   bypassedFrames?: number;
   bypassedBytes?: number;

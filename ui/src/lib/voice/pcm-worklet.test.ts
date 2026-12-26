@@ -43,6 +43,14 @@ describe('voice capture worklet module', () => {
     expect(VOICE_CAPTURE_WORKLET_SOURCE).toContain(JSON.stringify(VOICE_CAPTURE_WORKLET_NAME));
   });
 
+  it('aggregates ~20 ms of capture frames before one transfer with a 1024-frame fallback', () => {
+    expect(VOICE_CAPTURE_WORKLET_SOURCE).toContain('sampleRate * 0.02');
+    expect(VOICE_CAPTURE_WORKLET_SOURCE).toContain('1024');
+    // The worklet accumulates blocks and transfers one buffer when full.
+    expect(VOICE_CAPTURE_WORKLET_SOURCE).toContain('VOICE_CAPTURE_CHUNK_FRAMES');
+    expect(VOICE_CAPTURE_WORKLET_SOURCE.match(/postMessage/g)).toHaveLength(1);
+  });
+
   it('creates a Blob URL and revokes it when done', () => {
     const url = createCaptureWorkletModuleUrl();
     expect(url).toBe('blob:worklet');

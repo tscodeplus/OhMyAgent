@@ -402,7 +402,8 @@ describe('VoiceCallSession speculative turns', () => {
     expect(ctx.ws.messagesOfType('turn.start')).toEqual([
       { type: 'turn.start', turnId: 'turn-2', utteranceId: finalTurn.req.utteranceId },
     ]);
-    expect(ctx.ttsProvider.calls).toHaveLength(0);
+    // Only an idle answer prewarm may exist; no speculative text was spoken.
+    expect(ctx.ttsProvider.calls.filter((call) => call.text.length > 0)).toHaveLength(0);
 
     ctx.runner.emit({ type: 'turn_start' }, 1);
     ctx.runner.emit({ type: 'text_delta', data: '新回答。' }, 1);
@@ -498,7 +499,7 @@ describe('VoiceCallSession speculative turns', () => {
     expect(ctx.runner.steer.mock.calls[0]?.[1]).toBe('帮我查一下明天的天气。');
     expect(ctx.ws.messagesOfType('turn.start')).toHaveLength(0);
     expect(ctx.ws.messagesOfType('error')).toHaveLength(0);
-    expect(ctx.ttsProvider.calls).toHaveLength(0);
+    expect(ctx.ttsProvider.calls.filter((call) => call.text.length > 0)).toHaveLength(0);
     // Clearing the unadoptable spec must not abort the winning turn.
     expect(specTurn.discard).not.toHaveBeenCalled();
   });
@@ -531,7 +532,7 @@ describe('VoiceCallSession speculative turns', () => {
     await vi.waitFor(() => expect(ctx.runner.turns).toHaveLength(2));
     expect(ctx.runner.requests[1]?.transcript).toBe('帮我查一下后天的天气');
     expect(ctx.runner.requests[1]?.speculative).toBeUndefined();
-    expect(ctx.ttsProvider.calls).toHaveLength(0);
+    expect(ctx.ttsProvider.calls.filter((call) => call.text.length > 0)).toHaveLength(0);
   });
 
   it('keeps busy -> steer fallback for a final when a speculative start raced a busy session', async () => {

@@ -6,10 +6,34 @@ import {
   decodePcm16,
   encodePcm16,
   fadeIn,
-  fadeInOut,
   floatToInt16,
-  resampleLinear,
 } from './pcm';
+
+/** Test-only reference for the streaming resampler's linear interpolation. */
+function referenceResample(
+  input: Float32Array,
+  inputRate: number,
+  outputRate: number,
+): Float32Array {
+  if (inputRate <= 0 || outputRate <= 0) {
+    throw new RangeError('sample rates must be positive');
+  }
+  if (input.length === 0) return new Float32Array(0);
+  if (inputRate === outputRate) return input.slice();
+  const outputLength = Math.max(1, Math.floor((input.length * outputRate) / inputRate));
+  const ratio = inputRate / outputRate;
+  const output = new Float32Array(outputLength);
+  const lastIndex = input.length - 1;
+  for (let i = 0; i < outputLength; i++) {
+    const position = Math.min(lastIndex, i * ratio);
+    const index = Math.floor(position);
+    const fraction = position - index;
+    const current = input[index] ?? 0;
+    const next = input[Math.min(lastIndex, index + 1)] ?? current;
+    output[i] = current + (next - current) * fraction;
+  }
+  return output;
+}
 
 describe('PCM16 conversion', () => {
   it('clamps float samples into the signed 16-bit range', () => {
@@ -41,36 +65,17 @@ describe('PCM16 conversion', () => {
 describe('resampling', () => {
   it('returns a copy at equal rates and handles empty input', () => {
     const input = Float32Array.from([0.1, 0.2]);
-    const out = resampleLinear(input, 24000, 24000);
+    const resampler = new StreamingResampler(24000, 24000);
+    const out = resampler.push(input);
     expect(out).not.toBe(input);
     expect(Array.from(out)).toEqual(Array.from(input));
-    expect(resampleLinear(new Float32Array(0), 24000, 48000)).toHaveLength(0);
-  });
-
-  it('upsamples 24k to 48k and preserves the ramp values', () => {
-    const input = Float32Array.from([0, 1, 2, 3]);
-    const out = resampleLinear(input, 24000, 48000);
-    expect(out).toHaveLength(8);
-    expect(out[0]).toBeCloseTo(0);
-    expect(out[2]).toBeCloseTo(1);
-    expect(out[4]).toBeCloseTo(2);
-    expect(out[6]).toBeCloseTo(3);
-    expect(out[7]).toBeCloseTo(3); // clamped at the last input sample
-  });
-
-  it('downsamples 48k to 16k to a third of the samples', () => {
-    const input = new Float32Array(4800);
-    for (let i = 0; i < input.length; i++) input[i] = i / input.length;
-    const out = resampleLinear(input, 48000, 16000);
-    expect(out).toHaveLength(1600);
-    expect(out[0]).toBeCloseTo(0);
-    expect(out[1]).toBeCloseTo(3 / 4800, 6);
+    expect(resampler.push(new Float32Array(0))).toHaveLength(0);
   });
 
   it('streams the same ramp across block boundaries as a single clip', () => {
     const input = new Float32Array(4800);
     for (let i = 0; i < input.length; i++) input[i] = i / 4800;
-    const expected = resampleLinear(input, 48000, 16000);
+    const expected = referenceResample(input, 48000, 16000);
 
     const resampler = new StreamingResampler(48000, 16000);
     const chunks: number[] = [];
@@ -104,16 +109,18 @@ describe('PcmFrameAssembler', () => {
   it('emits 40 ms frames (640 samples / 1280 bytes) and retains the remainder', () => {
     const assembler = new PcmFrameAssembler(640);
     expect(assembler.push(new Float32Array(500))).toHaveLength(0);
-    expect(assembler.pendingSamples).toBe(500);
 
     const first = assembler.push(new Float32Array(200));
     expect(first).toHaveLength(1);
     expect(first[0]?.byteLength).toBe(1280);
-    expect(assembler.pendingSamples).toBe(60);
 
+    // 500 + 200 leaves 60 samples; +1000 yields one frame and 420 remain.
     const second = assembler.push(new Float32Array(1000));
     expect(second).toHaveLength(1);
-    expect(assembler.pendingSamples).toBe(420);
+    // 420 + 220 completes the next 640-sample frame with no remainder left.
+    const third = assembler.push(new Float32Array(220));
+    expect(third).toHaveLength(1);
+    expect(assembler.push(new Float32Array(1))).toHaveLength(0);
   });
 
   it('preserves sample values through framing', () => {
@@ -124,25 +131,6 @@ describe('PcmFrameAssembler', () => {
     expect(Array.from(decoded).map((v) => Math.round(v * 100) / 100)).toEqual([
       0.25, -0.25, 0.5, -0.5,
     ]);
-  });
-});
-
-describe('fadeInOut', () => {
-  it('fades both ends to zero while leaving the middle intact', () => {
-    const samples = new Float32Array(1000).fill(1);
-    fadeInOut(samples, 48000, 8); // 384 samples fade at each end
-    expect(samples[0]).toBe(0);
-    expect(samples[383]).toBeLessThan(1);
-    expect(samples[500]).toBe(1);
-    expect(samples[999]).toBe(0);
-  });
-
-  it('caps the fade at half the clip for short buffers', () => {
-    const samples = Float32Array.from([1, 1, 1]);
-    fadeInOut(samples, 48000, 8);
-    expect(samples[0]).toBe(0);
-    expect(samples[1]).toBe(1);
-    expect(samples[2]).toBe(0);
   });
 });
 

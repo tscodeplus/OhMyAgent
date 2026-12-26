@@ -337,6 +337,8 @@ describe('voice websocket e2e (mock providers)', () => {
     await waitFor('second caption', () =>
       second.json.find((m) => m.type === 'caption' && String(m.text).includes('第二段')),
     );
+    // Close the answer run so the TtsQueue coalesced remainder is sent.
+    turnReq!.onEvent({ type: 'done' });
     await waitFor('second audio', () => (second.binaryCount() > 0 ? true : undefined));
     expect(first.binaryCount()).toBe(oldBinaryCount);
 

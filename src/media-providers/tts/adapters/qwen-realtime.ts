@@ -83,6 +83,8 @@ export class QwenRealtimeTTSProvider implements TTSProvider {
   constructor(private readonly config: TTSProviderConfig) {}
 
   async synthesizeStream(text: AsyncIterable<string>, opts: TTSStreamOptions): Promise<TTSStream> {
+    const signal = (opts as TTSStreamOptions & { signal?: AbortSignal }).signal;
+    if (signal?.aborted) throw new Error('Qwen realtime TTS stream aborted');
     const task = new QwenRealtimeTTSTask(this.config, opts, text);
     await task.start();
     return task;
@@ -102,22 +104,28 @@ class QwenRealtimeTTSTask implements TTSStream {
   private readonly openTimeoutMs: number;
   private readonly finishTimeoutMs: number;
   private readonly text: AsyncIterable<string>;
+  private readonly signal: AbortSignal | undefined;
   private readonly queue = new AsyncChunkQueue<Buffer>();
   private readonly chunksIterable: AsyncIterable<Buffer>;
   private readonly startPromise: Promise<void>;
+  private readonly bufferedText: string[] = [];
 
   private ws: WebSocket | null = null;
   private resolveStart!: () => void;
   private rejectStart!: (err: Error) => void;
   private startSettled = false;
   private updateSent = false;
+  private acked = false;
+  private textDone = false;
   private finishSent = false;
   private sentText = false;
   private canceled = false;
   private failed = false;
   private lastError: Error | null = null;
   private completed = false;
+  private abortListener?: () => void;
   private startTimer?: NodeJS.Timeout;
+  private ackTimer?: NodeJS.Timeout;
   private finishTimer?: NodeJS.Timeout;
 
   constructor(config: TTSProviderConfig, opts: TTSStreamOptions, text: AsyncIterable<string>) {
@@ -146,6 +154,7 @@ class QwenRealtimeTTSTask implements TTSStream {
     this.volume = readFiniteNumber(config.volume);
     this.pitchRate = readFiniteNumber(config.pitchRate ?? config.pitch_rate);
     this.text = text;
+    this.signal = (opts as TTSStreamOptions & { signal?: AbortSignal }).signal;
     this.openTimeoutMs =
       readPositiveNumber(config.openTimeoutMs) ??
       readPositiveNumber(config.connectTimeoutMs) ??
@@ -157,6 +166,13 @@ class QwenRealtimeTTSTask implements TTSStream {
       this.resolveStart = resolve;
       this.rejectStart = reject;
     });
+
+    if (this.signal?.aborted) {
+      this.canceled = true;
+    } else if (this.signal) {
+      this.abortListener = () => this.cancel();
+      this.signal.addEventListener('abort', this.abortListener, { once: true });
+    }
   }
 
   get chunks(): AsyncIterable<Buffer> {
@@ -164,6 +180,7 @@ class QwenRealtimeTTSTask implements TTSStream {
   }
 
   async start(): Promise<void> {
+    if (this.canceled) throw new Error('Qwen realtime TTS stream aborted');
     const ws = new WebSocket(this.endpoint, {
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
@@ -191,18 +208,13 @@ class QwenRealtimeTTSTask implements TTSStream {
       await this.startPromise;
     } catch (err) {
       this.clearTimers();
+      this.detachAbortListener();
       this.closeSocket(true);
       throw toError(err);
     }
 
-    if (this.failed) {
-      throw (
-        this.lastError ?? new Error('Qwen realtime TTS task failed before the stream became ready')
-      );
-    }
-    if (this.canceled || this.completed) {
-      throw new Error('Qwen realtime TTS task ended before the stream became ready');
-    }
+    // The task resolves once the socket is open and session.update has been
+    // sent; session.updated ack and runtime failures surface through `chunks`.
     this.startTextPump();
   }
 
@@ -210,6 +222,7 @@ class QwenRealtimeTTSTask implements TTSStream {
     if (this.canceled || this.failed || this.completed) return;
     this.canceled = true;
     this.clearTimers();
+    this.detachAbortListener();
     this.queue.end();
     if (!this.startSettled) {
       this.startSettled = true;
@@ -253,6 +266,10 @@ class QwenRealtimeTTSTask implements TTSStream {
           if (this.shouldStopPump()) break;
           const value = result.value;
           if (typeof value !== 'string' || value.length === 0) continue;
+          if (!this.acked) {
+            this.bufferedText.push(value);
+            continue;
+          }
           if (!this.sendTextClause(value)) {
             this.fail(new Error('Qwen realtime TTS socket closed before text could be sent'));
             return;
@@ -260,22 +277,8 @@ class QwenRealtimeTTSTask implements TTSStream {
           this.sentText = true;
         }
         if (this.shouldStopPump()) return;
-        if (!this.sentText) {
-          this.completed = true;
-          this.queue.end();
-          this.closeSocket(true);
-          return;
-        }
-        this.finishSent = true;
-        const sent = this.sendJson({
-          event_id: eventId(),
-          type: 'session.finish',
-        });
-        if (!sent) {
-          this.fail(new Error('Qwen realtime TTS socket closed before session.finish'));
-          return;
-        }
-        this.armFinishTimer();
+        this.textDone = true;
+        this.maybeFinish();
       } catch (err) {
         this.fail(toError(err));
       } finally {
@@ -290,6 +293,33 @@ class QwenRealtimeTTSTask implements TTSStream {
     };
 
     run().catch((err: unknown) => this.fail(toError(err)));
+  }
+
+  private maybeFinish(): void {
+    if (this.finishSent || !this.acked || !this.textDone || this.shouldStopPump()) return;
+    if (!this.sentText) {
+      this.completeEmpty();
+      return;
+    }
+    this.finishSent = true;
+    const sent = this.sendJson({
+      event_id: eventId(),
+      type: 'session.finish',
+    });
+    if (!sent) {
+      this.fail(new Error('Qwen realtime TTS socket closed before session.finish'));
+      return;
+    }
+    this.armFinishTimer();
+  }
+
+  private completeEmpty(): void {
+    if (this.canceled || this.failed || this.completed) return;
+    this.completed = true;
+    this.clearTimers();
+    this.detachAbortListener();
+    this.queue.end();
+    this.closeSocket(true);
   }
 
   private shouldStopPump(): boolean {
@@ -330,7 +360,9 @@ class QwenRealtimeTTSTask implements TTSStream {
     });
     if (!sent) {
       this.fail(new Error('Qwen realtime TTS failed to send session.update'));
+      return;
     }
+    this.markOpened();
   }
 
   private onSocketMessage(data: WebSocket.RawData, isBinary: boolean): void {
@@ -359,7 +391,7 @@ class QwenRealtimeTTSTask implements TTSStream {
       case 'session.created':
         break;
       case 'session.updated':
-        this.markStarted();
+        this.markAcked();
         break;
       case 'response.audio.delta':
       case 'response.output_audio.delta':
@@ -382,11 +414,28 @@ class QwenRealtimeTTSTask implements TTSStream {
     }
   }
 
-  private markStarted(): void {
+  private markOpened(): void {
     if (this.startSettled) return;
     this.startSettled = true;
     this.clearStartTimer();
+    this.armAckTimer();
     this.resolveStart();
+  }
+
+  private markAcked(): void {
+    if (this.acked || this.shouldStopPump()) return;
+    this.acked = true;
+    this.clearAckTimer();
+    const buffered = this.bufferedText.splice(0);
+    for (const text of buffered) {
+      if (this.shouldStopPump()) return;
+      if (!this.sendTextClause(text)) {
+        this.fail(new Error('Qwen realtime TTS socket closed before text could be sent'));
+        return;
+      }
+      this.sentText = true;
+    }
+    this.maybeFinish();
   }
 
   private handleAudioDelta(msg: Record<string, unknown>): void {
@@ -409,6 +458,7 @@ class QwenRealtimeTTSTask implements TTSStream {
     if (this.canceled || this.failed || this.completed) return;
     this.completed = true;
     this.clearTimers();
+    this.detachAbortListener();
     this.queue.end();
     this.closeSocket(false);
   }
@@ -426,6 +476,7 @@ class QwenRealtimeTTSTask implements TTSStream {
     this.failed = true;
     this.lastError = err;
     this.clearTimers();
+    this.detachAbortListener();
     if (!this.startSettled) {
       this.startSettled = true;
       this.rejectStart(err);
@@ -453,6 +504,7 @@ class QwenRealtimeTTSTask implements TTSStream {
       // Some deployments close without a separate session.finished frame.
       this.completed = true;
       this.clearTimers();
+      this.detachAbortListener();
       this.queue.end();
       return;
     }
@@ -496,6 +548,16 @@ class QwenRealtimeTTSTask implements TTSStream {
     }
   }
 
+  private armAckTimer(): void {
+    this.clearAckTimer();
+    this.ackTimer = setTimeout(() => {
+      if (this.acked || this.canceled || this.failed || this.completed) return;
+      this.fail(
+        new Error(`Qwen realtime TTS session.updated timed out after ${this.openTimeoutMs} ms`),
+      );
+    }, this.openTimeoutMs);
+  }
+
   private armFinishTimer(): void {
     this.clearFinishTimer();
     this.finishTimer = setTimeout(() => {
@@ -513,6 +575,13 @@ class QwenRealtimeTTSTask implements TTSStream {
     }
   }
 
+  private clearAckTimer(): void {
+    if (this.ackTimer) {
+      clearTimeout(this.ackTimer);
+      this.ackTimer = undefined;
+    }
+  }
+
   private clearFinishTimer(): void {
     if (this.finishTimer) {
       clearTimeout(this.finishTimer);
@@ -522,7 +591,15 @@ class QwenRealtimeTTSTask implements TTSStream {
 
   private clearTimers(): void {
     this.clearStartTimer();
+    this.clearAckTimer();
     this.clearFinishTimer();
+  }
+
+  private detachAbortListener(): void {
+    if (this.abortListener && this.signal) {
+      this.signal.removeEventListener('abort', this.abortListener);
+    }
+    this.abortListener = undefined;
   }
 }
 

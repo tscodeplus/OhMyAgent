@@ -67,6 +67,33 @@ const SPECIAL_TAG_TOKENS = [
 
 const URL_PREFIXES = ['https://', 'http://', 'www.'];
 
+const URL_BODY_RE = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]$/;
+
+const LINK_HOLD_MAX_CHARS = 128;
+const EMPHASIS_HOLD_MAX_CHARS = 64;
+
+function isAsciiAlnum(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9]/.test(ch);
+}
+
+function findEmphasisClose(raw: string, open: number, run: number, ch: string): number {
+  for (let j = open + run; j < raw.length; j++) {
+    if (raw[j] !== ch) continue;
+    let closeRun = 0;
+    while (j + closeRun < raw.length && raw[j + closeRun] === ch) closeRun++;
+    if (
+      closeRun === run &&
+      j > open + run &&
+      !/\s/.test(raw[j - 1]!) &&
+      !isAsciiAlnum(raw[j + closeRun])
+    ) {
+      return j;
+    }
+    j += closeRun - 1;
+  }
+  return -1;
+}
+
 const EMOJI_RE =
   /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[\u{1F3FB}-\u{1F3FF}]|\uFE0F|\uFE0E|\u200D|\u20E3)$/u;
 
@@ -130,6 +157,7 @@ export class SpeechSanitizer {
   private fenceChar = '`';
   private fenceLen = 3;
   private inUrl = false;
+  private urlPrefixHeld = false;
 
   private spokenChars = 0;
   private truncated = false;
@@ -168,6 +196,7 @@ export class SpeechSanitizer {
     this.fenceChar = '`';
     this.fenceLen = 3;
     this.inUrl = false;
+    this.urlPrefixHeld = false;
     this.spokenChars = 0;
     this.truncated = false;
     this.truncationNoticeEmitted = false;
@@ -222,26 +251,39 @@ export class SpeechSanitizer {
 
       // --- URL skip state -------------------------------------------------
       if (this.inUrl) {
-        const ch = raw[i];
-        i++;
+        const ch = raw[i]!;
         if (ch === '\n') {
           this.inUrl = false;
           textBuf += '\n';
+          i++;
           this.lineStart = true;
-        } else if (/\s/.test(ch)) {
+          continue;
+        }
+        if (/\s/.test(ch)) {
           this.inUrl = false;
           textBuf += ' ';
-        } else if (')]}'.includes(ch)) {
-          this.inUrl = false;
-        } else if ('，。！？；、）】》'.includes(ch)) {
-          this.inUrl = false;
-          textBuf += ch;
-        } else if (',;'.includes(ch)) {
-          this.inUrl = false;
-          textBuf += ch;
-        } else {
-          // Skip the URL body.
+          i++;
+          continue;
         }
+        if (')]}'.includes(ch)) {
+          this.inUrl = false;
+          i++;
+          continue;
+        }
+        if (',;'.includes(ch)) {
+          this.inUrl = false;
+          textBuf += ch;
+          i++;
+          continue;
+        }
+        if (URL_BODY_RE.test(ch)) {
+          // Skip the URL body.
+          i++;
+          continue;
+        }
+        // CJK / non-URL characters end the URL immediately and are processed
+        // as normal text instead of being swallowed.
+        this.inUrl = false;
         continue;
       }
 
@@ -300,12 +342,20 @@ export class SpeechSanitizer {
             finish();
             return;
           }
+          // Unclosed fence at the end of the stream: emit the notice once,
+          // exit the fence and continue so the unterminated remainder is not
+          // silently dropped.
           this.inCodeFence = false;
           if (!this.codeNoticeEmitted) {
             this.codeNoticeEmitted = true;
             emitNotice('code', this.codeBlockNotice);
           }
-          i = raw.length;
+          const tail = raw.slice(i);
+          if (isClosingFence(tail.trim(), this.fenceChar, this.fenceLen)) {
+            i = raw.length;
+            continue;
+          }
+          this.lineStart = false;
           continue;
         }
         const line = raw.slice(i, nl);
@@ -525,7 +575,9 @@ export class SpeechSanitizer {
             finish();
             return;
           }
-          i = raw.length;
+          // Unmatched inline backtick at the end of the stream: drop the
+          // marker and keep scanning the rest instead of dropping it.
+          i += run;
           continue;
         }
         i = close + 1;
@@ -537,29 +589,60 @@ export class SpeechSanitizer {
         const lower = remainder.toLowerCase();
         const matched = URL_PREFIXES.find((prefix) => lower.startsWith(prefix));
         if (matched) {
+          this.urlPrefixHeld = false;
           i += matched.length;
           this.inUrl = true;
           continue;
         }
         if (!final && URL_PREFIXES.some((prefix) => prefix.startsWith(lower))) {
-          this.raw = raw.slice(i);
-          finish();
-          return;
+          // Hold a delta-ending URL prefix. A single trailing h/w is held for
+          // one delta so ordinary prose is not stalled; longer specific
+          // prefixes (https + ':' + '/' + '/') keep accumulating until the URL
+          // is recognized or diverges.
+          if (!this.urlPrefixHeld || lower.length >= 3) {
+            this.urlPrefixHeld = true;
+            this.raw = raw.slice(i);
+            finish();
+            return;
+          }
         }
+        this.urlPrefixHeld = false;
       }
 
-      // Markdown link/image syntax: drop brackets, marker and bang; the URL
-      // itself is consumed by the URL state above.
+      // Markdown image/link syntax: drop the brackets/marker and keep the
+      // label; the URL itself is consumed by the URL state above. Literal
+      // brackets such as `数组[0]` (no `](` link tail) are preserved.
       if (ch === '!' && raw[i + 1] === '[') {
         i += 2;
         continue;
       }
-      if (ch === ']' && raw[i + 1] === '(') {
-        i += 2;
+      if (ch === '[') {
+        const closeBracket = raw.indexOf(']', i + 1);
+        if (closeBracket !== -1) {
+          if (raw[closeBracket + 1] === '(') {
+            i++;
+            continue;
+          }
+          textBuf += ch;
+          i++;
+          continue;
+        }
+        const remainderBracket = raw.slice(i + 1);
+        if (
+          !final &&
+          !remainderBracket.includes('\n') &&
+          remainderBracket.length <= LINK_HOLD_MAX_CHARS
+        ) {
+          this.raw = raw.slice(i);
+          finish();
+          return;
+        }
+        textBuf += ch;
+        i++;
         continue;
       }
-      if (ch === '[' || ch === ']' || ch === '|') {
-        i++;
+      if (ch === ']' && raw[i + 1] === '(') {
+        i += 2;
         continue;
       }
 
@@ -586,7 +669,32 @@ export class SpeechSanitizer {
         i += run;
         continue;
       }
-      if (ch === '*' || ch === '_' || ch === '#' || ch === '>') {
+      if (ch === '*' || ch === '_') {
+        let run = 0;
+        while (i + run < raw.length && raw[i + run] === ch) run++;
+        const beforeOpen = i > 0 ? raw[i - 1] : undefined;
+        const afterOpen = raw[i + run];
+        const openCandidate =
+          !isAsciiAlnum(beforeOpen) && afterOpen !== undefined && !/\s/.test(afterOpen);
+        if (openCandidate) {
+          const closeIdx = findEmphasisClose(raw, i, run, ch);
+          if (closeIdx !== -1) {
+            // Drop both delimiter runs and rescan the emphasized content.
+            raw = raw.slice(0, i) + raw.slice(i + run, closeIdx) + raw.slice(closeIdx + run);
+            continue;
+          }
+          const remainderText = raw.slice(i);
+          if (
+            !final &&
+            !remainderText.includes('\n') &&
+            remainderText.length <= EMPHASIS_HOLD_MAX_CHARS
+          ) {
+            this.raw = remainderText;
+            finish();
+            return;
+          }
+        }
+        textBuf += ch;
         i++;
         continue;
       }

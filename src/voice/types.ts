@@ -227,6 +227,22 @@ export interface VoiceServerSpeechStartMessage {
   probability?: number;
 }
 
+/**
+ * Barge-in phase 1: the server paused TTS output while the interruption is
+ * being judged. The reply is still intact and resumes on `barge_in.cancel`.
+ */
+export interface VoiceBargeInHoldMessage {
+  type: 'barge_in.hold';
+}
+
+/**
+ * Pending barge-in was rejected or timed out (false interruption): the client
+ * may resume buffered playback of the interrupted reply.
+ */
+export interface VoiceBargeInCancelMessage {
+  type: 'barge_in.cancel';
+}
+
 export interface VoiceServerSpeechEndMessage {
   type: 'speech.end';
   source?: 'server-vad' | 'ptt' | 'client';
@@ -298,6 +314,8 @@ export type VoiceServerMessage =
   | VoiceServerMuteMessage
   | VoiceServerSpeechStartMessage
   | VoiceServerSpeechEndMessage
+  | VoiceBargeInHoldMessage
+  | VoiceBargeInCancelMessage
   | VoiceAsrPartialMessage
   | VoiceAsrFinalMessage
   | VoiceTurnStartMessage

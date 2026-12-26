@@ -21,9 +21,13 @@
 // on `finish-task` / task finish, so the provider can never split an utterance
 // ahead of the call session's semantic endpoint or explicit `endUtterance`. A
 // sealed utterance always reports exactly one final, including an explicit
-// empty final when no text was recognized. The adapter keeps one task per live
-// connection and lazily reopens on the next PCM frame after a finish or
-// cancellation; `src/voice/` only sees the stable StreamingSTTSession.
+// empty final when no text was recognized. A finish timeout with recognized
+// text finalizes that text instead of dropping it; only an empty timeout is an
+// error. `open()` resolves as soon as the socket is open and `run-task` has
+// been sent (audio and `finish-task` stay buffered until `task-started`), and
+// the next task is pre-opened in the background after a finish/cancellation
+// so the following utterance does not pay another handshake round-trip.
+// `src/voice/` only sees the stable StreamingSTTSession.
 
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
@@ -38,7 +42,7 @@ import type {
 const DEFAULT_ENDPOINT = 'wss://dashscope.aliyuncs.com/api-ws/v1/inference';
 const DEFAULT_ENDPOINT_PATH = '/api-ws/v1/inference';
 const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
-const DEFAULT_FINISH_TIMEOUT_MS = 3_000;
+const DEFAULT_FINISH_TIMEOUT_MS = 12_000;
 const DEFAULT_MAX_SENTENCE_SILENCE_MS = 800;
 
 const REGION_ENDPOINTS: Record<string, string> = {
@@ -54,8 +58,10 @@ const REGION_ENDPOINTS: Record<string, string> = {
 interface TaskConnection {
   ws: WebSocket;
   taskId: string;
-  started: boolean;
+  /** `open()` promise resolved (socket open and run-task sent). */
   startSettled: boolean;
+  /** Provider acknowledged the task with `task-started`. */
+  started: boolean;
   resolveStart: () => void;
   rejectStart: (err: Error) => void;
   finishSent: boolean;
@@ -63,6 +69,8 @@ interface TaskConnection {
   failureError?: Error;
   closed: boolean;
   suppressOutput: boolean;
+  /** Pre-opened for the next utterance and not yet used by any audio/finish. */
+  warm: boolean;
   startTimer?: NodeJS.Timeout;
   finishTimer?: NodeJS.Timeout;
 }
@@ -134,7 +142,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   }
 
   async start(): Promise<void> {
-    await this.openTask();
+    await this.openTask(false);
   }
 
   pushPcm(frame: Buffer): void {
@@ -149,6 +157,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       !task.finishSent &&
       task.ws.readyState === WebSocket.OPEN
     ) {
+      task.warm = false;
       this.sendBinary(task, frame);
       return;
     }
@@ -156,29 +165,39 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.pendingFrames.push(frame);
 
     if (!task) {
-      this.startTaskInBackground();
+      if (!this.openingPromise) this.startTaskInBackground(false);
       return;
     }
-    if (!task.started && !task.startSettled) {
-      // Still connecting: openTask() flushes pendingFrames once task-started.
+    // Any audio queued for this task makes it a real utterance task, not a
+    // pre-opened warm handshake: later failures must surface as errors.
+    task.warm = false;
+    if (task.closed || task.suppressOutput || task.failed) {
+      if (!this.openingPromise) this.startTaskInBackground(false);
       return;
     }
-    if (task.suppressOutput || task.failed) {
-      if (!this.openingPromise) this.startTaskInBackground();
-    }
-    // If task.finishSent, frames wait for task-finished; maybeReopen() starts
-    // the next task and flushes them.
+    // Frames arriving before task-started wait in pendingFrames and are flushed
+    // by handleTaskStarted(); frames arriving while finish-task is in flight
+    // wait for the pre-opened next task.
   }
 
   endUtterance(): void {
     if (this.closed) return;
     const task = this.conn;
 
+    // A sealed utterance with no audio must not consume the idle warm task:
+    // emit the explicit empty final and keep the pre-opened handshake for the
+    // next real utterance.
+    if (task && task.warm && this.pendingFrames.length === 0 && !this.endAfterStart) {
+      this.emitUtteranceFinal();
+      return;
+    }
     if (task && !task.suppressOutput && !task.failed && task.started && !task.finishSent) {
+      task.warm = false;
       this.sendFinishTask(task);
       return;
     }
-    if (this.openingPromise || (task && !task.startSettled)) {
+    if (this.openingPromise || (task && !task.started)) {
+      // Task still starting: signal end as soon as task-started arrives.
       this.endAfterStart = true;
       return;
     }
@@ -189,7 +208,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     }
     if (this.pendingFrames.length > 0) {
       this.endAfterStart = true;
-      this.startTaskInBackground();
+      if (!task && !this.openingPromise) this.startTaskInBackground(false);
       return;
     }
     // No active task and no queued audio: seal an explicit empty utterance.
@@ -200,28 +219,21 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     if (this.closed) return;
     this.clearUtteranceText();
     this.endAfterStart = false;
+    this.pendingFrames = [];
     const task = this.conn;
 
-    if (!task) {
-      this.pendingFrames = [];
-      return;
+    if (task) {
+      task.suppressOutput = true;
+      if (task.started && !task.finishSent && task.ws.readyState === WebSocket.OPEN) {
+        this.sendJson(task, {
+          header: { action: 'finish-task', task_id: task.taskId, streaming: 'duplex' },
+          payload: { input: {} },
+        });
+      }
+      this.retireTask(task, true);
     }
-    if (!task.started) {
-      // No audio has reached the provider yet; drop queued frames and keep the
-      // in-flight handshake alive for the next push.
-      this.pendingFrames = [];
-      return;
-    }
-
-    this.pendingFrames = [];
-    task.suppressOutput = true;
-    if (!task.finishSent && task.ws.readyState === WebSocket.OPEN) {
-      this.sendJson(task, {
-        header: { action: 'finish-task', task_id: task.taskId, streaming: 'duplex' },
-        payload: { input: {} },
-      });
-    }
-    this.retireTask(task, true);
+    // One task per connection; keep a warm handshake ready for the next speech.
+    this.preopenNextTask();
   }
 
   close(): Promise<void> {
@@ -261,7 +273,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   // Connection / task lifecycle
   // -------------------------------------------------------------------
 
-  private openTask(): Promise<TaskConnection> {
+  private openTask(warm: boolean): Promise<TaskConnection> {
     if (this.closed) {
       return Promise.reject(new Error('DashScope realtime STT session is closed'));
     }
@@ -269,7 +281,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
 
     const run = async (): Promise<TaskConnection> => {
       try {
-        return await this.createTaskConnection();
+        return await this.createTaskConnection(warm);
       } finally {
         this.openingPromise = null;
       }
@@ -279,18 +291,34 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     return promise;
   }
 
-  private startTaskInBackground(): void {
+  private startTaskInBackground(warm = false): void {
     if (this.closed || this.openingPromise) return;
-    const promise = this.openTask();
+    const promise = this.openTask(warm);
     promise.catch((err: unknown) => {
       if (this.closed) return;
       // Keep pendingFrames / endAfterStart: the next pushPcm retries the open
-      // and flushes speech that arrived while the handshake failed.
+      // and flushes speech that arrived while the handshake failed. An idle
+      // warm pre-open that fails during silence stays silent.
+      if (warm && this.pendingFrames.length === 0 && !this.endAfterStart) return;
       this.emitError(toError(err));
     });
   }
 
-  private async createTaskConnection(): Promise<TaskConnection> {
+  private preopenNextTask(): void {
+    if (this.closed || this.conn) return;
+    const opening = this.openingPromise;
+    if (opening) {
+      const openWarm = (): void => {
+        if (this.closed || this.conn || this.openingPromise) return;
+        this.startTaskInBackground(true);
+      };
+      opening.then(openWarm, openWarm);
+      return;
+    }
+    this.startTaskInBackground(true);
+  }
+
+  private async createTaskConnection(warm: boolean): Promise<TaskConnection> {
     const taskId = `asr-${randomUUID()}`;
     const ws = new WebSocket(this.endpoint, {
       headers: { Authorization: `Bearer ${this.apiKey}` },
@@ -314,6 +342,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       failed: false,
       closed: false,
       suppressOutput: false,
+      warm,
     };
     this.conn = task;
 
@@ -323,10 +352,10 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     ws.on('close', (code, reason) => this.handleTaskClose(task, code, reason.toString()));
 
     task.startTimer = setTimeout(() => {
-      if (task.startSettled || this.closed) return;
+      if (task.started || this.closed) return;
       this.handleTaskError(
         task,
-        new Error(`DashScope realtime STT open timed out after ${this.openTimeoutMs} ms`),
+        new Error(`DashScope realtime STT task-started timed out after ${this.openTimeoutMs} ms`),
       );
     }, this.openTimeoutMs);
 
@@ -348,12 +377,8 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       throw task.failureError ?? new Error('DashScope realtime STT task failed while opening');
     }
 
-    this.clearStartTimer(task);
-    this.flushPendingFrames(task);
-    if (this.endAfterStart) {
-      this.endAfterStart = false;
-      this.sendFinishTask(task);
-    }
+    // The call can advertise `ready` once the socket is open and run-task has
+    // been sent; audio and finish-task buffer until `task-started` arrives.
     if (!this.hasOpenedOnce) {
       this.hasOpenedOnce = true;
       try {
@@ -367,7 +392,17 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
 
   private onTaskOpen(task: TaskConnection): void {
     if (this.closed || task.failed || task.closed || task.suppressOutput) return;
-    this.sendJson(task, this.buildRunTaskPayload(task));
+    const sent = this.sendJson(task, this.buildRunTaskPayload(task));
+    if (!sent) {
+      if (!task.failed) {
+        this.handleTaskError(task, new Error('DashScope realtime STT failed to send run-task'));
+      }
+      return;
+    }
+    if (!task.startSettled) {
+      task.startSettled = true;
+      task.resolveStart();
+    }
   }
 
   private buildRunTaskPayload(task: TaskConnection): Record<string, unknown> {
@@ -395,6 +430,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   private sendFinishTask(task: TaskConnection): void {
     if (task.finishSent || task.suppressOutput || task.failed) return;
     task.finishSent = true;
+    task.warm = false;
     const sent = this.sendJson(task, {
       header: { action: 'finish-task', task_id: task.taskId, streaming: 'duplex' },
       payload: { input: {} },
@@ -411,6 +447,15 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.clearFinishTimer(task);
     task.finishTimer = setTimeout(() => {
       if (this.closed || task.closed || task.suppressOutput || task.failed) return;
+      const combined = `${this.finalizedText}${this.partialText}`;
+      if (combined.trim().length > 0) {
+        // The cloud model finalized slowly but produced text: seal the
+        // utterance with it instead of dropping the whole turn as an error.
+        this.emitUtteranceFinal();
+        this.retireTask(task, true);
+        this.preopenNextTask();
+        return;
+      }
       this.handleTaskError(
         task,
         new Error(`DashScope realtime STT finish timed out after ${this.finishTimeoutMs} ms`),
@@ -421,6 +466,10 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   private retireTask(task: TaskConnection, closeSocket: boolean): void {
     task.suppressOutput = true;
     this.clearTaskTimers(task);
+    if (!task.startSettled) {
+      task.startSettled = true;
+      task.rejectStart(new Error('DashScope realtime STT task retired before task started'));
+    }
     this.clearUtteranceText();
     if (this.conn === task) this.conn = null;
     if (closeSocket) this.closeSocket(task.ws);
@@ -429,17 +478,24 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   private maybeReopen(): void {
     if (this.closed || this.pendingFrames.length === 0) return;
     if (this.conn || this.openingPromise) return;
-    this.startTaskInBackground();
+    this.startTaskInBackground(false);
   }
 
   private flushPendingFrames(task: TaskConnection): void {
+    if (!task.started || task.finishSent) return;
     while (this.pendingFrames.length > 0) {
       const frame = this.pendingFrames.shift();
       if (!frame || frame.length === 0) continue;
-      if (task.failed || task.suppressOutput || task.ws.readyState !== WebSocket.OPEN) {
+      if (
+        task.failed ||
+        task.suppressOutput ||
+        task.finishSent ||
+        task.ws.readyState !== WebSocket.OPEN
+      ) {
         this.pendingFrames.unshift(frame);
         return;
       }
+      task.warm = false;
       this.sendBinary(task, frame);
     }
   }
@@ -487,11 +543,15 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
   }
 
   private handleTaskStarted(task: TaskConnection): void {
-    if (task.started || task.startSettled) return;
+    if (task.started || task.closed || task.failed || task.suppressOutput) return;
     task.started = true;
-    task.startSettled = true;
     this.clearStartTimer(task);
-    task.resolveStart();
+    this.flushPendingFrames(task);
+    if (task.failed || task.suppressOutput || task.closed) return;
+    if (this.endAfterStart) {
+      this.endAfterStart = false;
+      this.sendFinishTask(task);
+    }
   }
 
   private handleResultGenerated(msg: Record<string, unknown> | undefined): void {
@@ -530,7 +590,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.clearTaskTimers(task);
     this.completeTaskUtterance();
     this.retireTask(task, true);
-    this.maybeReopen();
+    this.preopenNextTask();
   }
 
   private handleTaskFailed(task: TaskConnection, msg: Record<string, unknown> | undefined): void {
@@ -561,7 +621,7 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     task.suppressOutput = true;
     this.clearTaskTimers(task);
     if (this.conn === task) this.conn = null;
-    this.pendingFrames = [];
+    const idleWarm = task.warm && this.pendingFrames.length === 0 && !this.endAfterStart;
 
     if (!task.startSettled) {
       task.startSettled = true;
@@ -571,14 +631,17 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     }
 
     this.clearUtteranceText();
+    if (task.started) this.pendingFrames = [];
     if (this.closed) {
       this.closeSocket(task.ws);
       return;
     }
     this.closeSocket(task.ws);
-    // While openTask() is still settling, its caller surfaces the error (open()
-    // rejects for the first task; the background wrapper emits on lazy reopen).
-    if (!this.openingPromise) this.emitError(err);
+    // open() already resolved for this task; handshake/runtime failures after
+    // that are runtime errors, except for an idle pre-opened task during
+    // silence (swallowed until the next pushPcm retries).
+    if (idleWarm) return;
+    this.emitError(err);
   }
 
   private handleTaskClose(task: TaskConnection, code: number, reason: string): void {
@@ -587,10 +650,17 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
     this.clearTaskTimers(task);
     if (this.conn === task) this.conn = null;
 
-    if (this.closed || task.suppressOutput || task.failed) return;
+    if (this.closed || task.failed) return;
+    if (task.suppressOutput) {
+      if (!task.startSettled) {
+        task.startSettled = true;
+        task.rejectStart(new Error('DashScope realtime STT task retired before task started'));
+      }
+      return;
+    }
 
+    const reasonSuffix = reason ? `: ${reason}` : '';
     if (!task.startSettled) {
-      const reasonSuffix = reason ? `: ${reason}` : '';
       const err = new Error(
         `DashScope realtime STT connection closed before task started (code ${code}${reasonSuffix})`,
       );
@@ -599,18 +669,31 @@ class DashScopeRealtimeSTTSession implements StreamingSTTSession {
       task.rejectStart(err);
       return;
     }
-    if (!task.started) return;
+    if (!task.started) {
+      task.suppressOutput = true;
+      const idleWarm = task.warm && this.pendingFrames.length === 0 && !this.endAfterStart;
+      this.clearUtteranceText();
+      if (idleWarm) return;
+      this.emitError(
+        new Error(
+          `DashScope realtime STT connection closed before task started (code ${code}${reasonSuffix})`,
+        ),
+      );
+      return;
+    }
 
     if (task.finishSent) {
       // Some deployments close after finish-task without task-finished.
       task.suppressOutput = true;
       this.completeTaskUtterance();
-      this.maybeReopen();
+      this.preopenNextTask();
       return;
     }
 
     task.suppressOutput = true;
+    const idleWarm = task.warm && this.pendingFrames.length === 0 && !this.endAfterStart;
     this.clearUtteranceText();
+    if (idleWarm) return;
     this.pendingFrames = [];
     this.emitError(
       new Error(`DashScope realtime STT connection closed unexpectedly (code ${code})`),

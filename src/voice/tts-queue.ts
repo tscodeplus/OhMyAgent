@@ -11,6 +11,11 @@ import type { AudioFormat, VoiceAudioKind, VoiceLogger, VoiceServerMessage } fro
 
 /** A healthy lookahead pause drains in ~1.5 s; cap pathological waits. */
 const LOOKAHEAD_PAUSE_DROP_MS = 15_000;
+/** Pre-warmed streams that are never claimed are discarded after this TTL. */
+const PREWARM_TTL_MS = 20_000;
+/** Coalesce provider deltas into ~60 ms PCM frames after the first chunk. */
+const COALESCE_TARGET_MS = 60;
+const MIN_COALESCE_TARGET_BYTES = 480;
 
 export interface TtsQueueItem {
   kind: VoiceAudioKind;
@@ -112,11 +117,90 @@ class PushableText implements AsyncIterable<string> {
   }
 }
 
+/**
+ * Bridges a pre-warmed provider reader to the pump that eventually claims it.
+ * Chunks (and a post-claim error) wait here until the answer segment starts.
+ */
+class ChunkBridge implements AsyncIterable<Buffer> {
+  private readonly items: Buffer[] = [];
+  private waiter?: {
+    resolve: (result: IteratorResult<Buffer>) => void;
+    reject: (err: unknown) => void;
+  };
+  private ended = false;
+  private failure?: { err: unknown };
+
+  push(chunk: Buffer): void {
+    if (this.ended) return;
+    const waiter = this.waiter;
+    if (waiter) {
+      this.waiter = undefined;
+      waiter.resolve({ value: chunk, done: false });
+      return;
+    }
+    this.items.push(chunk);
+  }
+
+  end(): void {
+    if (this.ended) return;
+    this.ended = true;
+    const waiter = this.waiter;
+    if (waiter) {
+      this.waiter = undefined;
+      waiter.resolve({ value: undefined as unknown as Buffer, done: true });
+    }
+  }
+
+  fail(err: unknown): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.failure = { err };
+    this.items.length = 0;
+    const waiter = this.waiter;
+    if (waiter) {
+      this.waiter = undefined;
+      waiter.reject(err);
+    }
+  }
+
+  next(): Promise<IteratorResult<Buffer>> {
+    const item = this.items.shift();
+    if (item !== undefined) return Promise.resolve({ value: item, done: false });
+    if (this.failure) return Promise.reject(this.failure.err);
+    if (this.ended) return Promise.resolve({ value: undefined as unknown as Buffer, done: true });
+    return new Promise<IteratorResult<Buffer>>((resolve, reject) => {
+      this.waiter = { resolve, reject };
+    });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<Buffer> {
+    return { next: () => this.next() };
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
+}
+
+interface PreparedTtsStream {
+  source: PushableText;
+  abort: AbortController;
+  bridge: ChunkBridge;
+  stream?: TtsStreamLike;
+  claimed: boolean;
+  canceled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveTtsItem {
+  item: TtsQueueItem;
+  stream?: TtsStreamLike;
+  abort?: AbortController;
+  prepared?: PreparedTtsStream;
+  started?: boolean;
 }
 
 export class TtsQueue {
@@ -140,7 +224,7 @@ export class TtsQueue {
   private sampleRate: number;
   private queue: TtsQueueItem[] = [];
   private answerSource?: { source: PushableText; item: TtsQueueItem };
-  private active?: { item: TtsQueueItem; stream?: TtsStreamLike; started?: boolean };
+  private active?: ActiveTtsItem;
   private generation = 0;
   private pumpPromise?: Promise<void>;
   private disposed = false;
@@ -150,6 +234,12 @@ export class TtsQueue {
   private playbackPausedSegment?: string;
   /** `lookahead` pauses never drop a reply; stalled contexts stay bounded. */
   private playbackPauseReason?: 'lookahead' | 'suspended';
+  /** Two-phase barge-in: hold playback without tearing down the reply. */
+  private heldForBargeIn = false;
+  private holdWaiters: Array<() => void> = [];
+  /** Pre-opened answer stream awaiting the first answer clause. */
+  private prepared?: PreparedTtsStream;
+  private preparedItems = new WeakMap<TtsQueueItem, PreparedTtsStream>();
   private idleNotified = true;
   private segmentSeq = 0;
 
@@ -178,11 +268,15 @@ export class TtsQueue {
   }
 
   setVoice(voice?: string): void {
+    if (voice === this.voice) return;
     this.voice = voice;
+    this.cancelUnusedPrepared();
   }
 
   setSampleRate(sampleRate?: number): void {
-    if (sampleRate && sampleRate > 0) this.sampleRate = sampleRate;
+    if (!sampleRate || sampleRate <= 0 || sampleRate === this.sampleRate) return;
+    this.sampleRate = sampleRate;
+    this.cancelUnusedPrepared();
   }
 
   /** Pause/resume PCM output based on browser playback lookahead. */
@@ -218,6 +312,196 @@ export class TtsQueue {
     if (!this.playbackPaused) return false;
     if (this.playbackPausedSegment === undefined) return true;
     return this.playbackPausedSegment === item.segmentId;
+  }
+
+  /**
+   * Two-phase barge-in, phase 1: stop sending audio and starting new items
+   * while the interruption is assessed. The active provider stream, open
+   * answer run and pending handshakes stay intact so a rejected interruption
+   * can resume playback (see {@link resumeFromBargeIn}).
+   */
+  pauseForBargeIn(): void {
+    if (this.disposed) return;
+    this.heldForBargeIn = true;
+  }
+
+  /** Two-phase barge-in, phase 2 (rejected): resume held playback and handshakes. */
+  resumeFromBargeIn(): void {
+    if (!this.heldForBargeIn && this.holdWaiters.length === 0) return;
+    this.releaseBargeInHold();
+  }
+
+  private waitUntilUnheld(): Promise<void> {
+    if (!this.heldForBargeIn) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.holdWaiters.push(resolve);
+    });
+  }
+
+  private releaseBargeInHold(): void {
+    this.heldForBargeIn = false;
+    const waiters = this.holdWaiters;
+    this.holdWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  /**
+   * Pre-open a TTS stream for the next answer run while the LLM is still
+   * thinking. The first iterator pull starts the provider handshake so the
+   * first answer clause only pays the remaining first-audio latency.
+   */
+  prewarm(): void {
+    if (this.disposed || this.hasActiveAnswer()) return;
+    // Idempotent within a turn/pre-open window: a second turn_start callback
+    // must not cancel and re-open the handshake that is already in flight.
+    if (this.prepared && !this.prepared.canceled && !this.prepared.claimed) return;
+    const previous = this.prepared;
+    if (previous) this.cancelPrepared(previous);
+    const source = new PushableText();
+    const abort = new AbortController();
+    const bridge = new ChunkBridge();
+    const prepared: PreparedTtsStream = {
+      source,
+      abort,
+      bridge,
+      claimed: false,
+      canceled: false,
+    };
+    this.prepared = prepared;
+    const timer = setTimeout(() => {
+      if (this.prepared !== prepared) return;
+      this.logger?.debug?.('voice TTS prewarm expired');
+      this.cancelPrepared(prepared);
+    }, PREWARM_TTL_MS);
+    timer.unref?.();
+    prepared.timer = timer;
+    this.runPrewarm(prepared).catch((err: unknown) => {
+      if (prepared.canceled || this.disposed) return;
+      if (prepared.claimed) {
+        prepared.bridge.fail(err);
+        return;
+      }
+      this.logger?.debug?.('voice TTS prewarm failed', err);
+      this.cancelPrepared(prepared);
+    });
+  }
+
+  private async runPrewarm(prepared: PreparedTtsStream): Promise<void> {
+    const stream = (await this.provider.synthesizeStream(prepared.source, {
+      voice: this.voice,
+      sampleRate: this.sampleRate,
+      channels: 1,
+      format: 'pcm_s16le',
+      signal: prepared.abort.signal,
+    })) as unknown as TtsStreamLike;
+    if (prepared.canceled || this.disposed) {
+      try {
+        stream.cancel();
+      } catch {
+        // already canceled
+      }
+      return;
+    }
+    prepared.stream = stream;
+    const iterator = stream.chunks[Symbol.asyncIterator]();
+    for (;;) {
+      // The first `next()` runs immediately after the provider returns the
+      // stream, which starts a wrapped resilient stream's handshake while the
+      // answer text is still being generated.
+      const result = await iterator.next();
+      if (prepared.canceled || this.disposed) return;
+      if (result.done) {
+        if (prepared.claimed) {
+          prepared.bridge.end();
+        } else {
+          this.logger?.debug?.('voice TTS prewarm stream ended before claim');
+          this.cancelPrepared(prepared);
+        }
+        return;
+      }
+      const chunk = Buffer.isBuffer(result.value) ? result.value : Buffer.from(result.value);
+      if (chunk.length > 0) prepared.bridge.push(chunk);
+    }
+  }
+
+  private takePrepared(): PreparedTtsStream | undefined {
+    const prepared = this.prepared;
+    if (!prepared) return undefined;
+    this.prepared = undefined;
+    if (prepared.canceled) return undefined;
+    prepared.claimed = true;
+    if (prepared.timer) {
+      clearTimeout(prepared.timer);
+      prepared.timer = undefined;
+    }
+    return prepared;
+  }
+
+  private cancelPrepared(prepared: PreparedTtsStream): void {
+    if (prepared.timer) {
+      clearTimeout(prepared.timer);
+      prepared.timer = undefined;
+    }
+    if (prepared.canceled) return;
+    prepared.canceled = true;
+    if (this.prepared === prepared) this.prepared = undefined;
+    prepared.source.close();
+    try {
+      prepared.abort.abort();
+    } catch (err) {
+      this.logger?.warn?.('voice TTS abort failed', err);
+    }
+    const stream = prepared.stream;
+    prepared.stream = undefined;
+    if (stream) {
+      try {
+        stream.cancel();
+      } catch (err) {
+        this.logger?.warn?.('voice TTS cancel failed', err);
+      }
+    }
+    prepared.bridge.end();
+  }
+
+  private cancelUnusedPrepared(): void {
+    const prepared = this.prepared;
+    if (prepared) this.cancelPrepared(prepared);
+  }
+
+  /** Cancel prepared streams attached to queued items (never started yet). */
+  private cancelQueuedPrepared(): void {
+    for (const item of this.queue) {
+      const prepared = this.preparedItems.get(item);
+      if (prepared) {
+        this.preparedItems.delete(item);
+        this.cancelPrepared(prepared);
+      }
+    }
+  }
+
+  /** Cancel/abort the active item's pending handshake or live stream. */
+  private cancelActive(): void {
+    const active = this.active;
+    if (!active) return;
+    this.active = undefined;
+    this.preparedItems.delete(active.item);
+    if (active.prepared) {
+      this.cancelPrepared(active.prepared);
+      return;
+    }
+    if (!active.stream) {
+      try {
+        active.abort?.abort();
+      } catch (err) {
+        this.logger?.warn?.('voice TTS abort failed', err);
+      }
+    }
+    const stream = active.stream;
+    try {
+      stream?.cancel();
+    } catch (err) {
+      this.logger?.warn?.('voice TTS cancel failed', err);
+    }
   }
 
   /**
@@ -301,8 +585,10 @@ export class TtsQueue {
     if (!text || this.disposed) return segmentId;
     this.dropFillers();
     if (!this.answerSource || this.answerSource.source.isClosed()) {
-      const source = new PushableText();
+      const prepared = this.takePrepared();
+      const source = prepared?.source ?? new PushableText();
       const item: TtsQueueItem = { kind: 'answer', text: '', segmentId, textSource: source };
+      if (prepared) this.preparedItems.set(item, prepared);
       this.answerSource = { source, item };
       source.push(text);
       this.queue.push(item);
@@ -320,6 +606,11 @@ export class TtsQueue {
     if (!open) return;
     this.answerSource = undefined;
     open.source.close();
+  }
+
+  /** Drop an unused pre-warmed stream (turn finished before the first answer). */
+  cancelPrewarm(): void {
+    this.cancelUnusedPrepared();
   }
 
   private closeAnswerSource(): void {
@@ -346,55 +637,40 @@ export class TtsQueue {
     if (this.active?.item.kind === 'filler') {
       const segmentId = this.active.item.segmentId;
       this.generation++;
-      const stream = this.active.stream;
-      this.active = undefined;
-      try {
-        stream?.cancel();
-      } catch (err) {
-        this.logger?.warn?.('voice TTS cancel failed', err);
-      }
+      this.cancelActive();
       this.safeSendJson({ type: 'audio.flush', segmentId });
     }
   }
 
   /** Barge-in / hangup: drop everything, cancel the active stream, tell the client. */
   flush(): void {
+    this.releaseBargeInHold();
     this.closeAnswerSource();
-    const activeSegment = this.active?.item.segmentId;
     this.generation++;
-    const stream = this.active?.stream;
-    this.active = undefined;
+    this.cancelActive();
+    this.cancelQueuedPrepared();
+    this.cancelUnusedPrepared();
     this.queue = [];
     this.playbackPaused = false;
     this.playbackPausedSegment = undefined;
     this.playbackPauseReason = undefined;
-    try {
-      stream?.cancel();
-    } catch (err) {
-      this.logger?.warn?.('voice TTS cancel failed', err);
-    }
     this.idleNotified = true;
-    this.safeSendJson(
-      activeSegment ? { type: 'audio.flush', segmentId: activeSegment } : { type: 'audio.flush' },
-    );
+    this.safeSendJson({ type: 'audio.flush' });
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.releaseBargeInHold();
     this.playbackPaused = false;
     this.playbackPausedSegment = undefined;
     this.playbackPauseReason = undefined;
     this.closeAnswerSource();
     this.generation++;
-    const stream = this.active?.stream;
-    this.active = undefined;
+    this.cancelActive();
+    this.cancelQueuedPrepared();
+    this.cancelUnusedPrepared();
     this.queue = [];
-    try {
-      stream?.cancel();
-    } catch (err) {
-      this.logger?.warn?.('voice TTS cancel failed', err);
-    }
     this.idleNotified = true;
   }
 
@@ -416,9 +692,14 @@ export class TtsQueue {
     await Promise.resolve();
     try {
       while (this.queue.length > 0 && !this.disposed) {
+        if (this.heldForBargeIn) {
+          await this.waitUntilUnheld();
+          continue;
+        }
         const item = this.queue.shift()!;
         const gen = this.generation;
         this.active = { item };
+        let controller: AbortController | undefined;
         // Do not send `audio.start` (and mark the client playback busy) until
         // the provider actually yields audio. A slow WS handshake / first
         // chunk must not block the user's mic uplink or barge-in detection.
@@ -465,45 +746,87 @@ export class TtsQueue {
                 }
               }
             }
-            if (!this.disposed && gen === this.generation) {
+            if (await this.waitForRelease(gen)) {
               this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
             }
             continue;
           }
-          const result = await this.provider.synthesizeStream(
-            item.textSource ?? singleTextIterable(item.text),
-            {
-              voice: this.voice,
-              sampleRate: this.sampleRate,
-              channels: 1,
-              format: 'pcm_s16le',
-            },
-          );
-          const stream = result as unknown as TtsStreamLike;
-          if (this.disposed || gen !== this.generation) {
-            try {
-              stream.cancel();
-            } catch {
-              // already canceled
+          const prepared = this.preparedItems.get(item);
+          let chunks: AsyncIterable<Buffer>;
+          if (prepared) {
+            this.preparedItems.delete(item);
+            controller = prepared.abort;
+            this.active = {
+              item,
+              ...(prepared.stream ? { stream: prepared.stream } : {}),
+              abort: controller,
+              prepared,
+            };
+            chunks = prepared.bridge;
+          } else {
+            controller = new AbortController();
+            this.active = { item, abort: controller };
+            const result = await this.provider.synthesizeStream(
+              item.textSource ?? singleTextIterable(item.text),
+              {
+                voice: this.voice,
+                sampleRate: this.sampleRate,
+                channels: 1,
+                format: 'pcm_s16le',
+                signal: controller.signal,
+              },
+            );
+            const stream = result as unknown as TtsStreamLike;
+            if (this.disposed || gen !== this.generation || controller.signal.aborted) {
+              try {
+                stream.cancel();
+              } catch {
+                // already canceled
+              }
+              continue;
             }
-            continue;
+            this.active = { item, stream, abort: controller };
+            chunks = stream.chunks;
           }
-          this.active = { item, stream };
           const captureFiller = Boolean(
             this.onSynthesizedFiller && item.kind === 'filler' && !item.pcm,
           );
           const fillerChunks: Buffer[] = [];
           let fillerBytes = 0;
           let fillerOverflow = false;
-          for await (const rawChunk of stream.chunks) {
-            if (this.disposed || gen !== this.generation) break;
-            const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
-            if (chunk.length === 0) continue;
-            const allowed = await this.waitForCapacity(gen, item);
-            if (!allowed || this.disposed || gen !== this.generation) break;
+          const targetBytes = Math.max(
+            MIN_COALESCE_TARGET_BYTES,
+            Math.round(this.sampleRate * 2 * (COALESCE_TARGET_MS / 1000)),
+          );
+          let coalesced: Buffer[] = [];
+          let coalescedBytes = 0;
+          const sendAudio = (chunk: Buffer): void => {
             announceStart();
             this.safeSendBinary(chunk);
             this.notifyAudioChunk(chunk, item);
+            if (!firstChunkSent) {
+              firstChunkSent = true;
+              try {
+                this.onFirstAudioChunk?.(item);
+              } catch (cbErr) {
+                this.logger?.warn?.('voice TTS first-audio callback failed', cbErr);
+              }
+            }
+          };
+          for await (const rawChunk of chunks) {
+            if (this.disposed || gen !== this.generation) {
+              coalesced = [];
+              coalescedBytes = 0;
+              break;
+            }
+            const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+            if (chunk.length === 0) continue;
+            const allowed = await this.waitForCapacity(gen, item);
+            if (!allowed || this.disposed || gen !== this.generation) {
+              coalesced = [];
+              coalescedBytes = 0;
+              break;
+            }
             if (captureFiller) {
               if (fillerBytes + chunk.length > MAX_CAPTURED_FILLER_BYTES) {
                 fillerOverflow = true;
@@ -515,37 +838,52 @@ export class TtsQueue {
               }
             }
             if (!firstChunkSent) {
-              firstChunkSent = true;
-              try {
-                this.onFirstAudioChunk?.(item);
-              } catch (cbErr) {
-                this.logger?.warn?.('voice TTS first-audio callback failed', cbErr);
+              // First audio goes out immediately for lowest time-to-first-audio.
+              sendAudio(chunk);
+            } else {
+              coalesced.push(chunk);
+              coalescedBytes += chunk.length;
+              if (coalescedBytes >= targetBytes) {
+                const merged = Buffer.concat(coalesced, coalescedBytes);
+                coalesced = [];
+                coalescedBytes = 0;
+                sendAudio(merged);
               }
             }
           }
-          if (!this.disposed && gen === this.generation) {
-            if (captureFiller && !fillerOverflow && fillerBytes > 0) {
-              try {
-                this.onSynthesizedFiller?.(item, Buffer.concat(fillerChunks, fillerBytes));
-              } catch (cbErr) {
-                this.logger?.warn?.('voice TTS filler cache callback failed', cbErr);
-              }
-            }
-            this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
+          if (this.disposed || gen !== this.generation) continue;
+          if (!(await this.waitForRelease(gen))) continue;
+          if (coalescedBytes > 0) {
+            const remainder = Buffer.concat(coalesced, coalescedBytes);
+            coalesced = [];
+            coalescedBytes = 0;
+            sendAudio(remainder);
           }
+          if (captureFiller && !fillerOverflow && fillerBytes > 0) {
+            try {
+              this.onSynthesizedFiller?.(item, Buffer.concat(fillerChunks, fillerBytes));
+            } catch (cbErr) {
+              this.logger?.warn?.('voice TTS filler cache callback failed', cbErr);
+            }
+          }
+          this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
         } catch (err) {
-          this.logger?.error?.('voice TTS segment failed', err);
-          try {
-            this.onError?.(err, item);
-          } catch (cbErr) {
-            this.logger?.warn?.('voice TTS error callback failed', cbErr);
-          }
-          this.closeAnswerSourceFor(item);
-          if (!this.disposed && gen === this.generation) {
-            this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
+          const aborted = controller?.signal.aborted === true;
+          if (!this.disposed && gen === this.generation && !aborted) {
+            this.logger?.error?.('voice TTS segment failed', err);
+            try {
+              this.onError?.(err, item);
+            } catch (cbErr) {
+              this.logger?.warn?.('voice TTS error callback failed', cbErr);
+            }
+            this.closeAnswerSourceFor(item);
+            if (await this.waitForRelease(gen)) {
+              this.safeSendJson({ type: 'audio.end', segmentId: item.segmentId });
+            }
           }
         } finally {
-          if (this.active?.item.segmentId === item.segmentId) this.active = undefined;
+          this.preparedItems.delete(item);
+          if (this.active?.item === item) this.active = undefined;
           this.closeAnswerSourceFor(item);
         }
       }
@@ -567,6 +905,14 @@ export class TtsQueue {
     }
   }
 
+  /** Resolves true once a barge-in hold is released and the item is still live. */
+  private async waitForRelease(gen: number): Promise<boolean> {
+    while (this.heldForBargeIn && !this.disposed && gen === this.generation) {
+      await this.waitUntilUnheld();
+    }
+    return !this.disposed && gen === this.generation;
+  }
+
   private async waitForCapacity(gen: number, item: TtsQueueItem): Promise<boolean> {
     let waited = 0;
     let lookaheadWaited = 0;
@@ -578,6 +924,10 @@ export class TtsQueue {
     const honorPlaybackPaused = this.provider.deliveryProfile !== 'burst';
     for (;;) {
       if (this.disposed || gen !== this.generation) return false;
+      if (this.heldForBargeIn) {
+        await this.waitUntilUnheld();
+        continue;
+      }
       if (this.isPlaybackPausedFor(item) && honorPlaybackPaused) {
         // Healthy lookahead pauses are flow control, not a broken client: the
         // browser drains ahead and unpauses within seconds, so never drop a
@@ -618,14 +968,8 @@ export class TtsQueue {
       segmentId,
       ...(paused ? { paused: true } : {}),
     });
-    const stream = this.active?.stream;
     this.generation++;
-    this.active = undefined;
-    try {
-      stream?.cancel();
-    } catch (err) {
-      this.logger?.warn?.('voice TTS cancel failed', err);
-    }
+    this.cancelActive();
     this.safeSendJson(segmentId ? { type: 'audio.flush', segmentId } : { type: 'audio.flush' });
     return false;
   }
