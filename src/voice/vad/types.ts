@@ -3,6 +3,8 @@
  * Runtime addon on Termux/desktop, with optional onnxruntime-node when installed).
  */
 
+import type { VoiceLogger } from '../types.js';
+
 export type VadLocation = 'server' | 'client';
 
 export interface ServerVadOptions {
@@ -65,12 +67,7 @@ export interface ServerVadWorkerClient {
   getStats?(): Promise<VadWorkerStats>;
 }
 
-export interface VadLogger {
-  debug?(message: string, ...args: unknown[]): void;
-  info?(message: string, ...args: unknown[]): void;
-  warn?(message: string, ...args: unknown[]): void;
-  error?(message: string, ...args: unknown[]): void;
-}
+export type VadLogger = VoiceLogger;
 
 export interface ServerVadWorkerOptions {
   modelPath?: string;

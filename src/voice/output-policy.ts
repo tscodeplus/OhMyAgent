@@ -24,6 +24,7 @@ import type {
   VoiceTurnTapEvent,
   VoiceUserQuestionOption,
 } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 export type VoiceNoticeReason = 'code' | 'truncated' | 'approval' | 'question' | 'error' | 'notice';
 
@@ -154,7 +155,7 @@ export class VoiceOutputPolicy {
     this.output = options.output;
     this.language = options.language ?? 'zh-CN';
     this.copy = POLICY_COPY[resolveFillerLanguage(this.language)];
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
     this.segmentIdPrefix = options.segmentIdPrefix ?? 'seg';
     this.sink = options.sink ?? (() => {});
     this.splitter =

@@ -22,6 +22,7 @@ import type {
   AudioIsolationStats,
 } from './types.js';
 import type { VoiceLogger } from '../types.js';
+import { adaptVoiceLogger } from '../logging.js';
 
 const SAMPLE_RATE = 16000;
 const DEFAULT_FOCUS_STRENGTH = 0.5;
@@ -223,6 +224,7 @@ let alkoveConfigured: Promise<AlkoveModule> | undefined;
  * voiceprint enrollment/verify so the assets are configured exactly once.
  */
 export async function loadAlkove(logger?: VoiceLogger): Promise<AlkoveModule> {
+  logger = adaptVoiceLogger(logger);
   if (!alkoveConfigured) {
     alkoveConfigured = (async () => {
       const imported = (await import('alkove')) as unknown as AlkoveModule;
@@ -868,7 +870,7 @@ export class AlkoveIsolationProvider implements AudioIsolationProvider {
   private readonly logger?: VoiceLogger;
 
   constructor(options: { logger?: VoiceLogger } = {}) {
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
   }
 
   async prewarm(): Promise<void> {

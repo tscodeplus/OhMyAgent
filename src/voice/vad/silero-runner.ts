@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import type { ServerVadOptions, VadTransition, VadWorkerStats, VadLogger } from './types.js';
 import { VadStateMachine } from './detector.js';
 import { resolveVadAddonPath } from './model-path.js';
+import { adaptVoiceLogger } from '../logging.js';
 
 /** Silero v6 at 16 kHz: 32 ms = 512 samples (1024 bytes PCM16LE). */
 export const VAD_FRAME_SAMPLES = 512;
@@ -164,7 +165,8 @@ async function createOnnxNodeEngine(
 }
 
 export async function createSileroEngine(options: SileroEngineOptions): Promise<SileroEngine> {
-  const { modelPath, logger, loaders } = options;
+  const { modelPath, loaders } = options;
+  const logger = adaptVoiceLogger(options.logger);
   // Native addon is first-class (Termux + desktop prebuilt); optional
   // onnxruntime-node is the only remaining native fallback when installed.
   const addon = (loaders?.loadNativeAddon ?? loadNativeAddon)(logger);

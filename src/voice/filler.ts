@@ -7,6 +7,7 @@
  */
 
 import type { VoiceLogger } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 export type FillerLanguage = 'zh-CN' | 'en';
 
@@ -322,7 +323,7 @@ export class FillerScheduler {
       retry: options.kinds?.retry ?? true,
     };
     this.onFiller = options.onFiller;
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
   }
 
   get emittedCount(): number {

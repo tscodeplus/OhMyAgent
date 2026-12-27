@@ -2233,6 +2233,41 @@ describe('VoiceCallSession barge-in ordering', () => {
     await settle();
   });
 
+  it('records VAD average inference time in the turn-timing histogram', async () => {
+    const metrics = new VoiceMetricsCollector();
+    const vad = {
+      ...makeFakeVad(),
+      getStats: vi.fn(() => ({
+        backend: 'native' as const,
+        frames: 42,
+        avgInferenceMs: 0.75,
+        lastInferenceMs: 0.5,
+        cpuUserMs: 1,
+        cpuSystemMs: 1,
+        rssBytes: 1,
+        errors: 0,
+      })),
+    };
+    const { session, ws, runner, ttsProvider } = makeSession(
+      { vad: { location: 'server' } },
+      { metrics, vadSession: vad as unknown as ServerVadSession },
+    );
+    await startCall(session);
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0];
+    ttsProvider.setGate();
+    req.onEvent({ type: 'turn_start' });
+    req.onEvent({ type: 'text_delta', data: '回答。' });
+    await vi.waitFor(() => expect(ws.binary().length).toBeGreaterThan(0));
+
+    const histogram = metrics.snapshot().histograms.vadFrameInferenceMs;
+    expect(histogram.count).toBeGreaterThan(0);
+    expect(histogram.avg).toBe(0.75);
+    ttsProvider.gateResolve?.();
+    await settle();
+  });
+
   it('applies adaptive content checks and records ignored barge-in samples', async () => {
     const samples: VoiceEvalSample[] = [];
     const metrics = new VoiceMetricsCollector();

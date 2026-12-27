@@ -23,6 +23,7 @@ import {
 import path from 'node:path';
 import { dataPath } from '../shared/agent-home.js';
 import type { VoiceLogger } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 export const FILLER_PCM_FORMAT = 'pcm_s16le';
 
@@ -99,7 +100,7 @@ export class FillerAudioCache {
       typeof max === 'number' && Number.isFinite(max) && max > 0
         ? Math.floor(max)
         : DEFAULT_MAX_FILLER_CLIP_BYTES;
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
   }
 
   cacheKey(input: FillerClipKey): string {

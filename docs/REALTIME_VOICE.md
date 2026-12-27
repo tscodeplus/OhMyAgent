@@ -402,7 +402,16 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `turnStartToFirstTextMs`, `turnStartToFirstAnswerAudioStartMs`,
   `turnStartToFirstAnswerChunkMs`, `speechEndToFirstAnswerChunkMs`), and
   `voice call ended {json}` summarizes the call. Both are single-string payloads
-  so pino/Fastify loggers expose the fields.
+  so pino/Fastify loggers expose the fields. VAD average inference time is
+  sampled per turn (`vadFrameInferenceMs`); native in-process stats are read
+  synchronously and worker stats are observed when `getStats()` resolves.
+- **Log levels**: every realtime-voice module (call session, TTS queue, provider
+  fallback, VAD worker, Alkove isolation, voice routes and turn runner) logs
+  through the configured pino/Fastify logger and follows `logging.level`.
+  `adaptVoiceLogger` maps message-first voice calls onto pino's structured
+  `(meta, message)` signature at runtime boundaries (preserving fields and
+  errors, supporting trace/debug/info/warn/error/fatal); the VAD worker thread
+  forwards its log events to the parent logger instead of using `console.*`.
 
 ## Server-side Silero VAD, target isolation, hold-to-talk and PWA lifecycle (implemented)
 

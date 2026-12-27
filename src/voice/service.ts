@@ -24,9 +24,10 @@ import type { TTSProvider } from '../media-providers/tts/types.js';
 import { VoiceCallSession } from './session.js';
 import type { FillerAudioCache } from './filler-cache.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
-import type { VoiceSocketLike, VoiceTurnRunner } from './types.js';
+import type { VoiceLogger, VoiceSocketLike, VoiceTurnRunner } from './types.js';
 import { voiceMetrics, type VoiceMetricsCollector, type VoiceMetricsSnapshot } from './metrics.js';
 import { createResilientSTTProvider, createResilientTTSProvider } from './provider-fallback.js';
+import { adaptVoiceLogger } from './logging.js';
 import {
   createServerVadWorkerClient,
   type ServerVadSession,
@@ -126,6 +127,7 @@ export interface ActiveCallInfo {
 
 export class VoiceService {
   private readonly calls = new Map<string, ActiveCall>();
+  private readonly voiceLogger?: VoiceLogger;
   private turnRunner?: VoiceTurnRunner;
   private audioSavedNotifier?: (event: {
     sessionId: string;
@@ -140,6 +142,7 @@ export class VoiceService {
   private nextFillerSeed = 0;
 
   constructor(private readonly deps: VoiceServiceDeps) {
+    this.voiceLogger = adaptVoiceLogger(deps.logger as unknown as VoiceLogger);
     this.turnRunner = deps.turnRunner;
     this.audioSavedNotifier = deps.onAudioSaved;
     this.metrics = deps.metrics ?? voiceMetrics;
@@ -194,19 +197,7 @@ export class VoiceService {
 
   private getVadWorker(voice?: VoiceConfig): ServerVadWorkerClient {
     if (this.vadWorker) return this.vadWorker;
-    const logger = this.deps.logger;
-    const vadLogger = logger
-      ? {
-          debug: (message: string, ...args: unknown[]) =>
-            logger.debug?.({ args }, `[voice-vad] ${message}`),
-          info: (message: string, ...args: unknown[]) =>
-            logger.info?.({ args }, `[voice-vad] ${message}`),
-          warn: (message: string, ...args: unknown[]) =>
-            logger.warn?.({ args }, `[voice-vad] ${message}`),
-          error: (message: string, ...args: unknown[]) =>
-            logger.error?.({ args }, `[voice-vad] ${message}`),
-        }
-      : undefined;
+    const vadLogger = this.voiceLogger;
     const configured = voice ?? this.deps.getConfig().voice;
     // With the native Silero addon (Termux system build or the desktop
     // Windows/macOS/Linux build), run VAD in-process so each chunk executes
@@ -403,12 +394,12 @@ export class VoiceService {
     }
     const resilientStt = createResilientSTTProvider(sttProvider, {
       ...(sttFallback ? { fallback: sttFallback } : {}),
-      logger: this.deps.logger,
+      logger: this.voiceLogger,
       metrics: this.metrics,
     });
     const resilientTts = createResilientTTSProvider(ttsProvider, {
       ...(ttsFallback ? { fallback: ttsFallback } : {}),
-      logger: this.deps.logger,
+      logger: this.voiceLogger,
       metrics: this.metrics,
     });
 
@@ -451,7 +442,7 @@ export class VoiceService {
       sttProviderId: voice.stt!.provider,
       sttModel: voice.stt!.model,
       ...(this.deps.fillerCache ? { fillerCache: this.deps.fillerCache } : {}),
-      logger: this.deps.logger,
+      logger: this.voiceLogger,
       metrics: this.metrics,
       ...(vadSessionFactory ? { vadSessionFactory } : {}),
       ...(isolationProvider ? { isolationProvider } : {}),
@@ -490,7 +481,7 @@ export class VoiceService {
   private getIsolationProvider(): AlkoveIsolationProvider {
     if (this.isolationProvider) return this.isolationProvider;
     this.isolationProvider = new AlkoveIsolationProvider({
-      ...(this.deps.logger ? { logger: this.deps.logger } : {}),
+      ...(this.voiceLogger ? { logger: this.voiceLogger } : {}),
     });
     return this.isolationProvider;
   }

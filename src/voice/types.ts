@@ -14,12 +14,19 @@ export interface AudioFormat {
   channels: number;
 }
 
-/** Minimal logger surface; pino's Logger satisfies it. */
+/**
+ * Logger surface used by the realtime voice stack. Call sites pass
+ * `(message, metaOrError)`; `adaptVoiceLogger` maps that onto a pino/Fastify
+ * logger's structured `(meta, message)` signature at every runtime boundary so
+ * configured levels and fields are preserved. All pino levels are supported.
+ */
 export interface VoiceLogger {
+  trace?(message: string, ...args: unknown[]): void;
   debug?(message: string, ...args: unknown[]): void;
   info?(message: string, ...args: unknown[]): void;
   warn?(message: string, ...args: unknown[]): void;
   error?(message: string, ...args: unknown[]): void;
+  fatal?(message: string, ...args: unknown[]): void;
 }
 
 /** One event published by the turn tap (same shape as WebUI SSE events). */

@@ -6,7 +6,7 @@
  * buffer and threshold/min-duration state machine.
  */
 import { parentPort } from 'node:worker_threads';
-import type { ServerVadOptions, VadTransition, VadWorkerStats } from './types.js';
+import type { ServerVadOptions, VadLogger, VadTransition, VadWorkerStats } from './types.js';
 import { VadStateMachine } from './detector.js';
 import {
   createSileroEngine,
@@ -47,6 +47,45 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function serializeLogArg(value: unknown): unknown {
+  if (value instanceof Error) {
+    return { name: value.name, message: value.message, stack: value.stack };
+  }
+  if (typeof value === 'object' && value !== null) {
+    try {
+      return JSON.parse(JSON.stringify(value)) as unknown;
+    } catch {
+      return String(value);
+    }
+  }
+  return value;
+}
+
+function workerLogger(): VadLogger {
+  const emit = (level: string, message: string, args: unknown[]): void => {
+    try {
+      port.postMessage({
+        type: 'log',
+        level,
+        message,
+        args: args.map(serializeLogArg),
+      });
+    } catch {
+      /* Parent may already be gone during shutdown. */
+    }
+  };
+  return {
+    trace: (message, ...args) => emit('trace', message, args),
+    debug: (message, ...args) => emit('debug', message, args),
+    info: (message, ...args) => emit('info', message, args),
+    warn: (message, ...args) => emit('warn', message, args),
+    error: (message, ...args) => emit('error', message, args),
+    fatal: (message, ...args) => emit('fatal', message, args),
+  };
+}
+
+const vadLogger = workerLogger();
+
 async function ensureEngine(): Promise<SileroEngine> {
   if (engine) return engine;
   if (!enginePromise) {
@@ -54,10 +93,7 @@ async function ensureEngine(): Promise<SileroEngine> {
       if (!modelPath) throw new Error('Silero VAD worker init missing modelPath');
       const loaded = await createSileroEngine({
         modelPath,
-        logger: {
-          warn: (message, ...args) => console.warn('[voice-vad-worker]', message, ...args),
-          info: (message, ...args) => console.info('[voice-vad-worker]', message, ...args),
-        },
+        logger: vadLogger,
       });
       engine = loaded;
       backend = loaded.backend;

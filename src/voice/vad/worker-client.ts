@@ -12,6 +12,7 @@ import type {
   VadWorkerStats,
 } from './types.js';
 import { resolveVadModelPath } from './model-path.js';
+import { adaptVoiceLogger } from '../logging.js';
 import { createSileroEngine, EmbeddedVadSession, type SileroEngine } from './silero-runner.js';
 
 /** Default RPC budget for inference/control requests before falling back in-process. */
@@ -26,6 +27,16 @@ interface PendingRequest {
   /** Worker that owns this request so a late exit cannot reject a newer worker's work. */
   worker: Worker;
 }
+
+interface VadWorkerLogMessage {
+  type: 'log';
+  level: 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+  message: string;
+  args?: unknown[];
+}
+
+type VadWorkerMessage =
+  VadWorkerLogMessage | { id?: number; ok?: boolean; result?: unknown; error?: string };
 
 function requestTimeoutMs(type: string): number {
   return type === 'init' ? INIT_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS;
@@ -80,7 +91,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
   private readonly logger?: VadLogger;
 
   constructor(private readonly options: ServerVadWorkerOptions = {}) {
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
   }
 
   private async spawnWorker(modelPath: string): Promise<void> {
@@ -98,14 +109,19 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
     const worker = new Worker(resolveWorkerEntrypoint());
     this.worker = worker;
     this.initModelPath = modelPath;
-    worker.on('message', (msg: { id?: number; ok?: boolean; result?: unknown; error?: string }) => {
-      if (typeof msg?.id !== 'number') return;
-      const pending = this.pending.get(msg.id);
+    worker.on('message', (msg: VadWorkerMessage) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'log') {
+        this.forwardWorkerLog(msg as VadWorkerLogMessage);
+        return;
+      }
+      const response = msg as { id?: number; ok?: boolean; result?: unknown; error?: string };
+      if (typeof response?.id !== 'number') return;
+      const pending = this.pending.get(response.id);
       if (!pending) return;
-      this.pending.delete(msg.id);
+      this.pending.delete(response.id);
       clearTimeout(pending.timer);
-      if (msg.ok) pending.resolve(msg.result);
-      else pending.reject(new Error(msg.error || 'VAD worker error'));
+      if (response.ok) pending.resolve(response.result);
+      else pending.reject(new Error(response.error || 'VAD worker error'));
     });
     worker.on('error', (err) => {
       this.logger?.warn?.('Voice VAD worker error', err);
@@ -138,6 +154,18 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
     } catch (err) {
       this.initPromise = undefined;
       throw err;
+    }
+  }
+
+  private forwardWorkerLog(msg: VadWorkerLogMessage): void {
+    const logger = this.logger;
+    if (!logger) return;
+    const method = logger[msg.level];
+    if (typeof method !== 'function') return;
+    try {
+      method.call(logger, msg.message, ...(msg.args ?? []));
+    } catch {
+      /* Logging faults must not break VAD inference. */
     }
   }
 

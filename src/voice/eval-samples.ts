@@ -19,6 +19,7 @@ import { dirname, join } from 'node:path';
 import { dataPath } from '../shared/agent-home.js';
 import type { TurnDetectionConfig } from './config.js';
 import type { VoiceLogger } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 export type VoiceEvalSampleKind = 'semantic_max_wait' | 'barge_in_ignored' | 'barge_in_accepted';
 
@@ -139,7 +140,8 @@ export class VoiceEvalSampleWriter implements VoiceEvalSampleSink {
     this.filePath = options.filePath ?? join(baseDir, 'samples.jsonl');
     this.limit = Math.max(0, Math.floor(options.limit ?? 200));
     this.maxTextChars = Math.max(20, Math.floor(options.maxTextChars ?? 240));
-    if (options.logger) this.logger = options.logger;
+    const logger = adaptVoiceLogger(options.logger);
+    if (logger) this.logger = logger;
   }
 
   private countExistingLines(): void {

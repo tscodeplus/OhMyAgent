@@ -379,7 +379,9 @@ export async function registerWebUIRoutes(
         agentService: cfg.services.agentService,
         projectStore,
         db: cfg.db,
-        logger: app.log,
+        // Use the configured app logger (app.log is a Fastify no-op when
+        // logger:false) so voice turn/route logs follow logging.level.
+        logger: cfg.services.logger,
         streamHub: chatStreamHub,
         wsManager,
         agentManager: cfg.services.agentManager,
@@ -400,7 +402,7 @@ export async function registerWebUIRoutes(
     getConfig: () => cfg.getConfig(),
     projectStore,
     db: cfg.db,
-    logger: app.log,
+    logger: cfg.services.logger,
   });
 
   // 7. Register Desktop Bridge WebSocket (for remote tool execution)

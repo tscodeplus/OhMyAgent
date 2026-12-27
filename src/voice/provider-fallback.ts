@@ -18,6 +18,7 @@ import {
 import type { TTSProvider, TTSStream, TTSStreamOptions } from '../media-providers/tts/types.js';
 import type { VoiceMetricsCollector } from './metrics.js';
 import type { VoiceLogger } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 const RETRY_DELAY_MS = 120;
 const MAX_RECONNECT_AUDIO_BYTES = 5 * 1024 * 1024;
@@ -98,6 +99,7 @@ export function createResilientSTTProvider(
     ...(fallback ? [{ provider: fallback, id: fallback.id, fallback: true }] : []),
   ];
   const delayMs = Math.max(0, options.retryDelayMs ?? RETRY_DELAY_MS);
+  options = { ...options, logger: adaptVoiceLogger(options.logger) };
 
   return {
     id: candidates.map((c) => c.id).join('+'),
@@ -749,6 +751,7 @@ export function createResilientTTSProvider(
     { provider: primary, id: primary.id, fallback: false },
     ...(fallback ? [{ provider: fallback, id: fallback.id, fallback: true }] : []),
   ];
+  options = { ...options, logger: adaptVoiceLogger(options.logger) };
   return {
     id: candidates.map((c) => c.id).join('+'),
     // Forward the primary's delivery profile so the playback queue applies

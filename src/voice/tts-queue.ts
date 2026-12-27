@@ -8,6 +8,7 @@
 
 import type { TTSProvider } from '../media-providers/tts/types.js';
 import type { AudioFormat, VoiceAudioKind, VoiceLogger, VoiceServerMessage } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 
 /** A healthy lookahead pause drains in ~1.5 s; cap pathological waits. */
 const LOOKAHEAD_PAUSE_DROP_MS = 15_000;
@@ -250,7 +251,7 @@ export class TtsQueue {
     this.getBufferedAmount = options.getBufferedAmount;
     this.voice = options.voice;
     this.sampleRate = options.sampleRate && options.sampleRate > 0 ? options.sampleRate : 24000;
-    this.logger = options.logger;
+    this.logger = adaptVoiceLogger(options.logger);
     this.highWaterBytes = options.highWaterBytes ?? DEFAULT_HIGH_WATER_BYTES;
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
     this.pollIntervalMs = options.pollIntervalMs ?? 16;

@@ -26,6 +26,7 @@ import { FillerAudioCache, isValidFillerPcm, type FillerClipKey } from './filler
 import { classifyVoiceControlIntent } from './control-commands.js';
 import { TtsQueue } from './tts-queue.js';
 import { voiceTurnKey } from './types.js';
+import { adaptVoiceLogger } from './logging.js';
 import type { ServerVadSession, VadTransition, VadWorkerStats } from './vad/index.js';
 import type {
   AudioIsolationProvider,
@@ -657,9 +658,9 @@ export class VoiceCallSession {
 
   constructor(deps: VoiceCallSessionDeps) {
     this.deps = deps;
-    this.logger = deps.logger;
+    this.logger = adaptVoiceLogger(deps.logger);
     this.fillerCache =
-      deps.fillerCache ?? new FillerAudioCache({ ...(deps.logger ? { logger: deps.logger } : {}) });
+      deps.fillerCache ?? new FillerAudioCache({ ...(this.logger ? { logger: this.logger } : {}) });
     this.copy = sessionCopy(deps.config.language);
     this.metrics = deps.metrics ?? voiceMetrics;
     this.ws = deps.ws;
@@ -4406,15 +4407,49 @@ export class VoiceCallSession {
     observe('turnStartToFirstAnswerAudioStartMs', timing.turnStartToFirstAnswerAudioStartMs);
     observe('turnStartToFirstAnswerChunkMs', timing.turnStartToFirstAnswerChunkMs);
     observe('speechEndToFirstAnswerChunkMs', timing.speechEndToFirstAnswerChunkMs);
-    if (this.vadStats) {
-      observe('vadFrameInferenceMs', this.vadStats.avgInferenceMs);
-    }
+    this.sampleVadInferenceForTiming();
     try {
       // Single-string payload so pino/Fastify loggers expose the timing fields.
       this.logger?.info?.('voice turn timing ' + JSON.stringify(timing));
     } catch {
       // ignore logger failure
     }
+  }
+
+  /**
+   * Record the current VAD average inference time in the turn-timing histogram.
+   * `vadStats` used to be captured only during dispose, so turn timing could
+   * not observe it and `vadFrameInferenceMs.count` stayed at zero. Native
+   * in-process sessions return stats synchronously; worker sessions resolve
+   * through `getStats()` and are observed when the promise settles.
+   */
+  private sampleVadInferenceForTiming(): void {
+    const vad = this.vadSession;
+    if (!vad?.getStats) return;
+    let stats: VadWorkerStats | Promise<VadWorkerStats> | undefined;
+    try {
+      stats = vad.getStats();
+    } catch (err) {
+      this.logger?.debug?.('voice VAD stats sample failed', err);
+      return;
+    }
+    if (!stats) return;
+    if (typeof (stats as Promise<VadWorkerStats>).then === 'function') {
+      void Promise.resolve(stats).then(
+        (resolved) => this.recordVadInferenceForTiming(resolved),
+        (err) => {
+          this.logger?.debug?.('voice VAD stats sample failed', err);
+        },
+      );
+      return;
+    }
+    this.recordVadInferenceForTiming(stats as VadWorkerStats);
+  }
+
+  private recordVadInferenceForTiming(stats: VadWorkerStats): void {
+    if (!stats || !Number.isFinite(stats.avgInferenceMs) || stats.frames <= 0) return;
+    this.vadStats = stats;
+    this.metrics.observe('vadFrameInferenceMs', stats.avgInferenceMs);
   }
 
   private logSummary(reason: string): void {

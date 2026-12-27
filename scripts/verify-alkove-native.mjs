@@ -26,19 +26,24 @@ let backend;
 let nativePackage;
 let nativeVersion;
 const logger = {
-  info(_message, ...args) {
-    for (const arg of args) {
-      if (!arg || typeof arg !== 'object') continue;
-      if ('backend' in arg) backend = arg.backend;
-      if ('nativePackage' in arg) nativePackage = arg.nativePackage;
-      if ('nativeVersion' in arg) nativeVersion = arg.nativeVersion;
+  level: 'info',
+  child() {
+    return this;
+  },
+  info(meta, _message) {
+    if (meta && typeof meta === 'object') {
+      if ('backend' in meta) backend = meta.backend;
+      if ('nativePackage' in meta) nativePackage = meta.nativePackage;
+      if ('nativeVersion' in meta) nativeVersion = meta.nativeVersion;
     }
   },
-  warn(_message, ...args) {
-    for (const arg of args) {
-      if (arg && typeof arg === 'object' && 'backend' in arg) backend = arg.backend;
-    }
+  warn(meta) {
+    if (meta && typeof meta === 'object' && 'backend' in meta) backend = meta.backend;
   },
+  debug() {},
+  error() {},
+  trace() {},
+  fatal() {},
 };
 
 const mod = await loadAlkove(logger);
