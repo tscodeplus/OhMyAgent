@@ -350,6 +350,15 @@ export class VoiceOutputPolicy {
     }
   }
 
+  /**
+   * Mark that speakable text was emitted outside the sanitizer path (dialogue
+   * narration / ack speech): cancel the pending first-delay filler and stop
+   * progress fillers without emitting any policy output.
+   */
+  markSpokenText(): void {
+    this.scheduler.onSpeakableText();
+  }
+
   /** Barge-in: reset filler counts/pending timers, keep already-spoken text. */
   onBargeIn(): void {
     this.scheduler.onBargeIn();

@@ -27,6 +27,53 @@ describe('VoiceMetricsCollector', () => {
     expect(metrics.snapshot().histograms.turnStartToFirstTextMs).toEqual({ count: 0 });
   });
 
+  it('tracks dialogue counters and histograms and resets them', () => {
+    const metrics = new VoiceMetricsCollector({ maxSamples: 16 });
+    const dialogueCounters = [
+      'dialogueDigests',
+      'dialogueDigestFallbacks',
+      'dialogueNarrations',
+      'dialogueNarrationSkipped',
+      'dialogueStatusQueries',
+      'dialogueMicroAcks',
+      'dialogueDigestRejections',
+    ] as const;
+    for (const counter of dialogueCounters) metrics.inc(counter);
+    metrics.observe('dialogueDigestMs', 100);
+    metrics.observe('dialogueDigestMs', 300);
+    metrics.observe('dialogueDigestMs', 200);
+    metrics.observe('dialogueNarrationIntervalMs', 5000);
+    metrics.observe('dialogueStatusAnswerMs', 250);
+    metrics.observe('dialogueInterjectionAckMs', 300);
+    metrics.observe('dialogueNarrationToChunkMs', 400);
+    const snap = metrics.snapshot();
+    for (const counter of dialogueCounters) expect(snap.counters[counter]).toBe(1);
+    expect(snap.histograms.dialogueDigestMs).toMatchObject({
+      count: 3,
+      min: 100,
+      max: 300,
+      avg: 200,
+      p50: 200,
+      p95: 300,
+    });
+    expect(snap.histograms.dialogueNarrationIntervalMs.count).toBe(1);
+    expect(snap.histograms.dialogueStatusAnswerMs.count).toBe(1);
+    expect(snap.histograms.dialogueInterjectionAckMs.count).toBe(1);
+    expect(snap.histograms.dialogueNarrationToChunkMs.count).toBe(1);
+    metrics.reset();
+    const reset = metrics.snapshot();
+    for (const counter of dialogueCounters) expect(reset.counters[counter]).toBe(0);
+    for (const histogram of [
+      'dialogueDigestMs',
+      'dialogueNarrationIntervalMs',
+      'dialogueStatusAnswerMs',
+      'dialogueInterjectionAckMs',
+      'dialogueNarrationToChunkMs',
+    ] as const) {
+      expect(reset.histograms[histogram]).toEqual({ count: 0 });
+    }
+  });
+
   it('ignores invalid samples and bounds memory', () => {
     const metrics = new VoiceMetricsCollector({ maxSamples: 16 });
     metrics.observe('speechEndToAsrFinalMs', Number.NaN);

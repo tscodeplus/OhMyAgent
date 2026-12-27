@@ -6,6 +6,8 @@
  * a vendor, model or region.
  */
 
+import type { SemanticEvent } from './dialogue/types.js';
+
 export type VoiceCallState = 'listening' | 'thinking' | 'speaking' | 'waiting_user';
 
 export interface AudioFormat {
@@ -53,6 +55,8 @@ export interface VoiceTurnRequest {
   utteranceId: string;
   transcript: string;
   onEvent: (evt: VoiceTurnTapEvent) => void;
+  /** Optional semantic event sink for the foreground dialogue layer. */
+  onSemanticEvent?: (evt: SemanticEvent) => void;
   sttProvider?: string;
   sttModel?: string;
   durationMs?: number;

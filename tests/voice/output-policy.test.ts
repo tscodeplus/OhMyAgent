@@ -74,6 +74,30 @@ describe('VoiceOutputPolicy', () => {
     expect(ctx.deltas.filter((d) => d.kind === 'speak').map((d) => d.text)).toEqual(['你好。']);
   });
 
+  it('cancels the pending first-delay thinking filler when spoken text is marked', () => {
+    const ctx = makePolicy();
+    policy = ctx.policy;
+    policy.onEvent({ type: 'turn_start' });
+    vi.advanceTimersByTime(400);
+    policy.markSpokenText();
+    vi.advanceTimersByTime(5000);
+    expect(ctx.deltas).toHaveLength(0);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler')).toHaveLength(0);
+  });
+
+  it('stops tool progress fillers once spoken text is marked', () => {
+    const ctx = makePolicy();
+    policy = ctx.policy;
+    policy.onEvent({ type: 'turn_start' });
+    policy.onEvent({ type: 'tool_call_start', toolName: 'bash' });
+    vi.advanceTimersByTime(900);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler')).toHaveLength(1);
+    policy.markSpokenText();
+    vi.advanceTimersByTime(36_000);
+    expect(ctx.deltas.filter((d) => d.kind === 'filler')).toHaveLength(1);
+    expect(ctx.deltas.filter((d) => d.kind === 'speak')).toHaveLength(0);
+  });
+
   it('cancels the first filler even when a short unpunctuated clause is still buffered', () => {
     const ctx = makePolicy();
     policy = ctx.policy;

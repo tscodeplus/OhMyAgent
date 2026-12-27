@@ -261,4 +261,59 @@ describe('voice config schema', () => {
     expect(voiceSectionSchema.parse({ reconnectGraceMs: 15000 }).reconnectGraceMs).toBe(15000);
     expect(() => voiceSectionSchema.parse({ reconnectGraceMs: -1 })).toThrow();
   });
+
+  it('defaults the dialogue section and fills partial overrides', () => {
+    const defaults = voiceSectionSchema.parse({});
+    expect(defaults.dialogue).toEqual({
+      enabled: true,
+      modelRef: '',
+      style: 'conversational',
+      writer: { enabled: true, modelRef: '' },
+      microAck: { enabled: true, maxDelayMs: 400 },
+      narration: {
+        enabled: true,
+        minIntervalMs: 5000,
+        maxPerTurn: 6,
+        requireGrounding: true,
+        allowPrediction: false,
+      },
+      digest: { requireSpoken: true, maxSpeakChars: 400 },
+    });
+
+    const partial = voiceSectionSchema.parse({
+      dialogue: {
+        enabled: false,
+        modelRef: 'fast/model',
+        writer: { modelRef: 'writer/model' },
+        microAck: { maxDelayMs: 600 },
+        narration: { maxPerTurn: 0, allowPrediction: true },
+        digest: { maxSpeakChars: 320 },
+      },
+    });
+    expect(partial.dialogue).toEqual({
+      enabled: false,
+      modelRef: 'fast/model',
+      style: 'conversational',
+      writer: { enabled: true, modelRef: 'writer/model' },
+      microAck: { enabled: true, maxDelayMs: 600 },
+      narration: {
+        enabled: true,
+        minIntervalMs: 5000,
+        maxPerTurn: 0,
+        requireGrounding: true,
+        allowPrediction: true,
+      },
+      digest: { requireSpoken: true, maxSpeakChars: 320 },
+    });
+
+    expect(
+      voiceSectionSchema.safeParse({ dialogue: { microAck: { maxDelayMs: 0 } } }).success,
+    ).toBe(false);
+    expect(
+      voiceSectionSchema.safeParse({ dialogue: { narration: { maxPerTurn: -1 } } }).success,
+    ).toBe(false);
+    expect(
+      voiceSectionSchema.safeParse({ dialogue: { digest: { maxSpeakChars: 0 } } }).success,
+    ).toBe(false);
+  });
 });

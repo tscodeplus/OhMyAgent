@@ -73,6 +73,11 @@ describe('voice websocket e2e (mock providers)', () => {
       // This socket e2e exercises the legacy client speech.start/speech.end
       // hints; server VAD ignores them and requires real Silero PCM transitions.
       vad: { location: 'client' },
+      // The fake turn runner below emits raw tap events only (it never calls
+      // req.onSemanticEvent / produces a task.digest), so pin the legacy single
+      // pipeline here. The foreground dialogue brain is covered by
+      // dialogue-integration.test.ts with semantic events + fake LLMs.
+      dialogue: { enabled: false },
       output: {
         filler: { enabled: false },
         speakQuestions: true,
@@ -195,6 +200,8 @@ describe('voice websocket e2e (mock providers)', () => {
     const voice = voiceSectionSchema.parse({
       enabled: true,
       reconnectGraceMs: 5000,
+      // Fake runner emits raw taps only (no semantic events/digest); legacy pipeline.
+      dialogue: { enabled: false },
       output: {
         filler: { enabled: false },
         speakQuestions: true,
@@ -360,6 +367,8 @@ describe('voice websocket e2e (mock providers)', () => {
       enabled: true,
       reconnectGraceMs: 40,
       onHangup: 'abort',
+      // Fake runner emits raw taps only (no semantic events/digest); legacy pipeline.
+      dialogue: { enabled: false },
       output: {
         filler: { enabled: false },
         speakQuestions: true,

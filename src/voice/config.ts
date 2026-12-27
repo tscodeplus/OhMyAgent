@@ -226,6 +226,46 @@ const latencySectionSchema = z
   })
   .default({});
 
+const dialogueWriterSectionSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** Empty reuses `voice.dialogue.modelRef` (then `voice.voiceModelRef`). */
+  modelRef: z.string().default(''),
+});
+
+const dialogueMicroAckSectionSchema = z.object({
+  enabled: z.boolean().default(true),
+  maxDelayMs: z.coerce.number().int().positive().default(400),
+});
+
+const dialogueNarrationSectionSchema = z.object({
+  enabled: z.boolean().default(true),
+  minIntervalMs: z.coerce.number().int().positive().default(5000),
+  maxPerTurn: z.coerce.number().int().nonnegative().default(6),
+  requireGrounding: z.boolean().default(true),
+  allowPrediction: z.boolean().default(false),
+});
+
+const dialogueDigestSectionSchema = z.object({
+  /** When false, a missing spoken digest falls back to the legacy pipeline. */
+  requireSpoken: z.boolean().default(true),
+  /** Safety cap for generated spoken digests. */
+  maxSpeakChars: z.coerce.number().int().positive().default(400),
+});
+
+/**
+ * Foreground dialogue-brain settings (`voice.dialogue`). Provider-neutral: model
+ * refs are opaque strings resolved by the runtime, never vendor constants.
+ */
+export const dialogueSectionSchema = z.object({
+  enabled: z.boolean().default(true),
+  modelRef: z.string().default(''),
+  style: z.string().default('conversational'),
+  writer: dialogueWriterSectionSchema.default({}),
+  microAck: dialogueMicroAckSectionSchema.default({}),
+  narration: dialogueNarrationSectionSchema.default({}),
+  digest: dialogueDigestSectionSchema.default({}),
+});
+
 const voiceSectionObjectSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -272,6 +312,7 @@ const voiceSectionObjectSchema = z
     rateLimit: rateLimitSectionSchema,
     latency: latencySectionSchema,
     output: outputSectionSchema.default({}),
+    dialogue: dialogueSectionSchema.default({}),
   })
   .superRefine((value, ctx) => {
     if (value.vad.location === 'server' && value.uplinkMode === 'gated') {
@@ -383,3 +424,8 @@ export type IsolationConfig = z.infer<typeof isolationSectionSchema>;
 export type VoiceRateLimitConfig = z.infer<typeof rateLimitSectionSchema>;
 export type VoiceLatencyConfig = z.infer<typeof latencySectionSchema>;
 export type FillerKindConfig = z.infer<typeof fillerKindsSchema>;
+export type DialogueConfig = z.infer<typeof dialogueSectionSchema>;
+export type DialogueWriterConfig = z.infer<typeof dialogueWriterSectionSchema>;
+export type DialogueMicroAckConfig = z.infer<typeof dialogueMicroAckSectionSchema>;
+export type DialogueNarrationConfig = z.infer<typeof dialogueNarrationSectionSchema>;
+export type DialogueDigestConfig = z.infer<typeof dialogueDigestSectionSchema>;

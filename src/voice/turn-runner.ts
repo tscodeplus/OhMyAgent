@@ -47,6 +47,8 @@ import type {
   VoiceTurnRunner,
   VoiceTurnTapEvent,
 } from './types.js';
+import { createSemanticTracker, type SemanticTracker } from './dialogue/semantic.js';
+import type { SemanticEvent } from './dialogue/types.js';
 
 export type VoiceTurnLogger = Logger | FastifyBaseLogger;
 
@@ -85,6 +87,8 @@ interface SpeculativeTurnState {
   broadcasted: boolean;
   completionStatus: 'complete' | 'error';
   bufferedHubEvents: ChatStreamEvent[];
+  /** Semantic events are withheld until confirm and dropped on discard. */
+  bufferedSemanticEvents: SemanticEvent[];
   /** Row ids of approval/question cards created during this speculative turn. */
   cardRowIds: Set<string>;
   control: SpeculativeTurnControl;
@@ -181,11 +185,36 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
           broadcasted: false,
           completionStatus: 'complete',
           bufferedHubEvents: [],
+          bufferedSemanticEvents: [],
           cardRowIds: new Set<string>(),
           control: { cancelled: false },
           clientMsgId,
           turnKey: voiceTurnKey(req.callId, req.utteranceId),
         }
+      : undefined;
+
+    const semanticListener = req.onSemanticEvent;
+    const emitSemantic = (evt: SemanticEvent): void => {
+      if (!semanticListener) return;
+      if (speculativeState) {
+        if (speculativeState.discarded) return;
+        if (!speculativeState.confirmed) {
+          speculativeState.bufferedSemanticEvents.push(evt);
+          return;
+        }
+      }
+      try {
+        semanticListener(evt);
+      } catch (err) {
+        this.deps.logger?.warn({ err }, '[voice] semantic event listener failed');
+      }
+    };
+    const semanticTracker: SemanticTracker | undefined = semanticListener
+      ? createSemanticTracker({
+          turnId,
+          userText: req.transcript,
+          emit: emitSemantic,
+        })
       : undefined;
 
     const publish = (evt: Record<string, unknown>): void => {
@@ -207,6 +236,11 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         req.onEvent(evt as VoiceTurnTapEvent);
       } catch (err) {
         this.deps.logger?.warn({ err }, '[voice] turn tap listener failed');
+      }
+      try {
+        semanticTracker?.observe(evt as VoiceTurnTapEvent);
+      } catch (err) {
+        this.deps.logger?.warn({ err }, '[voice] semantic tracker failed');
       }
     };
 
@@ -271,6 +305,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       reasoningLevel,
       agentId,
       speculativeState,
+      semanticTracker,
     });
 
     const active: ActiveTurn = {
@@ -311,7 +346,16 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
             this.deps.logger?.warn({ err }, '[voice] stream hub publish failed');
           }
         }
+        const bufferedSemantic = speculativeState.bufferedSemanticEvents.splice(0);
+        for (const evt of bufferedSemantic) emitSemantic(evt);
         if (speculativeState.finished) {
+          try {
+            semanticTracker?.finish(
+              speculativeState.completionStatus === 'error' ? 'error' : 'success',
+            );
+          } catch (err) {
+            this.deps.logger?.warn({ err }, '[voice] semantic tracker finish failed');
+          }
           this.broadcastSpeculativeComplete(sessionId, speculativeState);
         }
       };
@@ -320,6 +364,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         speculativeState.discarded = true;
         speculativeState.control.cancelled = true;
         speculativeState.bufferedHubEvents.length = 0;
+        speculativeState.bufferedSemanticEvents.length = 0;
         try {
           (hubTurn as { discard?: () => void } | undefined)?.discard?.();
         } catch (err) {
@@ -503,6 +548,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
     reasoningLevel?: string;
     agentId?: string;
     speculativeState?: SpeculativeTurnState;
+    semanticTracker?: SemanticTracker;
   }): Promise<void> {
     const {
       req,
@@ -518,6 +564,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
       reasoningLevel,
       agentId,
       speculativeState,
+      semanticTracker,
     } = args;
     const { sessionId } = req;
 
@@ -579,6 +626,7 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
           speculativeState.discarded = true;
           speculativeState.control.cancelled = true;
           speculativeState.bufferedHubEvents.length = 0;
+          speculativeState.bufferedSemanticEvents.length = 0;
           completionStatus = 'error';
         } else {
           let steered = false;
@@ -619,9 +667,19 @@ export class WebUIVoiceTurnRunner implements VoiceTurnRunner {
         speculativeState.finished = true;
         speculativeState.completionStatus = completionStatus;
         if (speculativeState.confirmed && !speculativeState.discarded) {
+          try {
+            semanticTracker?.finish(completionStatus === 'error' ? 'error' : 'success');
+          } catch (err) {
+            this.deps.logger?.warn({ err }, '[voice] semantic tracker finish failed');
+          }
           this.broadcastSpeculativeComplete(sessionId, speculativeState);
         }
       } else {
+        try {
+          semanticTracker?.finish(completionStatus === 'error' ? 'error' : 'success');
+        } catch (err) {
+          this.deps.logger?.warn({ err }, '[voice] semantic tracker finish failed');
+        }
         // Notify all WebSocket clients (same as the chat route finally) so the
         // WebUI refetches the persisted history.
         this.broadcastTurnComplete(sessionId, completionStatus);

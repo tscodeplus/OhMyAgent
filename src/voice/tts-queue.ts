@@ -186,7 +186,10 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+type PrewarmKind = 'answer' | 'notice';
+
 interface PreparedTtsStream {
+  slot: PrewarmKind;
   source: PushableText;
   abort: AbortController;
   bridge: ChunkBridge;
@@ -240,6 +243,8 @@ export class TtsQueue {
   private holdWaiters: Array<() => void> = [];
   /** Pre-opened answer stream awaiting the first answer clause. */
   private prepared?: PreparedTtsStream;
+  /** Pre-opened notice stream awaiting the next notice (independent slot). */
+  private preparedNotice?: PreparedTtsStream;
   private preparedItems = new WeakMap<TtsQueueItem, PreparedTtsStream>();
   private idleNotified = true;
   private segmentSeq = 0;
@@ -355,39 +360,64 @@ export class TtsQueue {
     if (this.disposed || this.hasActiveAnswer()) return;
     // Idempotent within a turn/pre-open window: a second turn_start callback
     // must not cancel and re-open the handshake that is already in flight.
-    if (this.prepared && !this.prepared.canceled && !this.prepared.claimed) return;
-    const previous = this.prepared;
-    if (previous) this.cancelPrepared(previous);
+    this.startPrewarm('answer');
+  }
+
+  /**
+   * Pre-open a stream for the next notice (dialogue narration / quick ack).
+   * Independent from the answer prewarm slot; the first notice claims it
+   * instead of paying a fresh provider handshake.
+   */
+  prewarmNotice(): void {
+    if (this.disposed) return;
+    this.startPrewarm('notice');
+  }
+
+  private startPrewarm(slot: PrewarmKind): void {
+    const current = this.preparedFor(slot);
+    if (current && !current.canceled && !current.claimed) return;
+    if (current) this.cancelPrepared(current);
     const source = new PushableText();
     const abort = new AbortController();
     const bridge = new ChunkBridge();
     const prepared: PreparedTtsStream = {
+      slot,
       source,
       abort,
       bridge,
       claimed: false,
       canceled: false,
     };
-    this.prepared = prepared;
+    this.setPrepared(slot, prepared);
+    const logPrefix = slot === 'answer' ? 'voice TTS prewarm' : 'voice TTS notice prewarm';
     const timer = setTimeout(() => {
-      if (this.prepared !== prepared) return;
-      this.logger?.debug?.('voice TTS prewarm expired');
+      if (this.preparedFor(slot) !== prepared) return;
+      this.logger?.debug?.(`${logPrefix} expired`);
       this.cancelPrepared(prepared);
     }, PREWARM_TTL_MS);
     timer.unref?.();
     prepared.timer = timer;
-    this.runPrewarm(prepared).catch((err: unknown) => {
+    this.runPrewarm(prepared, logPrefix).catch((err: unknown) => {
       if (prepared.canceled || this.disposed) return;
       if (prepared.claimed) {
         prepared.bridge.fail(err);
         return;
       }
-      this.logger?.debug?.('voice TTS prewarm failed', err);
+      this.logger?.debug?.(`${logPrefix} failed`, err);
       this.cancelPrepared(prepared);
     });
   }
 
-  private async runPrewarm(prepared: PreparedTtsStream): Promise<void> {
+  private preparedFor(slot: PrewarmKind): PreparedTtsStream | undefined {
+    return slot === 'answer' ? this.prepared : this.preparedNotice;
+  }
+
+  private setPrepared(slot: PrewarmKind, prepared: PreparedTtsStream | undefined): void {
+    if (slot === 'answer') this.prepared = prepared;
+    else this.preparedNotice = prepared;
+  }
+
+  private async runPrewarm(prepared: PreparedTtsStream, logPrefix: string): Promise<void> {
     const stream = (await this.provider.synthesizeStream(prepared.source, {
       voice: this.voice,
       sampleRate: this.sampleRate,
@@ -408,14 +438,14 @@ export class TtsQueue {
     for (;;) {
       // The first `next()` runs immediately after the provider returns the
       // stream, which starts a wrapped resilient stream's handshake while the
-      // answer text is still being generated.
+      // answer or notice text is still being generated.
       const result = await iterator.next();
       if (prepared.canceled || this.disposed) return;
       if (result.done) {
         if (prepared.claimed) {
           prepared.bridge.end();
         } else {
-          this.logger?.debug?.('voice TTS prewarm stream ended before claim');
+          this.logger?.debug?.(`${logPrefix} stream ended before claim`);
           this.cancelPrepared(prepared);
         }
         return;
@@ -425,10 +455,10 @@ export class TtsQueue {
     }
   }
 
-  private takePrepared(): PreparedTtsStream | undefined {
-    const prepared = this.prepared;
+  private takePrepared(slot: PrewarmKind): PreparedTtsStream | undefined {
+    const prepared = this.preparedFor(slot);
     if (!prepared) return undefined;
-    this.prepared = undefined;
+    this.setPrepared(slot, undefined);
     if (prepared.canceled) return undefined;
     prepared.claimed = true;
     if (prepared.timer) {
@@ -445,7 +475,7 @@ export class TtsQueue {
     }
     if (prepared.canceled) return;
     prepared.canceled = true;
-    if (this.prepared === prepared) this.prepared = undefined;
+    if (this.preparedFor(prepared.slot) === prepared) this.setPrepared(prepared.slot, undefined);
     prepared.source.close();
     try {
       prepared.abort.abort();
@@ -464,9 +494,15 @@ export class TtsQueue {
     prepared.bridge.end();
   }
 
-  private cancelUnusedPrepared(): void {
-    const prepared = this.prepared;
-    if (prepared) this.cancelPrepared(prepared);
+  private cancelUnusedPrepared(slot?: PrewarmKind): void {
+    if (!slot || slot === 'answer') {
+      const prepared = this.prepared;
+      if (prepared) this.cancelPrepared(prepared);
+    }
+    if (!slot || slot === 'notice') {
+      const prepared = this.preparedNotice;
+      if (prepared) this.cancelPrepared(prepared);
+    }
   }
 
   /** Cancel prepared streams attached to queued items (never started yet). */
@@ -538,6 +574,8 @@ export class TtsQueue {
     const text = input.text.trim();
     const segmentId = input.segmentId ?? `seg-${input.kind}-${++this.segmentSeq}`;
     if (!text || this.disposed) return segmentId;
+    const pcm = input.pcm && input.pcm.length > 0 ? input.pcm : undefined;
+    let prepared: PreparedTtsStream | undefined;
     if (input.kind === 'filler') {
       // Fillers are only meaningful before answer audio starts. Dropping a
       // late filler keeps an open streaming answer run intact; closing its
@@ -553,13 +591,25 @@ export class TtsQueue {
       // finishes the answer task before the notice starts, and later answer
       // clauses open a fresh run).
       this.closeAnswerSource();
+      // Claim a pre-opened notice stream so a short notice skips the provider
+      // handshake; cached clips never touch the provider at all.
+      if (input.kind === 'notice' && !pcm) prepared = this.takePrepared('notice');
     }
-    this.queue.push({
+    const item: TtsQueueItem = {
       kind: input.kind,
       text,
       segmentId,
-      ...(input.pcm && input.pcm.length > 0 ? { pcm: input.pcm } : {}),
-    });
+      ...(pcm ? { pcm } : {}),
+    };
+    if (prepared) {
+      item.textSource = prepared.source;
+      this.preparedItems.set(item, prepared);
+      // A notice is a complete utterance: push its text and close the source
+      // so the provider finishes the pre-opened task after synthesizing it.
+      prepared.source.push(text);
+      prepared.source.close();
+    }
+    this.queue.push(item);
     this.idleNotified = false;
     this.kick();
     return segmentId;
@@ -586,7 +636,7 @@ export class TtsQueue {
     if (!text || this.disposed) return segmentId;
     this.dropFillers();
     if (!this.answerSource || this.answerSource.source.isClosed()) {
-      const prepared = this.takePrepared();
+      const prepared = this.takePrepared('answer');
       const source = prepared?.source ?? new PushableText();
       const item: TtsQueueItem = { kind: 'answer', text: '', segmentId, textSource: source };
       if (prepared) this.preparedItems.set(item, prepared);
@@ -609,9 +659,13 @@ export class TtsQueue {
     open.source.close();
   }
 
-  /** Drop an unused pre-warmed stream (turn finished before the first answer). */
-  cancelPrewarm(): void {
-    this.cancelUnusedPrepared();
+  /**
+   * Drop an unused pre-warmed stream (turn finished before the first answer,
+   * or a dialogue notice was cancelled before it started). Defaults to the
+   * answer slot; pass `'notice'` to cancel only the notice slot.
+   */
+  cancelPrewarm(kind: PrewarmKind = 'answer'): void {
+    this.cancelUnusedPrepared(kind);
   }
 
   private closeAnswerSource(): void {

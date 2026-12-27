@@ -439,6 +439,9 @@ export class VoiceService {
       sttProvider: resilientStt,
       ttsProvider: resilientTts,
       turnRunner,
+      // Foreground dialogue layer builds its own fast/writer LLMs from the live
+      // app config; injected dialogue LLMs are not wired at the service level.
+      getAppConfig: () => this.deps.getConfig(),
       sttProviderId: voice.stt!.provider,
       sttModel: voice.stt!.model,
       ...(this.deps.fillerCache ? { fillerCache: this.deps.fillerCache } : {}),

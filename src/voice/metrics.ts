@@ -27,6 +27,13 @@ export interface VoiceMetricCounters {
   ttsFallbacks: number;
   isolationBlocks: number;
   providerErrors: number;
+  dialogueDigests: number;
+  dialogueDigestFallbacks: number;
+  dialogueNarrations: number;
+  dialogueNarrationSkipped: number;
+  dialogueStatusQueries: number;
+  dialogueMicroAcks: number;
+  dialogueDigestRejections: number;
 }
 
 export interface VoiceMetricHistograms {
@@ -38,6 +45,11 @@ export interface VoiceMetricHistograms {
   speechEndToFirstAnswerChunkMs: number;
   vadFrameInferenceMs: number;
   semanticEndpointWaitMs: number;
+  dialogueDigestMs: number;
+  dialogueNarrationIntervalMs: number;
+  dialogueStatusAnswerMs: number;
+  dialogueInterjectionAckMs: number;
+  dialogueNarrationToChunkMs: number;
 }
 
 export type VoiceMetricHistogram = keyof VoiceMetricHistograms;
@@ -61,6 +73,13 @@ const COUNTER_KEYS: readonly VoiceMetricCounter[] = [
   'ttsFallbacks',
   'isolationBlocks',
   'providerErrors',
+  'dialogueDigests',
+  'dialogueDigestFallbacks',
+  'dialogueNarrations',
+  'dialogueNarrationSkipped',
+  'dialogueStatusQueries',
+  'dialogueMicroAcks',
+  'dialogueDigestRejections',
 ];
 
 const HISTOGRAM_KEYS: readonly VoiceMetricHistogram[] = [
@@ -72,6 +91,11 @@ const HISTOGRAM_KEYS: readonly VoiceMetricHistogram[] = [
   'speechEndToFirstAnswerChunkMs',
   'vadFrameInferenceMs',
   'semanticEndpointWaitMs',
+  'dialogueDigestMs',
+  'dialogueNarrationIntervalMs',
+  'dialogueStatusAnswerMs',
+  'dialogueInterjectionAckMs',
+  'dialogueNarrationToChunkMs',
 ];
 
 export interface HistogramSummary {
@@ -186,6 +210,13 @@ function emptyCounters(): VoiceMetricCounters {
     ttsFallbacks: 0,
     isolationBlocks: 0,
     providerErrors: 0,
+    dialogueDigests: 0,
+    dialogueDigestFallbacks: 0,
+    dialogueNarrations: 0,
+    dialogueNarrationSkipped: 0,
+    dialogueStatusQueries: 0,
+    dialogueMicroAcks: 0,
+    dialogueDigestRejections: 0,
   };
 }
 
@@ -199,6 +230,11 @@ function emptyHistograms(): Record<VoiceMetricHistogram, number[]> {
     speechEndToFirstAnswerChunkMs: [],
     vadFrameInferenceMs: [],
     semanticEndpointWaitMs: [],
+    dialogueDigestMs: [],
+    dialogueNarrationIntervalMs: [],
+    dialogueStatusAnswerMs: [],
+    dialogueInterjectionAckMs: [],
+    dialogueNarrationToChunkMs: [],
   };
 }
 

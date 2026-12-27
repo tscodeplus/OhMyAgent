@@ -596,6 +596,113 @@ describe('TtsQueue', () => {
     expect(ctx.json).toContainEqual({ type: 'audio.end', segmentId: 'pw-4' });
   });
 
+  it('prewarms a notice stream and claims it for the next notice without a second handshake', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarmNotice();
+    ctx.queue.prewarmNotice();
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].opts.signal).toBeInstanceOf(AbortSignal);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(ctx.binary).toHaveLength(0);
+    expect(ctx.json).toHaveLength(0);
+
+    ctx.queue.enqueue({ kind: 'notice', text: '提示一下', segmentId: 'np-1' });
+    await ctx.queue.drain();
+
+    expect(provider.calls).toHaveLength(1);
+    expect(provider.calls[0].text).toBe('提示一下');
+    expect(ctx.json.filter((m) => m.type === 'audio.start')).toEqual([
+      {
+        type: 'audio.start',
+        segmentId: 'np-1',
+        kind: 'notice',
+        format: { encoding: 'pcm_s16le', sampleRate: 24000, channels: 1 },
+      },
+    ]);
+    expect(ctx.json.filter((m) => m.type === 'audio.end')).toEqual([
+      { type: 'audio.end', segmentId: 'np-1' },
+    ]);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:提示一下']);
+    expect(ctx.errors).toHaveLength(0);
+  });
+
+  it("cancels only the notice prewarm slot with cancelPrewarm('notice')", async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarm();
+    ctx.queue.prewarmNotice();
+    expect(provider.calls).toHaveLength(2);
+
+    ctx.queue.cancelPrewarm('notice');
+    expect(provider.calls[1].opts.signal?.aborted).toBe(true);
+    expect(provider.calls[0].opts.signal?.aborted).toBe(false);
+    await vi.waitFor(() => expect(provider.cancelSpies[1]).toHaveBeenCalled());
+
+    ctx.queue.enqueue({ kind: 'notice', text: '新旁白', segmentId: 'np-cancel' });
+    await ctx.queue.drain();
+    expect(provider.calls).toHaveLength(3);
+    expect(provider.calls[2].text).toBe('新旁白');
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:新旁白']);
+    expect(provider.calls[0].opts.signal?.aborted).toBe(false);
+
+    ctx.queue.cancelPrewarm();
+    expect(provider.calls[0].opts.signal?.aborted).toBe(true);
+  });
+
+  it('flush and dispose cancel an unused notice prewarm', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarmNotice();
+    expect(provider.calls).toHaveLength(1);
+    ctx.queue.flush();
+    expect(provider.calls[0].opts.signal?.aborted).toBe(true);
+    await vi.waitFor(() => expect(provider.cancelSpies[0]).toHaveBeenCalled());
+
+    ctx.queue.enqueue({ kind: 'notice', text: '新提示', segmentId: 'np-3' });
+    await ctx.queue.drain();
+    expect(provider.calls).toHaveLength(2);
+    expect(provider.calls[1].text).toBe('新提示');
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:新提示']);
+
+    ctx.queue.prewarm();
+    ctx.queue.prewarmNotice();
+    expect(provider.calls).toHaveLength(4);
+    ctx.queue.dispose();
+    expect(provider.calls[2].opts.signal?.aborted).toBe(true);
+    expect(provider.calls[3].opts.signal?.aborted).toBe(true);
+    await vi.waitFor(() => {
+      expect(provider.cancelSpies[2]).toHaveBeenCalled();
+      expect(provider.cancelSpies[3]).toHaveBeenCalled();
+    });
+  });
+
+  it('keeps notice prewarm separate from the answer slot and closes an open answer run', async () => {
+    const provider = new FakeTtsProvider();
+    const ctx = makeQueue(provider);
+    ctx.queue.prewarmNotice();
+    expect(provider.calls).toHaveLength(1);
+
+    ctx.queue.enqueueAnswer({ text: '前句', segmentId: 'a-1' });
+    ctx.queue.enqueue({ kind: 'notice', text: '旁白', segmentId: 'n-pw' });
+    await ctx.queue.drain();
+
+    expect(provider.calls).toHaveLength(2);
+    expect(provider.calls[0].text).toBe('旁白');
+    expect(provider.calls[1].text).toBe('前句');
+    expect(
+      ctx.json.filter((m) => m.type === 'audio.start').map((m) => [m.segmentId, m.kind]),
+    ).toEqual([
+      ['a-1', 'answer'],
+      ['n-pw', 'notice'],
+    ]);
+    expect(ctx.json.filter((m) => m.type === 'audio.end').map((m) => m.segmentId)).toEqual([
+      'a-1',
+      'n-pw',
+    ]);
+    expect(ctx.binary.map((b) => b.toString())).toEqual(['audio:前句', 'audio:旁白']);
+  });
+
   it('sends the first chunk immediately and coalesces later provider deltas', async () => {
     const gate = deferred();
     const first = Buffer.alloc(100, 1);

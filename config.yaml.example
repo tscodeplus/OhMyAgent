@@ -864,3 +864,22 @@ channels:
 #     speakQuestions: true
 #     speakApprovalNotice: true
 #     answerQuestionsByVoice: options   # options | all | off
+#   dialogue:                       # foreground dialogue brain (dual-brain voice mode; disabled = legacy single pipeline)
+#     enabled: true                 # false falls back to the legacy single pipeline
+#     modelRef: ''                  # fast foreground model ref; empty falls back to voice.voiceModelRef
+#     style: conversational         # tone preset for foreground prompts (provider-neutral)
+#     writer:
+#       enabled: true
+#       modelRef: ''                # spoken-digest rewrite model; empty reuses dialogue.modelRef
+#     microAck:
+#       enabled: true
+#       maxDelayMs: 400             # instant micro-ack window; does not delay the task
+#     narration:
+#       enabled: true
+#       minIntervalMs: 5000         # minimum semantic-narration interval; event-driven, not a fixed timer
+#       maxPerTurn: 6
+#       requireGrounding: true      # only narrate real execution events
+#       allowPrediction: false      # disallow "almost there / soon" style filler predictions
+#     digest:
+#       requireSpoken: true         # missing spoken digest falls back to the legacy path
+#       maxSpeakChars: 400          # safety cap only; spoken digest is generated for the ear

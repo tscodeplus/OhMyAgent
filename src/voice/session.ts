@@ -67,6 +67,17 @@ import type {
   VoiceTurnTapEvent,
   VoiceUserQuestionOption,
 } from './types.js';
+import type { AppConfig } from '../app/types.js';
+import { DialogueSession } from './dialogue/session.js';
+import type {
+  DialogueLlm,
+  IntentResult,
+  NarrationMeta,
+  SemanticEvent,
+  StatusAnswer,
+  TaskDigest,
+} from './dialogue/types.js';
+import type { WriteDigestResult } from './dialogue/writer.js';
 
 export interface VoiceCallSessionDeps {
   callId: string;
@@ -107,6 +118,16 @@ export interface VoiceCallSessionDeps {
   metrics?: VoiceMetricsCollector;
   /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
   evalSamples?: VoiceEvalSampleSink;
+  /**
+   * Live app config getter. The foreground dialogue layer uses it to build its
+   * own fast/writer LLMs when no LLM is injected; absent means the dialogue
+   * layer stays inert even when `voice.dialogue.enabled` is true.
+   */
+  getAppConfig?: () => AppConfig;
+  /** Injected foreground dialogue primary LLM (tests / custom host). */
+  dialogueLlm?: DialogueLlm;
+  /** Injected spoken-digest writer LLM (tests / custom host). */
+  dialogueWriterLlm?: DialogueLlm;
   /** Called once when the session finishes disposing (lets the service drop it). */
   onDisposed?: (reason: string) => void;
 }
@@ -473,6 +494,33 @@ interface PendingBargeIn {
   timer: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * Session-side bookkeeping for the single foreground dialogue turn. The
+ * DialogueSession owns the semantic/narrator state; this tracks the async
+ * spoken-digest lifecycle so turn finish can be deferred until speech is ready.
+ */
+interface DialogueTurnState {
+  turnId: string;
+  turnKey?: string;
+  /** Bumped per turn and on invalidation so stale writer results are dropped. */
+  token: number;
+  /** The success `done`/digest path is awaiting a spoken digest completion. */
+  expectingDigest: boolean;
+  digestSeen: boolean;
+  /** Writer/fallback finished (or the turn went terminal); no finish deferral. */
+  digestFinalized: boolean;
+  /** onTurnFinished ran while the digest was pending; finalize after speech. */
+  finishRequested: boolean;
+  /** task.failed/task.aborted or an error/aborted tap: no digest is awaited. */
+  terminal: boolean;
+  startedAt: number;
+  userText?: string;
+  forceTimer?: ReturnType<typeof setTimeout>;
+}
+
+/** What kind of dialogue-owned notice is being spoken (drives chunk metrics). */
+type DialogueSpeechKind = 'narration' | 'status' | 'ack';
+
 const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
@@ -499,6 +547,12 @@ const PLAYBACK_IDLE_TIMEOUT_MS = 6000;
  * the interrupted reply.
  */
 const BARGE_IN_HOLD_TIMEOUT_MS = 8000;
+/**
+ * Safety net: a deferred agent turn waits for the spoken-digest writer, but if
+ * the writer never settles this force-finalizes the answer run so the call does
+ * not stay stuck in thinking/speaking forever.
+ */
+const DIALOGUE_DIGEST_FORCE_MS = 6000;
 /**
  * Salvage window for a provider final after `endUtterance()`. A resilient STT
  * reconnect or lost task can otherwise leave the utterance without a final;
@@ -558,6 +612,13 @@ export class VoiceCallSession {
   private fillerPrewarmStream?: TTSStream;
   private fillerCacheLoadPromise?: Promise<void>;
   private currentTurn?: CurrentTurn;
+  /** Foreground dialogue brain; undefined when disabled or without runtime LLM. */
+  private dialogue?: DialogueSession;
+  /** Single current dialogue turn's digest-lifecycle state. */
+  private dialogueTurn?: DialogueTurnState;
+  private dialogueTokenSeq = 0;
+  private pendingDialogueSpeechKind?: DialogueSpeechKind;
+  private pendingDialogueSpeechAt?: number;
   private speculativeTurn?: SpeculativeTurn;
   private speculativePartial?: SpeculativePartialProgress;
   private speculativePartialTimer?: ReturnType<typeof setTimeout>;
@@ -715,6 +776,20 @@ export class VoiceCallSession {
             this.firstAnswerChunkTs = now;
             this.logTurnTiming();
           }
+        } else if (item.kind === 'notice' && this.pendingDialogueSpeechKind) {
+          // Dialogue-owned notice (narration/status/quick-ack) first audio.
+          const speechKind = this.pendingDialogueSpeechKind;
+          const startedAt = this.pendingDialogueSpeechAt;
+          this.pendingDialogueSpeechKind = undefined;
+          this.pendingDialogueSpeechAt = undefined;
+          if (startedAt !== undefined) {
+            const latencyMs = now - startedAt;
+            if (speechKind === 'narration') {
+              this.metrics.observe('dialogueNarrationToChunkMs', latencyMs);
+            } else if (speechKind === 'ack') {
+              this.metrics.observe('dialogueInterjectionAckMs', latencyMs);
+            }
+          }
         }
       },
       onAudioChunk: (chunk, item) => this.handleTtsAudioChunk(chunk, item),
@@ -729,6 +804,30 @@ export class VoiceCallSession {
       fillerSeed: deps.fillerSeed ?? 0,
       sink: (delta) => this.handlePolicyOutput(delta),
     });
+
+    // Foreground dialogue brain (waves 1-3). Inert unless explicitly enabled
+    // and a runtime LLM source exists (injected fakes in tests, or the live app
+    // config in production). Any init failure degrades to the legacy path.
+    const dialogueConfig = deps.config.dialogue;
+    const hasDialogueRuntime = Boolean(
+      deps.getAppConfig || deps.dialogueLlm || deps.dialogueWriterLlm,
+    );
+    if (dialogueConfig?.enabled && hasDialogueRuntime) {
+      try {
+        this.dialogue = new DialogueSession({
+          voiceConfig: deps.config,
+          language: deps.config.language,
+          logger: this.logger,
+          ...(deps.getAppConfig ? { getAppConfig: deps.getAppConfig } : {}),
+          ...(deps.dialogueLlm ? { llm: deps.dialogueLlm } : {}),
+          ...(deps.dialogueWriterLlm ? { writerLlm: deps.dialogueWriterLlm } : {}),
+          onNarration: (text, meta) => this.handleDialogueNarration(text, meta),
+        });
+      } catch (err) {
+        this.logger?.warn?.('voice dialogue session init failed; using legacy speech path', err);
+        this.dialogue = undefined;
+      }
+    }
 
     // A socket that upgrades but never sends call.start must not hold the
     // per-session call slot forever (idle/maxCall timers start only after STT
@@ -1678,6 +1777,10 @@ export class VoiceCallSession {
       utteranceId,
       transcript,
       onEvent: (evt) => this.handleSpeculativeTapEvent(spec, evt),
+      // The turn runner withholds speculative semantic events until adopt and
+      // drops them on discard; adopted events flush here in order (task.started
+      // first). No session-side speculative buffer is needed.
+      onSemanticEvent: (evt) => this.handleSemanticEvent(evt),
       speculative: true,
     };
     if (sttProvider !== undefined) req.sttProvider = sttProvider;
@@ -3101,9 +3204,27 @@ export class VoiceCallSession {
     }
     if (this.disposed) return;
 
-    // A whole-utterance stop command wins even while a question/approval is
-    // pending (e.g. "取消" aborts the paused turn and rejects its cards).
-    if ((active || speculative) && STOP_INTENT_RE.test(trimmed)) {
+    // Foreground dialogue intent (abort/status/backchannel/steer). Classified
+    // once; the physical barge-in thresholds below still decide accept/reject
+    // for steer, while abort/status/backchannel choose their semantic action.
+    let dialogueIntent: IntentResult | undefined;
+    if (this.dialogue) {
+      try {
+        dialogueIntent = this.dialogue.classifyInterruption(trimmed, {
+          pendingQuestion: Boolean(this.pendingQuestion),
+          pendingApproval: Boolean(this.pendingApproval),
+        });
+      } catch (err) {
+        this.logger?.warn?.('dialogue intent classification failed', err);
+      }
+    }
+    const stopRegexMatched = STOP_INTENT_RE.test(trimmed);
+    const abortIntentMatched = dialogueIntent?.intent === 'abort';
+
+    // A whole-utterance stop command (legacy regex OR the dialogue abort intent)
+    // wins even while a question/approval is pending (e.g. "取消"/"别弄了"
+    // aborts the paused turn and rejects its cards).
+    if ((active || speculative) && (stopRegexMatched || abortIntentMatched)) {
       if (active) {
         try {
           await this.deps.turnRunner.abort(this.deps.sessionId);
@@ -3121,6 +3242,17 @@ export class VoiceCallSession {
       this.ttsQueue.flush();
       this.setState('listening');
       this.armIdleTimer();
+      if (
+        this.dialogue &&
+        this.dialogue.microAckEnabled &&
+        this.dialogue.microAckMaxDelayMs > 0 &&
+        !this.pendingApproval &&
+        !this.pendingQuestion
+      ) {
+        this.dialogue.suppressNarrations(1800);
+        this.speakDialogueNotice(this.dialogue.quickAckText('abort'), 'ack');
+        this.metrics.inc('dialogueMicroAcks');
+      }
       return;
     }
 
@@ -3145,6 +3277,28 @@ export class VoiceCallSession {
       this.suppressTurnSpeech = false;
       await this.handlePendingQuestionAnswer(trimmed);
       return;
+    }
+
+    // Foreground dialogue semantic actions that never steer or start a turn.
+    // Approval/question deterministic handling above stays ahead of these; the
+    // physical barge-in assessment + steer/new-turn path below still owns steer
+    // and all other intents. Card-pending turns are left to the card flow.
+    if (
+      this.dialogue &&
+      !this.pendingApproval &&
+      !this.pendingQuestion &&
+      (active || this.currentTurn || this.dialogue.isTaskActive())
+    ) {
+      const intent = dialogueIntent?.intent;
+      if (intent === 'queryStatus') {
+        await this.handleDialogueStatusQuery(trimmed);
+        return;
+      }
+      if (intent === 'backchannel') {
+        this.handleDialogueBackchannel();
+        return;
+      }
+      // steer / abort(when not active-or-speculative) / other fall through.
     }
 
     if (this.activeOrPendingBargeIn()) {
@@ -3268,6 +3422,17 @@ export class VoiceCallSession {
       this.ttsQueue.prewarm();
       if (this.state === 'listening' || this.state === 'speaking') this.setState('thinking');
       this.armIdleTimer();
+      if (
+        this.dialogue &&
+        this.dialogue.microAckEnabled &&
+        this.dialogue.microAckMaxDelayMs > 0 &&
+        !this.pendingApproval &&
+        !this.pendingQuestion
+      ) {
+        this.dialogue.suppressNarrations(1500);
+        this.speakDialogueNotice(this.dialogue.quickAckText('steer'), 'ack');
+        this.metrics.inc('dialogueMicroAcks');
+      }
       return;
     }
 
@@ -3363,6 +3528,7 @@ export class VoiceCallSession {
       utteranceId,
       transcript,
       onEvent: (evt) => this.handleTurnTapEvent(evt),
+      onSemanticEvent: (evt) => this.handleSemanticEvent(evt),
     };
     if (sttProvider !== undefined) req.sttProvider = sttProvider;
     if (sttModel !== undefined) req.sttModel = sttModel;
@@ -3530,6 +3696,13 @@ export class VoiceCallSession {
 
   private handleTurnTapEvent(evt: VoiceTurnTapEvent): void {
     if (this.disposed || !evt || typeof evt.type !== 'string') return;
+    // Foreground dialogue brain: when active it owns answer text/done and
+    // suppresses legacy tool/progress/retry fillers. Events it does not fully
+    // handle (turn lifecycle, cards, error/abort) fall through to the exact
+    // legacy path below. With no dialogue this branch is inert.
+    if (this.dialogue && this.handleDialogueTapIntercept(evt)) {
+      return;
+    }
     // Mid-turn barge-in: the old turn keeps streaming while the user is still
     // talking; drop its remaining answer text until the utterance is routed or
     // ignored so the interrupted reply does not start speaking again.
@@ -3627,6 +3800,400 @@ export class VoiceCallSession {
       default:
         break;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Foreground dialogue brain: tap intercept, semantic digest lifecycle,
+  // narration/status/ack speech and interruption routing.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Dialogue-active tap routing. Returns `true` when the event was fully
+   * handled and the legacy policy/TTS path must be skipped; `false` when the
+   * legacy path should also run (turn lifecycle, cards, error/abort). With no
+   * dialogue session the caller skips this entirely.
+   */
+  private handleDialogueTapIntercept(evt: VoiceTurnTapEvent): boolean {
+    const dialogue = this.dialogue;
+    if (!dialogue) return false;
+    switch (evt.type) {
+      case 'text_delta': {
+        // Stale old-turn deltas after a committed barge-in stay dropped.
+        if (this.suppressTurnSpeech) return true;
+        // The semantic tracker buffers screen text and the digest writer speaks
+        // later, so raw markdown deltas never reach policy/TTS. Time first text.
+        if (this.firstTextDeltaTs === undefined) this.firstTextDeltaTs = Date.now();
+        return true;
+      }
+      case 'done': {
+        this.suppressTurnSpeech = false;
+        const state = this.dialogueTurn;
+        if (state && !state.digestFinalized && !state.terminal) {
+          state.expectingDigest = true;
+        }
+        // Do not forward to policy and do not endAnswer/cancelPrewarm here:
+        // completeDialogueDigest (or its fallback) closes the answer run.
+        return true;
+      }
+      case 'phase':
+      case 'reasoning':
+      case 'reasoning_delta':
+      case 'thinking':
+      case 'tool_call_start':
+      case 'tool_call_end':
+      case 'tool_progress':
+      case 'stream_retry':
+        // Suppress legacy canned tool/progress/retry fillers; semantic events
+        // drive grounded narration instead. `turn_start` still reaches policy so
+        // its L0 thinking filler may play.
+        return true;
+      case 'approval_required':
+      case 'user_question':
+        // Deterministic card/question speech owns the next moments; mute any
+        // in-flight narrator line so it cannot talk over the notice.
+        dialogue.suppressNarrations(4000);
+        return false;
+      case 'error':
+      case 'aborted': {
+        // Invalidate any in-flight digest for this turn; the legacy path below
+        // performs the existing endAnswer/cancelPrewarm/flush/listening work.
+        this.invalidateDialogueTurn(evt.type === 'aborted' ? 'aborted' : 'error');
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * Semantic event sink for the foreground dialogue layer. Fed by the turn
+   * runner's semantic tracker (normal turns immediately; adopted speculative
+   * turns as an ordered post-adopt flush).
+   */
+  private handleSemanticEvent(evt: SemanticEvent): void {
+    if (this.disposed || !this.dialogue) return;
+    try {
+      this.dialogue.handleEvent(evt);
+    } catch (err) {
+      this.logger?.warn?.('dialogue handleEvent failed', err);
+    }
+
+    switch (evt.type) {
+      case 'task.started': {
+        this.startDialogueTurn(evt.turnId, evt.userText);
+        // Overlap the notice TTS handshake with the first narrator LLM call.
+        this.ttsQueue.prewarmNotice();
+        break;
+      }
+      case 'tool.started':
+      case 'tool.progress':
+      case 'phase.changed': {
+        this.ensureDialogueTurn(evt.turnId);
+        this.ttsQueue.prewarmNotice();
+        break;
+      }
+      case 'task.digest': {
+        const state = this.dialogueTurn;
+        const digest = evt.digest;
+        if (!state || !digest || state.turnId !== digest.turnId) break;
+        state.digestSeen = true;
+        if (state.terminal) break;
+        const screenText = typeof evt.screenText === 'string' ? evt.screenText : '';
+        if (digest.status === 'success' && screenText.trim()) {
+          // The done tap may already have set this; the speculative adopt flush
+          // can deliver the digest before the buffered done tap replays.
+          state.expectingDigest = true;
+          this.ttsQueue.prewarm();
+          this.trackDetached(this.completeDialogueDigest(state, digest, screenText));
+        } else {
+          // Non-success or empty final text: nothing to generate/speak. The
+          // error/aborted tap (or onTurnFinished) owns endAnswer/state.
+          state.expectingDigest = false;
+          state.digestFinalized = true;
+          this.clearDialogueForceTimer(state);
+          try {
+            this.ttsQueue.endAnswer();
+            this.ttsQueue.cancelPrewarm('answer');
+          } catch {
+            /* queue disposed */
+          }
+          if (state.finishRequested) this.finalizeTurnAfterSpeech(state.turnId, state.turnKey);
+        }
+        break;
+      }
+      case 'task.failed':
+      case 'task.aborted': {
+        const state = this.dialogueTurn;
+        if (state && state.turnId === evt.turnId) {
+          state.terminal = true;
+          state.expectingDigest = false;
+          state.digestFinalized = true;
+          this.clearDialogueForceTimer(state);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private startDialogueTurn(turnId: string, userText?: string): void {
+    const id = typeof turnId === 'string' ? turnId : '';
+    if (!id) return;
+    const existing = this.dialogueTurn;
+    if (existing && existing.turnId === id && !existing.terminal) {
+      if (userText && !existing.userText) existing.userText = userText;
+      return;
+    }
+    this.clearDialogueForceTimer(existing);
+    this.dialogueTurn = {
+      turnId: id,
+      token: ++this.dialogueTokenSeq,
+      expectingDigest: false,
+      digestSeen: false,
+      digestFinalized: false,
+      finishRequested: false,
+      terminal: false,
+      startedAt: Date.now(),
+      ...(userText ? { userText } : {}),
+    };
+  }
+
+  private ensureDialogueTurn(turnId?: string): void {
+    if (this.dialogueTurn) return;
+    // Defensive: tool/phase events normally follow task.started. Only create a
+    // minimal state when the event carries a usable turn id.
+    if (typeof turnId === 'string' && turnId) this.startDialogueTurn(turnId);
+  }
+
+  /** Invalidate in-flight digest work for the current turn (error/abort tap). */
+  private invalidateDialogueTurn(reason: string): void {
+    const state = this.dialogueTurn;
+    if (!state) return;
+    state.terminal = true;
+    state.expectingDigest = false;
+    state.digestFinalized = true;
+    state.finishRequested = false;
+    state.token += 1; // drop any in-flight writer result for this turn object
+    this.clearDialogueForceTimer(state);
+    this.logger?.debug?.('dialogue turn digest invalidated', { reason, turnId: state.turnId });
+  }
+
+  /**
+   * Generate and speak the grounded spoken digest for a successful task, with
+   * a safe legacy replay fallback. Always settles the digest lifecycle and,
+   * when turn finish was deferred, runs the post-speech finalize sequence.
+   * Never rejects: the writer/fallback errors are caught and logged.
+   */
+  private async completeDialogueDigest(
+    state: DialogueTurnState,
+    digest: TaskDigest,
+    screenText: string,
+  ): Promise<void> {
+    const dialogue = this.dialogue;
+    if (!dialogue || this.disposed) return;
+    const token = state.token;
+    this.ttsQueue.prewarm();
+    const t0 = Date.now();
+
+    let result: WriteDigestResult | null = null;
+    let writerThrew = false;
+    try {
+      result = await dialogue.writeDigest({
+        digest,
+        screenText,
+        userText: state.userText ?? '',
+      });
+    } catch (err) {
+      writerThrew = true;
+      this.logger?.warn?.('dialogue digest writer failed; replaying legacy speech', err);
+    }
+    this.metrics.observe('dialogueDigestMs', Date.now() - t0);
+
+    // Stale/disposed/aborted guard: a newer turn, invalidation or hangup wins.
+    if (this.disposed) return;
+    if (this.dialogueTurn !== state || state.token !== token || state.terminal) return;
+
+    const spoken =
+      !writerThrew && result && typeof result.spoken === 'string' ? result.spoken.trim() : '';
+
+    if (spoken) {
+      const followUp = typeof result?.followUp === 'string' ? result.followUp.trim() : '';
+      const combined = followUp ? `${spoken} ${followUp}` : spoken;
+      this.metrics.inc('dialogueDigests');
+      try {
+        // Reuse the legacy sanitize/clause-split/caption/enqueueAnswer path.
+        this.policy.onEvent({ type: 'text_delta', data: combined });
+        this.policy.onEvent({ type: 'done' });
+      } catch (err) {
+        this.logger?.warn?.('dialogue digest policy replay failed', err);
+      }
+      this.ttsQueue.endAnswer();
+    } else {
+      // Writer disabled / null / empty / threw: replay the buffered final screen
+      // text through the old policy path (sanitize + truncate), then close.
+      this.metrics.inc('dialogueDigestFallbacks');
+      try {
+        if (screenText.trim()) {
+          this.policy.onEvent({ type: 'text_delta', data: screenText });
+        }
+        this.policy.onEvent({ type: 'done' });
+      } catch (err) {
+        this.logger?.warn?.('dialogue digest fallback replay failed', err);
+      }
+      this.ttsQueue.endAnswer();
+    }
+
+    state.digestFinalized = true;
+    state.expectingDigest = false;
+    this.clearDialogueForceTimer(state);
+    if (state.finishRequested) {
+      this.finalizeTurnAfterSpeech(state.turnId, state.turnKey);
+    }
+  }
+
+  private armDialogueForceTimer(state: DialogueTurnState, turnId: string, turnKey?: string): void {
+    this.clearDialogueForceTimer(state);
+    const timer = setTimeout(() => {
+      if (this.disposed || this.dialogueTurn !== state || state.digestFinalized) return;
+      this.logger?.warn?.('dialogue digest writer timeout; force-finalizing turn', { turnId });
+      state.digestFinalized = true;
+      state.expectingDigest = false;
+      try {
+        this.ttsQueue.endAnswer();
+        this.ttsQueue.cancelPrewarm('answer');
+      } catch {
+        /* queue disposed */
+      }
+      if (state.finishRequested) {
+        state.finishRequested = false;
+        this.finalizeTurnAfterSpeech(turnId, turnKey);
+      } else {
+        this.armIdleTimer();
+        if (!this.pendingApproval && !this.pendingQuestion) this.setState('listening');
+      }
+    }, DIALOGUE_DIGEST_FORCE_MS);
+    timer.unref?.();
+    state.forceTimer = timer;
+  }
+
+  private clearDialogueForceTimer(state?: DialogueTurnState): void {
+    const target = state ?? this.dialogueTurn;
+    if (target?.forceTimer) {
+      clearTimeout(target.forceTimer);
+      target.forceTimer = undefined;
+    }
+  }
+
+  /**
+   * Speak a dialogue-owned notice (narration / status answer / quick ack).
+   * Mirrors the policy notice output path: mark real speech (cancels the L0
+   * filler), set speaking, send a final caption and enqueue a notice item.
+   */
+  private speakDialogueNotice(text: string, kind: DialogueSpeechKind): void {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed || this.disposed || !this.dialogue) return;
+    // Deterministic approval/question card flow owns speech while a card is up.
+    // (The approval reminder itself goes through speakSystemNotice, not here.)
+    if (this.pendingApproval || this.pendingQuestion) return;
+    this.policy.markSpokenText();
+    this.ttsQueue.prewarmNotice();
+    this.setState('speaking');
+    this.lastCaption = { text: trimmed, final: true };
+    this.sendJson({ type: 'caption', text: trimmed, final: true });
+    this.ttsQueue.enqueue({ kind: 'notice', text: trimmed });
+    this.pendingDialogueSpeechKind = kind;
+    this.pendingDialogueSpeechAt = Date.now();
+  }
+
+  private handleDialogueNarration(text: string, meta: NarrationMeta): void {
+    if (this.disposed || !this.dialogue) return;
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return;
+    if (this.suppressTurnSpeech || this.pendingApproval || this.pendingQuestion) {
+      this.metrics.inc('dialogueNarrationSkipped');
+      return;
+    }
+    this.logger?.debug?.('dialogue narration', {
+      reason: meta.reason,
+      source: meta.source,
+      grounded: meta.grounded,
+    });
+    this.metrics.inc('dialogueNarrations');
+    this.speakDialogueNotice(trimmed, 'narration');
+  }
+
+  /**
+   * Status query ("怎么样了"): stop/flush audible speech but keep the agent
+   * turn running, answer from live task status, and never steer/start a turn.
+   */
+  private async handleDialogueStatusQuery(text: string): Promise<void> {
+    const dialogue = this.dialogue;
+    if (!dialogue || this.disposed) return;
+
+    const hadPendingHold = Boolean(this.pendingBargeIn);
+    if (hadPendingHold) {
+      // Accepted-barge-in commit: policy reset + flush + suppress old text.
+      this.commitPendingBargeIn('dialogue_status');
+    } else if (this.state === 'speaking' || this.ttsQueue.isActive()) {
+      this.policy.onBargeIn();
+      this.ttsQueue.flush();
+      this.suppressTurnSpeech = Boolean(this.currentTurn);
+    }
+    // This route returns without a steer, so there is no later flush to dedupe.
+    this.bargeInFlushApplied = false;
+
+    dialogue.suppressNarrations(2000);
+    this.ttsQueue.prewarmNotice();
+
+    const microAck = dialogue.microAckEnabled && dialogue.microAckMaxDelayMs > 0;
+    const idle = !this.ttsQueue.isActive() && this.state !== 'speaking';
+    if (microAck && idle && !this.pendingApproval && !this.pendingQuestion) {
+      this.speakDialogueNotice(dialogue.quickAckText('status'), 'ack');
+      dialogue.suppressNarrations(1800);
+      this.metrics.inc('dialogueMicroAcks');
+    }
+
+    this.metrics.inc('dialogueStatusQueries');
+    const t0 = Date.now();
+    let ans: StatusAnswer;
+    try {
+      ans = await dialogue.answerStatusQuery(text);
+    } catch (err) {
+      this.logger?.warn?.('dialogue status answer failed', err);
+      return;
+    }
+    this.metrics.observe('dialogueStatusAnswerMs', Date.now() - t0);
+    if (this.disposed) return;
+    // A card/approval or newer interruption may have taken over while awaiting.
+    if (this.pendingApproval || this.pendingQuestion) return;
+    this.speakDialogueNotice(ans.text, 'status');
+  }
+
+  /**
+   * Backchannel ("嗯"): reject a held barge-in (resume the interrupted reply)
+   * without steering; when nothing is audible and no card owns speech, offer a
+   * brief ack. Ongoing/resumed audio is itself the response (no ack).
+   */
+  private handleDialogueBackchannel(): void {
+    const dialogue = this.dialogue;
+    if (!dialogue || this.disposed) return;
+
+    if (this.pendingBargeIn) {
+      this.cancelPendingBargeIn('dialogue_backchannel');
+      this.bargeInFlushApplied = false;
+      this.suppressTurnSpeech = false;
+      return;
+    }
+
+    const microAck = dialogue.microAckEnabled && dialogue.microAckMaxDelayMs > 0;
+    const idle = !this.ttsQueue.isActive() && this.state !== 'speaking';
+    if (microAck && idle && !this.pendingApproval && !this.pendingQuestion) {
+      dialogue.suppressNarrations(1500);
+      this.speakDialogueNotice(dialogue.quickAckText('backchannel'), 'ack');
+      this.metrics.inc('dialogueMicroAcks');
+    }
+    // Never steer or start a turn for a whole-utterance backchannel.
   }
 
   private handlePolicyOutput(delta: VoicePolicyOutput): void {
@@ -3741,17 +4308,49 @@ export class VoiceCallSession {
   }
 
   private onTurnFinished(turnId: string): void {
-    const finishedTurnKey =
-      this.currentTurn?.turnId === turnId ? this.currentTurn.turnKey : undefined;
-    if (this.currentTurn?.turnId === turnId) {
+    const matchesCurrent = this.currentTurn?.turnId === turnId;
+    const finishedTurnKey = matchesCurrent ? this.currentTurn?.turnKey : undefined;
+    if (matchesCurrent) {
       this.currentTurn = undefined;
       this.bargeInDuringTurn = false;
       this.suppressTurnSpeech = false;
     }
     if (this.disposed) return;
+
+    // Foreground dialogue digest deferral: on a successful turn the spoken
+    // digest is generated asynchronously after `done`. If it has not finalized
+    // yet, hold the post-turn finalize sequence until the writer/fallback
+    // completes (completeDialogueDigest -> finalizeTurnAfterSpeech). Error,
+    // abort, non-success and no-digest turns take the immediate legacy path.
+    const dState = this.dialogueTurn;
+    if (
+      this.dialogue &&
+      matchesCurrent &&
+      dState &&
+      dState.turnId === turnId &&
+      dState.expectingDigest &&
+      !dState.digestFinalized &&
+      !dState.terminal
+    ) {
+      dState.finishRequested = true;
+      if (finishedTurnKey) dState.turnKey = finishedTurnKey;
+      this.armDialogueForceTimer(dState, turnId, finishedTurnKey);
+      return;
+    }
+
+    this.finalizeTurnAfterSpeech(turnId, finishedTurnKey);
+  }
+
+  /**
+   * The post-turn tail formerly inlined in onTurnFinished: close the answer
+   * run, persist the reply clip, arm the idle timer and settle the call state.
+   * Shared by the immediate legacy path and the deferred digest completion.
+   */
+  private finalizeTurnAfterSpeech(turnId: string, turnKey?: string): void {
+    this.clearDialogueForceTimer();
     this.ttsQueue.endAnswer();
     const capture = this.replyAudioCapture;
-    if (finishedTurnKey && capture && capture.turnKey === finishedTurnKey) {
+    if (turnKey && capture && capture.turnKey === turnKey) {
       capture.turnId = turnId;
       this.scheduleReplyAudioSave(capture);
     }
@@ -4220,6 +4819,10 @@ export class VoiceCallSession {
     this.clearSemanticEndpointTimer();
     this.clearPlaybackIdleWait();
     this.clearPendingBargeIn('dispose');
+    this.clearDialogueForceTimer();
+    this.dialogueTurn = undefined;
+    this.pendingDialogueSpeechKind = undefined;
+    this.pendingDialogueSpeechAt = undefined;
     this.cancelVoiceprintGatePending();
     this.clearAwaitingFinal();
     this.suppressNextProviderFinal = false;
@@ -4240,9 +4843,21 @@ export class VoiceCallSession {
     }
     this.resetInputCapture();
     try {
+      this.dialogue?.dispose();
+      this.dialogue = undefined;
+    } catch (err) {
+      this.logger?.warn?.('voice dialogue dispose failed', err);
+    }
+    try {
       this.policy.dispose();
     } catch (err) {
       this.logger?.warn?.('voice policy dispose failed', err);
+    }
+    try {
+      // Flush/dispose below cancels the answer slot; drop the notice prewarm too.
+      this.ttsQueue.cancelPrewarm('notice');
+    } catch {
+      /* queue already disposed */
     }
     try {
       this.ttsQueue.dispose();
