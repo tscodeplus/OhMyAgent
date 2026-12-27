@@ -16,7 +16,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, spawnSync } = require('child_process');
 
 // ---------------------------------------------------------------------------
 // Config
@@ -605,6 +605,32 @@ function main() {
   for (const [pkgPath, info] of desktopDeps) {
     allDeps.set(pkgPath, info);
   }
+
+  // 3c. Backfill root direct production dependencies that pnpm list omitted
+  // (e.g. stale shared/symlinked node_modules). These are required at runtime
+  // (alkove SDK, etc.) and exist in root node_modules if pnpm listed them.
+  let rootBackfilled = 0;
+  const rootPkgJsonPath = path.join(ROOT, 'package.json');
+  if (fs.existsSync(rootPkgJsonPath) && fs.existsSync(rootNm)) {
+    let rootPkg;
+    try {
+      rootPkg = JSON.parse(fs.readFileSync(rootPkgJsonPath, 'utf8'));
+    } catch {
+      rootPkg = {};
+    }
+    const knownNames = new Set([...allDeps.values()].map((info) => info.name));
+    for (const [depName, depVersion] of Object.entries(rootPkg.dependencies || {})) {
+      if (knownNames.has(depName)) continue;
+      const depPath = path.join(rootNm, depName);
+      if (fs.existsSync(path.join(depPath, 'package.json'))) {
+        allDeps.set(depPath, { name: depName, version: String(depVersion) });
+        knownNames.add(depName);
+        rootBackfilled++;
+        log(`  ✓ ${depName} (from root node_modules)`);
+      }
+    }
+  }
+  if (rootBackfilled > 0) log(`Backfilled ${rootBackfilled} root dep(s)`);
   log(`Total unique packages (merged): ${allDeps.size}`);
   log('');
 
@@ -694,7 +720,6 @@ function main() {
   const VOICE_ASSET_DIR = path.join(SERVER_DIST, 'assets', 'voice');
   const REQUIRED_VOICE_ASSETS = [
     'silero_vad_v6.onnx',
-    path.join('alkove', 'alkove-engine.wasm'),
     path.join('alkove', 'alkove-focus-1.alk'),
     path.join('alkove', 'alkove-cue-1.alk'),
     path.join('alkove', 'alkove-timbre-1.alk'),
@@ -708,6 +733,115 @@ function main() {
     process.exit(1);
   }
   log(`  ✓ voice assets staged (${REQUIRED_VOICE_ASSETS.length} required files under server-dist/assets/voice)`);
+
+  // 6d-bis. Alkove prebuilt native package. Alkove loads
+  // `@alkove/node-<os>-<arch>` via createRequire(); this project requires the
+  // native addon and has no WASM fallback. ensure-alkove-native.mjs reuses the
+  // package pnpm installed or downloads the exact pinned tarball, and we copy
+  // only the target package into the flattened sidecar node_modules. This
+  // makes the build deterministic even if the local shared node_modules lacks
+  // the optional dependency.
+  const ALKOVE_ENSURE_SCRIPT = path.join(ROOT, 'scripts', 'ensure-alkove-native.mjs');
+  const alkoveEnsure = spawnSync(process.execPath, [ALKOVE_ENSURE_SCRIPT], {
+    cwd: ROOT,
+    env: { ...process.env, OMA_TARGET_PLATFORM: `${TARGET_OS}-${TARGET_ARCH}` },
+    encoding: 'utf8',
+  });
+  if (alkoveEnsure.stdout) process.stdout.write(alkoveEnsure.stdout);
+  if (alkoveEnsure.status !== 0) {
+    log('  ✗ failed to stage prebuilt Alkove native package');
+    if (alkoveEnsure.stderr) process.stderr.write(alkoveEnsure.stderr);
+    process.exit(1);
+  }
+  const ALKOVE_BUILD_ROOT = path.join(ROOT, 'native', 'alkove-node', 'build');
+  let alkoveManifest;
+  try {
+    alkoveManifest = JSON.parse(
+      fs.readFileSync(path.join(ALKOVE_BUILD_ROOT, 'manifest.json'), 'utf8'),
+    );
+  } catch (err) {
+    log(`  ✗ Alkove native manifest is unreadable: ${err.message}`);
+    process.exit(1);
+  }
+  if (alkoveManifest.platform !== TARGET_OS || alkoveManifest.arch !== TARGET_ARCH) {
+    log(
+      `  ✗ Alkove native package is ${alkoveManifest.platform}-${alkoveManifest.arch}, expected ${TARGET_OS}-${TARGET_ARCH}`,
+    );
+    process.exit(1);
+  }
+  const alkoveBase = String(alkoveManifest.package || '').split('/')[1];
+  const alkovePkgSource = path.join(ALKOVE_BUILD_ROOT, '@alkove', alkoveBase || '');
+  if (!alkoveBase || !fs.existsSync(alkovePkgSource)) {
+    log(`  ✗ Alkove native package directory missing: ${alkovePkgSource}`);
+    process.exit(1);
+  }
+  const alkoveSdkDir = path.join(STAGING_NM, 'alkove');
+  if (!fs.existsSync(path.join(alkoveSdkDir, 'package.json'))) {
+    log(`  ✗ Alkove SDK package is missing from staging: ${alkoveSdkDir}`);
+    process.exit(1);
+  }
+  // Replace any platform packages pnpm may have copied into staging with only
+  // the verified target package (no wrong-platform bloat).
+  const alkoveStagingRoot = path.join(STAGING_NM, '@alkove');
+  fs.rmSync(alkoveStagingRoot, { recursive: true, force: true });
+  const alkovePkgDest = path.join(alkoveStagingRoot, alkoveBase);
+  copyDir(alkovePkgSource, alkovePkgDest, '');
+  const alkoveNativeFile = path.join(alkovePkgDest, String(alkoveManifest.nativeFile || ''));
+  if (!fs.existsSync(alkoveNativeFile)) {
+    log(`  ✗ Alkove native binary missing after staging: ${alkoveNativeFile}`);
+    process.exit(1);
+  }
+  log(
+    `  ✓ Alkove prebuilt native staged (${alkoveManifest.package}@${alkoveManifest.version}, ${alkoveManifest.platform}-${alkoveManifest.arch})`,
+  );
+  // Drop the SDK's bundled WASM engine so a packaged sidecar cannot silently
+  // fall back to WebAssembly if the native addon ever fails to load.
+  const alkoveSdkWasmEngine = path.join(alkoveSdkDir, 'dist', 'alkove-engine.wasm');
+  if (fs.existsSync(alkoveSdkWasmEngine)) {
+    fs.rmSync(alkoveSdkWasmEngine, { force: true });
+  }
+  log('  ✓ Alkove WASM engine pruned from sidecar');
+
+  // 6e. Native Silero VAD addon. Root `node scripts/build-silero-addon.mjs`
+  // builds the host addon + ONNX Runtime shared library, and `pnpm build`'s
+  // copy-silero-addon.js stages them into dist/native/silero-vad so
+  // copyPrunedServerDist carries them into server-dist. Require the native
+  // addon for the target platform/arch instead of silently shipping WASM.
+  const SILERO_NATIVE_DIR = path.join(SERVER_DIST, 'native', 'silero-vad');
+  const SILERO_RUNTIME_LIB =
+    TARGET_OS === 'win32'
+      ? 'onnxruntime.dll'
+      : TARGET_OS === 'darwin'
+        ? 'libonnxruntime.dylib'
+        : 'libonnxruntime.so';
+  const requiredSileroFiles = ['silero_addon.node', SILERO_RUNTIME_LIB, 'manifest.json'];
+  const missingSileroFiles = requiredSileroFiles.filter(
+    (name) => !fs.existsSync(path.join(SILERO_NATIVE_DIR, name)),
+  );
+  if (missingSileroFiles.length > 0) {
+    log(`  ✗ native Silero VAD addon missing from server-dist/native/silero-vad: ${missingSileroFiles.join(', ')}`);
+    log('    run `node scripts/build-silero-addon.mjs` at the repo root before `pnpm build`');
+    process.exit(1);
+  }
+  let sileroManifest;
+  try {
+    sileroManifest = JSON.parse(
+      fs.readFileSync(path.join(SILERO_NATIVE_DIR, 'manifest.json'), 'utf8'),
+    );
+  } catch (err) {
+    log(`  ✗ native Silero addon manifest is unreadable: ${err.message}`);
+    process.exit(1);
+  }
+  if (sileroManifest.platform !== TARGET_OS || sileroManifest.arch !== TARGET_ARCH) {
+    log(
+      `  ✗ native Silero addon is ${sileroManifest.platform}-${sileroManifest.arch}, expected ${TARGET_OS}-${TARGET_ARCH}`,
+    );
+    log('    rebuild on the target runner with `node scripts/build-silero-addon.mjs`');
+    process.exit(1);
+  }
+  log(
+    `  ✓ native Silero VAD staged (${sileroManifest.platform}-${sileroManifest.arch}, ONNX Runtime ${sileroManifest.ortVersion})`,
+  );
 
   // 7. Report stats
   const count = fs.readdirSync(STAGING_NM).length;

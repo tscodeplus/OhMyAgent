@@ -153,9 +153,24 @@ export class VoiceService {
       if (voice?.enabled && voice.vad.location === 'server' && voice.vad.provider === 'silero') {
         const worker = this.getVadWorker(voice);
         this.vadPrewarmStarted = true;
-        Promise.resolve(worker.prewarm?.()).catch((err) => {
-          this.deps.logger?.warn({ err }, '[voice] VAD worker prewarm failed');
-        });
+        Promise.resolve(worker.prewarm?.())
+          .then(async () => {
+            try {
+              const stats = await worker.getStats?.();
+              this.deps.logger?.info?.(
+                {
+                  backend: stats?.backend ?? 'unknown',
+                  inProcess: Boolean(resolveVadAddonPath()),
+                },
+                '[voice] VAD runtime ready',
+              );
+            } catch (err) {
+              this.deps.logger?.debug?.({ err }, '[voice] VAD runtime stats unavailable');
+            }
+          })
+          .catch((err) => {
+            this.deps.logger?.warn({ err }, '[voice] VAD worker prewarm failed');
+          });
       }
       if (
         voice?.enabled &&
@@ -193,11 +208,12 @@ export class VoiceService {
         }
       : undefined;
     const configured = voice ?? this.deps.getConfig().voice;
-    // On Termux with the native Silero addon, run VAD in-process so each
-    // chunk executes synchronously (~0.3-1 ms) as it arrives. Worker RPCs
-    // serialize behind the main event loop and can lose frames when Alkove
-    // isolation emits buffered output in a burst; the sync path has no async
-    // backlog to overflow. Other hosts keep the worker/WASM path.
+    // With the native Silero addon (Termux system build or the desktop
+    // Windows/macOS/Linux build), run VAD in-process so each chunk executes
+    // synchronously as it arrives. Worker RPCs serialize behind the main
+    // event loop and can lose frames when Alkove isolation emits buffered
+    // output in a burst; the sync path has no async backlog to overflow.
+    // There is no WASM fallback: hosts without an addon cannot run Silero VAD.
     const inProcess = Boolean(resolveVadAddonPath());
     this.vadWorker = createServerVadWorkerClient({
       ...(inProcess ? { inProcess: true } : {}),

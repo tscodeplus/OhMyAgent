@@ -1,7 +1,6 @@
 /**
- * Provider-neutral server-side VAD contract (Silero v6 via native ONNX Runtime
- * on Termux, optional onnxruntime-node on desktop, onnxruntime-web WASM as the
- * portable fallback).
+ * Provider-neutral server-side VAD contract (Silero v6 via the native ONNX
+ * Runtime addon on Termux/desktop, with optional onnxruntime-node when installed).
  */
 
 export type VadLocation = 'server' | 'client';
@@ -30,7 +29,7 @@ export interface VadTransition {
 }
 
 export interface VadWorkerStats {
-  backend: 'native' | 'wasm' | 'unknown';
+  backend: 'native' | 'unknown';
   frames: number;
   avgInferenceMs: number;
   lastInferenceMs: number;
@@ -47,7 +46,7 @@ export interface ServerVadSession {
   /** True when native inference can run synchronously without a worker/RPC hop. */
   readonly syncInference?: boolean;
   pushPcm(frame: Buffer): Promise<VadTransition[]>;
-  /** Optional synchronous native path (Termux addon); avoids async backlog. */
+  /** Optional synchronous native path (native addon); avoids async backlog. */
   pushPcmSync?(frame: Buffer): VadTransition[];
   setMode(mode: 'normal' | 'bargeIn'): Promise<void> | void;
   reset(): Promise<void> | void;
@@ -76,7 +75,6 @@ export interface VadLogger {
 export interface ServerVadWorkerOptions {
   modelPath?: string;
   logger?: VadLogger;
-  forceBackend?: 'native' | 'wasm';
   /** Tests/dev: skip worker_threads and run the same engine in-process. */
   inProcess?: boolean;
 }

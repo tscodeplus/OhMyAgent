@@ -73,7 +73,7 @@ describe('SileroFrameProcessor framing and context', () => {
   function fakeEngine(probability = 0.8): SileroEngine & { inputs: Float32Array[] } {
     const inputs: Float32Array[] = [];
     return {
-      backend: 'wasm',
+      backend: 'native',
       inputs,
       async runFrame(input, state) {
         inputs.push(Float32Array.from(input));
@@ -150,7 +150,7 @@ describe('SileroFrameProcessor framing and context', () => {
     session.reset();
     const stats = session.getStats();
     expect(stats.frames).toBe(3);
-    expect(stats.backend).toBe('wasm');
+    expect(stats.backend).toBe('native');
   });
 
   it('closes an embedded session once, releases inference state and leaves the shared engine open', async () => {
@@ -180,9 +180,10 @@ describe('SileroFrameProcessor framing and context', () => {
 describe('Silero ONNX engine + worker client', () => {
   const modelPath = path.resolve(process.cwd(), 'assets', 'voice', 'silero_vad_v6.onnx');
 
-  it('loads the tracked v6 model through WASM and runs frames in the shared client', async () => {
-    const engine = await createSileroEngine({ modelPath, forceBackend: 'wasm' });
-    expect(engine.backend).toBe('wasm');
+  it('loads the tracked v6 model through the native addon and runs frames in the shared client', async () => {
+    const engine = await createSileroEngine({ modelPath });
+    expect(engine.backend).toBe('native');
+    expect(typeof engine.runFrameSync).toBe('function');
     const input = new Float32Array(VAD_FRAME_SAMPLES + 64);
     const state = new Float32Array(256);
     const prob = await engine.runFrame(input, state, 16000);
@@ -190,18 +191,18 @@ describe('Silero ONNX engine + worker client', () => {
     expect(prob).toBeLessThanOrEqual(1);
     await engine.close();
 
-    const client = createServerVadWorkerClient({ inProcess: true, forceBackend: 'wasm' });
+    const client = createServerVadWorkerClient({ inProcess: true });
     const session = await client.createSession({ config: options });
     const transitions = await session.pushPcm(Buffer.alloc(VAD_FRAME_BYTES * 4));
     expect(transitions).toEqual([]);
     const stats = await session.getStats?.();
     expect(stats?.frames).toBeGreaterThanOrEqual(4);
-    expect(stats?.backend).toBe('wasm');
+    expect(stats?.backend).toBe('native');
     await session.close();
     // A closed session must not keep contributing stats through the client.
     const afterClose = await client.getStats?.();
     expect(afterClose?.frames).toBe(0);
-    expect(afterClose?.backend).toBe('wasm');
+    expect(afterClose?.backend).toBe('native');
 
     // Repeated create/close cycles leave no tracked embedded sessions behind.
     for (let i = 0; i < 3; i++) {
@@ -215,7 +216,7 @@ describe('Silero ONNX engine + worker client', () => {
 
   it('closes the embedded fallback session when a remote session closes', async () => {
     const engine: SileroEngine = {
-      backend: 'wasm',
+      backend: 'native',
       async runFrame() {
         return 0;
       },
@@ -246,25 +247,25 @@ describe('Silero ONNX engine + worker client', () => {
   });
 
   it('worker_threads client shares one worker and processes silence', async () => {
-    const client = createServerVadWorkerClient({ forceBackend: 'wasm' });
+    const client = createServerVadWorkerClient();
     await client.prewarm?.();
     const session = await client.createSession({ config: options });
     const transitions = await session.pushPcm(Buffer.alloc(VAD_FRAME_BYTES * 4));
     expect(transitions).toEqual([]);
     const stats = await session.getStats?.();
-    expect(stats?.backend).toBe('wasm');
+    expect(stats?.backend).toBe('native');
     expect(stats?.frames).toBeGreaterThanOrEqual(4);
     await session.close();
     await client.dispose();
   }, 20_000);
 
   it('prewarm warms the in-process fallback engine when forced in-process', async () => {
-    const client = createServerVadWorkerClient({ inProcess: true, forceBackend: 'wasm' });
+    const client = createServerVadWorkerClient({ inProcess: true });
     await client.prewarm?.();
     // Prewarm must load the in-process engine up front instead of leaving it
     // for the first call.
     const stats = await client.getStats?.();
-    expect(stats?.backend).toBe('wasm');
+    expect(stats?.backend).toBe('native');
     await client.dispose();
   }, 20_000);
 
@@ -281,7 +282,7 @@ describe('Silero ONNX engine + worker client', () => {
     try {
       vi.resetModules();
       const { ServerVadWorkerClientImpl } = await import('../../src/voice/vad/worker-client.js');
-      const client = new ServerVadWorkerClientImpl({ forceBackend: 'wasm' });
+      const client = new ServerVadWorkerClientImpl();
       const spawnPromise = (
         client as unknown as { spawnWorker(modelPath: string): Promise<void> }
       ).spawnWorker('silero_vad_v6.onnx');
@@ -309,7 +310,7 @@ describe('Silero ONNX engine + worker client', () => {
       fakeWorker.emit('message', {
         id: initRequest.id,
         ok: true,
-        result: { backend: 'wasm' },
+        result: { backend: 'native' },
       });
       await spawnPromise;
 

@@ -3,7 +3,7 @@
  *
  * Usage:
  *   pnpm exec tsx scripts/eval-voice-vad.ts [--clips <wav...>] [--max-clips 3]
- *        [--backend wasm|native] [--no-ten] [--out /tmp/vad-eval.json]
+ *        [--no-ten] [--out /tmp/vad-eval.json]
  *
  * Defaults to the first few 16 kHz `*-user.wav` clips under data/voice-history.
  * It measures normal speech, attenuated (-20/-30/-40 dB) quiet speech and a
@@ -61,13 +61,11 @@ interface ClipReport {
 function parseArgs(argv: string[]): {
   clips: string[];
   maxClips: number;
-  backend?: 'wasm' | 'native';
   noTen: boolean;
   out?: string;
 } {
   const args: string[] = [];
   let maxClips = 3;
-  let backend: 'wasm' | 'native' | undefined;
   let noTen = false;
   let out: string | undefined;
   for (let i = 0; i < argv.length; i++) {
@@ -77,9 +75,6 @@ function parseArgs(argv: string[]): {
       if (value) args.push(value);
     } else if (arg === '--max-clips') {
       maxClips = Math.max(1, Number.parseInt(argv[++i] ?? '3', 10) || 3);
-    } else if (arg === '--backend') {
-      const value = argv[++i];
-      if (value === 'wasm' || value === 'native') backend = value;
     } else if (arg === '--no-ten') {
       noTen = true;
     } else if (arg === '--out') {
@@ -91,7 +86,6 @@ function parseArgs(argv: string[]): {
   return {
     clips: args,
     maxClips,
-    ...(backend ? { backend } : {}),
     noTen,
     ...(out ? { out } : {}),
   };
@@ -421,7 +415,6 @@ async function main(): Promise<void> {
   const clips = files.map(readWav);
   const enginePromise = createSileroEngine({
     modelPath: path.resolve(process.cwd(), 'assets', 'voice', 'silero_vad_v6.onnx'),
-    ...(args.backend ? { forceBackend: args.backend } : {}),
   });
   const tenModule = args.noTen ? undefined : await loadTenModule();
   const reports: ClipReport[] = [];

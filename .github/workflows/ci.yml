@@ -41,6 +41,16 @@ jobs:
         # node_modules either way (`pnpm -C ui root` confirms both).
         run: pnpm -C ui install --frozen-lockfile
 
+      # Silero VAD has no WASM fallback; voice tests exercise the native addon.
+      - name: Cache native Silero build deps
+        uses: actions/cache@v4
+        with:
+          path: native/silero-vad/.cache
+          key: silero-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/silero-vad/silero_addon.cpp', 'scripts/build-silero-addon.mjs') }}
+
+      - name: Build native Silero VAD addon
+        run: node scripts/build-silero-addon.mjs
+
       - name: Typecheck
         run: pnpm typecheck
 

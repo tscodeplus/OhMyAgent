@@ -32,7 +32,6 @@ let engine: SileroEngine | undefined;
 let enginePromise: Promise<SileroEngine> | undefined;
 let backend: SileroBackend | 'unknown' = 'unknown';
 let modelPath: string | undefined;
-let forceBackend: 'native' | 'wasm' | undefined;
 const sessions = new Map<string, WorkerSession>();
 let totalFrames = 0;
 let totalInferenceMs = 0;
@@ -55,7 +54,6 @@ async function ensureEngine(): Promise<SileroEngine> {
       if (!modelPath) throw new Error('Silero VAD worker init missing modelPath');
       const loaded = await createSileroEngine({
         modelPath,
-        ...(forceBackend ? { forceBackend } : {}),
         logger: {
           warn: (message, ...args) => console.warn('[voice-vad-worker]', message, ...args),
           info: (message, ...args) => console.info('[voice-vad-worker]', message, ...args),
@@ -105,9 +103,6 @@ async function handle(request: WorkerRequest): Promise<unknown> {
   switch (request.type) {
     case 'init': {
       if (typeof request.modelPath === 'string') modelPath = request.modelPath;
-      if (request.forceBackend === 'native' || request.forceBackend === 'wasm') {
-        forceBackend = request.forceBackend;
-      }
       const loaded = await ensureEngine();
       return { backend: loaded.backend };
     }

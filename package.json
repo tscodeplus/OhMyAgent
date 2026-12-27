@@ -6,7 +6,7 @@
     "ohmyagent": "./bin/cli.js"
   },
   "scripts": {
-    "build": "tsc && tsc-alias && node scripts/copy-locales.js && node scripts/copy-extension-resources.js && node scripts/copy-skills.js && node scripts/copy-logger-transport.js && node scripts/copy-voice-assets.js",
+    "build": "tsc && tsc-alias && node scripts/copy-locales.js && node scripts/copy-extension-resources.js && node scripts/copy-skills.js && node scripts/copy-logger-transport.js && node scripts/copy-voice-assets.js && node scripts/copy-silero-addon.js",
     "build:ui": "cd ui && pnpm build",
     "dev": "tsx src/index.ts",
     "dev:ui": "cd ui && pnpm dev",
@@ -79,7 +79,6 @@
     "i18next": "^26.0.8",
     "js-yaml": "^4.1.1",
     "lru-cache": "^11.3.6",
-    "onnxruntime-web": "1.31.1",
     "openai": "7.59.0",
     "partial-json": "^0.1.7",
     "pino": "^9.6.0",

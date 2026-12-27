@@ -411,11 +411,25 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 
 ### 1. Server VAD runtime
 
-- **Runtime:** Termux uses the native `onnxruntime` package (`pkg install onnxruntime`)
-  plus a small N-API C++ addon (`native/silero-vad/silero_addon.cpp`, built by
-  `scripts/build-silero-addon.sh`, linked against `libonnxruntime.so`). Windows,
-  non-Termux hosts and a native failure fall back automatically to
-  `onnxruntime-web` single-thread WASM in the same worker.
+- **Runtime:** every desktop OS builds the same small N-API C++ addon
+  (`native/silero-vad/silero_addon.cpp`) against ONNX Runtime:
+  - Termux: system `onnxruntime` package (`pkg install onnxruntime`), built by
+    `scripts/build-silero-addon.sh` (clang++, `libonnxruntime.so`).
+  - Windows / macOS / Linux: `node scripts/build-silero-addon.mjs` downloads
+    the Node headers + official ONNX Runtime C++ SDK (pinned v1.22.0 by
+    default) into `native/silero-vad/.cache`, compiles
+    `native/silero-vad/build/silero_addon.node` and stages the matching
+    `onnxruntime.dll` / `libonnxruntime.dylib` / `libonnxruntime.so` next to
+    it. `pnpm build` runs `scripts/copy-silero-addon.js` to put the addon in
+    `dist/native/silero-vad`; desktop `bundle-deps.cjs` copies and verifies
+    it (manifest platform/arch + runtime library) under
+    `server-dist/native/silero-vad`, so installer users never need a compiler.
+  - There is no WASM fallback. If a host has no native addon, the runner can
+    use the optional `onnxruntime-node` native package when installed;
+    otherwise engine initialization fails with an explicit error.
+  - `deploy-termux.sh` now treats the Termux native addon build as required.
+  - CI (`ci.yml`) builds the Linux addon before running tests; tests cover the
+    native engine, optional onnxruntime-node path, and missing-engine error.
 - **Model:** `assets/voice/silero_vad_v6.onnx` (~2.3 MB, with `assets/voice/NOTICE.md`).
   Input is 512 samples at 16 kHz with the Silero 64-sample previous-frame
   context (`576` floats), state `[2,1,128]`, scalar `sr`.
@@ -467,7 +481,7 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   VAD inference, semantic wait) with P50/P95. Calls log structured
   `voice turn timing`, `voice call ended` (including VAD/isolation stats) and
   `voice metrics`; `GET /api/voice/metrics` exposes the process snapshot.
-- Replay CLI: `pnpm exec tsx scripts/eval-voice-vad.ts --max-clips 3 [--backend native|wasm] [--out file]`
+- Replay CLI: `pnpm exec tsx scripts/eval-voice-vad.ts --max-clips 3 [--out file]`
   measures normal, -20/-30/-40 dB quiet speech and a mixed background-human
   case, comparing Silero v6 and TEN VAD on local `*-user.wav` clips (no
   recordings leave the machine). Windows + Termux runs confirmed quiet speech
@@ -493,10 +507,16 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   server implementation exists; `isolation.location: client` is rejected by
   config validation and `/api/voice/status` never advertises it (reports
   `off` instead). The vendored
-  assets live under `assets/voice/alkove/` (focus/cue/timbre `.alk` + engine
-  WASM, ~5.4 MB; `NOTICE`/`LICENSE` included), so production never calls
-  Hugging Face. Termux uses the SDK's WASM engine (no native Android package
-  exists); desktop may use a native addon when available. If models fail to
+  assets live under `assets/voice/alkove/` (focus/cue/timbre `.alk`, ~4.5 MB;
+  `NOTICE`/`LICENSE` included), so production never calls Hugging Face. The
+  WASM fallback is removed: the native addon is required. Termux builds the
+  upstream Rust `alkove-node` crate on the device with
+  `scripts/build-alkove-node.mjs` and stages `@alkove/node-android-arm64` for
+  the SDK; desktop packages use the prebuilt `@alkove/node-<os>-<arch>`
+  package via `scripts/ensure-alkove-native.mjs`. The loader reports
+  `backend: native`; Termux staging and the desktop sidecar also prune the
+  SDK's bundled `alkove-engine.wasm`, so a missing native addon fails with an
+  explicit error instead of silently loading WebAssembly. If models fail to
   load, the call logs `isolation_unavailable` and proceeds with raw PCM.
 - Isolation is push-based (`src/voice/isolation/alkove.ts`): raw PCM chunks go
   in, processed PCM16 chunks come out in order; `VoiceCallSession` feeds the
@@ -505,7 +525,8 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   input it degrades early to ordered raw passthrough (`degradeReason: backlog`,
   splicing the pending tail raw instead of waiting for the 5 s memory guard),
   and `close()` is bounded to ~1 s before forwarding any remaining tail. Termux test on the same 1.84 s clip produced 47 output chunks
-  with identical byte count in ~**798 ms** (WASM; Windows ~1.26 s including
+  with identical byte count in ~**331 ms** warm with the native addon
+  (the pre-native WASM path took ~798 ms; Windows ~1.26 s including
   first-load) — usable for a single call but materially heavier than VAD, so
   it remains optional and PTT is the low-cost noisy-room fallback.
 - **Owner voiceprint (off by default):** `voice.isolation.voiceprint` enables
@@ -642,15 +663,40 @@ Revisit when production metrics show the cascade ceiling is the bottleneck.
 - **Termux:** `scripts/deploy-termux.sh` now runs
   `pkg install -y onnxruntime` and `scripts/build-silero-addon.sh` before the
   TypeScript build (native addon built at
-  `native/silero-vad/build/silero_addon.node`; if compilation is unavailable
-  the call falls back to WASM). Deployed config sets `vad.location: server`,
+  `native/silero-vad/build/silero_addon.node`; the deployment fails if the
+  native addon cannot be built — there is no WASM fallback). It also runs
+  `node scripts/build-alkove-node.mjs` (installing Termux `rust` if needed,
+  compiling `alkove-node` from the pinned upstream tag into
+  `native/alkove-node/build/@alkove/node-android-arm64` and staging it beside
+  the installed `alkove` SDK and pruning `alkove/dist/alkove-engine.wasm`; an
+  existing build whose manifest/hash match and which loads under the current
+  Node is reused without recompiling, and only the runtime copy is refreshed)
+  and verifies the compiled loader selects the native backend with
+  `node scripts/verify-alkove-native.mjs`. Deployed config sets
+  `vad.location: server`,
   `uplinkMode: continuous`, `isolation.enabled: true (alkove, server)`,
   semantic/PWA/prewarm/fallback/rate-limit defaults. Verified after deploy:
   `/api/health` OK, `/api/voice/status` reports server/continuous/PTT/isolation,
   native worker test detects speech start/end with 0 native frames errors.
-- **Windows:** local gateway restarted from the new worktree build; config has
-  the same server VAD + Alkove isolation settings; WASM/no-native fallback is
-  verified by tests/API status. The Tauri shell's WebView media allowlist
+- **Windows / macOS / Linux:** `desktop-release.yml` builds the native Silero
+  addon on each matrix runner before `pnpm build`, verifies that the compiled
+  addon loads and runs one frame (`Verify native Silero VAD addon`), and
+  `bundle-deps.cjs` refuses to package a sidecar without the target platform's
+  addon + ONNX Runtime library. Local desktop builds (`desktop/scripts/build.ps1`)
+  run the same addon build before packaging. Users of the released installers
+  do not need a compiler; developer `pnpm dev` can build the host addon once
+  with `node scripts/build-silero-addon.mjs`; without it voice VAD fails with
+  an explicit error (no WASM fallback).
+  Alkove Focus/voiceprint uses the SDK's prebuilt `@alkove/node-<os>-<arch>`
+  package on desktop and the locally built `@alkove/node-android-arm64` package
+  on Termux; there is no WASM fallback. `desktop/scripts/bundle-deps.cjs` runs
+  `scripts/ensure-alkove-native.mjs` for the target platform, copies only that
+  prebuilt package into the sidecar `node_modules` (reusing pnpm's copy or
+  downloading the pinned tarball when absent), verifies `alkove.node`, and
+  prunes `alkove/dist/alkove-engine.wasm` from the sidecar; the build fails if
+  the target native package is missing. No compilation or npm install is
+  needed on user desktop machines.
+  The Tauri shell's WebView media allowlist
   (`desktop/src-tauri/src/media_permission.rs`) grants microphone/camera only
   to the configured sidecar origin (`http://127.0.0.1:{server_port}` /
   `http://localhost:{server_port}`) and the configured remote gateway origin in
@@ -658,7 +704,7 @@ Revisit when production metrics show the cascade ceiling is the bottleneck.
   chooser / updater / splash origins and unrelated localhost services are
   denied media capture.
 - Commands: `pnpm exec vitest run tests/voice` (195+ server/voice tests incl.
-  server VAD, PTT, semantic detector, fallback, rate limit, metrics, native/WASM
+  server VAD, PTT, semantic detector, fallback, rate limit, metrics, native
   worker, Alkove isolation), `pnpm -C ui exec vitest run src/lib/voice
 src/components/voice`, `pnpm typecheck`, `pnpm typecheck:tests`, `pnpm lint`
   and `pnpm format:check`.

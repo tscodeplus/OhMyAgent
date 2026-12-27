@@ -293,6 +293,17 @@ function Invoke-RootBuild {
         Write-Warn "pnpm install had issues (possibly non-fatal)"
     }
 
+    # Build the native Silero VAD addon before the root build so
+    # copy-silero-addon.js stages it into dist/ and bundle-deps can require it.
+    Write-Step "Building native Silero VAD addon"
+    $nativeR = Invoke-Cmd "node scripts/build-silero-addon.mjs" $RootDir
+    if (-not $nativeR.Success) {
+        Write-Fail "Native Silero VAD addon build failed"
+        Write-Host $nativeR.Output
+        throw "Native Silero VAD addon build failed"
+    }
+    Write-OK "Native Silero VAD addon built"
+
     $tscStart = Get-Date
     $r = Invoke-Cmd "pnpm build" $RootDir
 
@@ -312,6 +323,15 @@ function Invoke-RootBuild {
         Write-Info "This happens when tsc fails before tsc-alias runs. Check build output above for TS errors."
         throw "Root build incomplete: tsc-alias did not run"
     }
+
+    # Verify the compiled native addon loads and runs a frame on this host.
+    $verifyR = Invoke-Cmd "node scripts/verify-silero-native.mjs" $RootDir
+    if (-not $verifyR.Success) {
+        Write-Fail "Native Silero VAD addon verification failed"
+        Write-Host $verifyR.Output
+        throw "Native Silero VAD addon verification failed"
+    }
+    Write-OK "Native Silero VAD addon verified"
 
     $elapsed = [math]::Round(((Get-Date) - $tscStart).TotalSeconds, 1)
     Write-OK "Root build complete (${elapsed}s)"
@@ -579,6 +599,21 @@ if (-not $SkipRootBuild) {
         Set-Content -Path $distPkgJson -Value '{ "type": "module" }'
         Write-OK "Created dist/package.json (type: module for ESM resolution)"
     }
+    # Keep the native addon fresh even when reusing the existing TS build.
+    Write-Step "Building native Silero VAD addon (-SkipRootBuild)"
+    $nativeR = Invoke-Cmd "node scripts/build-silero-addon.mjs" $RootDir
+    if (-not $nativeR.Success) {
+        Write-Fail "Native Silero VAD addon build failed"
+        Write-Host $nativeR.Output
+        throw "Native Silero VAD addon build failed"
+    }
+    $copyNativeR = Invoke-Cmd "node scripts/copy-silero-addon.js" $RootDir
+    if (-not $copyNativeR.Success) {
+        Write-Fail "Native Silero VAD addon staging failed"
+        Write-Host $copyNativeR.Output
+        throw "Native Silero VAD addon staging failed"
+    }
+    Write-OK "Native Silero VAD addon ready in dist/native/silero-vad"
 }
 
 if (-not $SkipWebUI) {

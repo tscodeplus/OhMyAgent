@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build the Termux native ONNX Runtime C++ addon used by the shared Silero VAD
 # worker. Requires: pkg install clang onnxruntime (headers + libonnxruntime.so).
+# Windows/macOS/Linux use scripts/build-silero-addon.mjs instead (downloads the
+# official ONNX Runtime SDK and stages the runtime library next to the addon).
 #
 # The build is incremental: a stamp records the source, this script, the Node
 # ABI, the ONNX Runtime headers/library fingerprint and the compiler. When all

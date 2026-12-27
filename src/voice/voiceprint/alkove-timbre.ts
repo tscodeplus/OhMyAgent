@@ -1,8 +1,9 @@
 /**
  * Alkove Timbre voiceprint embedding + verification for enrollment and gating.
  *
- * Uses the same vendored Alkove WASM engine/model assets as the Focus
- * isolation layer (`loadAlkove` configures engine + focus + cue + timbre once).
+ * Uses the same vendored Alkove model assets as the Focus isolation layer
+ * (`loadAlkove` configures the required native addon plus focus + cue +
+ * timbre once).
  * Nothing here downloads from Hugging Face or ships a second speaker model:
  * `alkove-timbre-1.alk` is already loaded for Focus.
  */

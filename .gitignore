@@ -29,5 +29,7 @@ skills/.pi/
 skills/phone-use/
 .dev-log
 
-# Native Silero VAD addon build output (built per host, not committed)
+# Native Silero VAD addon build output/cache (built per host, not committed)
 /native/silero-vad/build/
+/native/silero-vad/.cache/
+/native/alkove-node/

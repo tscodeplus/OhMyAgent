@@ -44,13 +44,16 @@ before relying on it.
 
 ```bash
 pkg update && pkg upgrade -y
-pkg install git nodejs-lts python clang make termux-api termux-services -y
+pkg install git nodejs-lts python clang make rust termux-api termux-services -y
 node -v        # must be >= 22
 ```
 
 - `python`, `clang`, `make` are needed to build the native dependencies
-  (`better-sqlite3`, `sqlite-vec`; `sharp` for image handling). `install.sh`
-  installs the same set for Termux.
+  (`better-sqlite3`, `sqlite-vec`; `sharp` for image handling). `rust` builds
+  the Termux-native Alkove Node addon (`scripts/build-alkove-node.mjs`, using
+  Termux rustc's `aarch64-linux-android` host target); `scripts/deploy-termux.sh`
+  installs it automatically if missing. `install.sh` installs the same base
+  toolchain for Termux.
 - `termux-services` provides `sv` / `SVDIR`, which the service installer depends
   on (`src/cli/commands/service.ts` checks for `sv` first).
 - `termux-api` provides `termux-wake-lock`, which the generated runit script

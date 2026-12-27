@@ -39,8 +39,8 @@ function resolveWorkerEntrypoint(): URL {
   // A compiled build ships worker.js next to this file. In tsx dev there is
   // no .js file in src/, so use the tiny loader that imports the TS worker
   // through tsx. Keeping VAD off the gateway's event loop matters: the
-  // in-process WASM fallback competes with target-speaker isolation and can
-  // fall behind realtime audio during dev calls.
+  // in-process fallback competes with target-speaker isolation and can fall
+  // behind realtime audio during dev calls.
   const compiled = new URL('./worker.js', import.meta.url);
   if (existsSync(fileURLToPath(compiled))) return compiled;
   const devLoader = new URL('./worker-loader.mjs', import.meta.url);
@@ -131,10 +131,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       );
     });
     this.initPromise = (async () => {
-      await this.request('init', {
-        modelPath,
-        ...(this.options.forceBackend ? { forceBackend: this.options.forceBackend } : {}),
-      });
+      await this.request('init', { modelPath });
     })();
     try {
       await this.initPromise;
@@ -186,7 +183,6 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       this.embeddedEnginePath = modelPath;
       this.embeddedEnginePromise = createSileroEngine({
         modelPath,
-        ...(this.options.forceBackend ? { forceBackend: this.options.forceBackend } : {}),
         ...(this.logger ? { logger: this.logger } : {}),
       });
     }
@@ -233,7 +229,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
         await this.request('create', { callId, config: opts.config });
         return new RemoteVadSession(this, callId, opts.config, modelPath);
       } catch (err) {
-        this.logger?.warn?.('Voice VAD worker failed; using in-process WASM/native fallback', {
+        this.logger?.warn?.('Voice VAD worker failed; using in-process native fallback', {
           error: errorMessage(err),
         });
         this.workerDisabled = true;
@@ -263,7 +259,7 @@ class ServerVadWorkerClientImpl implements ServerVadWorkerClient {
       });
       this.workerDisabled = true;
       // Warm the in-process Silero engine at boot too. Without this the first
-      // voice call pays the ONNX/WASM model load (often >1s) after the user
+      // voice call pays the native ONNX model load (often >1s) after the user
       // clicks the call button when the worker cannot start (e.g. bundled
       // runtime without the dev loader).
       try {

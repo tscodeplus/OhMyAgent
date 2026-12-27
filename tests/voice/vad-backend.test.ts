@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createSileroEngine,
@@ -166,63 +165,39 @@ describe('Silero VAD backend selection', () => {
     expect(prob).toBeCloseTo(0.33, 6);
   });
 
-  it('falls back to WASM when both native backends are absent or unusable', async () => {
-    const modelPath = path.resolve(process.cwd(), 'assets', 'voice', 'silero_vad_v6.onnx');
-    const warnings: string[] = [];
-    const engine = await createSileroEngine({
-      modelPath,
-      logger: { warn: (message) => warnings.push(message) },
-      loaders: {
-        loadNativeAddon: () => null,
-        importOnnxRuntimeNode: async () => {
-          throw new Error("Cannot find package 'onnxruntime-node'");
-        },
-      },
-    });
-    expect(engine.backend).toBe('wasm');
-    const state = new Float32Array(256);
-    const prob = await engine.runFrame(new Float32Array(VAD_FRAME_SAMPLES + 64), state, 16000);
-    expect(prob).toBeGreaterThanOrEqual(0);
-    expect(prob).toBeLessThanOrEqual(1);
-    await engine.close();
-  }, 20_000);
-
-  it('skips both native loaders when WASM is forced', async () => {
-    const modelPath = path.resolve(process.cwd(), 'assets', 'voice', 'silero_vad_v6.onnx');
+  it('throws when neither the native addon nor onnxruntime-node is available', async () => {
     const loadNativeAddon = vi.fn(() => null);
     const importOnnxRuntimeNode = vi.fn(async () => {
-      throw new Error('should not load');
+      throw new Error("Cannot find package 'onnxruntime-node'");
     });
-    const engine = await createSileroEngine({
-      modelPath,
-      forceBackend: 'wasm',
-      loaders: { loadNativeAddon, importOnnxRuntimeNode },
-    });
-    expect(engine.backend).toBe('wasm');
-    expect(loadNativeAddon).not.toHaveBeenCalled();
-    expect(importOnnxRuntimeNode).not.toHaveBeenCalled();
-    await engine.close();
-  }, 20_000);
+    await expect(
+      createSileroEngine({
+        modelPath: 'silero_vad_v6.onnx',
+        loaders: { loadNativeAddon, importOnnxRuntimeNode },
+      }),
+    ).rejects.toThrow(/native Silero VAD engine unavailable/);
+    expect(loadNativeAddon).toHaveBeenCalledTimes(1);
+    expect(importOnnxRuntimeNode).toHaveBeenCalledTimes(1);
+  });
 
-  it('falls back to WASM when onnxruntime-node is present but session init fails', async () => {
-    const modelPath = path.resolve(process.cwd(), 'assets', 'voice', 'silero_vad_v6.onnx');
+  it('throws when onnxruntime-node is present but session init fails', async () => {
     const warnings: string[] = [];
     const fake = makeFakeNodeModule();
     fake.module.InferenceSession.create.mockRejectedValueOnce(new Error('ep unavailable'));
-    const engine = await createSileroEngine({
-      modelPath,
-      logger: { warn: (message) => warnings.push(message) },
-      loaders: {
-        loadNativeAddon: () => null,
-        importOnnxRuntimeNode: async () => fake.module,
-      },
-    });
-    expect(engine.backend).toBe('wasm');
+    await expect(
+      createSileroEngine({
+        modelPath: 'silero_vad_v6.onnx',
+        logger: { warn: (message) => warnings.push(message) },
+        loaders: {
+          loadNativeAddon: () => null,
+          importOnnxRuntimeNode: async () => fake.module,
+        },
+      }),
+    ).rejects.toThrow(/native Silero VAD engine unavailable/);
     expect(
       warnings.some((message) =>
         message.includes('onnxruntime-node Silero VAD engine init failed'),
       ),
     ).toBe(true);
-    await engine.close();
-  }, 20_000);
+  });
 });

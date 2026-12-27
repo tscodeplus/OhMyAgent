@@ -15,7 +15,7 @@ function tone(seconds: number, freq = 180): Float32Array {
   return out;
 }
 
-describe('Alkove Timbre voiceprint embedding (vendored WASM)', () => {
+describe('Alkove Timbre voiceprint embedding (native addon)', () => {
   it('embeds 16 kHz PCM into a valid VoiceprintJSON and verifies the same audio', async () => {
     const pcm = float32ToPcm16le(tone(3));
     const { print, seconds } = await embedVoiceprintFromPcm16le(pcm, 16000);

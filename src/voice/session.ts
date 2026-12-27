@@ -1049,8 +1049,8 @@ export class VoiceCallSession {
       const settled = push.finally(() => {
         this.vadBacklog = Math.max(0, this.vadBacklog - 1);
       });
-      // In-process WASM VAD runs on the event-loop thread. A queued chain of
-      // promises resolving through WASM inference can starve timers and I/O
+      // In-process async VAD runs on the event-loop thread. A queued chain of
+      // promises resolving through async inference can starve timers and I/O
       // (including the semantic endpoint timer and provider responses); yield
       // to a macrotask between chunks so timers and sockets keep progressing.
       // Remote worker requests already yield via IPC — an extra setImmediate

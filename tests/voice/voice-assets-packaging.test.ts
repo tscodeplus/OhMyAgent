@@ -10,7 +10,6 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const VOICE_ASSETS = [
   'silero_vad_v6.onnx',
   'NOTICE.md',
-  'alkove/alkove-engine.wasm',
   'alkove/alkove-focus-1.alk',
   'alkove/alkove-cue-1.alk',
   'alkove/alkove-timbre-1.alk',
@@ -51,6 +50,7 @@ describe('voice asset packaging', () => {
     for (const rel of VOICE_ASSETS) {
       expect(existsSync(join(dest, rel))).toBe(true);
     }
+    expect(existsSync(join(dest, 'alkove', 'alkove-engine.wasm'))).toBe(false);
     const srcModel = readFileSync(join(REPO_ROOT, 'assets', 'voice', 'silero_vad_v6.onnx'));
     expect(readFileSync(join(dest, 'silero_vad_v6.onnx')).equals(srcModel)).toBe(true);
   });

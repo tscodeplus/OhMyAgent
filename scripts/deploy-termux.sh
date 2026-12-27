@@ -976,14 +976,20 @@ package_source() {
   info "Packaging project source (respecting .gitignore)..."
   cd "$PROJECT_DIR"
 
-  # Collect git-aware file list (respects .gitignore + .git/info/exclude)
+  # Collect git-aware file list (respects .gitignore + .git/info/exclude).
+  # Tracked files deleted from the working tree (e.g. a removed asset before
+  # the deletion is committed) are still listed by `git ls-files --cached`;
+  # drop paths that no longer exist so tar does not fail the deploy.
   local filelist
   filelist=$(mktemp)
   {
-    # Tracked files
-    git ls-files -z --cached
-    # Untracked files not ignored
-    git ls-files -z --others --exclude-standard
+    # Tracked files still present, plus untracked files not ignored
+    {
+      git ls-files -z --cached
+      git ls-files -z --others --exclude-standard
+    } | while IFS= read -r -d '' path; do
+      if [ -e "$path" ] || [ -L "$path" ]; then printf '%s\0' "$path"; fi
+    done
   } > "$filelist"
 
   # Package file list + .git directory (needed for git pull on remote). In a git
@@ -1070,6 +1076,9 @@ echo "[2/7] Extracting source..."
 # once ui got noUncheckedIndexedAccess). ui/node_modules is kept: it is not in
 # the tarball and is reinstalled separately.
 rm -rf dist src extensions ui/src ui/public ui/tsconfig.tsbuildinfo
+# Removed upstream assets must not linger from the previous release (the
+# extraction only overwrites files present in the tarball).
+rm -f assets/voice/alkove/alkove-engine.wasm
 tar xzf ~/ohmyagent-deploy.tar.gz
 rm ~/ohmyagent-deploy.tar.gz
 
@@ -1078,7 +1087,7 @@ rm ~/ohmyagent-deploy.tar.gz
 # `env: 'node\r'` — the operator then has no way to restart the service. Only the
 # files where it matters (shebangs and shell scripts) are normalised; normalising
 # all of src/ on a phone costs minutes.
-for f in bin/cli.js scripts/*.js *.sh scripts/*.sh; do
+for f in bin/cli.js scripts/*.js scripts/*.mjs *.sh scripts/*.sh; do
   [ -f "$f" ] && sed -i 's/\r$//' "$f"
 done
 
@@ -1185,21 +1194,51 @@ else
   echo "  better-sqlite3 built OK"
 fi
 
-# Step 4b: Build the Termux-native Silero VAD addon (falls back to WASM if
-# the system onnxruntime package/compiler is unavailable).
-echo "[4b/7] Checking Silero native VAD addon..."
+# Step 4b: Build the Termux-native Silero VAD addon (required; no WASM fallback).
+echo "[4b/7] Building Silero native VAD addon..."
 if [ ! -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
   pkg install -y onnxruntime >/dev/null 2>&1 || true
 fi
-if [ -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
-  if bash scripts/build-silero-addon.sh; then
-    echo "  native Silero addon ready"
-  else
-    echo "  native Silero addon build failed (optional; WASM fallback will be used)"
-  fi
-else
-  echo "  onnxruntime dev headers unavailable (optional; WASM fallback will be used)"
+if [ ! -f "$PREFIX/include/onnxruntime/onnxruntime_cxx_api.h" ]; then
+  echo "  onnxruntime dev headers unavailable — native Silero VAD addon is required"
+  exit 1
 fi
+if ! bash scripts/build-silero-addon.sh; then
+  echo "  native Silero addon build failed — native Silero VAD addon is required"
+  exit 1
+fi
+if [ ! -f native/silero-vad/build/silero_addon.node ]; then
+  echo "  native Silero addon output missing after build"
+  exit 1
+fi
+echo "  native Silero addon ready"
+
+# Step 4c: Build the Termux-native Alkove Node addon (required; no WASM fallback
+# is selected while the native package is installed). The upstream alkove SDK
+# has no Android npm package, so compile alkove-node from the pinned Rust
+# source on the device and stage @alkove/node-android-arm64 next to it. The
+# script skips compilation when a valid compiled package already exists in
+# native/alkove-node/build (manifest/hash match and it loads under this Node)
+# and only refreshes the runtime copy. The source/target cache under
+# native/alkove-node/.cache survives deploys.
+echo "[4c/7] Building Alkove native addon..."
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "  cargo unavailable; installing rust..."
+  pkg install -y rust >/dev/null 2>&1 || true
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "  rust/cargo unavailable — native Alkove addon is required"
+  exit 1
+fi
+if ! node scripts/build-alkove-node.mjs; then
+  echo "  native Alkove addon build failed — native Alkove is required"
+  exit 1
+fi
+if [ ! -f native/alkove-node/build/@alkove/node-android-arm64/alkove.node ]; then
+  echo "  native Alkove addon output missing after build"
+  exit 1
+fi
+echo "  native Alkove addon ready"
 
 # Step 6: Compile TypeScript + copy locales + copy extension resources
 echo "[5/7] Compiling TypeScript..."
@@ -1214,6 +1253,12 @@ if [ ! -f dist/src/index.js ]; then
   exit 1
 fi
 echo "  Build OK: dist/src/index.js exists"
+
+# Verify the compiled Alkove loader resolves the native addon (not WASM).
+if ! node scripts/verify-alkove-native.mjs; then
+  echo "ERROR: native Alkove addon verification failed"
+  exit 1
+fi
 
 # Step 7: Build WebUI (ui/dist)
 echo "[6/7] Building WebUI frontend..."

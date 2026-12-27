@@ -1,6 +1,7 @@
 /**
  * Voiceprint embedding/verify benchmark for the on-device Alkove Timbre model
- * (already vendored in `assets/voice/alkove/`, WASM on Termux/Node).
+ * (already vendored in `assets/voice/alkove/`; requires the native addon, no
+ * WASM fallback).
  *
  * Measures:
  *   - WAV decode + 16 kHz mono normalization

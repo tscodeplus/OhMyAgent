@@ -1,7 +1,9 @@
-// Minimal N-API addon around the Termux system ONNX Runtime C++ API.
-// Build: scripts/build-silero-addon.sh (clang++ on Termux, linking
-// libonnxruntime from the `onnxruntime` apt package). The JS runner falls back
-// to onnxruntime-web WASM when this addon is absent.
+// Minimal N-API addon around the ONNX Runtime C++ API.
+// Build: scripts/build-silero-addon.sh on Termux (system onnxruntime package)
+// or scripts/build-silero-addon.mjs on Windows/macOS/Linux (downloads the
+// official ONNX Runtime SDK into native/silero-vad/.cache). The JS runner can
+// fall back to the optional onnxruntime-node native package; there is no WASM
+// fallback.
 #include <node_api.h>
 #include <onnxruntime_cxx_api.h>
 
@@ -12,7 +14,36 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
+
+#ifdef _WIN32
+std::wstring to_ort_path(const std::string& path) {
+  if (path.empty()) return std::wstring();
+  const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                      static_cast<int>(path.size()), nullptr, 0);
+  if (size <= 0) throw std::runtime_error("modelPath is not valid UTF-8");
+  std::wstring wide(static_cast<size_t>(size), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                          static_cast<int>(path.size()), wide.data(), size) != size) {
+    throw std::runtime_error("failed to convert modelPath to UTF-16");
+  }
+  return wide;
+}
+#else
+std::string to_ort_path(const std::string& path) {
+  return path;
+}
+#endif
 
 struct Engine {
   Ort::Env env;
@@ -25,7 +56,8 @@ struct Engine {
     options.SetIntraOpNumThreads(1);
     options.SetInterOpNumThreads(1);
     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-    session = std::make_unique<Ort::Session>(env, model_path, options);
+    const auto ort_path = to_ort_path(model_path);
+    session = std::make_unique<Ort::Session>(env, ort_path.c_str(), options);
     memory_info = std::make_unique<Ort::MemoryInfo>(
         Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault));
   }

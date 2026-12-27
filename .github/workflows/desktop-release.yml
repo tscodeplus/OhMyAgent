@@ -32,6 +32,7 @@ permissions:
 
 env:
   OMA_TARGET_PLATFORM_PLACEHOLDER: ''
+  SILERO_ORT_VERSION: '1.22.0'
 
 jobs:
   # ------------------------------------------------------------------
@@ -218,11 +219,23 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache native Silero build deps
+        uses: actions/cache@v5
+        with:
+          path: native/silero-vad/.cache
+          key: silero-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/silero-vad/silero_addon.cpp', 'scripts/build-silero-addon.mjs', 'desktop/.node-version') }}-${{ env.SILERO_ORT_VERSION }}
+
+      - name: Build native Silero VAD addon
+        run: node scripts/build-silero-addon.mjs
+
       - name: Build WebUI
         run: cd ui && pnpm install --frozen-lockfile && pnpm build
 
       - name: Build server (root TS)
         run: pnpm build
+
+      - name: Verify native Silero VAD addon
+        run: node scripts/verify-silero-native.mjs
 
       # bundle-deps / fetch-node default to win32-x64 (the host platform);
       # the matrix platform must be passed via env (a VAR=value prefix is

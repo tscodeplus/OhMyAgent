@@ -2,12 +2,16 @@
  * Alkove Focus target-speaker isolation provider (Apache-2.0).
  *
  * Runs the near-microphone Focus + Cue models on the gateway before VAD/STT.
- * On Termux the bundled WASM engine is used; on desktop an optional native
- * addon may be picked up by the SDK when present. Models are vendored under
+ * Only the native N-API addon (`@alkove/node-<platform>-<arch>`) is supported;
+ * there is no WASM fallback. Termux builds and stages
+ * `@alkove/node-android-arm64` from the upstream Rust source via
+ * `scripts/build-alkove-node.mjs`; desktop packages stage the prebuilt package
+ * via `scripts/ensure-alkove-native.mjs`. Models are vendored under
  * `assets/voice/alkove/` so production never downloads from Hugging Face.
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -106,10 +110,14 @@ interface AlkoveModule {
 
 interface AlkoveModelAssets {
   dir: string;
-  engine: Buffer;
   focus: Buffer;
   cue: Buffer;
   timbre: Buffer;
+}
+
+interface AlkoveNativePackage {
+  name: string;
+  version: string;
 }
 
 function moduleRoots(): string[] {
@@ -141,7 +149,7 @@ function resolveAssetsDir(): string {
   }
   throw new Error(
     'Alkove isolation models not found under assets/voice/alkove (expected alkove-focus-1.alk, ' +
-      'alkove-cue-1.alk, alkove-timbre-1.alk, alkove-engine.wasm)',
+      'alkove-cue-1.alk, alkove-timbre-1.alk)',
   );
 }
 
@@ -154,34 +162,94 @@ function loadModelAssets(): AlkoveModelAssets {
   };
   return {
     dir,
-    engine: read('alkove-engine.wasm'),
     focus: read('alkove-focus-1.alk'),
     cue: read('alkove-cue-1.alk'),
     timbre: read('alkove-timbre-1.alk'),
   };
 }
 
+function alkoveNativePackageName(): string {
+  let libcSuffix = '';
+  if (process.platform === 'linux') {
+    const report = process.report?.getReport?.() as
+      { header?: { glibcVersionRuntime?: string } } | undefined;
+    libcSuffix = report?.header?.glibcVersionRuntime ? '-gnu' : '-musl';
+  }
+  return `@alkove/node-${process.platform}-${process.arch}${libcSuffix}`;
+}
+
+/**
+ * Mirror the Alkove SDK's native package lookup. The SDK checks the package
+ * version and then requires `@alkove/node-<platform>-<arch>[-gnu|-musl]`;
+ * requiring it here both verifies the binary loads and lets the caller report
+ * which backend will actually run.
+ */
+function findAlkoveNativePackage(): AlkoveNativePackage | null {
+  try {
+    const name = alkoveNativePackageName();
+    const rootRequire = createRequire(import.meta.url);
+    const entry = rootRequire.resolve('alkove');
+    let alkoveDir = path.dirname(entry);
+    let alkovePkgPath = path.join(alkoveDir, 'package.json');
+    for (let depth = 0; depth < 4 && !fs.existsSync(alkovePkgPath); depth++) {
+      alkoveDir = path.dirname(alkoveDir);
+      alkovePkgPath = path.join(alkoveDir, 'package.json');
+    }
+    if (!fs.existsSync(alkovePkgPath)) return null;
+    const alkovePkg = JSON.parse(fs.readFileSync(alkovePkgPath, 'utf8')) as {
+      name?: string;
+      version?: string;
+    };
+    if (alkovePkg.name !== 'alkove' || !alkovePkg.version) return null;
+
+    const alkoveRequire = createRequire(alkovePkgPath);
+    const nativePkgPath = alkoveRequire.resolve(`${name}/package.json`);
+    const nativePkg = JSON.parse(fs.readFileSync(nativePkgPath, 'utf8')) as {
+      version?: string;
+    };
+    if (nativePkg.version !== alkovePkg.version) return null;
+    alkoveRequire(name);
+    return { name, version: nativePkg.version };
+  } catch {
+    return null;
+  }
+}
+
 let alkoveConfigured: Promise<AlkoveModule> | undefined;
 
 /**
- * Lazily import `alkove` and configure the vendored WASM engine + model
- * assets. Shared by Focus isolation and Timbre voiceprint enrollment/verify so
- * the assets are configured exactly once.
+ * Lazily import `alkove` and configure the vendored model assets. Requires the
+ * native addon: no WASM fallback exists. Shared by Focus isolation and Timbre
+ * voiceprint enrollment/verify so the assets are configured exactly once.
  */
 export async function loadAlkove(logger?: VoiceLogger): Promise<AlkoveModule> {
   if (!alkoveConfigured) {
     alkoveConfigured = (async () => {
       const imported = (await import('alkove')) as unknown as AlkoveModule;
+      const native = findAlkoveNativePackage();
+      if (!native) {
+        const expected = alkoveNativePackageName();
+        throw new Error(
+          `Alkove native addon is required but ${expected} could not be loaded on ` +
+            `${process.platform}-${process.arch}; there is no WASM fallback. ` +
+            'Desktop builds stage it with scripts/ensure-alkove-native.mjs; ' +
+            'Termux builds it with scripts/build-alkove-node.mjs.',
+        );
+      }
       const assets = loadModelAssets();
       imported.Alkove.configure({
         models: {
-          engine: new Uint8Array(assets.engine),
           focus: new Uint8Array(assets.focus),
           cue: new Uint8Array(assets.cue),
           timbre: new Uint8Array(assets.timbre),
         },
       });
-      logger?.info?.('Alkove Focus isolation assets configured', { dir: assets.dir });
+      logger?.info?.('Alkove Focus isolation assets configured', {
+        dir: assets.dir,
+        backend: 'native',
+        nativePackage: native.name,
+        nativeVersion: native.version,
+      });
       return imported;
     })();
     try {
