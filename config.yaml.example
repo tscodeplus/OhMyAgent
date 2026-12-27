@@ -758,7 +758,7 @@ channels:
 #   uplinkMode: continuous          # server VAD requires continuous upload; gated = local RMS (server + gated is rejected)
 #   vad:
 #     location: server              # server | client (client keeps the legacy RMS gate; server requires uplinkMode: continuous)
-#     provider: silero              # silero (Termux native onnxruntime; optional onnxruntime-node on Windows/desktop; WASM fallback)
+#     provider: silero              # silero (native addon built on Termux / desktop / CI)
 #     model: silero_vad_v6.onnx
 #     threshold: 0.5
 #     exitThreshold: 0.35
