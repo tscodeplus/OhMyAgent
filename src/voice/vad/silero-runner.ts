@@ -53,9 +53,25 @@ export interface SileroEngineOptions {
   loaders?: SileroRuntimeLoaders;
 }
 
-function loadNativeAddon(logger?: VadLogger): NativeAddon | null {
+interface AddonLoadAttempt {
+  addon: NativeAddon | null;
+  reason: string;
+}
+
+/**
+ * Require the native addon and report WHY it did not load. The reason is
+ * carried into the final "engine unavailable" error so a failure names the
+ * path and the dlopen/require error instead of only the build instructions —
+ * on macOS/Linux a missing rpath looks identical to a missing addon.
+ */
+function loadNativeAddonAttempt(logger?: VadLogger): AddonLoadAttempt {
   const addonPath = resolveVadAddonPath();
-  if (!addonPath) return null;
+  if (!addonPath) {
+    return {
+      addon: null,
+      reason: 'addon file not found (node scripts/build-silero-addon.mjs)',
+    };
+  }
   try {
     // Windows resolves onnxruntime.dll next to the .node through PATH.
     if (process.platform === 'win32') {
@@ -70,15 +86,16 @@ function loadNativeAddon(logger?: VadLogger): NativeAddon | null {
     const loaded = require(addonPath) as Partial<NativeAddon>;
     if (typeof loaded.createEngine !== 'function' || typeof loaded.runFrame !== 'function') {
       logger?.warn?.('native Silero VAD addon is missing exports — skipping addon', { addonPath });
-      return null;
+      return { addon: null, reason: `${addonPath}: missing createEngine/runFrame exports` };
     }
-    return loaded as NativeAddon;
+    return { addon: loaded as NativeAddon, reason: '' };
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     logger?.warn?.('native Silero VAD addon unavailable — skipping addon', {
       addonPath,
-      error: err instanceof Error ? err.message : String(err),
+      error: message,
     });
-    return null;
+    return { addon: null, reason: `${addonPath}: ${message}` };
   }
 }
 
@@ -106,6 +123,7 @@ async function createOnnxNodeEngine(
   modelPath: string,
   logger?: VadLogger,
   importModule: () => Promise<unknown> = importOnnxRuntimeNode,
+  reasons?: string[],
 ): Promise<SileroEngine | null> {
   let ort: OnnxNodeModule;
   try {
@@ -113,13 +131,14 @@ async function createOnnxNodeEngine(
     const candidate = nodeModuleCandidate(imported);
     if (!candidate) {
       logger?.warn?.('optional onnxruntime-node missing exports');
+      reasons?.push('onnxruntime-node: module has no InferenceSession/Tensor exports');
       return null;
     }
     ort = candidate;
   } catch (err) {
-    logger?.debug?.('optional onnxruntime-node unavailable', {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    const message = err instanceof Error ? err.message : String(err);
+    logger?.debug?.('optional onnxruntime-node unavailable', { error: message });
+    reasons?.push(`onnxruntime-node: ${message}`);
     return null;
   }
   try {
@@ -157,9 +176,9 @@ async function createOnnxNodeEngine(
       },
     };
   } catch (err) {
-    logger?.warn?.('onnxruntime-node Silero VAD engine init failed', {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    const message = err instanceof Error ? err.message : String(err);
+    logger?.warn?.('onnxruntime-node Silero VAD engine init failed', { error: message });
+    reasons?.push(`onnxruntime-node init: ${message}`);
     return null;
   }
 }
@@ -169,7 +188,16 @@ export async function createSileroEngine(options: SileroEngineOptions): Promise<
   const logger = adaptVoiceLogger(options.logger);
   // Native addon is first-class (Termux + desktop prebuilt); optional
   // onnxruntime-node is the only remaining native fallback when installed.
-  const addon = (loaders?.loadNativeAddon ?? loadNativeAddon)(logger);
+  const reasons: string[] = [];
+  let addon: NativeAddon | null;
+  if (loaders?.loadNativeAddon) {
+    addon = loaders.loadNativeAddon(logger);
+    if (!addon) reasons.push('native addon: injected loader returned null');
+  } else {
+    const attempt = loadNativeAddonAttempt(logger);
+    addon = attempt.addon;
+    if (!addon) reasons.push(`native addon: ${attempt.reason}`);
+  }
   if (addon) {
     try {
       const engine = addon.createEngine(modelPath);
@@ -192,17 +220,25 @@ export async function createSileroEngine(options: SileroEngineOptions): Promise<
         },
       };
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       logger?.warn?.('native Silero VAD engine init failed — trying onnxruntime-node', {
-        error: err instanceof Error ? err.message : String(err),
+        error: message,
       });
+      reasons.push(`native addon init: ${message}`);
     }
   }
-  const nodeEngine = await createOnnxNodeEngine(modelPath, logger, loaders?.importOnnxRuntimeNode);
+  const nodeEngine = await createOnnxNodeEngine(
+    modelPath,
+    logger,
+    loaders?.importOnnxRuntimeNode,
+    reasons,
+  );
   if (nodeEngine) return nodeEngine;
   throw new Error(
     'native Silero VAD engine unavailable: build the native addon ' +
       '(node scripts/build-silero-addon.mjs on desktop, scripts/build-silero-addon.sh on Termux) ' +
-      'or install onnxruntime-node',
+      'or install onnxruntime-node' +
+      (reasons.length > 0 ? ` — ${reasons.join('; ')}` : ''),
   );
 }
 

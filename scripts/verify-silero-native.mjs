@@ -24,8 +24,17 @@ if (!fs.existsSync(modelPath)) {
   throw new Error(`Silero model not found: ${modelPath}`);
 }
 
+// Surface the loader's own diagnostics: on macOS/Linux a missing rpath and a
+// missing addon both look like "engine unavailable" without them.
+const logger = {
+  debug: (msg, meta) => console.error(`[verify-silero:debug] ${msg}`, meta ?? ''),
+  info: (msg, meta) => console.error(`[verify-silero:info] ${msg}`, meta ?? ''),
+  warn: (msg, meta) => console.error(`[verify-silero:warn] ${msg}`, meta ?? ''),
+  error: (msg, meta) => console.error(`[verify-silero:error] ${msg}`, meta ?? ''),
+};
+
 const { createSileroEngine } = await import(pathToFileURL(runnerPath).href);
-const engine = await createSileroEngine({ modelPath });
+const engine = await createSileroEngine({ modelPath, logger });
 try {
   if (engine.backend !== 'native') {
     throw new Error(

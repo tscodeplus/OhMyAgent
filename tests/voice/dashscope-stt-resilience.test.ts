@@ -254,7 +254,12 @@ describe('DashScope realtime STT finish-timeout and early-open behavior', () => 
       expect(finals).toEqual(['']);
       expect(state.binaries).toBe(1);
       expect(state.finishTasks).toBe(1);
-      expect(state.events).toEqual(['run-task', 'binary', 'finish-task']);
+      // The final settles the utterance in order; the adapter then pre-opens a
+      // warm task for the next one, which may land before this assertion on a
+      // slower runner.
+      expect(state.events.slice(0, 3)).toEqual(['run-task', 'binary', 'finish-task']);
+      expect(state.events.slice(3).every((event) => event === 'run-task')).toBe(true);
+      expect(state.runTasks).toBeLessThanOrEqual(2);
       expect(errors).toEqual([]);
     } finally {
       await session.close();

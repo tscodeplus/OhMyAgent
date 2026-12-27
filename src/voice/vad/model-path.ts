@@ -57,7 +57,11 @@ export function resolveVadAddonPath(): string | undefined {
   const candidates = [
     env,
     ...moduleRoots().flatMap((root) => [
+      // Dev/CI: the build script's own output directory.
       path.resolve(root, 'native', 'silero-vad', 'build', 'silero_addon.node'),
+      // Staged by copy-silero-addon (pnpm build) for the desktop bundle.
+      path.resolve(root, 'dist', 'native', 'silero-vad', 'silero_addon.node'),
+      // Packaged sidecar layout: <dist>/native/silero-vad/silero_addon.node.
       path.resolve(root, 'native', 'silero-vad', 'silero_addon.node'),
     ]),
   ];
