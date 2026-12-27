@@ -9,7 +9,6 @@ import { basetenProvider } from "./baseten.js";
 import { cerebrasProvider } from "./cerebras.js";
 import { cloudflareAIGatewayProvider } from "./cloudflare-ai-gateway.js";
 import { cloudflareWorkersAIProvider } from "./cloudflare-workers-ai.js";
-import modelDataManifest from "./data/.manifest.json" with { type: "json" };
 import { deepseekProvider } from "./deepseek.js";
 import { fireworksProvider } from "./fireworks.js";
 import { githubCopilotProvider } from "./github-copilot.js";
@@ -48,6 +47,7 @@ import { zaiProvider } from "./zai.js";
 import { zaiCodingCnProvider } from "./zai-coding-cn.js";
 
 export { googleAiUltraProvider, radiusProvider };
+export { getBuiltinModelDataGeneratedAt } from "./model-data-generated-at.js";
 
 /** Providers present in the generated catalog. `KnownProvider` additionally
  * includes purely dynamic providers (e.g. "radius") that have no static
@@ -95,12 +95,6 @@ export function getBuiltinClassifierModel<
 
 export function getBuiltinProviders(): BuiltinProvider[] {
 	return Object.keys(MODELS) as BuiltinProvider[];
-}
-
-/** Generation timestamp shared by all built-in provider catalogs. */
-export function getBuiltinModelDataGeneratedAt(): number | undefined {
-	const generatedAt = Date.parse(modelDataManifest.generatedAt);
-	return Number.isNaN(generatedAt) ? undefined : generatedAt;
 }
 
 export function getBuiltinModels<TProvider extends BuiltinProvider>(

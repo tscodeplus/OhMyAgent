@@ -170,7 +170,7 @@ surface — if this event goes missing after an upgrade, long provider outages l
    ```bash
    grep -rc "OhMyAgent" src/pi-mono --include="*.ts" | grep -v ':0$'
    ```
-   — the file list must match the inventory above (v1.10.0: 5 files / 43 markers).
+   — the file list must match the inventory above (v1.12.0: 5 files / 43 markers).
 4. Build, then run the loop-behaviour tests specifically:
    ```bash
    pnpm build && npx vitest run tests/agent
@@ -185,6 +185,18 @@ rewrites `.ts` import specifiers to `.js`. Normalize both sides first (strip the
 leaves the handful of files with real local edits.
 
 ## Version-specific notes
+
+- **v1.12.0** — `ai` adds classifier/image model registries (`classifier-api-registry.ts`,
+  `providers/classifiers/`), Google thinking/version compat flags, provider capability lists,
+  OAuth redirect protocol types, and renames `api/strict-tool-limits.ts` to
+  `api/strict-tool-rejections.ts`; `auth/oauth/callback-server.ts` now calls
+  `Promise.withResolvers()` so `tsconfig.json` targets **ES2024**. `agent` adds the optional
+  `missingToolError` hook (merged with local patches) and `pi-agent-core` to the default
+  identity client token. `pi-mcp` adds an injectable `fetch` to OAuth sign-in/refresh and
+  loads `node:http` via `createRequire`. Re-sync `providers/data` from
+  `@earendil-works/pi-ai@1.12.0` (29 JSONs + `.manifest.json` changed, 44 files total);
+  Radius OAuth stays in the local `utils/oauth` compatibility layer. No new subpaths or
+  npm dependency bumps for the vendored packages; the `semver` bump is `coding-agent` only.
 
 - **v1.10.0** — `ai` adds the optional `AnthropicMessagesSettings` /
   `claudeCodeToolNames` switch (default `true` for OAuth: tool names are mapped to Claude

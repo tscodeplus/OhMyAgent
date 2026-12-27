@@ -2,7 +2,8 @@
  * Temporary compatibility entrypoint preserving the old global pi-ai API
  * surface: api-dispatch `stream()`/`complete()` with env API key injection,
  * the api-registry, generated catalog reads (`getModel`/`getModels`/
- * `getProviders`), per-API lazy stream wrappers, and image generation.
+ * `getProviders`), per-API lazy stream wrappers, image generation, and the
+ * image and classifier api registries.
  *
  * Existing apps switch imports from "@earendil-works/pi-ai" to
  * "@earendil-works/pi-ai/compat" unchanged; new code uses `createModels()`
@@ -21,12 +22,14 @@ export * from "./api/openai-codex-responses.lazy.js";
 export * from "./api/openai-completions.lazy.js";
 export * from "./api/openai-responses.lazy.js";
 export * from "./api/pi-messages.lazy.js";
+export * from "./classifier-api-registry.js";
 export * from "./env-api-keys.js";
 export * from "./image-models.js";
 export * from "./images.js";
 export * from "./images-api-registry.js";
 export * from "./index.js";
 export * from "./legacy-api-aliases.js";
+export * from "./providers/classifiers/register-builtins.js";
 export * from "./providers/images/register-builtins.js";
 
 import { anthropicMessagesApi } from "./api/anthropic-messages.lazy.js";
