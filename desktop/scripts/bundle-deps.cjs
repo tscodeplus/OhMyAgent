@@ -808,12 +808,29 @@ function main() {
   // copyPrunedServerDist carries them into server-dist. Require the native
   // addon for the target platform/arch instead of silently shipping WASM.
   const SILERO_NATIVE_DIR = path.join(SERVER_DIST, 'native', 'silero-vad');
+  const sileroManifestPath = path.join(SILERO_NATIVE_DIR, 'manifest.json');
+  if (!fs.existsSync(sileroManifestPath)) {
+    log('  ✗ native Silero VAD addon missing from server-dist/native/silero-vad: manifest.json');
+    log('    run `node scripts/build-silero-addon.mjs` at the repo root before `pnpm build`');
+    process.exit(1);
+  }
+  let sileroManifest;
+  try {
+    sileroManifest = JSON.parse(fs.readFileSync(sileroManifestPath, 'utf8'));
+  } catch (err) {
+    log(`  ✗ native Silero addon manifest is unreadable: ${err.message}`);
+    process.exit(1);
+  }
+  // The runtime library is staged under the name the dynamic loader asks for
+  // (SONAME on Linux, install name on macOS), so the manifest decides it.
   const SILERO_RUNTIME_LIB =
-    TARGET_OS === 'win32'
-      ? 'onnxruntime.dll'
-      : TARGET_OS === 'darwin'
-        ? 'libonnxruntime.dylib'
-        : 'libonnxruntime.so';
+    typeof sileroManifest.runtimeLib === 'string' && sileroManifest.runtimeLib
+      ? sileroManifest.runtimeLib
+      : TARGET_OS === 'win32'
+        ? 'onnxruntime.dll'
+        : TARGET_OS === 'darwin'
+          ? 'libonnxruntime.dylib'
+          : 'libonnxruntime.so';
   const requiredSileroFiles = ['silero_addon.node', SILERO_RUNTIME_LIB, 'manifest.json'];
   const missingSileroFiles = requiredSileroFiles.filter(
     (name) => !fs.existsSync(path.join(SILERO_NATIVE_DIR, name)),
@@ -821,15 +838,6 @@ function main() {
   if (missingSileroFiles.length > 0) {
     log(`  ✗ native Silero VAD addon missing from server-dist/native/silero-vad: ${missingSileroFiles.join(', ')}`);
     log('    run `node scripts/build-silero-addon.mjs` at the repo root before `pnpm build`');
-    process.exit(1);
-  }
-  let sileroManifest;
-  try {
-    sileroManifest = JSON.parse(
-      fs.readFileSync(path.join(SILERO_NATIVE_DIR, 'manifest.json'), 'utf8'),
-    );
-  } catch (err) {
-    log(`  ✗ native Silero addon manifest is unreadable: ${err.message}`);
     process.exit(1);
   }
   if (sileroManifest.platform !== TARGET_OS || sileroManifest.arch !== TARGET_ARCH) {

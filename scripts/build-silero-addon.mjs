@@ -23,7 +23,9 @@
  *
  * Output (native/silero-vad/build by default):
  *   silero_addon.node
- *   onnxruntime.dll | libonnxruntime.dylib | libonnxruntime.so
+ *   the runtime library under the name the loader asks for — onnxruntime.dll on
+ *   Windows, the SONAME (libonnxruntime.so.1) on Linux, the install name
+ *   (libonnxruntime.1.22.0.dylib) on macOS — listed in manifest runtimeLibs
  *   manifest.json
  *
  * The JS/PowerShell wrappers stage this directory into dist/ and the desktop
@@ -123,6 +125,36 @@ function runtimeLibName(platform) {
   if (platform === 'win32') return 'onnxruntime.dll';
   if (platform === 'darwin') return 'libonnxruntime.dylib';
   return 'libonnxruntime.so';
+}
+
+/** Any file name an ONNX Runtime runtime library can have in this directory. */
+const RUNTIME_LIB_PATTERN =
+  /^(?:onnxruntime\.dll|libonnxruntime(?:\.[0-9]+)*(?:\.so(?:\.[0-9]+)*|\.dylib))$/i;
+
+/**
+ * Names the built addon actually asks the dynamic loader for.
+ *
+ * The link-time file name is not what lands in the binary: Linux records the
+ * SONAME (`libonnxruntime.so.1`) and macOS the install name
+ * (`@rpath/libonnxruntime.1.22.0.dylib`). Staging only `libonnxruntime.so`
+ * leaves the addon unable to resolve its own dependency, so the names are read
+ * back out of the artifact and the runtime library is copied under each one.
+ */
+function detectRuntimeLibNames(addonFile, fallback) {
+  let bytes;
+  try {
+    bytes = fs.readFileSync(addonFile).toString('latin1');
+  } catch {
+    return [fallback];
+  }
+  const names = [];
+  for (const first of bytes.matchAll(
+    /onnxruntime\.dll|libonnxruntime(?:\.[0-9]+)*(?:\.so(?:\.[0-9]+)*|\.dylib)/gi,
+  )) {
+    const name = first[0];
+    if (!names.some((seen) => seen.toLowerCase() === name.toLowerCase())) names.push(name);
+  }
+  return names.length > 0 ? names : [fallback];
 }
 
 function nodeLibName(platform) {
@@ -433,7 +465,6 @@ async function main() {
 
   const runtimeName = runtimeLibName(PLATFORM);
   const outputAddon = path.join(outDir, 'silero_addon.node');
-  const outputLib = path.join(outDir, runtimeName);
   const manifestPath = path.join(outDir, 'manifest.json');
   const sourceSha256 = sha256File(SRC);
   const scriptSha256 = sha256File(fileURLToPath(import.meta.url));
@@ -453,10 +484,18 @@ async function main() {
     )
     .digest('hex');
 
-  if (!force && existsFile(outputAddon) && existsFile(outputLib) && existsFile(manifestPath)) {
+  if (!force && existsFile(outputAddon) && existsFile(manifestPath)) {
     try {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      if (manifest.buildKey === buildKey) {
+      const staged = Array.isArray(manifest.runtimeLibs)
+        ? manifest.runtimeLibs
+        : manifest.runtimeLib
+          ? [manifest.runtimeLib]
+          : [];
+      const complete =
+        staged.length > 0 &&
+        staged.every((name) => typeof name === 'string' && existsFile(path.join(outDir, name)));
+      if (manifest.buildKey === buildKey && complete) {
         log(`up to date — skipping build: ${outputAddon}`);
         return;
       }
@@ -487,13 +526,17 @@ async function main() {
     compilePosix({ ...common, libDir: libs.libDir });
   }
 
-  // Replace the runtime library only after compilation succeeded; stale
+  // Replace the runtime libraries only after compilation succeeded; stale
   // libraries from a different platform/toolchain must not stay in the tree.
-  for (const stale of ['onnxruntime.dll', 'libonnxruntime.dylib', 'libonnxruntime.so']) {
-    if (stale !== runtimeName) fs.rmSync(path.join(outDir, stale), { force: true });
+  const runtimeLibs = detectRuntimeLibNames(outputAddon, runtimeName);
+  for (const stale of fs.readdirSync(outDir)) {
+    if (RUNTIME_LIB_PATTERN.test(stale)) fs.rmSync(path.join(outDir, stale), { force: true });
   }
-  fs.copyFileSync(libs.runtimeLib, outputLib);
-  if (PLATFORM !== 'win32') fs.chmodSync(outputLib, 0o755);
+  for (const name of runtimeLibs) {
+    const dest = path.join(outDir, name);
+    fs.copyFileSync(libs.runtimeLib, dest);
+    if (PLATFORM !== 'win32') fs.chmodSync(dest, 0o755);
+  }
   const manifest = {
     schema: 1,
     buildKey,
@@ -505,13 +548,14 @@ async function main() {
     sourceSha256,
     scriptSha256,
     addon: path.basename(outputAddon),
-    runtimeLib: runtimeName,
+    runtimeLib: runtimeLibs[0],
+    runtimeLibs,
     addonSha256: sha256File(outputAddon),
     builtAt: new Date().toISOString(),
   };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   log(`built ${outputAddon}`);
-  log(`staged ${runtimeName} next to the addon`);
+  log(`staged ${runtimeLibs.join(', ')} next to the addon`);
   log(`platform=${PLATFORM} arch=${ARCH} node=${process.version} ort=${ortVersion}`);
 }
 
