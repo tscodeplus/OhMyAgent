@@ -90,12 +90,13 @@ const outputSectionSchema = z.object({
 /**
  * Server-side Silero VAD tuning. Thresholds/min durations are calibrated from
  * recorded replay sets (see `scripts/eval-voice-vad.ts`). Location defaults to
- * `client` so an existing config without `vad:` keeps the old RMS gate; a
- * deployment opts into server VAD with `vad.location: server`.
+ * `server` so desktop and bundled deployments use Silero; `client` remains the
+ * browser/WebView RMS gate. Server mode requires continuous uplink, which is
+ * validated below.
  */
 const vadSectionSchema = z
   .object({
-    location: z.enum(['server', 'client']).default('client'),
+    location: z.enum(['server', 'client']).default('server'),
     provider: z.string().min(1).default('silero'),
     model: z.string().min(1).default('silero_vad_v6.onnx'),
     /** Optional absolute/override path for the ONNX model asset. */
@@ -225,7 +226,7 @@ const latencySectionSchema = z
   })
   .default({});
 
-export const voiceSectionSchema = z
+const voiceSectionObjectSchema = z
   .object({
     enabled: z.boolean().default(false),
     mode: z.enum(['cascade']).default('cascade'),
@@ -341,6 +342,39 @@ export const voiceSectionSchema = z
       });
     }
   });
+
+/**
+ * Preserve the old local-RMS mode for legacy gated uplink configs.
+ *
+ * `uplinkMode: gated` predates `vad.location`, so existing configs can contain
+ * it without an explicit VAD location. Defaulting those implicit configs to
+ * server would hit the server-VAD continuous-uplink validation and prevent
+ * startup. Only inject the legacy client location when it is implicit; an
+ * explicit `vad.location: server` with gated remains a validation error.
+ */
+function migrateLegacyGatedUplink(input: unknown): unknown {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const voice = input as Record<string, unknown>;
+  if (voice.uplinkMode !== 'gated') return input;
+
+  const vad = voice.vad;
+  if (vad !== undefined && (typeof vad !== 'object' || vad === null || Array.isArray(vad))) {
+    return input;
+  }
+
+  const vadObject = (vad ?? {}) as Record<string, unknown>;
+  if (vadObject.location !== undefined && vadObject.location !== null) return input;
+
+  return {
+    ...voice,
+    vad: {
+      ...vadObject,
+      location: 'client',
+    },
+  };
+}
+
+export const voiceSectionSchema = z.preprocess(migrateLegacyGatedUplink, voiceSectionObjectSchema);
 
 export type VoiceConfig = z.infer<typeof voiceSectionSchema>;
 export type VadConfig = z.infer<typeof vadSectionSchema>;

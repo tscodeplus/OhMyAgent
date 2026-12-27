@@ -447,9 +447,11 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         endpointSilenceMs: voice?.endpointSilenceMs ?? 500,
         minSpeechMs: voice?.minSpeechMs ?? 200,
         uplinkPrerollMs: voice?.uplinkPrerollMs ?? 320,
-        vadLocation: voice?.vad?.location ?? 'client',
+        vadLocation: voice?.vad?.location ?? 'server',
         uplinkMode:
-          voice?.vad?.location === 'server' ? (voice?.uplinkMode ?? 'continuous') : 'gated',
+          (voice?.vad?.location ?? 'server') === 'server'
+            ? (voice?.uplinkMode ?? 'continuous')
+            : 'gated',
         ptt: true,
         isolation: isolationMode,
         voiceprint: voiceprintMode,

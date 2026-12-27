@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { voiceSectionSchema } from '../../src/voice/config.js';
 
 describe('voice config schema', () => {
-  it('keeps client VAD defaults and drops removed config knobs', () => {
+  it('defaults to server VAD and drops removed config knobs', () => {
     const parsed = voiceSectionSchema.parse({});
-    expect(parsed.vad.location).toBe('client');
+    expect(parsed.vad.location).toBe('server');
     expect(parsed.uplinkMode).toBe('continuous');
     expect(parsed.reconnectGraceMs).toBe(20_000);
     expect(parsed).not.toHaveProperty('realtimeTimeouts');
@@ -142,6 +142,15 @@ describe('voice config schema', () => {
     });
     expect(parsed.vad.location).toBe('client');
     expect(parsed.uplinkMode).toBe('gated');
+  });
+
+  it('migrates legacy gated uplink without an explicit VAD location to client', () => {
+    const implicit = voiceSectionSchema.parse({ uplinkMode: 'gated' });
+    expect(implicit.vad.location).toBe('client');
+    expect(implicit.uplinkMode).toBe('gated');
+
+    const emptyVad = voiceSectionSchema.parse({ uplinkMode: 'gated', vad: {} });
+    expect(emptyVad.vad.location).toBe('client');
   });
 
   it('strips stale realtimeTimeouts but keeps output.voiceApproval for the route', () => {

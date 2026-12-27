@@ -70,6 +70,9 @@ describe('voice websocket e2e (mock providers)', () => {
 
     const voice = voiceSectionSchema.parse({
       enabled: true,
+      // This socket e2e exercises the legacy client speech.start/speech.end
+      // hints; server VAD ignores them and requires real Silero PCM transitions.
+      vad: { location: 'client' },
       output: {
         filler: { enabled: false },
         speakQuestions: true,

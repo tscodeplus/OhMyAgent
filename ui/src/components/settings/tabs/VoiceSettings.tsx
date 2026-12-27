@@ -616,7 +616,7 @@ export default function VoiceSettings({
                   {sel(
                     'voice.vad.location',
                     vad.location,
-                    'client',
+                    'server',
                     vt('vad.location'),
                     [
                       opt('server', vt('vad.locationServer')),
