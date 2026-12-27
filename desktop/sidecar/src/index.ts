@@ -12,6 +12,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
+import { config as dotenvConfig } from 'dotenv';
 
 import {
   createControlServer,
@@ -29,7 +30,14 @@ process.chdir(serverRoot);
 console.log(`[sidecar] cwd -> ${serverRoot} (dev=${isDev})`);
 
 // 2. Data dirs (idempotent; prod shell also pre-creates them).
-ensureDataDirs();
+const homeDir = ensureDataDirs();
+
+// 2b. Load the desktop user-data .env before importing the gateway. The Rust
+// shell injects OHMYAGENT_HOME/CONFIG_FILE but does not parse .env, and this
+// sidecar entry bypasses src/index.ts, which normally loads dotenv/config.
+const envFile = process.env.OHMYAGENT_ENV_FILE || join(homeDir, '.env');
+dotenvConfig({ path: envFile, override: false });
+process.env.OHMYAGENT_ENV_FILE = envFile;
 
 // 3. Import + start the gateway.
 // Same path semantics as server-manager.ts:159-162: the .js path resolves to

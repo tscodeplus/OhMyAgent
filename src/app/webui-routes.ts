@@ -263,6 +263,7 @@ export async function registerWebUIRoutes(
   registerConfigRoutes(app, {
     getConfig: cfg.getConfig,
     configPath: process.env.CONFIG_FILE || './config.yaml',
+    envPath: process.env.OHMYAGENT_ENV_FILE || undefined,
     onConfigSaved: cfg.onConfigSaved,
   });
 

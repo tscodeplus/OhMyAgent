@@ -468,6 +468,7 @@ export function startHeartbeat(ctlPort: number, token: string, controlPort?: num
 /** Data dir setup shared with index.ts */
 export function ensureDataDirs(): string {
   const home = process.env.OHMYAGENT_HOME ?? join(process.cwd(), 'data');
+  process.env.OHMYAGENT_HOME ??= home;
   mkdirSync(join(home, 'data'), { recursive: true });
   mkdirSync(join(home, 'logs'), { recursive: true });
   process.env.OHMYAGENT_LOG_DIR ??= join(home, 'logs');

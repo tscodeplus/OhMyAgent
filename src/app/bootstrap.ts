@@ -1199,8 +1199,10 @@ async function runBootstrap(): Promise<BootstrapResult> {
   setWatcherLogger(logger);
   startConfigWatcher(yamlPath, onConfigReload);
 
-  // Also watch .env so API keys and env-only settings take effect without restart
-  const envPath = './.env';
+  // Also watch .env so API keys and env-only settings take effect without restart.
+  // The desktop sidecar points OHMYAGENT_ENV_FILE at the user-data .env; plain
+  // Node deployments fall back to ./.env in the process working directory.
+  const envPath = process.env.OHMYAGENT_ENV_FILE || './.env';
   startEnvWatcher(envPath, yamlPath, onConfigReload);
 
   // `start` must be able to roll back through `stop` when the HTTP listen fails,
