@@ -418,6 +418,19 @@ describe('foreground dialogue integration', () => {
     expect(session.getState()).not.toBe('listening');
   });
 
+  it('4b. idle presence summon is answered locally without starting a turn', async () => {
+    const { session, runner, ws } = makeSession({ writerLlm: jsonWriterLlm('x') });
+    await startCall(session);
+
+    await session.handleJson({ type: 'text', text: '在吗' });
+
+    await vi.waitFor(() =>
+      expect(ws.messagesOfType('caption').some((m) => String(m.text).includes('我在'))).toBe(true),
+    );
+    expect(runner.requests).toHaveLength(0);
+    expect(runner.steer).not.toHaveBeenCalled();
+  });
+
   it('5. abort intent missed by the old regex aborts the turn, never steers, and acks', async () => {
     const metrics = new VoiceMetricsCollector();
     const { session, runner, ws } = makeSession({

@@ -1571,7 +1571,7 @@ describe('VoiceCallSession history audio capture', () => {
     const utterancePcm = Buffer.alloc(640, 3);
     session.handleBinary(utterancePcm);
     await session.handleJson({ type: 'speech.end' });
-    sttProvider.session.emitFinal('你好', 'utt-42');
+    sttProvider.session.emitFinal('查一下', 'utt-42');
 
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
     await vi.waitFor(() => expect(saved.some((item) => item.role === 'user')).toBe(true));
@@ -1632,7 +1632,7 @@ describe('VoiceCallSession history audio capture', () => {
     await session.handleJson({ type: 'speech.start' });
     session.handleBinary(Buffer.alloc(640, 5));
     await session.handleJson({ type: 'speech.end' });
-    sttProvider.session.emitFinal('在吗', 'utt-deferred');
+    sttProvider.session.emitFinal('查一下', 'utt-deferred');
 
     // The turn starts while the deferred clip save is still blocked on disk.
     await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
@@ -1707,7 +1707,7 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
     await startCall(session);
     // Two prewarmed clips: thinking then the first enabled tool key (tool_search).
     await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(PREWARMED_FILLER_KEY_COUNT));
-    expect(ttsProvider.calls[0].text).toBe('嗯，我想一下');
+    expect(ttsProvider.calls[0].text).toBe('收到');
     const prewarmedCallCount = ttsProvider.calls.length;
     await settle(20);
 
@@ -1718,9 +1718,7 @@ describe('VoiceCallSession filler prewarm (latency optimization)', () => {
       () => expect(ws.messagesOfType('audio.start').some((m) => m.kind === 'filler')).toBe(true),
       { timeout: 1500 },
     );
-    await vi.waitFor(() =>
-      expect(ws.binary().map((b) => b.toString())).toContain('audio:嗯，我想一下'),
-    );
+    await vi.waitFor(() => expect(ws.binary().map((b) => b.toString())).toContain('audio:收到'));
     await vi.waitFor(() => expect(ttsProvider.calls).toHaveLength(prewarmedCallCount + 1));
     expect(callsWithText(ttsProvider)).toHaveLength(prewarmedCallCount);
     expect(ttsProvider.calls.filter((call) => call.text.length === 0)).toHaveLength(1);
@@ -2438,9 +2436,7 @@ describe('VoiceCallSession persistent filler cache', () => {
 
     await triggerThinkingFiller(second);
     await vi.waitFor(() =>
-      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(
-        true,
-      ),
+      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
     expect(callsWithText(secondTts)).toHaveLength(0);
   });
@@ -2520,7 +2516,7 @@ describe('VoiceCallSession persistent filler cache', () => {
       provider: 'fake-tts',
       model: 'model-a',
       voice: 'voice-a',
-      text: '嗯，我想一下',
+      text: '收到',
       format: 'pcm_s16le',
       sampleRate: 24000,
     };
@@ -2538,12 +2534,10 @@ describe('VoiceCallSession persistent filler cache', () => {
     );
     await startCall(ctx.session);
     await vi.waitFor(() => expect(callsWithText(tts)).toHaveLength(1));
-    await vi.waitFor(() =>
-      expect(readFileSync(filePath).equals(fakeFillerPcm('嗯，我想一下'))).toBe(true),
-    );
+    await vi.waitFor(() => expect(readFileSync(filePath).equals(fakeFillerPcm('收到'))).toBe(true));
     await triggerThinkingFiller(ctx);
     await vi.waitFor(() =>
-      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
     expect(callsWithText(tts)).toHaveLength(1);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
@@ -2569,7 +2563,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await vi.waitFor(() => expect(callsWithText(tts)).toHaveLength(1));
     await triggerThinkingFiller(ctx);
     await vi.waitFor(() =>
-      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
     expect(callsWithText(tts)).toHaveLength(1);
     expect(ctx.ws.messagesOfType('error')).toHaveLength(0);
@@ -2600,9 +2594,9 @@ describe('VoiceCallSession persistent filler cache', () => {
 
     await triggerThinkingFiller(ctx);
     await vi.waitFor(() =>
-      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+      expect(ctx.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
-    expect(callsWithText(tts).map((call) => call.text)).toEqual(['嗯，我想一下']);
+    expect(callsWithText(tts).map((call) => call.text)).toEqual(['收到']);
     expect(ctx.ws.messagesOfType('call.end')).toHaveLength(0);
   });
 
@@ -2662,7 +2656,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await startCall(first.session);
     await triggerThinkingFiller(first);
     await vi.waitFor(() =>
-      expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(true),
+      expect(first.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
     expect(callsWithText(firstTts)).toHaveLength(1);
     await vi.waitFor(() =>
@@ -2681,9 +2675,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     expect(callsWithText(secondTts)).toHaveLength(0);
     await triggerThinkingFiller(second);
     await vi.waitFor(() =>
-      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('嗯，我想一下')))).toBe(
-        true,
-      ),
+      expect(second.ws.binary().some((buf) => buf.equals(fakeFillerPcm('收到')))).toBe(true),
     );
     expect(callsWithText(secondTts)).toHaveLength(0);
   });
@@ -2745,7 +2737,7 @@ describe('VoiceCallSession persistent filler cache', () => {
     await startCall(ctx.session);
     // User audio frame goes through STT only.
     ctx.session.handleBinary(Buffer.alloc(640, 7));
-    await ctx.session.handleJson({ type: 'text', text: '你好' });
+    await ctx.session.handleJson({ type: 'text', text: '查一下' });
     await vi.waitFor(() => expect(ctx.runner.requests).toHaveLength(1));
     ctx.runner.emit({ type: 'turn_start' });
     ctx.runner.emit({ type: 'text_delta', data: '回答。' });
@@ -3063,7 +3055,7 @@ describe('VoiceCallSession startup latency fixes (L2/L4/L8)', () => {
     ttsProvider.gateResolve?.();
     await settle(30);
     expect(callsWithText(ttsProvider)).toHaveLength(1);
-    expect(callsWithText(ttsProvider)[0]?.text).toBe('嗯，我想一下');
+    expect(callsWithText(ttsProvider)[0]?.text).toBe('收到');
     expect(ws.messagesOfType('error')).toHaveLength(0);
   });
 

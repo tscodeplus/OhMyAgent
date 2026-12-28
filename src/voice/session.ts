@@ -38,6 +38,7 @@ import {
   assessInterruption,
   evaluateEndpoint,
   isBackchannel,
+  isSummonUtterance,
   type EndpointWaitReason,
 } from './turn-detector.js';
 import {
@@ -3299,6 +3300,30 @@ export class VoiceCallSession {
         return;
       }
       // steer / abort(when not active-or-speculative) / other fall through.
+    }
+
+    // Idle presence summon ("在吗/喂/你好"): a pure hail gets the fixed local
+    // presence ack and never starts an Agent turn. Active-turn status/backchannel
+    // acks are handled by the block above; approval/question cards own theirs.
+    // Whole-utterance only (isSummonUtterance), so compound requests fall through.
+    if (
+      this.dialogue &&
+      this.dialogue.microAckEnabled &&
+      this.dialogue.microAckMaxDelayMs > 0 &&
+      !this.pendingApproval &&
+      !this.pendingQuestion &&
+      !active &&
+      !speculative &&
+      !this.currentTurn &&
+      !this.dialogue.isTaskActive() &&
+      isSummonUtterance(trimmed, language)
+    ) {
+      this.bargeInFlushApplied = false;
+      this.suppressTurnSpeech = false;
+      this.dialogue.suppressNarrations(1500);
+      this.speakDialogueNotice(this.dialogue.quickAckText('backchannel'), 'ack');
+      this.metrics.inc('dialogueMicroAcks');
+      return;
     }
 
     if (this.activeOrPendingBargeIn()) {

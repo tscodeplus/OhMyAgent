@@ -331,6 +331,31 @@ export function isBackchannel(text: string, _language?: string): boolean {
   return ZH_BACKCHANNEL_RE.test(key) || EN_BACKCHANNEL_RE.test(key);
 }
 
+const SUMMON_STEM_ZH =
+  '(?:喂|哎|诶|你好|您好|哈喽|嗨|在吗|在么|在呢|在不在|有人吗|听得到吗|能听到吗|听得到|能听到)';
+const SUMMON_PARTICLE_ZH = '[呀啊哦啦吗嘛呢]*';
+// Anchored whole-utterance hail/presence check. The repeated group accepts
+// stacked hails ("喂喂", "在吗在吗") while rejecting any utterance that adds
+// request content, e.g. "在吗，帮我查下天气".
+const SUMMON_ZH_RE = new RegExp(`^(?:${SUMMON_STEM_ZH}${SUMMON_PARTICLE_ZH})+$`, 'u');
+const SUMMON_EN_RE =
+  /^(?:hi|hello|hey|yo|hiya|howdy|hallo|are you there|you there|can you hear me|hear me)(?:\s+(?:please|now))*[?.!]*$/i;
+
+/**
+ * Whole-utterance presence hail ("在吗/喂/你好/are you there"). Unlike a
+ * backchannel ("嗯/好的"), a summon calls for a short deterministic presence
+ * ack rather than an Agent turn. Rejects utterances that add request content.
+ */
+export function isSummonUtterance(text: string, _language?: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const raw = text.normalize('NFKC').toLowerCase().trim();
+  if (!raw) return false;
+  if (SUMMON_EN_RE.test(raw)) return true;
+  const compact = raw.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (!compact || compact.length > 12) return false;
+  return SUMMON_ZH_RE.test(compact);
+}
+
 /** Common non-speech/background ASR outputs (noise tags, stock hallucinations). */
 export function isBackgroundNoise(text: string): boolean {
   const key = backchannelKey(text);
