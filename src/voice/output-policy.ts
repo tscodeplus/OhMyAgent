@@ -359,6 +359,21 @@ export class VoiceOutputPolicy {
     this.scheduler.onSpeakableText();
   }
 
+  /**
+   * Dialogue-mode `stream_retry`: the foreground brain normally suppresses
+   * legacy retry fillers and lets semantic narration own progress, but the
+   * narrator shares the same throttled model and can stay silent for a whole
+   * provider backoff/fallback. Play one local, model-independent reassurance
+   * through the retry filler gating (grace delay, once-per-turn, kind/pause/cap
+   * and answer cancellation), using the dialogue-provided phrase.
+   */
+  notifyDialogueRetry(data: unknown, phraseOverride?: string): void {
+    this.scheduler.onRetry(
+      parseRetryFillerInfo({ data } as Record<string, unknown>),
+      phraseOverride,
+    );
+  }
+
   /** Barge-in: reset filler counts/pending timers, keep already-spoken text. */
   onBargeIn(): void {
     this.scheduler.onBargeIn();

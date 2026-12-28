@@ -248,6 +248,12 @@ export function selectFiller(
 
 export type RetryFillerReason = 'timeout' | 'rate_limit' | 'transient';
 
+/**
+ * First rate-limit backoffs at or below this are treated as a fast upstream
+ * blip and stay silent; longer waits are real dead-air that get announced.
+ */
+const FAST_FIRST_RETRY_SILENCE_MS = 3000;
+
 export interface RetryFillerInfo {
   scope?: 'retry' | 'fallback';
   attempt?: number;
@@ -391,18 +397,28 @@ export class FillerScheduler {
    * text or turn end arrives first; timeouts and fallbacks are already long
    * waits and announce immediately.
    */
-  onRetry(info: RetryFillerInfo = {}): void {
+  onRetry(info: RetryFillerInfo = {}, phraseOverride?: string): void {
     if (!this.turnActive || this.retrySpoken || this.answerStarted) return;
     if (!this.isKindEnabled('retry') || this.paused || this.retryTimer) return;
 
     const reason = info.reason ?? 'transient';
-    if (reason === 'rate_limit' && (info.attempt ?? 1) < 2) return;
+    // A first rate-limit retry is usually a fast upstream blip: stay silent
+    // only when the planned backoff is short (or unknown, preserving the
+    // original heuristic). A long rate-limit backoff is real dead-air the user
+    // waits through, so let it be announced via the normal grace timer.
+    const firstRateLimit = reason === 'rate_limit' && (info.attempt ?? 1) < 2;
+    const fastBackoff = info.delayMs === undefined || info.delayMs <= FAST_FIRST_RETRY_SILENCE_MS;
+    if (firstRateLimit && fastBackoff) return;
 
     const immediate = reason === 'timeout' || info.scope === 'fallback';
+    const fixedPhrase = phraseOverride?.trim();
     const speak = (): void => {
       this.retryTimer = undefined;
       if (!this.turnActive || this.answerStarted) return;
-      if (this.emit('retry', 'retry')) {
+      const emitted = fixedPhrase
+        ? this.emitFixed(fixedPhrase, 'retry', 'retry')
+        : this.emit('retry', 'retry');
+      if (emitted) {
         this.retrySpoken = true;
       } else if (this.enabled && !this.paused && this.count < this.maxPerTurn) {
         // Phrase exhausted or suppressed; still count the retry as announced.
@@ -532,17 +548,33 @@ export class FillerScheduler {
   }
 
   private emit(key: FillerKey, reason: FillerReason): boolean {
-    if (!this.enabled || this.paused || !this.turnActive || this.answerStarted) return false;
-    if (!this.isKindEnabled(key)) return false;
-    if (this.count >= this.maxPerTurn) return false;
+    if (!this.canEmit(key)) return false;
     const cursor = this.phraseCursor.get(key) ?? this.rotationSeed;
     const selection = selectFillerWithCursor(this.language, key, this.used, cursor);
     if (!selection) return false;
     this.phraseCursor.set(key, selection.nextCursor);
-    this.used.add(selection.text);
+    return this.dispatch(selection.text, key, reason);
+  }
+
+  /** Speak a caller-provided phrase (e.g. a dialogue-local retry reassurance). */
+  private emitFixed(text: string, key: FillerKey, reason: FillerReason): boolean {
+    const trimmed = text.trim();
+    if (!trimmed || !this.canEmit(key)) return false;
+    return this.dispatch(trimmed, key, reason);
+  }
+
+  private canEmit(key: FillerKey): boolean {
+    if (!this.enabled || this.paused || !this.turnActive || this.answerStarted) return false;
+    if (!this.isKindEnabled(key)) return false;
+    if (this.count >= this.maxPerTurn) return false;
+    return true;
+  }
+
+  private dispatch(text: string, key: FillerKey, reason: FillerReason): boolean {
+    this.used.add(text);
     this.count++;
     try {
-      this.onFiller(selection.text, key, reason);
+      this.onFiller(text, key, reason);
     } catch (err) {
       this.logger?.warn?.('voice filler sink failed', err);
     }

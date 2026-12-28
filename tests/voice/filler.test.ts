@@ -169,6 +169,19 @@ describe('FillerScheduler', () => {
     expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
   });
 
+  it('announces a long first-attempt rate-limit backoff instead of hard-silencing it', () => {
+    scheduler.dispose();
+    scheduler = makeScheduler({ kinds: { thinking: false } });
+    scheduler.startTurn();
+    // First attempt, but the planned backoff is long (real dead-air): the
+    // fast-blip silence must not apply; the grace timer still delays speech.
+    scheduler.onRetry({ scope: 'retry', attempt: 1, delayMs: 8000, reason: 'rate_limit' });
+    vi.advanceTimersByTime(1499);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(emitted.filter((e) => e.reason === 'retry')).toHaveLength(1);
+  });
+
   it('announces timeout and fallback retries immediately', () => {
     scheduler.dispose();
     scheduler = makeScheduler({ kinds: { thinking: false } });

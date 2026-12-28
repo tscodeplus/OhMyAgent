@@ -431,6 +431,34 @@ describe('foreground dialogue integration', () => {
     expect(runner.steer).not.toHaveBeenCalled();
   });
 
+  it('4c. stream_retry in dialogue mode speaks the local retry line without a new turn', async () => {
+    const { session, runner, ttsProvider } = makeSession({ writerLlm: jsonWriterLlm('x') });
+    await startCall(session);
+
+    await session.handleJson({ type: 'text', text: '查一下' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0]!;
+    const turnId = runner.turns[0]!.turnId;
+    req.onEvent({ type: 'turn_start' });
+    req.onSemanticEvent?.(startedEvent(turnId, '查一下'));
+
+    // Provider fallback / long retry: a local, model-independent reassurance.
+    req.onEvent({
+      type: 'stream_retry',
+      data: { scope: 'fallback', attempt: 2, delayMs: 0, reason: 'rate_limit' },
+    });
+
+    await vi.waitFor(
+      () => {
+        const spoken = ttsProvider.calls.map((c) => c.text).join('\n');
+        expect(spoken).toContain('模型调用遇到点问题');
+      },
+      { timeout: 5000 },
+    );
+    // The retry is announced inside the same turn; no new agent request/steer.
+    expect(runner.requests).toHaveLength(1);
+  });
+
   it('5. abort intent missed by the old regex aborts the turn, never steers, and acks', async () => {
     const metrics = new VoiceMetricsCollector();
     const { session, runner, ws } = makeSession({

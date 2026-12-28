@@ -341,6 +341,7 @@ interface SessionCopy {
   asrError: string;
   ttsError: string;
   agentError: string;
+  retryStillTrying: string;
 }
 
 function sessionCopy(language?: string): SessionCopy {
@@ -366,6 +367,7 @@ function sessionCopy(language?: string): SessionCopy {
       asrError: 'Speech recognition is temporarily unavailable. You can type instead.',
       ttsError: 'Audio playback failed; the reply is on the screen.',
       agentError: 'The assistant could not complete this turn.',
+      retryStillTrying: "The model ran into an issue — I'm still trying.",
     };
   }
   return {
@@ -388,6 +390,7 @@ function sessionCopy(language?: string): SessionCopy {
     asrError: '语音识别暂时不可用，稍后可以重试，或者直接打字。',
     ttsError: '语音播放失败了，回复已经放在屏幕上。',
     agentError: '助手没能完成这一轮处理，详情在屏幕上。',
+    retryStillTrying: '模型调用遇到点问题，我还在试',
   };
 }
 
@@ -3867,11 +3870,22 @@ export class VoiceCallSession {
       case 'tool_call_start':
       case 'tool_call_end':
       case 'tool_progress':
-      case 'stream_retry':
-        // Suppress legacy canned tool/progress/retry fillers; semantic events
-        // drive grounded narration instead. `turn_start` still reaches policy so
-        // its L0 thinking filler may play.
+        // Suppress legacy canned tool/progress fillers; semantic events drive
+        // grounded narration instead. `turn_start` still reaches policy so its
+        // L0 thinking filler may play. stream_retry has its own local, model-
+        // independent reassurance branch below.
         return true;
+      case 'stream_retry': {
+        // The semantic narrator normally owns progress speech, but during a
+        // provider retry/fallback it shares the same throttled model and can
+        // stay silent for the whole backoff. Play one local retry line through
+        // the policy/scheduler gating (delay, once-per-turn, answer cancel),
+        // then keep the generic policy event suppressed to avoid a double.
+        const data = (evt as { data?: unknown }).data;
+        const payload = data !== undefined && data !== null ? data : evt;
+        this.policy.notifyDialogueRetry(payload, this.copy.retryStillTrying);
+        return true;
+      }
       case 'approval_required':
       case 'user_question':
         // Deterministic card/question speech owns the next moments; mute any
