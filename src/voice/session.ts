@@ -4061,8 +4061,10 @@ export class VoiceCallSession {
       const combined = followUp ? `${spoken} ${followUp}` : spoken;
       this.metrics.inc('dialogueDigests');
       try {
-        // Reuse the legacy sanitize/clause-split/caption/enqueueAnswer path.
-        this.policy.onEvent({ type: 'text_delta', data: combined });
+        // Digest text is already clean plain speech with its own budget; speak
+        // it via the prepared path (no raw-answer truncation notice), then let
+        // `done` flush clauses and close the answer run.
+        this.policy.speakPrepared(combined);
         this.policy.onEvent({ type: 'done' });
       } catch (err) {
         this.logger?.warn?.('dialogue digest policy replay failed', err);
@@ -4072,6 +4074,16 @@ export class VoiceCallSession {
       // Writer disabled / null / empty / threw: replay the buffered final screen
       // text through the old policy path (sanitize + truncate), then close.
       this.metrics.inc('dialogueDigestFallbacks');
+      if (!writerThrew) {
+        // The thrown case was already logged with its error in the catch above.
+        // This covers the silent null outcomes: writer/model timeout (the
+        // dialogue LLM client logs the model timeout), empty/unparseable or
+        // fact-rejected digest, or writer disabled / no writer LLM.
+        this.logger?.warn?.(
+          'dialogue digest unavailable; replaying buffered answer via legacy speech path',
+          { turnId: state.turnId, status: digest.status },
+        );
+      }
       try {
         if (screenText.trim()) {
           this.policy.onEvent({ type: 'text_delta', data: screenText });
@@ -4093,9 +4105,21 @@ export class VoiceCallSession {
 
   private armDialogueForceTimer(state: DialogueTurnState, turnId: string, turnKey?: string): void {
     this.clearDialogueForceTimer(state);
+    // Outer bound for the whole writeDigest/fallback settlement. The dialogue
+    // LLM client aborts the digest call at digest.timeoutMs (default 10s); this
+    // only fires if the promise never settles, so it must stay above that. The
+    // old fixed 6s sat below the client timeout and could finalize while a slow
+    // writer was still in flight, then speak the late result over the next turn.
+    const digestTimeoutMs = this.deps.config.dialogue?.digest?.timeoutMs ?? 10_000;
+    const forceMs = Math.max(DIALOGUE_DIGEST_FORCE_MS, digestTimeoutMs + 5_000);
     const timer = setTimeout(() => {
       if (this.disposed || this.dialogueTurn !== state || state.digestFinalized) return;
       this.logger?.warn?.('dialogue digest writer timeout; force-finalizing turn', { turnId });
+      // Invalidate any writer result that settles after force-finalize so the
+      // late continuation in completeDialogueDigest cannot speak/fallback over
+      // the next turn (its stale guard checks token + terminal).
+      state.token += 1;
+      state.terminal = true;
       state.digestFinalized = true;
       state.expectingDigest = false;
       try {
@@ -4111,7 +4135,7 @@ export class VoiceCallSession {
         this.armIdleTimer();
         if (!this.pendingApproval && !this.pendingQuestion) this.setState('listening');
       }
-    }, DIALOGUE_DIGEST_FORCE_MS);
+    }, forceMs);
     timer.unref?.();
     state.forceTimer = timer;
   }

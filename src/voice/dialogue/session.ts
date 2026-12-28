@@ -373,6 +373,7 @@ export class DialogueSession {
   private readonly writerLlm: DialogueLlm | null;
   private readonly writerEnabled: boolean;
   private readonly maxSpeakChars: number;
+  private readonly digestTimeoutMs: number;
   private readonly narrator: TaskNarrator;
 
   private status: DialogueStatus = {
@@ -429,8 +430,16 @@ export class DialogueSession {
 
     this.writerEnabled = dialogue.writer.enabled;
     this.maxSpeakChars = dialogue.digest.maxSpeakChars;
+    this.digestTimeoutMs = dialogue.digest.timeoutMs;
     this.microAckEnabled = dialogue.microAck.enabled;
     this.microAckMaxDelayMs = dialogue.microAck.maxDelayMs;
+
+    options?.logger?.info?.('voice dialogue brain ready', {
+      primaryModel: primaryRef || '(runtime default)',
+      writerModel: writerRef || '(runtime default)',
+      writerEnabled: dialogue.writer.enabled,
+      digestTimeoutMs: dialogue.digest.timeoutMs,
+    });
 
     const narration = dialogue.narration;
     this.narrator = new TaskNarrator({
@@ -576,6 +585,8 @@ export class DialogueSession {
         facts: digest.facts ?? { files: [], numbers: [] },
         context: this.context.slice(-MAX_CONTEXT_ENTRIES),
         maxChars: this.maxSpeakChars,
+        timeoutMs: this.digestTimeoutMs,
+        logger: this.logger,
       });
       if (this.disposed) return null;
       if (result) {

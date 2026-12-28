@@ -440,6 +440,21 @@ export class VoiceOutputPolicy {
     this.emitClauses(this.splitter.flush());
   }
 
+  /**
+   * Enqueue already-sanitized, length-bounded spoken prose (an LLM spoken
+   * digest) through the shared clause splitter/caption/sink path, WITHOUT the
+   * raw-answer SpeechSanitizer truncation and its "content on screen" notice.
+   * Digest text is writer-produced plain speech with its own maxChars budget;
+   * the legacy raw-output cap is tuned for verbatim model answers and would
+   * re-cut a valid digest. The following `done` event still flushes clauses
+   * and ends the turn.
+   */
+  speakPrepared(text: string): void {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return;
+    this.emitClauses(this.splitter.push(trimmed));
+  }
+
   private emitClauses(clauses: string[]): void {
     for (const clause of clauses) {
       const text = clause.trim();

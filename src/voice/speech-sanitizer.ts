@@ -42,7 +42,7 @@ interface SpeechNoticeCopy {
 const SPEECH_NOTICES: Record<'zh-CN' | 'en', SpeechNoticeCopy> = {
   'zh-CN': {
     codeBlock: '代码我放到屏幕上了',
-    truncation: '内容比较长，我放到屏幕上了',
+    truncation: '内容比较多，我放到屏幕上了',
   },
   en: {
     codeBlock: 'I put the code on the screen.',

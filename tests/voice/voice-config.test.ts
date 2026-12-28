@@ -277,7 +277,7 @@ describe('voice config schema', () => {
         requireGrounding: true,
         allowPrediction: false,
       },
-      digest: { requireSpoken: true, maxSpeakChars: 400 },
+      digest: { requireSpoken: true, maxSpeakChars: 400, timeoutMs: 10000 },
     });
 
     const partial = voiceSectionSchema.parse({
@@ -303,7 +303,7 @@ describe('voice config schema', () => {
         requireGrounding: true,
         allowPrediction: true,
       },
-      digest: { requireSpoken: true, maxSpeakChars: 320 },
+      digest: { requireSpoken: true, maxSpeakChars: 320, timeoutMs: 10000 },
     });
 
     expect(

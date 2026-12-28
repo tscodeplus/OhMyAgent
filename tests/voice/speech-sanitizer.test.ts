@@ -105,7 +105,7 @@ describe('speech-sanitizer', () => {
     const result = sanitizeForSpeech('一二三四五六七八九十', { maxSpeakChars: 5 });
     expect(result.text).toBe('一二三四五');
     expect(result.truncated).toBe(true);
-    expect(result.notices).toEqual([{ reason: 'truncated', text: '内容比较长，我放到屏幕上了' }]);
+    expect(result.notices).toEqual([{ reason: 'truncated', text: '内容比较多，我放到屏幕上了' }]);
   });
 
   it('prefers a clean sentence end when truncating', () => {

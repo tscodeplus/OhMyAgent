@@ -9,6 +9,7 @@
  */
 
 import { validateSpokenFacts } from './facts.js';
+import type { VoiceLogger } from '../types.js';
 import type { DialogueContextEntry, DialogueLlm, TaskFacts } from './types.js';
 
 export interface WriteDigestInput {
@@ -21,6 +22,8 @@ export interface WriteDigestInput {
   maxChars: number;
   timeoutMs?: number;
   followUpAllowed?: boolean;
+  /** Optional sink for timeout/parse/validation diagnostics. */
+  logger?: VoiceLogger;
 }
 
 export interface WriteDigestResult {
@@ -310,9 +313,16 @@ export async function writeSpokenDigest(
       followUpAllowed,
     });
     const firstRaw = await llm.complete({ ...baseRequest, prompt: basePrompt });
-    if (typeof firstRaw !== 'string' || !firstRaw.trim()) return null;
+    if (typeof firstRaw !== 'string' || !firstRaw.trim()) {
+      // Timeout/provider errors are already warned by the dialogue LLM client.
+      input.logger?.debug?.('spoken digest writer: no usable LLM text');
+      return null;
+    }
     const first = parseDigestResponse(firstRaw, followUpAllowed);
-    if (!first || !first.spoken) return null;
+    if (!first || !first.spoken) {
+      input.logger?.warn?.('spoken digest writer: model response was not usable spoken JSON');
+      return null;
+    }
 
     let candidate = first;
     if (candidate.spoken.length > maxChars) {
@@ -338,12 +348,18 @@ export async function writeSpokenDigest(
       followUpAllowed && candidate.followUp ? normalizeSpokenText(candidate.followUp) : '';
     const checkedText = followUp ? `${spoken} ${followUp}` : spoken;
     const validation = validateSpokenFacts(checkedText, facts, finalText);
-    if (!validation.ok) return null;
+    if (!validation.ok) {
+      input.logger?.warn?.('spoken digest writer: fact validation rejected the generated digest');
+      return null;
+    }
 
     const result: WriteDigestResult = { spoken, source: 'llm' };
     if (followUp) result.followUp = followUp;
     return result;
-  } catch {
+  } catch (err) {
+    input.logger?.warn?.('spoken digest writer threw', {
+      err: err instanceof Error ? err.message : String(err),
+    });
     return null;
   }
 }

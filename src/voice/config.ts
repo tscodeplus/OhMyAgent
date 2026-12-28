@@ -250,6 +250,13 @@ const dialogueDigestSectionSchema = z.object({
   requireSpoken: z.boolean().default(true),
   /** Safety cap for generated spoken digests. */
   maxSpeakChars: z.coerce.number().int().positive().default(400),
+  /**
+   * Timeout for the post-answer digest writer LLM call. The shared dialogue
+   * LLM client defaults to 4s (tuned for fast narrations/acks); the digest
+   * rewrites the whole answer and may need longer on a slow/provider-saturated
+   * route. The voice force-finalize timer stays above this (timeout + buffer).
+   */
+  timeoutMs: z.coerce.number().int().positive().default(10_000),
 });
 
 /**

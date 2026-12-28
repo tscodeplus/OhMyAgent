@@ -10,7 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { TTSProvider, TTSProviderConfig, TTSStream, TTSStreamOptions } from '../types.js';
-import { normalizeChineseYears } from '../chinese-normalize.js';
+import { normalizeChineseSpeech } from '../chinese-normalize.js';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8788';
 const DEFAULT_SAMPLE_RATE = 24_000;
@@ -122,9 +122,10 @@ class SherpaLocalTTSStream implements TTSStream {
                     'Content-Type': 'text/plain; charset=utf-8',
                     Accept: 'audio/pcm',
                   },
-                  // MeloTTS reads "2026年" as a cardinal (二千零二十六年); spell
-                  // calendar years digit-by-digit before synthesis.
-                  body: normalizeChineseYears(clause),
+                  // Local-frontend workarounds applied to TTS text only
+                  // (captions are driven by policy events): spell calendar
+                  // years digit-by-digit and correct known polyphone misreads.
+                  body: normalizeChineseSpeech(clause),
                   signal: ac.signal,
                 });
               } catch (err) {
