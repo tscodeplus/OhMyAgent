@@ -81,4 +81,15 @@ describe('VoiceMetricsCollector', () => {
     for (let i = 0; i < 100; i++) metrics.observe('speechEndToAsrFinalMs', i);
     expect(metrics.snapshot().histograms.speechEndToAsrFinalMs.count).toBe(16);
   });
+
+  it('accepts every declared counter key so the schema cannot drift from inc()', () => {
+    const metrics = new VoiceMetricsCollector();
+    metrics.inc('voiceprintWindowsKept');
+    metrics.inc('voiceprintWindowsCut');
+    metrics.inc('voiceprintReplays');
+    const { counters } = metrics.snapshot();
+    expect(counters.voiceprintWindowsKept).toBe(1);
+    expect(counters.voiceprintWindowsCut).toBe(1);
+    expect(counters.voiceprintReplays).toBe(1);
+  });
 });

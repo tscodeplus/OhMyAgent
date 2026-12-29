@@ -60,49 +60,13 @@ export interface VoiceMetricHistograms {
 
 export type VoiceMetricHistogram = keyof VoiceMetricHistograms;
 
-const COUNTER_KEYS: readonly VoiceMetricCounter[] = [
-  'callsStarted',
-  'callsEnded',
-  'callsFailed',
-  'vadSpeechStarts',
-  'vadSpeechEnds',
-  'vadFalseStarts',
-  'bargeIns',
-  'falseBargeIns',
-  'semanticMaxWaits',
-  'evalSamplesRecorded',
-  'pttUtterances',
-  'asrPartials',
-  'asrRetries',
-  'asrFallbacks',
-  'ttsRetries',
-  'ttsFallbacks',
-  'isolationBlocks',
-  'providerErrors',
-  'dialogueDigests',
-  'dialogueDigestFallbacks',
-  'dialogueNarrations',
-  'dialogueNarrationSkipped',
-  'dialogueStatusQueries',
-  'dialogueMicroAcks',
-  'dialogueDigestRejections',
-];
+const COUNTER_KEYS: readonly VoiceMetricCounter[] = Object.keys(
+  emptyCounters(),
+) as VoiceMetricCounter[];
 
-const HISTOGRAM_KEYS: readonly VoiceMetricHistogram[] = [
-  'speechEndToAsrFinalMs',
-  'asrFinalToTurnStartMs',
-  'turnStartToFirstTextMs',
-  'turnStartToFirstAnswerAudioStartMs',
-  'turnStartToFirstAnswerChunkMs',
-  'speechEndToFirstAnswerChunkMs',
-  'vadFrameInferenceMs',
-  'semanticEndpointWaitMs',
-  'dialogueDigestMs',
-  'dialogueNarrationIntervalMs',
-  'dialogueStatusAnswerMs',
-  'dialogueInterjectionAckMs',
-  'dialogueNarrationToChunkMs',
-];
+const HISTOGRAM_KEYS: readonly VoiceMetricHistogram[] = Object.keys(
+  emptyHistograms(),
+) as VoiceMetricHistogram[];
 
 export interface HistogramSummary {
   count: number;
