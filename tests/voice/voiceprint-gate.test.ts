@@ -168,6 +168,49 @@ afterEach(async () => {
 
 const ONE_SECOND_PCM = Buffer.alloc(32000, 1);
 
+function pcmAtAmplitude(samples: number, amplitude: number): Buffer {
+  const pcm = Buffer.alloc(samples * 2);
+  for (let i = 0; i < samples; i++) pcm.writeInt16LE(amplitude, i * 2);
+  return pcm;
+}
+
+/** Deterministic unvoiced noise in PCM16LE (whisper-like). */
+function noisePcm(samples: number, amplitude: number): Buffer {
+  const pcm = Buffer.alloc(samples * 2);
+  let seed = 123456789;
+  for (let i = 0; i < samples; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    const value = ((seed / 0x7fffffff) * 2 - 1) * amplitude;
+    pcm.writeInt16LE(Math.round(value), i * 2);
+  }
+  return pcm;
+}
+
+/** Deterministic voiced tone in PCM16LE (non-whisper speech-like periodicity). */
+function tonePcm(samples: number, amplitude: number, hz = 180): Buffer {
+  const pcm = Buffer.alloc(samples * 2);
+  for (let i = 0; i < samples; i++) {
+    const value = Math.sin((2 * Math.PI * hz * i) / 16000) * amplitude;
+    pcm.writeInt16LE(Math.round(value), i * 2);
+  }
+  return pcm;
+}
+
+function passThroughIsolation(whispering: boolean) {
+  return {
+    id: 'fake-isolation',
+    async createSession(opts: { onAudio: (pcm: Buffer) => void }) {
+      return {
+        pushPcm(frame: Buffer) {
+          opts.onAudio(frame);
+        },
+        async close() {},
+        isWhispering: () => whispering,
+      };
+    },
+  };
+}
+
 describe('VoiceCallSession voiceprint fallback gate', () => {
   it('drops a non-owner utterance before committing STT when verify returns false', async () => {
     const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.21 }));
@@ -187,6 +230,142 @@ describe('VoiceCallSession voiceprint fallback gate', () => {
     expect(ws.messagesOfType('asr.final')).toHaveLength(0);
     // Any displayed partial is cleared on rejection.
     expect(ws.messagesOfType('asr.partial').at(-1)?.text).toBe('');
+  });
+
+  it('skips verification while isolation reports whisper pass-through', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      {},
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(true) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 500)); // ~ -41 dBFS unvoiced noise
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).not.toHaveBeenCalled();
+    expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
+  });
+
+  it('rejects voiced distant speech even while isolation reports whisper', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      {},
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(true) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(tonePcm(16000, 500)); // quiet but voiced (periodic)
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects loud whisper-like audio even while isolation reports whisper', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      {},
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(true) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 3000)); // ~ -25 dBFS, above whisper range
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+  });
+
+  it('bypasses quiet unvoiced utterances even when isolation does not flag them as whisper', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      {},
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(false) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 200)); // ~ -49 dBFS unvoiced, no diag flag
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).not.toHaveBeenCalled();
+    expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
+  });
+
+  it('ignores unreliable per-chunk whisper flags and follows the acoustic check', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    let remainingWhisperChunks = 1;
+    let whisper = true;
+    const isolationProvider = {
+      id: 'fake-isolation',
+      async createSession(opts: { onAudio: (pcm: Buffer) => void }) {
+        return {
+          pushPcm(frame: Buffer) {
+            whisper = remainingWhisperChunks > 0;
+            opts.onAudio(frame);
+            remainingWhisperChunks -= 1;
+          },
+          async close() {},
+          isWhispering: () => whisper,
+        };
+      },
+    };
+    const { session, sttProvider } = makeSession({}, { voiceprintGate: gate, isolationProvider });
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(4000, 500));
+    session.handleBinary(noisePcm(12000, 500));
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).not.toHaveBeenCalled();
+    expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
+  });
+
+  it('still verifies loud utterances when whispers are enabled', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      {},
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(false) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(pcmAtAmplitude(16000, 3000)); // ~ -21 dBFS RMS
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps verifying quiet utterances when whispers are disabled', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
+    const { session, sttProvider } = makeSession(
+      { isolation: { whispers: false } },
+      { voiceprintGate: gate, isolationProvider: passThroughIsolation(true) },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 200));
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
   });
 
   it('commits STT and routes the turn when verify returns true', async () => {

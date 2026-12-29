@@ -422,8 +422,10 @@ export class VoiceService {
     const fillerSeed = this.nextFillerSeed++;
     const voiceprintEnabled = voice.isolation.voiceprint === true;
     let voiceprint: ReturnType<VoiceprintStore['getActive']>;
+    let whisperVoiceprint: ReturnType<VoiceprintStore['getWhisper']>;
     try {
       voiceprint = voiceprintEnabled ? this.deps.voiceprintStore?.getActive() : undefined;
+      whisperVoiceprint = voiceprintEnabled ? this.deps.voiceprintStore?.getWhisper() : undefined;
     } catch (err) {
       this.deps.logger?.warn({ err }, '[voice] voiceprint lookup failed; continuing without it');
     }
@@ -456,6 +458,7 @@ export class VoiceService {
               evaluateVoiceprintGate(voiceprint.print, pcm, sampleRate, {
                 level: gateLevel,
                 windowMs: voice.isolation.voiceprintVerifyWindowMs,
+                ...(whisperVoiceprint ? { whisperPrint: whisperVoiceprint.print } : {}),
                 ...(this.voiceLogger ? { logger: this.voiceLogger } : {}),
                 ...(voice.isolation.diarize.enabled
                   ? {

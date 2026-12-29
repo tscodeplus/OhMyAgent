@@ -22,11 +22,19 @@ describe('voice config schema', () => {
     expect(parsed.turnDetection.evalSampleMaxChars).toBe(240);
     // Alkove's own default (full separation); anything less leaks others.
     expect(parsed.isolation.strength).toBe(1);
+    // Whispers pass through Focus by default instead of being dropped as noise.
+    expect(parsed.isolation.whispers).toBe(true);
     // Quiet isolation bypass defaults are conservative: very low threshold and
     // a trailing hangover before inference is skipped.
     expect(parsed.isolation.quietBypass).toBe(true);
     expect(parsed.isolation.quietBypassThresholdDbfs).toBe(-55);
     expect(parsed.isolation.quietBypassHangoverMs).toBe(400);
+    // Foreground dialogue style is a fixed enum with a conversational default.
+    expect(parsed.dialogue.style).toBe('conversational');
+    for (const style of ['conversational', 'concise', 'warm', 'formal']) {
+      expect(voiceSectionSchema.parse({ dialogue: { style } }).dialogue.style).toBe(style);
+    }
+    expect(voiceSectionSchema.safeParse({ dialogue: { style: 'poetic' } }).success).toBe(false);
     // Voiceprint recognition is opt-in (off by default) with a balanced gate.
     expect(parsed.isolation.voiceprint).toBe(false);
     expect(parsed.isolation.voiceprintVerify).toBe(true);

@@ -364,6 +364,36 @@ describe('foreground dialogue integration', () => {
     expect(metrics.snapshot().counters.dialogueDigestFallbacks).toBeGreaterThanOrEqual(1);
   });
 
+  it('2b. requireSpoken=false keeps a missing digest silent instead of replaying raw screen text', async () => {
+    const writer = nullWriterLlm();
+    const metrics = new VoiceMetricsCollector();
+    const { session, runner, ttsProvider } = makeSession({
+      writerLlm: writer,
+      dialogue: { digest: { requireSpoken: false } },
+      metrics,
+    });
+    await startCall(session);
+
+    await session.handleJson({ type: 'text', text: '开始' });
+    await vi.waitFor(() => expect(runner.requests).toHaveLength(1));
+    const req = runner.requests[0]!;
+    const turnId = runner.turns[0]!.turnId;
+
+    req.onEvent({ type: 'turn_start' });
+    req.onSemanticEvent?.(startedEvent(turnId, '开始'));
+    req.onEvent({ type: 'text_delta', data: RAW_SCREEN });
+    req.onEvent({ type: 'done' });
+    req.onSemanticEvent?.(digestEvent(turnId, RAW_SCREEN));
+
+    runner.finish();
+    await vi.waitFor(() => expect(session.getState()).toBe('listening'), { timeout: 5000 });
+
+    const spoken = ttsProvider.calls.map((c) => c.text).join('\n');
+    expect(spoken).not.toContain('RAWSCREENTOKEN');
+    expect(writer.complete).toHaveBeenCalledTimes(1);
+    expect(metrics.snapshot().counters.dialogueDigestFallbacks).toBe(0);
+  });
+
   it('3. status query mid-turn does not steer/start; a status notice is enqueued; turn stays active', async () => {
     const writer = jsonWriterLlm('不应在状态查询时调用。');
     const { session, runner, ws, ttsProvider } = makeSession({ writerLlm: writer });

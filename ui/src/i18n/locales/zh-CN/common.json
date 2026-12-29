@@ -836,7 +836,8 @@
         "tts": "语音合成",
         "vad": "监听与打断",
         "output": "回复与填充",
-        "advanced": "高级"
+        "advanced": "高级",
+        "dialogue": "对话大脑"
       },
       "groups": {
         "basic": "基本",
@@ -853,7 +854,12 @@
         "filler": "填充语",
         "latency": "延迟与预热",
         "speculative": "推测执行（实验性）",
-        "rateLimit": "通话限流"
+        "rateLimit": "通话限流",
+        "dialogue": "前台对话",
+        "dialogueWriter": "简述改写（口播摘要）",
+        "dialogueMicroAck": "即时回应",
+        "dialogueNarration": "过程旁白",
+        "dialogueDigest": "口播简述"
       },
       "general": {
         "enabled": "启用实时语音",
@@ -980,7 +986,57 @@
         "voiceprintVerify": "逐句声纹校验",
         "voiceprintVerifyHint": "兜底门控：录入声纹后，每句在提交识别前与声纹比对，丢弃非本人的语音（覆盖 Focus 模型加载失败或过载回退原声的情况）。",
         "voiceprintVerifyLevel": "声纹匹配严格度",
-        "voiceprintVerifyLevelHint": "lenient 更宽松，strict 更严格地拒绝背景人声；默认 balanced。"
+        "voiceprintVerifyLevelHint": "lenient 更宽松，strict 更严格地拒绝背景人声；默认 balanced。",
+        "whispers": "允许耳语",
+        "whispersHint": "让 0.5 秒以上的耳语也能通过 Alkove Focus，而不是被当作噪声丢弃；期间先透传原始麦克风，直到你重新正常说话。",
+        "voiceprintVerifyWindowMs": "声纹校验窗口 (ms)",
+        "voiceprintVerifyWindowMsHint": "滑动窗口门控：混合语音只保留匹配本人声纹的片段；0 表示整句校验。",
+        "diarizeEnabled": "说话人分离锚定窗口",
+        "diarizeEnabledHint": "通过 sherpa sidecar 的 POST /diarize 在说话人切换处锚定校验窗口；失败时回退到固定窗口网格。",
+        "diarizeBaseUrl": "分离 sidecar 地址",
+        "diarizeBaseUrlHint": "本地 sherpa-voice sidecar 的 HTTP 地址，默认 http://127.0.0.1:8788。",
+        "diarizeTimeoutMs": "分离请求超时 (ms)",
+        "diarizeTimeoutMsHint": "单次请求超时；失败时回退到固定窗口网格。",
+        "diarizeNumSpeakers": "已知说话人数",
+        "diarizeNumSpeakersHint": "0 表示按阈值聚类；已知人数时填写可提升准确度。"
+      },
+      "dialogue": {
+        "enabled": "启用前台对话大脑",
+        "enabledHint": "双脑语音模式：快速前台层负责衔接、旁白、状态回答与口播简述，Agent 轮次继续负责工具与记忆。关闭后回到旧的单一管线。",
+        "modelRef": "前台对话模型",
+        "modelRefHint": "前台旁白/即时回应使用的快速模型（provider/model-id）；留空复用语音对话模型。",
+        "style": "回复风格",
+        "styleHint": "前台旁白、状态回答与口播简述的语气风格：conversational（自然口语）| concise（简洁直接）| warm（亲切温和）| formal（正式礼貌）。",
+        "writerEnabled": "启用简述改写",
+        "writerEnabledHint": "把最终回答改写成适合“听”的简短口播简述；关闭则回退旧的逐字播报管线。",
+        "writerModelRef": "简述改写模型",
+        "writerModelRefHint": "生成口播简述使用的模型（provider/model-id）；留空复用前台对话模型。",
+        "microAckEnabled": "启用即时回应",
+        "microAckEnabledHint": "任务开始时立即说一句简短回应。",
+        "microAckMaxDelayMs": "即时回应等待上限 (ms)",
+        "microAckMaxDelayMsHint": "为说这句回应最多延迟任务多久。",
+        "narrationEnabled": "启用过程旁白",
+        "narrationEnabledHint": "工具执行期间播报有事实依据的进度旁白。",
+        "narrationMinIntervalMs": "旁白最小间隔 (ms)",
+        "narrationMinIntervalMsHint": "两条旁白之间的最小间隔；事件驱动，不是固定定时器。",
+        "narrationMaxPerTurn": "每轮最多旁白",
+        "narrationMaxPerTurnHint": "单轮内进度旁白的最大条数。",
+        "narrationRequireGrounding": "要求有事实依据",
+        "narrationRequireGroundingHint": "只播报真实执行事件，不编造进度。",
+        "narrationAllowPrediction": "允许预测性话术",
+        "narrationAllowPredictionHint": "允许“马上就好/快好了”这类预测性填充（默认关闭）。",
+        "digestRequireSpoken": "必须有口播简述",
+        "digestRequireSpokenHint": "开启后，口播简述生成失败时会直接播报原始回答内容，保证一定有语音回复；关闭后失败时不再播报原始回答（只保留屏幕文字）。",
+        "digestMaxSpeakChars": "简述最大字符数",
+        "digestMaxSpeakCharsHint": "生成口播简述的长度安全上限。",
+        "digestTimeoutMs": "简述超时 (ms)",
+        "digestTimeoutMsHint": "回答完成后简述改写调用的超时；应低于语音强制结算定时器。",
+        "styleOptions": {
+          "conversational": "自然口语",
+          "concise": "简洁直接",
+          "warm": "亲切温和",
+          "formal": "正式礼貌"
+        }
       },
       "voiceprint": {
         "title": "我的声纹（仅本人）",
@@ -998,7 +1054,18 @@
         "wavOnly": "请选择 .wav（16-bit PCM）文件。",
         "recordFailed": "录制或上传声纹样本失败。",
         "enrolledToast": "声纹已录入",
-        "deletedToast": "声纹已删除"
+        "deletedToast": "声纹已删除",
+        "whisper": {
+          "title": "我的耳语声纹（耳语时只认本人）",
+          "hint": "用耳语录制 6–10 秒。耳语与正常说话的声纹不在同一分布，单独保存后，耳语窗口会与这份声纹比对，同时继续裁掉旁边人的正常语音。",
+          "statusEnrolled": "已录耳语声纹 — 耳语时会按这份声纹判断。",
+          "statusMissing": "尚未录耳语声纹 — 混合场景下耳语仍可能被正常声纹拒绝。",
+          "startRecord": "录制 8 秒耳语",
+          "recordingHint": "请用耳语自然说中文（或你常用的语言），保持手机/麦克风距离稳定，8 秒后自动结束。",
+          "recordHint": "请在安静环境用耳语录制，或上传 16-bit PCM WAV 文件。",
+          "enrolledToast": "耳语声纹已录入",
+          "deletedToast": "耳语声纹已删除"
+        }
       },
       "output": {
         "maxSpeakChars": "单次播报最大字符数",

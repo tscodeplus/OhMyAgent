@@ -65,6 +65,69 @@ describe('Alkove isolation options and queue bounds', () => {
     expect(outputs).toHaveLength(1);
   });
 
+  it('tracks speech.whisper diagnostics exposed via isWhispering()', async () => {
+    alkoveMock.stream.mockImplementation(async function* (source: AsyncIterable<Float32Array>) {
+      yield {
+        audio: new Float32Array(0),
+        diag: [{ type: 'diag', code: 'speech.whisper', level: 'info', data: { on: true } }],
+      };
+      for await (const frame of source) {
+        yield { audio: frame };
+        yield {
+          audio: new Float32Array(0),
+          diag: [{ type: 'diag', code: 'speech.whisper', level: 'info', data: { on: false } }],
+        };
+      }
+    });
+
+    const provider = new AlkoveIsolationProvider();
+    const session = await provider.createSession({
+      sampleRate: 16000,
+      whispers: true,
+      onAudio: () => {},
+    });
+    await Promise.resolve();
+    expect(session.isWhispering?.()).toBe(true);
+
+    const loud = Buffer.alloc(2048);
+    for (let i = 0; i < loud.length; i += 2) loud.writeInt16LE(3000, i);
+    session.pushPcm(loud);
+    await vi.waitFor(() => expect(session.isWhispering?.()).toBe(false));
+    await session.close();
+  });
+
+  it('maps the session whispers flag to focus.whispers with nested options taking precedence', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    alkoveMock.stream.mockImplementation(async function* (
+      source: AsyncIterable<Float32Array>,
+      options: Record<string, unknown>,
+    ) {
+      seen.push(options);
+      for await (const frame of source) {
+        yield { audio: frame };
+      }
+    });
+
+    const provider = new AlkoveIsolationProvider();
+    const enabled = await provider.createSession({
+      sampleRate: 16000,
+      whispers: true,
+      onAudio: () => {},
+    });
+    await enabled.close();
+
+    const overridden = await provider.createSession({
+      sampleRate: 16000,
+      whispers: true,
+      options: { focus: { whispers: false } },
+      onAudio: () => {},
+    });
+    await overridden.close();
+
+    expect(seen[0]?.focus).toMatchObject({ whispers: true });
+    expect(seen[1]?.focus).toMatchObject({ whispers: false });
+  });
+
   it('degrades early to raw PCM passthrough when the model backlog exceeds the small bound', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {

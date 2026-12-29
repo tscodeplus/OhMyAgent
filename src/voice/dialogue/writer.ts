@@ -9,6 +9,8 @@
  */
 
 import { validateSpokenFacts } from './facts.js';
+import { dialogueStyleGuidance } from './style.js';
+import type { DialogueStyle } from '../config.js';
 import type { VoiceLogger } from '../types.js';
 import type { DialogueContextEntry, DialogueLlm, TaskFacts } from './types.js';
 
@@ -22,6 +24,8 @@ export interface WriteDigestInput {
   maxChars: number;
   timeoutMs?: number;
   followUpAllowed?: boolean;
+  /** Foreground speaking-style preset (`voice.dialogue.style`). */
+  style?: DialogueStyle;
   /** Optional sink for timeout/parse/validation diagnostics. */
   logger?: VoiceLogger;
 }
@@ -296,7 +300,7 @@ export async function writeSpokenDigest(
       ? input.timeoutMs
       : undefined;
   const baseRequest = {
-    system: SPOKEN_DIGEST_SYSTEM_PROMPT,
+    system: `${SPOKEN_DIGEST_SYSTEM_PROMPT}\n${dialogueStyleGuidance(input.style)}`,
     temperature: WRITER_TEMPERATURE,
     maxTokens: WRITER_MAX_TOKENS,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),

@@ -55,6 +55,8 @@ import {
   type SpeculativeTurnConfig,
 } from './speculative-turn.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
+import { createVoiceDebugRecorder, type VoiceDebugAudioRecorder } from './debug-audio.js';
+import { assessWhisperAudio, pcm16RmsDbfs } from './voiceprint/whisper.js';
 import type { VoiceprintGateVerdict, VoiceprintJson } from './voiceprint/index.js';
 import type {
   AudioFormat,
@@ -456,11 +458,20 @@ interface CapturedInputAudio {
   pcm16le: Buffer;
   sampleRate: number;
   capturedAt: number;
+  /** Share of active (non-silent) audio bytes that Alkove flagged as whisper. */
+  whisperRatio: number;
+}
+
+interface InputCaptureChunk {
+  pcm: Buffer;
+  /** Alkove reported `speech.whisper` active when this isolated chunk arrived. */
+  whisper: boolean;
 }
 
 interface InputPrerollChunk {
   seq: number;
   pcm: Buffer;
+  whisper: boolean;
   /** False while the chunk is still queued behind the server VAD chain. */
   processed: boolean;
 }
@@ -531,6 +542,11 @@ const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 
 /** Keep a short pre-roll so trimming starts slightly before VAD onset. */
 const INPUT_PREROLL_MS = 350;
+/** Chunk RMS above this level counts as active audio for the whisper ratio. */
+const WHISPER_ACTIVE_RMS_DBFS = -60;
+/** Loud utterances are never whisper-bypassed (whispers sit well below this). */
+const WHISPER_BYPASS_MAX_RMS_DBFS = -26;
+
 /** Fail-open timeout for the per-utterance voiceprint verification gate. */
 const VOICEPRINT_GATE_TIMEOUT_MS = 8_000;
 /**
@@ -606,11 +622,12 @@ export class VoiceCallSession {
   private inputPrerollBytes = 0;
   private inputChunkSeq = 0;
   private inputRecording = false;
-  private inputUtteranceChunks: Buffer[] = [];
+  private inputUtteranceChunks: InputCaptureChunk[] = [];
   private inputUtteranceBytes = 0;
   private capturedInputAudios: CapturedInputAudio[] = [];
   private replyAudioCapture?: ReplyAudioCapture;
   private readonly fillerCache: FillerAudioCache;
+  private readonly debugRecorder: VoiceDebugAudioRecorder | undefined;
   /** Call-scoped PCM keyed by persistent cache hash (disk hits + prewarmed). */
   private readonly fillerAudioCache = new Map<string, Buffer>();
   private fillerPrewarmStarted = false;
@@ -733,6 +750,7 @@ export class VoiceCallSession {
     this.ws = deps.ws;
     this.vadSession = deps.vadSession;
     this.callStartedAt = Date.now();
+    this.debugRecorder = createVoiceDebugRecorder(deps.callId, this.logger);
     const turnDetection = deps.config.turnDetection;
     this.evalSamples =
       turnDetection.evalSamplesEnabled && turnDetection.evalSampleLimit > 0
@@ -1072,6 +1090,7 @@ export class VoiceCallSession {
     const chunk = Buffer.isBuffer(frame) ? frame : Buffer.from(frame);
     if (chunk.length === 0) return;
     this.touchActivity();
+    this.debugRecorder?.recordRaw(chunk);
     if (this.isolationSession) {
       try {
         const maybe = this.isolationSession.pushPcm(chunk);
@@ -1094,12 +1113,14 @@ export class VoiceCallSession {
   private processIncomingAudio(chunk: Buffer): void {
     if (this.disposed || !this.started || this.muted) return;
     if (!this.sttSession || chunk.length === 0) return;
+    this.debugRecorder?.recordIsolated(chunk);
     if (this.isolationSession) this.metrics.inc('isolationBlocks');
+    const whisper = this.isolationSession?.isWhispering?.() === true;
     if (this.serverVadActive) {
       // Keep every frame in the pre-roll ring until the server VAD reports an
       // onset; utterance frames are captured by beginInputUtterance(). Once an
       // utterance (or PTT) is open, live frames also stream to STT.
-      const seq = this.captureInputChunk(chunk, Boolean(this.vadSession));
+      const seq = this.captureInputChunk(chunk, Boolean(this.vadSession), whisper);
       if (this.serverSttOpen || this.pttActive) this.pushSttChunk(chunk);
       if (!this.vadSession) return;
       const vad = this.vadSession;
@@ -1171,7 +1192,7 @@ export class VoiceCallSession {
       });
       return;
     }
-    this.captureInputChunk(chunk);
+    this.captureInputChunk(chunk, false, whisper);
     // While the previous utterance's voiceprint gate is pending, keep frames in
     // the pre-roll ring but do not push them to the provider or arm timers.
     if (this.voiceprintGatePending) return;
@@ -1216,6 +1237,7 @@ export class VoiceCallSession {
     }
     const ttsSampleRate = this.deps.config.tts?.sampleRate ?? validation.outputFormat.sampleRate;
     this.inputFormat = { ...validation.inputFormat, channels: 1 };
+    this.debugRecorder?.setSampleRate(this.inputFormat.sampleRate || 16000);
     this.outputFormat = {
       ...validation.outputFormat,
       encoding: 'pcm_s16le',
@@ -1285,6 +1307,7 @@ export class VoiceCallSession {
               sampleRate: this.inputFormat.sampleRate || 16000,
               language: this.deps.config.language,
               strength: this.deps.config.isolation.strength,
+              whispers: this.deps.config.isolation.whispers,
               quietBypass: this.deps.config.isolation.quietBypass,
               quietBypassThresholdDbfs: this.deps.config.isolation.quietBypassThresholdDbfs,
               quietBypassHangoverMs: this.deps.config.isolation.quietBypassHangoverMs,
@@ -2346,7 +2369,11 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     this.finishInputUtterance();
     const audio = this.latestCapturedInputAudio();
-    if (this.deps.voiceprintGate && this.isVoiceprintGateEligible(audio)) {
+    if (
+      this.deps.voiceprintGate &&
+      this.isVoiceprintGateEligible(audio) &&
+      !this.shouldBypassVoiceprintGateForWhisper(audio)
+    ) {
       this.scheduleVoiceprintGate(audio, 'server', reason);
       return;
     }
@@ -2370,7 +2397,11 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     this.finishInputUtterance();
     const audio = this.latestCapturedInputAudio();
-    if (this.deps.voiceprintGate && this.isVoiceprintGateEligible(audio)) {
+    if (
+      this.deps.voiceprintGate &&
+      this.isVoiceprintGateEligible(audio) &&
+      !this.shouldBypassVoiceprintGateForWhisper(audio)
+    ) {
       this.scheduleVoiceprintGate(audio, 'client', 'client-vad');
       return;
     }
@@ -2390,6 +2421,35 @@ export class VoiceCallSession {
     const sampleRate = audio.sampleRate || 16000;
     const durationMs = (audio.pcm16le.length / 2 / sampleRate) * 1000;
     return durationMs >= 500;
+  }
+
+  /**
+   * Whispered speech is unvoiced and cannot match the enrolled Timbre print,
+   * so an owner-voiceprint gate would drop every whisper. When whispers are
+   * allowed, skip the gate only when the utterance is quiet and acoustically
+   * unvoiced (pre-emphasized pitch-periodicity check). Alkove's `speech.whisper`
+   * diag is logged for diagnostics but is not required: it can lag or stay
+   * active across other voices. Distant/other-speaker voiced speech stays gated
+   * and is rejected as before.
+   */
+  private shouldBypassVoiceprintGateForWhisper(audio: CapturedInputAudio): boolean {
+    if (this.deps.config.isolation.whispers === false) return false;
+    if (!this.isolationSession) return false;
+    if (pcm16RmsDbfs(audio.pcm16le) > WHISPER_BYPASS_MAX_RMS_DBFS) return false;
+    const assessment = assessWhisperAudio(audio.pcm16le, audio.sampleRate);
+    if (!assessment.likelyWhisper) return false;
+    this.logger?.debug?.('voice voiceprint gate bypassed for whisper utterance', {
+      whisperRatio: Math.round(audio.whisperRatio * 100) / 100,
+      voicedFraction: Math.round(assessment.voicedFraction * 100) / 100,
+      rmsDb: Math.round(assessment.rmsDb * 10) / 10,
+    });
+    this.debugRecorder?.logEvent({
+      type: 'gate-bypass-whisper',
+      whisperRatio: Math.round(audio.whisperRatio * 100) / 100,
+      voicedFraction: Math.round(assessment.voicedFraction * 100) / 100,
+      rmsDb: Math.round(assessment.rmsDb * 10) / 10,
+    });
+    return true;
   }
 
   private scheduleVoiceprintGate(
@@ -2494,6 +2554,12 @@ export class VoiceCallSession {
     this.metrics.recordError('voiceprint_rejected');
     const durationMs = Math.round((audio.pcm16le.length / 2 / (audio.sampleRate || 16000)) * 1000);
     this.logger?.warn?.('voice voiceprint gate rejected utterance', {
+      score: Math.round(score * 1000) / 1000,
+      durationMs,
+      mode,
+    });
+    this.debugRecorder?.logEvent({
+      type: 'gate-reject',
       score: Math.round(score * 1000) / 1000,
       durationMs,
       mode,
@@ -4163,9 +4229,10 @@ export class VoiceCallSession {
         this.logger?.warn?.('dialogue digest policy replay failed', err);
       }
       this.ttsQueue.endAnswer();
-    } else {
-      // Writer disabled / null / empty / threw: replay the buffered final screen
-      // text through the old policy path (sanitize + truncate), then close.
+    } else if (this.deps.config.dialogue?.digest?.requireSpoken !== false) {
+      // requireSpoken=true (default): writer disabled / null / empty / threw,
+      // so replay the buffered final screen text through the normal speech
+      // policy (sanitize + truncate), guaranteeing a spoken reply.
       this.metrics.inc('dialogueDigestFallbacks');
       if (!writerThrew) {
         // The thrown case was already logged with its error in the catch above.
@@ -4184,6 +4251,19 @@ export class VoiceCallSession {
         this.policy.onEvent({ type: 'done' });
       } catch (err) {
         this.logger?.warn?.('dialogue digest fallback replay failed', err);
+      }
+      this.ttsQueue.endAnswer();
+    } else {
+      // requireSpoken=false: a missing spoken digest does not replay the raw
+      // screen text; only close the answer run (screen text stays in the UI).
+      this.logger?.debug?.('dialogue digest unavailable; spoken fallback disabled', {
+        turnId: state.turnId,
+        status: digest.status,
+      });
+      try {
+        this.policy.onEvent({ type: 'done' });
+      } catch (err) {
+        this.logger?.warn?.('dialogue digest answer close failed', err);
       }
       this.ttsQueue.endAnswer();
     }
@@ -4559,7 +4639,7 @@ export class VoiceCallSession {
     return Math.max(1, Math.round((MAX_VAD_BACKLOG_MS / 1000) * sampleRate * 2));
   }
 
-  private captureInputChunk(chunk: Buffer, awaitingVad = false): number {
+  private captureInputChunk(chunk: Buffer, awaitingVad = false, whisper = false): number {
     const seq = ++this.inputChunkSeq;
     if (this.inputRecording) {
       if (this.inputUtteranceBytes >= this.maxInputCaptureBytes()) return seq;
@@ -4567,13 +4647,14 @@ export class VoiceCallSession {
       const piece =
         chunk.length <= room ? Buffer.from(chunk) : Buffer.from(chunk.subarray(0, room));
       if (piece.length === 0) return seq;
-      this.inputUtteranceChunks.push(piece);
+      this.inputUtteranceChunks.push({ pcm: piece, whisper });
       this.inputUtteranceBytes += piece.length;
       return seq;
     }
     this.inputPrerollChunks.push({
       seq,
       pcm: Buffer.from(chunk),
+      whisper,
       processed: !awaitingVad,
     });
     this.inputPrerollBytes += chunk.length;
@@ -4665,7 +4746,10 @@ export class VoiceCallSession {
       ? this.takeInputPrerollTail(this.inputPrerollChunks)
       : this.inputPrerollChunks;
     const initial = selected.map((entry) => entry.pcm);
-    this.inputUtteranceChunks = initial;
+    this.inputUtteranceChunks = selected.map((entry) => ({
+      pcm: entry.pcm,
+      whisper: entry.whisper,
+    }));
     this.inputUtteranceBytes = initial.reduce((total, chunk) => total + chunk.length, 0);
     this.inputPrerollChunks = [];
     this.inputPrerollBytes = 0;
@@ -4704,11 +4788,30 @@ export class VoiceCallSession {
     this.inputUtteranceChunks = [];
     this.inputUtteranceBytes = 0;
     if (bytes <= 0) return;
-    const pcm16le = Buffer.concat(chunks, bytes);
+    const pcm16le = Buffer.concat(
+      chunks.map((chunk) => chunk.pcm),
+      bytes,
+    );
+    let activeBytes = 0;
+    let whisperActiveBytes = 0;
+    for (const chunk of chunks) {
+      if (pcm16RmsDbfs(chunk.pcm) <= WHISPER_ACTIVE_RMS_DBFS) continue;
+      activeBytes += chunk.pcm.length;
+      if (chunk.whisper) whisperActiveBytes += chunk.pcm.length;
+    }
+    const sampleRate = this.inputFormat.sampleRate || 16000;
+    const whisperRatio = activeBytes > 0 ? whisperActiveBytes / activeBytes : 0;
     this.capturedInputAudios.push({
       pcm16le,
-      sampleRate: this.inputFormat.sampleRate || 16000,
+      sampleRate,
       capturedAt: Date.now(),
+      whisperRatio,
+    });
+    this.debugRecorder?.saveUtterance({
+      pcm16le,
+      sampleRate,
+      whisperRatio,
+      whisperDiag: this.isolationSession?.isWhispering?.() === true,
     });
     while (this.capturedInputAudios.length > MAX_CAPTURED_UTTERANCES) {
       this.capturedInputAudios.shift();
@@ -4967,6 +5070,7 @@ export class VoiceCallSession {
   }
 
   private async performDispose(reason: string): Promise<void> {
+    this.debugRecorder?.close();
     this.clearStartTimer();
     this.clearReconnectTimer();
     this.clearMaxCallTimer();

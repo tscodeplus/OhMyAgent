@@ -47,8 +47,10 @@ import { voiceMetrics } from '../../voice/metrics.js';
 import {
   decodeEnrollmentAudio,
   embedVoiceprintFromPcm16le,
+  OWNER_PROFILE_ID,
   VoiceprintStore,
   VOICEPRINT_MAX_AUDIO_BYTES,
+  WHISPER_PROFILE_ID,
   type VoiceprintJson,
 } from '../../voice/voiceprint/index.js';
 
@@ -295,11 +297,15 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     return fallbackVoiceprintStore;
   };
   const embedVoiceprint: VoiceprintEmbedder = cfg.voiceprintEmbedder ?? embedVoiceprintFromPcm16le;
-  const readVoiceprintStatus = () => {
+  const parseVoiceprintKind = (raw: unknown): 'normal' | 'whisper' =>
+    raw === 'whisper' ? 'whisper' : 'normal';
+  const voiceprintIdFor = (kind: 'normal' | 'whisper'): string =>
+    kind === 'whisper' ? WHISPER_PROFILE_ID : OWNER_PROFILE_ID;
+  const readVoiceprintStatus = (kind: 'normal' | 'whisper' = 'normal') => {
     const store = resolveVoiceprintStore();
     if (!store) return { supported: false, enrolled: false };
     try {
-      return store.getStatus();
+      return store.getStatus(voiceprintIdFor(kind));
     } catch (err) {
       safeWarn(logger, err, '[voice] Failed to read voiceprint status');
       return { supported: false, enrolled: false };
@@ -473,8 +479,9 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
 
   // ── Owner voiceprint enrollment (used by Alkove Focus + fallback gate) ──
   // No embedding bytes are returned to the browser; only profile metadata.
-  app.get('/api/voice/voiceprint', async (_request, reply) => {
-    return reply.send(readVoiceprintStatus());
+  app.get('/api/voice/voiceprint', async (request, reply) => {
+    const query = (request.query ?? {}) as { kind?: unknown };
+    return reply.send(readVoiceprintStatus(parseVoiceprintKind(query.kind)));
   });
 
   app.post(
@@ -547,8 +554,12 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         });
       }
       const nameRaw = typeof body.name === 'string' ? body.name.trim() : '';
+      const query = (request.query ?? {}) as { kind?: unknown };
+      const kind = parseVoiceprintKind(body.kind ?? query.kind);
+      const id = voiceprintIdFor(kind);
       try {
         const saved = store.save({
+          id,
           print: embedded.print,
           seconds: embedded.seconds,
           ...(nameRaw ? { name: nameRaw.slice(0, 80) } : {}),
@@ -556,15 +567,18 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         logger?.info?.(
           {
             id: saved.id,
+            kind,
             name: saved.name,
             model: saved.model,
             source: saved.source,
             seconds: saved.seconds,
             durationMs: decoded.durationMs,
           },
-          '[voice] Owner voiceprint enrolled',
+          kind === 'whisper'
+            ? '[voice] Owner whisper voiceprint enrolled'
+            : '[voice] Owner voiceprint enrolled',
         );
-        return reply.send(store.getStatus());
+        return reply.send(store.getStatus(id));
       } catch (err) {
         safeWarn(logger, err, '[voice] Failed to persist voiceprint');
         return reply.status(500).send({
@@ -575,7 +589,7 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
     },
   );
 
-  app.delete('/api/voice/voiceprint', async (_request, reply) => {
+  app.delete('/api/voice/voiceprint', async (request, reply) => {
     const store = resolveVoiceprintStore();
     if (!store) {
       return reply.status(503).send({
@@ -583,10 +597,19 @@ export function registerVoiceRoutes(app: FastifyInstance, cfg: VoiceRouteConfig)
         message: 'Voiceprint storage is unavailable',
       });
     }
+    const query = (request.query ?? {}) as { kind?: unknown };
+    const kind = parseVoiceprintKind(query.kind);
+    const id = voiceprintIdFor(kind);
     try {
-      const removed = store.clear();
-      if (removed) logger?.info?.('[voice] Owner voiceprint deleted');
-      return reply.send(store.getStatus());
+      const removed = store.clear(id);
+      if (removed) {
+        logger?.info?.(
+          kind === 'whisper'
+            ? '[voice] Owner whisper voiceprint deleted'
+            : '[voice] Owner voiceprint deleted',
+        );
+      }
+      return reply.send(store.getStatus(id));
     } catch (err) {
       safeWarn(logger, err, '[voice] Failed to delete voiceprint');
       return reply.status(500).send({

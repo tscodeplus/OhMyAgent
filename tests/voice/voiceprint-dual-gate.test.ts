@@ -1,0 +1,111 @@
+import { describe, expect, it, vi } from 'vitest';
+import { evaluateVoiceprintGate } from '../../src/voice/voiceprint/index.js';
+import type { VoiceprintJson } from '../../src/voice/voiceprint/index.js';
+
+const fakeAlkove = vi.hoisted(() => {
+  function classify(samples: Float32Array): string {
+    let sum = 0;
+    let crossings = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i]!;
+      sum += v * v;
+      if (i > 0 && v >= 0 !== samples[i - 1]! >= 0) crossings++;
+    }
+    const rms = Math.sqrt(sum / Math.max(1, samples.length));
+    if (rms < 0.035) return 'whisper';
+    return crossings / Math.max(1, samples.length) > 0.03 ? 'normal-owner' : 'interloper';
+  }
+  const mod = {
+    Voiceprint: { fromJSON: (json: unknown) => json },
+    Timbre: {
+      async create() {
+        return {
+          async embed(samples: Float32Array) {
+            return { toJSON: () => ({}), kind: classify(samples) };
+          },
+          verify(enrolled: { model?: string }, heard: { kind?: string }) {
+            if (enrolled.model === 'normal-timbre') {
+              return heard.kind === 'normal-owner'
+                ? { same: true, score: 0.9 }
+                : { same: false, score: 0.2 };
+            }
+            return heard.kind === 'whisper'
+              ? { same: true, score: 0.8 }
+              : { same: false, score: 0.1 };
+          },
+        };
+      },
+    },
+  };
+  return { mod };
+});
+
+vi.mock('../../src/voice/isolation/alkove.js', () => ({
+  loadAlkove: async () => fakeAlkove.mod,
+}));
+
+const SR = 16000;
+function print(model: string): VoiceprintJson {
+  return {
+    alkove: 'voiceprint',
+    model,
+    source: 'raw',
+    centers: [{ embedding: [0.1, 0.2], id: [0.3], seconds: 1 }],
+  };
+}
+function tone(seconds: number, hz: number, amplitude: number): Buffer {
+  const n = Math.round(seconds * SR);
+  const pcm = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) {
+    pcm.writeInt16LE(Math.round(Math.sin((2 * Math.PI * hz * i) / SR) * amplitude * 32767), i * 2);
+  }
+  return pcm;
+}
+function whisperNoise(seconds: number, amplitude = 0.02): Buffer {
+  const n = Math.round(seconds * SR);
+  const pcm = Buffer.alloc(n * 2);
+  let seed = 42;
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    const value = ((seed / 0x7fffffff) * 2 - 1) * amplitude;
+    pcm.writeInt16LE(Math.round(value * 32767), i * 2);
+  }
+  return pcm;
+}
+
+describe('evaluateVoiceprintGate with a separate whisper print', () => {
+  it('keeps whisper and owner windows while cutting an interloper normal window', async () => {
+    const pcm = Buffer.concat([
+      whisperNoise(1),
+      tone(1, 120, 0.1), // quiet? no: loud interloper normal speech
+      tone(1, 400, 0.1),
+    ]);
+    const normal = print('normal-timbre');
+    const whisper = print('whisper-timbre');
+
+    const without = await evaluateVoiceprintGate(normal, pcm, SR, {});
+    expect(without.same).toBe(true);
+    expect(without.partial).toBe(true);
+    expect(without.keepPcm16le?.length).toBe(SR * 2);
+
+    const withWhisper = await evaluateVoiceprintGate(normal, pcm, SR, { whisperPrint: whisper });
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.partial).toBe(true);
+    expect(withWhisper.keepPcm16le?.length).toBe(SR * 4);
+    expect(withWhisper.windows?.map((w) => w.same)).toEqual([true, false, true]);
+    expect(withWhisper.windows?.[0]?.print).toBe('whisper');
+    expect(withWhisper.windows?.[2]?.print).toBe('normal');
+  });
+
+  it('does not route loud windows through the whisper print', async () => {
+    const pcm = Buffer.concat([tone(1, 120, 0.1), whisperNoise(1)]);
+    const withWhisper = await evaluateVoiceprintGate(print('normal-timbre'), pcm, SR, {
+      whisperPrint: print('whisper-timbre'),
+    });
+    // Window 0 is loud interloper → normal + no whisper check; window 1 is
+    // quiet owner whisper → whisper print matches.
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.partial).toBe(true);
+    expect(withWhisper.windows?.map((w) => w.same)).toEqual([false, true]);
+  });
+});

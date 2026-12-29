@@ -327,7 +327,11 @@ describe('DialogueSession', () => {
     ]);
     const { session } = setup({
       writerLlm,
-      dialogue: { narration: { enabled: false }, digest: { maxSpeakChars: 120 } },
+      dialogue: {
+        narration: { enabled: false },
+        digest: { maxSpeakChars: 120 },
+        style: 'formal',
+      },
     });
     const finalText = 'Updated src/pay/retry.ts: retry limit changed from 3 to 1.';
     const digest = buildTaskDigest({ turnId: 'turn-1', status: 'success', finalText });
@@ -361,6 +365,8 @@ describe('DialogueSession', () => {
     expect(requests[0]!.prompt).toContain(finalText);
     expect(requests[0]!.prompt).toContain('src/pay/retry.ts');
     expect(requests[0]!.prompt).toContain('at most 120 characters');
+    expect(requests[0]!.system).toContain('Speaking style "formal"');
+    expect(requests[0]!.system).toContain('formal and professional');
   });
 
   it('writeDigest records context but returns null for writer failure, error status and disabled/missing writer', async () => {

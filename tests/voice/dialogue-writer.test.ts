@@ -212,6 +212,7 @@ describe('writeSpokenDigest', () => {
       language: 'Japanese',
       maxChars: 120,
       timeoutMs: 1234,
+      style: 'concise',
       context: [
         {
           turnId: 'turn-0',
@@ -229,6 +230,8 @@ describe('writeSpokenDigest', () => {
     const req = requests[0]!;
     expect(req.system).toContain('voice assistant');
     expect(req.system).toContain('Write for the ear');
+    expect(req.system).toContain('Speaking style "concise"');
+    expect(req.system).toContain('brief and direct');
     expect(req.system).toContain('{"spoken":"..."');
     expect(req.system).not.toMatch(/openai|anthropic|deepseek|claude|gpt/i);
     expect(req.prompt).toContain('Target language: Japanese');

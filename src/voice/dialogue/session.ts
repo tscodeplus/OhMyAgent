@@ -9,13 +9,14 @@
  */
 
 import type { AppConfig } from '../../app/types.js';
-import { dialogueSectionSchema, type VoiceConfig } from '../config.js';
+import { dialogueSectionSchema, type DialogueStyle, type VoiceConfig } from '../config.js';
 import { classifyToolFiller, resolveFillerLanguage, type FillerLanguage } from '../filler.js';
 import type { VoiceLogger } from '../types.js';
 import { extractTaskFacts, validateSpokenFacts } from './facts.js';
 import { classifyDialogueIntent } from './intent.js';
 import { createDialogueLlm } from './llm.js';
 import { TaskNarrator } from './narrator.js';
+import { dialogueStyleGuidance } from './style.js';
 import type {
   DialogueContextEntry,
   DialogueLlm,
@@ -365,6 +366,7 @@ export class DialogueSession {
   readonly microAckMaxDelayMs: number;
 
   private readonly language: string;
+  private readonly style: DialogueStyle;
   private readonly lang: FillerLanguage;
   private readonly logger?: VoiceLogger;
   private readonly now: () => number;
@@ -397,6 +399,7 @@ export class DialogueSession {
 
     const voiceConfig = options?.voiceConfig;
     const dialogue = voiceConfig?.dialogue ?? dialogueSectionSchema.parse({});
+    this.style = dialogue.style;
     const fallbackModelRef =
       typeof voiceConfig?.voiceModelRef === 'string' ? voiceConfig.voiceModelRef.trim() : '';
     const configuredPrimary = dialogue.modelRef.trim();
@@ -445,6 +448,7 @@ export class DialogueSession {
     this.narrator = new TaskNarrator({
       llm: this.llm,
       language: this.language,
+      style: this.style,
       enabled: narration.enabled,
       minIntervalMs: narration.minIntervalMs,
       maxPerTurn: narration.maxPerTurn,
@@ -580,6 +584,7 @@ export class DialogueSession {
       result = await writeSpokenDigest({
         llm: this.writerLlm,
         language: this.language,
+        style: this.style,
         userText,
         finalText: screenText,
         facts: digest.facts ?? { files: [], numbers: [] },
@@ -646,7 +651,7 @@ export class DialogueSession {
         lang: this.lang,
       });
       const raw = await this.completeWithTimeout(this.llm, {
-        system: STATUS_ANSWER_SYSTEM_PROMPT,
+        system: `${STATUS_ANSWER_SYSTEM_PROMPT}\n${dialogueStyleGuidance(this.style)}`,
         prompt,
         maxTokens: STATUS_LLM_MAX_TOKENS,
         temperature: STATUS_LLM_TEMPERATURE,

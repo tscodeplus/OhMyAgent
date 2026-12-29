@@ -785,6 +785,7 @@ channels:
 #     provider: alkove
 #     location: server              # server runs vendored models; off/fallback uses raw PCM
 #     strength: 1                   # Alkove's own default (full separation); lower values leak other voices
+#     whispers: true                # let whispered speech (>=0.5 s) through Focus instead of treating it as noise
 #     quietBypass: true             # skip inference for clearly quiet/silent frames (raw PCM passthrough)
 #     quietBypassThresholdDbfs: -55 # conservative RMS/peak threshold; quiet speech stays above
 #     quietBypassHangoverMs: 400    # keep trailing quiet on the model before bypass resumes
@@ -873,7 +874,7 @@ channels:
 #   dialogue:                       # foreground dialogue brain (dual-brain voice mode; disabled = legacy single pipeline)
 #     enabled: true                 # false falls back to the legacy single pipeline
 #     modelRef: ''                  # fast foreground model ref; empty falls back to voice.voiceModelRef
-#     style: conversational         # tone preset for foreground prompts (provider-neutral)
+#     style: conversational         # conversational | concise | warm | formal; foreground prompts
 #     writer:
 #       enabled: true
 #       modelRef: ''                # spoken-digest rewrite model; empty reuses dialogue.modelRef
@@ -887,5 +888,5 @@ channels:
 #       requireGrounding: true      # only narrate real execution events
 #       allowPrediction: false      # disallow "almost there / soon" style filler predictions
 #     digest:
-#       requireSpoken: true         # missing spoken digest falls back to the legacy path
+#       requireSpoken: true         # true: speak the original answer if the digest fails; false: stay silent
 #       maxSpeakChars: 400          # safety cap only; spoken digest is generated for the ear

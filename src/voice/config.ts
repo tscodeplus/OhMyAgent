@@ -190,6 +190,12 @@ const isolationSectionSchema = z
      * Focus and verifies utterances before committing STT.
      */
     voiceprint: z.boolean().default(false),
+    /**
+     * Let whispered speech through the Alkove Focus chain. Without this a
+     * whisper is treated as noise and dropped before VAD/STT; with it a whisper
+     * of ≥0.5 s passes as raw microphone audio until the user speaks aloud again.
+     */
+    whispers: z.boolean().default(true),
     /** Skip Alkove inference for clearly quiet/silent frames (raw PCM passthrough). */
     quietBypass: z.boolean().default(true),
     /** Conservative dBFS threshold; normal/quiet speech stays above this. */
@@ -271,7 +277,12 @@ const dialogueNarrationSectionSchema = z.object({
 });
 
 const dialogueDigestSectionSchema = z.object({
-  /** When false, a missing spoken digest falls back to the legacy pipeline. */
+  /**
+   * When true (default), the reply must still be spoken if the spoken digest
+   * writer fails: the buffered final answer text is replayed through the
+   * normal speech policy. When false, a missing digest stays silent (screen
+   * text only).
+   */
   requireSpoken: z.boolean().default(true),
   /** Safety cap for generated spoken digests. */
   maxSpeakChars: z.coerce.number().int().positive().default(400),
@@ -288,10 +299,13 @@ const dialogueDigestSectionSchema = z.object({
  * Foreground dialogue-brain settings (`voice.dialogue`). Provider-neutral: model
  * refs are opaque strings resolved by the runtime, never vendor constants.
  */
+export const DIALOGUE_STYLES = ['conversational', 'concise', 'warm', 'formal'] as const;
+export type DialogueStyle = (typeof DIALOGUE_STYLES)[number];
+
 export const dialogueSectionSchema = z.object({
   enabled: z.boolean().default(true),
   modelRef: z.string().default(''),
-  style: z.string().default('conversational'),
+  style: z.enum(DIALOGUE_STYLES).default('conversational'),
   writer: dialogueWriterSectionSchema.default({}),
   microAck: dialogueMicroAckSectionSchema.default({}),
   narration: dialogueNarrationSectionSchema.default({}),

@@ -11,6 +11,8 @@
 
 import { classifyToolFiller, resolveFillerLanguage, type FillerKey } from '../filler.js';
 import { adaptVoiceLogger } from '../logging.js';
+import { dialogueStyleGuidance } from './style.js';
+import type { DialogueStyle } from '../config.js';
 import type { VoiceLogger } from '../types.js';
 import { extractTaskFacts } from './facts.js';
 import type {
@@ -58,6 +60,8 @@ const CATEGORY_LABELS: Record<ToolCategory, string> = {
 export interface TaskNarratorOptions {
   llm: DialogueLlm | null;
   language: string;
+  /** Foreground speaking-style preset (`voice.dialogue.style`). */
+  style?: DialogueStyle;
   enabled: boolean;
   minIntervalMs: number;
   maxPerTurn: number;
@@ -469,6 +473,7 @@ function templateKey(kind: NarrationKind, category: ToolCategory): string {
 export class TaskNarrator {
   private readonly llm: DialogueLlm | null;
   private readonly language: string;
+  private readonly style: string;
   private readonly lang: NarrationLanguage;
   private readonly enabled: boolean;
   private readonly minIntervalMs: number;
@@ -496,6 +501,7 @@ export class TaskNarrator {
   constructor(options: TaskNarratorOptions) {
     this.llm = options.llm;
     this.language = (typeof options.language === 'string' && options.language.trim()) || 'zh-CN';
+    this.style = dialogueStyleGuidance(options.style);
     this.lang = resolveFillerLanguage(this.language);
     this.enabled = Boolean(options.enabled);
     this.minIntervalMs = normalizeNonNegative(options.minIntervalMs);
@@ -658,7 +664,7 @@ export class TaskNarrator {
     const llm = this.llm;
     if (!llm) return null;
     const request: DialogueLlmRequest = {
-      system: NARRATION_SYSTEM_PROMPT,
+      system: `${NARRATION_SYSTEM_PROMPT}\n${this.style}`,
       prompt: this.buildPrompt(desc),
       maxTokens: 96,
       temperature: 0.7,

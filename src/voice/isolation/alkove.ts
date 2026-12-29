@@ -101,6 +101,7 @@ interface AlkoveStreamOptions {
 interface AlkoveStreamPart {
   audio?: Float32Array;
   speech?: Array<{ start: number; end: number }>;
+  diag?: unknown[];
 }
 
 interface AlkoveModule {
@@ -362,7 +363,9 @@ function clampStrength(value: unknown): number | undefined {
  *   `options.focus.strength`, then 0.5. Always bounded to 0..1.
  * - `voiceprint` -> `focus.voiceprint` (nested `options.focus.voiceprint` wins,
  *   then top-level `options.voiceprint`, then the session `voiceprint`).
- * - `options.focus.lowPower` / `options.focus.whispers` (booleans) -> focus.
+ * - `options.focus.lowPower` (boolean) -> focus.
+ * - `whispers` (session from `voice.isolation.whispers`) -> `focus.whispers`;
+ *   nested `options.focus.whispers` wins for backwards compatibility.
  * - `options.cue`: boolean or partial `{ confidence, exitConfidence, startSecs,
  *   stopSecs }` (numeric fields only); defaults to `true`.
  * - `options.normalize` (boolean) -> normalize.
@@ -380,6 +383,7 @@ function buildAlkoveStreamOptions(session: AudioIsolationSessionOptions): Alkove
   if (voiceprint !== undefined && voiceprint !== null) focus.voiceprint = voiceprint;
   if (typeof rawFocus.lowPower === 'boolean') focus.lowPower = rawFocus.lowPower;
   if (typeof rawFocus.whispers === 'boolean') focus.whispers = rawFocus.whispers;
+  else if (typeof session.whispers === 'boolean') focus.whispers = session.whispers;
 
   let cue: boolean | AlkoveCueConfig = true;
   if (typeof passthrough.cue === 'boolean') {
@@ -493,6 +497,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
   private seenNonQuiet = false;
   private closed = false;
   private degraded = false;
+  private whisperActive = false;
   private degradeReason?: AudioIsolationDegradeReason;
   private activeStream?: AsyncGenerator<AlkoveStreamPart>;
   private stats = {
@@ -651,6 +656,20 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     this.drainSegments();
   }
 
+  /** Track Alkove's `speech.whisper` diag so the owner gate can let whispers pass. */
+  private trackWhisperDiag(diag: unknown): void {
+    if (!Array.isArray(diag)) return;
+    for (const evt of diag) {
+      if (!isRecord(evt) || evt.code !== 'speech.whisper') continue;
+      const data = isRecord(evt.data) ? evt.data : undefined;
+      if (data && typeof data.on === 'boolean') this.whisperActive = data.on;
+    }
+  }
+
+  isWhispering(): boolean {
+    return this.whisperActive;
+  }
+
   private async consume(alkove: AlkoveModule, epoch: number): Promise<void> {
     const queue = this.queues.get(epoch)!;
     try {
@@ -658,6 +677,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
       if (epoch === this.inputEpoch) this.activeStream = stream;
       for await (const part of stream) {
         if (this.degraded || epoch !== this.inputEpoch) break;
+        this.trackWhisperDiag(part.diag);
         const audio = part.audio;
         if (!audio || audio.length === 0) continue;
         this.acceptModelAudio(audio);

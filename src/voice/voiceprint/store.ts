@@ -2,7 +2,8 @@
  * SQLite persistence for voiceprint profiles (migration v49).
  *
  * Only embedding JSON is stored — raw enrollment audio is never written. The
- * active profile id is `owner`; the table supports more profiles later.
+ * normal print uses id `owner`; a separate whisper-domain print uses
+ * `owner-whisper` so the two domains never overwrite each other.
  */
 
 import type Database from 'better-sqlite3';
@@ -15,6 +16,7 @@ import {
 } from './types.js';
 
 export const OWNER_PROFILE_ID = 'owner';
+export const WHISPER_PROFILE_ID = 'owner-whisper';
 
 interface ProfileRow {
   id: string;
@@ -70,14 +72,14 @@ function toPublicStatus(profile: VoiceprintProfile | undefined): VoiceprintStatu
 export class VoiceprintStore {
   constructor(private readonly db: Database.Database) {}
 
-  getActive(): VoiceprintProfile | undefined {
+  getById(id: string): VoiceprintProfile | undefined {
     try {
       const row = this.db
         .prepare(
           `SELECT id, name, print_json, model, source, seconds, created_at, updated_at
              FROM voiceprint_profiles WHERE id = ?`,
         )
-        .get(OWNER_PROFILE_ID) as ProfileRow | undefined;
+        .get(id) as ProfileRow | undefined;
       return rowToProfile(row);
     } catch {
       // Table missing (voice never migrated) or corrupt row: behave as unenrolled.
@@ -85,11 +87,20 @@ export class VoiceprintStore {
     }
   }
 
-  getStatus(): VoiceprintStatus {
-    return toPublicStatus(this.getActive());
+  getActive(): VoiceprintProfile | undefined {
+    return this.getById(OWNER_PROFILE_ID);
   }
 
-  /** Insert or replace the active owner profile; returns the stored metadata. */
+  /** Separate enrolled print for whispered speech (same model, whisper domain). */
+  getWhisper(): VoiceprintProfile | undefined {
+    return this.getById(WHISPER_PROFILE_ID);
+  }
+
+  getStatus(id: string = OWNER_PROFILE_ID): VoiceprintStatus {
+    return toPublicStatus(this.getById(id));
+  }
+
+  /** Insert or replace a profile; returns the stored metadata. */
   save(input: {
     name?: string;
     print: VoiceprintJson;
@@ -97,9 +108,10 @@ export class VoiceprintStore {
     id?: string;
   }): VoiceprintProfile {
     const id = input.id ?? OWNER_PROFILE_ID;
-    const name = (input.name ?? 'owner').trim() || 'owner';
+    const defaultName = id === WHISPER_PROFILE_ID ? 'owner-whisper' : 'owner';
+    const name = (input.name ?? defaultName).trim() || defaultName;
     const now = Date.now();
-    const existing = id === OWNER_PROFILE_ID ? this.getActive() : undefined;
+    const existing = this.getById(id);
     const createdAt = existing?.createdAt || now;
     const printJson = JSON.stringify(input.print);
     this.db
@@ -125,8 +137,8 @@ export class VoiceprintStore {
         createdAt: String(createdAt),
         updatedAt: String(now),
       });
-    const stored = this.getActive();
-    if (!stored && id === OWNER_PROFILE_ID) {
+    const stored = this.getById(id);
+    if (!stored) {
       throw new Error('Voiceprint profile could not be read back after save');
     }
     return (
@@ -143,10 +155,8 @@ export class VoiceprintStore {
     );
   }
 
-  clear(): boolean {
-    const result = this.db
-      .prepare('DELETE FROM voiceprint_profiles WHERE id = ?')
-      .run(OWNER_PROFILE_ID);
+  clear(id: string = OWNER_PROFILE_ID): boolean {
+    const result = this.db.prepare('DELETE FROM voiceprint_profiles WHERE id = ?').run(id);
     return Number(result.changes) > 0;
   }
 }

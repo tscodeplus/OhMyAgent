@@ -144,6 +144,28 @@ describe('VoiceprintStore', () => {
     expect(store.clear()).toBe(false);
   });
 
+  it('stores an independent whisper profile without touching the owner profile', () => {
+    const store = makeStore();
+    const normal = store.save({ print: fakePrint(), seconds: 6 });
+    const whisper = store.save({
+      id: 'owner-whisper',
+      print: fakePrint({ model: 'alkove-timbre-whisper@test' }),
+      seconds: 5,
+    });
+    expect(whisper.id).toBe('owner-whisper');
+    expect(whisper.name).toBe('owner-whisper');
+    expect(store.getActive()?.id).toBe('owner');
+    expect(store.getWhisper()?.model).toBe('alkove-timbre-whisper@test');
+    expect(store.getStatus('owner-whisper').enrolled).toBe(true);
+    expect(store.getStatus().profile?.id).toBe('owner');
+    expect(store.getStatus().profile?.seconds).toBe(normal.seconds);
+
+    expect(store.clear('owner-whisper')).toBe(true);
+    expect(store.getWhisper()).toBeUndefined();
+    expect(store.getActive()?.id).toBe('owner');
+    expect(store.clear()).toBe(true);
+  });
+
   it('treats a corrupt or foreign voiceprint row as unenrolled', () => {
     const db = new Database(':memory:');
     migrateV49(db);

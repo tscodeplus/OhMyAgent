@@ -836,7 +836,8 @@
         "tts": "Text to Speech",
         "vad": "Listening & Barge-in",
         "output": "Replies & Fillers",
-        "advanced": "Advanced"
+        "advanced": "Advanced",
+        "dialogue": "Dialogue"
       },
       "groups": {
         "basic": "Basic",
@@ -853,7 +854,12 @@
         "filler": "Fillers",
         "latency": "Latency & Warming",
         "speculative": "Speculative Execution (experimental)",
-        "rateLimit": "Call Rate Limits"
+        "rateLimit": "Call Rate Limits",
+        "dialogue": "Foreground Dialogue",
+        "dialogueWriter": "Spoken Digest Writer",
+        "dialogueMicroAck": "Micro Ack",
+        "dialogueNarration": "Progress Narration",
+        "dialogueDigest": "Spoken Digest"
       },
       "general": {
         "enabled": "Enable realtime voice",
@@ -980,7 +986,57 @@
         "voiceprintVerify": "Verify each utterance against my voiceprint",
         "voiceprintVerifyHint": "Fallback gate: when a voiceprint is enrolled, verify each utterance before committing STT and drop other people's speech (covers Focus load failure or overload fallback).",
         "voiceprintVerifyLevel": "Voiceprint match strictness",
-        "voiceprintVerifyLevelHint": "lenient accepts more variation, strict rejects more background voices; balanced is the default."
+        "voiceprintVerifyLevelHint": "lenient accepts more variation, strict rejects more background voices; balanced is the default.",
+        "whispers": "Allow whispers",
+        "whispersHint": "Let whispered speech (0.5 s or longer) pass through Alkove Focus instead of being discarded as noise; the raw microphone goes out until you speak aloud again.",
+        "voiceprintVerifyWindowMs": "Voiceprint window (ms)",
+        "voiceprintVerifyWindowMsHint": "Sliding-window gate: mixed utterances keep only owner-matching spans; 0 verifies the whole utterance.",
+        "diarizeEnabled": "Diarization-anchored windows",
+        "diarizeEnabledHint": "Anchor gate windows at speaker changes via the sherpa sidecar's POST /diarize; failures fall back to the fixed window grid.",
+        "diarizeBaseUrl": "Diarization sidecar URL",
+        "diarizeBaseUrlHint": "Local sherpa-voice sidecar HTTP URL; defaults to http://127.0.0.1:8788.",
+        "diarizeTimeoutMs": "Diarization timeout (ms)",
+        "diarizeTimeoutMsHint": "Per-request timeout; failures fall back to the fixed window grid.",
+        "diarizeNumSpeakers": "Known speakers",
+        "diarizeNumSpeakersHint": "0 = threshold-based clustering; set the expected speaker count when known."
+      },
+      "dialogue": {
+        "enabled": "Enable foreground dialogue",
+        "enabledHint": "Dual-brain voice mode: a fast foreground layer handles turn-taking, narration, status answers and spoken digests while the agent turn keeps tools and memory. Off restores the legacy single pipeline.",
+        "modelRef": "Foreground dialogue model",
+        "modelRefHint": "Fast model for foreground narration/acks (provider/model-id); leave empty to reuse the voice dialogue model.",
+        "style": "Reply style",
+        "styleHint": "Speaking style for foreground narration, status answers and spoken digest: conversational | concise | warm | formal.",
+        "writerEnabled": "Enable spoken digest writer",
+        "writerEnabledHint": "Rewrite the final answer as a short ear-first spoken digest; off falls back to the legacy pipeline.",
+        "writerModelRef": "Spoken digest model",
+        "writerModelRefHint": "Model that rewrites the spoken digest (provider/model-id); leave empty to reuse the foreground dialogue model.",
+        "microAckEnabled": "Enable micro ack",
+        "microAckEnabledHint": "Instant short acknowledgement while the task starts.",
+        "microAckMaxDelayMs": "Micro ack delay window (ms)",
+        "microAckMaxDelayMsHint": "Do not delay the task longer than this to speak the ack.",
+        "narrationEnabled": "Enable progress narration",
+        "narrationEnabledHint": "Speak grounded progress lines while tools are running.",
+        "narrationMinIntervalMs": "Minimum narration interval (ms)",
+        "narrationMinIntervalMsHint": "Minimum spacing between narrations; event-driven, not a fixed timer.",
+        "narrationMaxPerTurn": "Max narrations per turn",
+        "narrationMaxPerTurnHint": "Upper bound on progress narrations in one turn.",
+        "narrationRequireGrounding": "Require grounding",
+        "narrationRequireGroundingHint": "Only narrate real execution events; never invent progress.",
+        "narrationAllowPrediction": "Allow predictions",
+        "narrationAllowPredictionHint": "Allow “almost there / soon” style filler predictions (off by default).",
+        "digestRequireSpoken": "Require spoken digest",
+        "digestRequireSpokenHint": "When on, if the spoken digest fails, the original answer text is read aloud instead so there is still a spoken reply. When off, a failed digest stays silent (text remains on screen).",
+        "digestMaxSpeakChars": "Spoken digest max chars",
+        "digestMaxSpeakCharsHint": "Safety cap for generated spoken digests.",
+        "digestTimeoutMs": "Spoken digest timeout (ms)",
+        "digestTimeoutMsHint": "Timeout for the post-answer digest writer call; keep it below the voice force-finalize timer.",
+        "styleOptions": {
+          "conversational": "Conversational",
+          "concise": "Concise & direct",
+          "warm": "Warm & reassuring",
+          "formal": "Formal & polite"
+        }
       },
       "voiceprint": {
         "title": "My voiceprint (owner only)",
@@ -998,7 +1054,18 @@
         "wavOnly": "Please choose a .wav (16-bit PCM) file.",
         "recordFailed": "Could not record or upload the voiceprint sample.",
         "enrolledToast": "Voiceprint enrolled",
-        "deletedToast": "Voiceprint deleted"
+        "deletedToast": "Voiceprint deleted",
+        "whisper": {
+          "title": "My whisper voiceprint (owner only while whispering)",
+          "hint": "Record 6–10 seconds of whispered speech. Whisper and normal speech sit in different voiceprint domains, so this separate print verifies whisper windows while other people's normal speech stays gated.",
+          "statusEnrolled": "Whisper print enrolled — whisper windows are matched against it.",
+          "statusMissing": "No whisper print yet — mixed scenes can still reject your whisper against the normal print.",
+          "startRecord": "Record 8 s whisper",
+          "recordingHint": "Whisper naturally in Chinese (or your usual language), keeping the same distance to the microphone; recording stops after 8 seconds.",
+          "recordHint": "Record in a quiet room while whispering, or upload a 16-bit PCM WAV file.",
+          "enrolledToast": "Whisper voiceprint enrolled",
+          "deletedToast": "Whisper voiceprint deleted"
+        }
       },
       "output": {
         "maxSpeakChars": "Max spoken characters per reply",

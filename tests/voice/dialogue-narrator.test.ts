@@ -98,7 +98,7 @@ describe('TaskNarrator', () => {
 
   it('emits the first narration immediately, grounded via LLM, and stays quiet without events', async () => {
     const { llm, calls } = scriptedLlm(['我先看了一遍日志，正在核对报错内容。']);
-    const { narrator, emitted } = setup({ llm });
+    const { narrator, emitted } = setup({ llm, style: 'concise' });
     narrator.resetTurn('turn-1', '帮我看下日志');
 
     narrator.handleEvent(startedEvent());
@@ -110,6 +110,8 @@ describe('TaskNarrator', () => {
     expect(calls[0]!.prompt).toContain('path=logs/app.log');
     expect(calls[0]!.system).toContain('Never predict');
     expect(calls[0]!.system).toContain('Never mention tool names');
+    expect(calls[0]!.system).toContain('Speaking style "concise"');
+    expect(calls[0]!.system).toContain('brief and direct');
     expect(calls[0]!.timeoutMs).toBe(2500);
 
     await flush();

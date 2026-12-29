@@ -21,6 +21,21 @@ interface VoiceprintStatus {
 }
 
 const RECORD_MS = 8000;
+const WHISPER_TEXT_KEYS = new Set([
+  'title',
+  'hint',
+  'statusEnrolled',
+  'statusMissing',
+  'startRecord',
+  'recordingHint',
+  'recordHint',
+  'enrolledToast',
+  'deletedToast',
+]);
+
+interface VoiceprintEnrollmentCardProps {
+  kind?: 'normal' | 'whisper';
+}
 
 /** Encode an AudioBuffer as mono 16-bit PCM WAV at its original sample rate. */
 function wavFromAudioBuffer(audio: AudioBuffer): ArrayBuffer {
@@ -76,10 +91,18 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-export default function VoiceprintEnrollmentCard() {
+export default function VoiceprintEnrollmentCard({
+  kind = 'normal',
+}: VoiceprintEnrollmentCardProps) {
   const { t } = useTranslation('common');
   const { showToast } = useToast();
-  const vt = (key: string): string => t(`settings.voice.voiceprint.${key}`);
+  const vt = (key: string): string =>
+    t(
+      `settings.voice.voiceprint.${
+        kind === 'whisper' && WHISPER_TEXT_KEYS.has(key) ? 'whisper.' : ''
+      }${key}`,
+    );
+  const kindQuery = kind === 'whisper' ? '?kind=whisper' : '';
 
   const [status, setStatus] = useState<VoiceprintStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -107,7 +130,7 @@ export default function VoiceprintEnrollmentCard() {
 
   useEffect(() => {
     mountedRef.current = true;
-    apiRequest<VoiceprintStatus>('/api/voice/voiceprint')
+    apiRequest<VoiceprintStatus>(`/api/voice/voiceprint${kindQuery}`)
       .then((data) => {
         if (!mountedRef.current) return;
         setStatus(data ?? {});
@@ -130,7 +153,8 @@ export default function VoiceprintEnrollmentCard() {
       }
       cleanupRecording();
     };
-    // Mount-only: the card fetches once and mutations update local state.
+    // Mount-only per kind: the card fetches once and mutations update local state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const enrollAudio = async (audioBase64: string, format: 'wav' | 'pcm_s16le'): Promise<void> => {
@@ -139,7 +163,7 @@ export default function VoiceprintEnrollmentCard() {
     try {
       const next = await apiRequest<VoiceprintStatus>('/api/voice/voiceprint/enroll', {
         method: 'POST',
-        body: JSON.stringify({ audioBase64, format }),
+        body: JSON.stringify({ audioBase64, format, kind }),
         timeoutMs: 60_000,
       });
       if (!mountedRef.current) return;
@@ -237,7 +261,7 @@ export default function VoiceprintEnrollmentCard() {
     setBusy(true);
     setError(null);
     try {
-      const next = await apiRequest<VoiceprintStatus>('/api/voice/voiceprint', {
+      const next = await apiRequest<VoiceprintStatus>(`/api/voice/voiceprint${kindQuery}`, {
         method: 'DELETE',
       });
       if (!mountedRef.current) return;

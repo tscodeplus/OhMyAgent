@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Activity,
+  Brain,
   MessageSquare,
   Mic,
   Settings2,
@@ -65,6 +66,9 @@ const VOICE_NUMERIC_PATHS = new Set<string>([
   'voice.turnDetection.evalSampleLimit',
   'voice.turnDetection.evalSampleMaxChars',
   'voice.isolation.strength',
+  'voice.isolation.voiceprintVerifyWindowMs',
+  'voice.isolation.diarize.timeoutMs',
+  'voice.isolation.diarize.numSpeakers',
   'voice.isolation.quietBypassThresholdDbfs',
   'voice.isolation.quietBypassHangoverMs',
   'voice.rateLimit.maxConcurrentCalls',
@@ -80,6 +84,11 @@ const VOICE_NUMERIC_PATHS = new Set<string>([
   'voice.output.filler.retryDelayMs',
   'voice.output.filler.progressIntervalMs',
   'voice.output.filler.maxPerTurn',
+  'voice.dialogue.microAck.maxDelayMs',
+  'voice.dialogue.narration.minIntervalMs',
+  'voice.dialogue.narration.maxPerTurn',
+  'voice.dialogue.digest.maxSpeakChars',
+  'voice.dialogue.digest.timeoutMs',
   'voice.tts.sampleRate',
   'voice.ttsFallback.sampleRate',
   'voice.tts.speed',
@@ -104,11 +113,13 @@ const SUBTABS: Array<{ id: string; key: string; icon: LucideIcon }> = [
   { id: 'stt', key: 'tabs.stt', icon: Mic },
   { id: 'tts', key: 'tabs.tts', icon: Volume2 },
   { id: 'vad', key: 'tabs.vad', icon: Activity },
+  { id: 'dialogue', key: 'tabs.dialogue', icon: Brain },
   { id: 'output', key: 'tabs.output', icon: MessageSquare },
   { id: 'advanced', key: 'tabs.advanced', icon: Settings2 },
 ];
 
 const REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'];
+const DIALOGUE_STYLE_IDS = ['conversational', 'concise', 'warm', 'formal'] as const;
 
 export default function VoiceSettings({
   tabId = 'voice',
@@ -153,6 +164,12 @@ export default function VoiceSettings({
   const vad = asObj(voice.vad);
   const td = asObj(voice.turnDetection);
   const iso = asObj(voice.isolation);
+  const diarize = asObj(iso.diarize);
+  const dlg = asObj(voice.dialogue);
+  const dlgWriter = asObj(dlg.writer);
+  const dlgMicroAck = asObj(dlg.microAck);
+  const dlgNarration = asObj(dlg.narration);
+  const dlgDigest = asObj(dlg.digest);
   const rl = asObj(voice.rateLimit);
   const lat = asObj(voice.latency);
   const out = asObj(voice.output);
@@ -248,6 +265,23 @@ export default function VoiceSettings({
       </div>
     );
   };
+
+  const modelRef = (path: string, cur: unknown, def: string, label: string, hint?: string) => (
+    <div className="space-y-1">
+      <label className="text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
+        {label}
+      </label>
+      <ModelRefInput
+        providerLabel={t('settings.models.provider')}
+        modelLabel={t('settings.models.model')}
+        configuredProviders={configuredProviders}
+        extraProviders={extraProviderOptions}
+        value={String(gv(path, cur, def))}
+        onChange={(v) => setField(path, v)}
+      />
+      {hint ? <p className={hintCls}>{hint}</p> : null}
+    </div>
+  );
 
   const grid = (children: ReactNode) => (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3">{children}</div>
@@ -412,29 +446,32 @@ export default function VoiceSettings({
         <p className={hintCls}>{vt('intro')}</p>
       </div>
 
-      {/* Sub-tab bar — segmented control, same style as Models & Routing */}
+      {/* Sub-tab bar — segmented control. Phones use a compact 3-column grid
+          (7 tabs → 3 rows); sm+ wraps instead of clipping if labels run long. */}
       <div
-        className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-800 sm:flex"
+        className="grid grid-cols-3 gap-0.5 rounded-lg bg-neutral-100 p-0.5 dark:bg-neutral-800 sm:flex sm:flex-wrap sm:gap-1 sm:p-1"
         role="tablist"
       >
         {SUBTABS.map((tb) => {
           const Icon = tb.icon;
           const active = sub === tb.id;
+          const label = vt(tb.key);
           return (
             <button
               key={tb.id}
               type="button"
               role="tab"
               aria-selected={active}
+              title={label}
               onClick={() => setSub(tb.id)}
-              className={`flex min-w-0 items-center justify-center gap-1.5 px-2 py-1.5 text-[13px] sm:px-3 rounded-md transition-all sm:shrink-0 sm:justify-start ${
+              className={`flex min-w-0 items-center justify-center gap-1 rounded-md px-2 py-2 text-[13px] transition-all sm:shrink-0 sm:px-2.5 ${
                 active
                   ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-sm font-medium'
                   : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
               }`}
             >
-              <Icon size={14} strokeWidth={1.75} className="shrink-0" />
-              <span className="truncate">{vt(tb.key)}</span>
+              <Icon size={14} strokeWidth={1.75} className="hidden shrink-0 sm:block" />
+              <span className="truncate">{label}</span>
             </button>
           );
         })}
@@ -460,20 +497,13 @@ export default function VoiceSettings({
                 vt('general.language'),
                 vt('general.languageHint'),
               )}
-              <div className="space-y-1">
-                <label className="text-[13px] font-medium text-neutral-700 dark:text-neutral-300">
-                  {vt('general.voiceModelRef')}
-                </label>
-                <ModelRefInput
-                  providerLabel={t('settings.models.provider')}
-                  modelLabel={t('settings.models.model')}
-                  configuredProviders={configuredProviders}
-                  extraProviders={extraProviderOptions}
-                  value={String(gv('voice.voiceModelRef', voice.voiceModelRef, ''))}
-                  onChange={(v) => setField('voice.voiceModelRef', v)}
-                />
-                <p className={hintCls}>{vt('general.voiceModelRefHint')}</p>
-              </div>
+              {modelRef(
+                'voice.voiceModelRef',
+                voice.voiceModelRef,
+                '',
+                vt('general.voiceModelRef'),
+                vt('general.voiceModelRefHint'),
+              )}
               {sel(
                 'voice.reasoningLevel',
                 voice.reasoningLevel,
@@ -818,6 +848,13 @@ export default function VoiceSettings({
                 </>,
               )}
               {tog(
+                'voice.isolation.whispers',
+                iso.whispers,
+                true,
+                vt('isolation.whispers'),
+                vt('isolation.whispersHint'),
+              )}
+              {tog(
                 'voice.isolation.quietBypass',
                 iso.quietBypass,
                 true,
@@ -852,9 +889,199 @@ export default function VoiceSettings({
                     ],
                     vt('isolation.voiceprintVerifyLevelHint'),
                   )}
-                  <VoiceprintEnrollmentCard />
+                  {num(
+                    'voice.isolation.voiceprintVerifyWindowMs',
+                    iso.voiceprintVerifyWindowMs,
+                    1000,
+                    vt('isolation.voiceprintVerifyWindowMs'),
+                    vt('isolation.voiceprintVerifyWindowMsHint'),
+                  )}
+                  {tog(
+                    'voice.isolation.diarize.enabled',
+                    diarize.enabled,
+                    false,
+                    vt('isolation.diarizeEnabled'),
+                    vt('isolation.diarizeEnabledHint'),
+                  )}
+                  {Boolean(gv('voice.isolation.diarize.enabled', diarize.enabled, false)) ? (
+                    <>
+                      {txt(
+                        'voice.isolation.diarize.baseUrl',
+                        diarize.baseUrl,
+                        'http://127.0.0.1:8788',
+                        vt('isolation.diarizeBaseUrl'),
+                        vt('isolation.diarizeBaseUrlHint'),
+                      )}
+                      {grid(
+                        <>
+                          {num(
+                            'voice.isolation.diarize.timeoutMs',
+                            diarize.timeoutMs,
+                            2500,
+                            vt('isolation.diarizeTimeoutMs'),
+                            vt('isolation.diarizeTimeoutMsHint'),
+                          )}
+                          {num(
+                            'voice.isolation.diarize.numSpeakers',
+                            diarize.numSpeakers,
+                            0,
+                            vt('isolation.diarizeNumSpeakers'),
+                            vt('isolation.diarizeNumSpeakersHint'),
+                          )}
+                        </>,
+                      )}
+                    </>
+                  ) : null}
+                  <div className="space-y-2">
+                    <VoiceprintEnrollmentCard />
+                    <VoiceprintEnrollmentCard kind="whisper" />
+                  </div>
                 </>
               ) : null}
+            </div>
+          </AccordionItem>
+        </div>
+      )}
+
+      {/* ── 对话大脑 ── */}
+      {sub === 'dialogue' && (
+        <div className="space-y-3">
+          <AccordionItem title={vt('groups.dialogue')} defaultOpen>
+            <div className="space-y-4">
+              {tog(
+                'voice.dialogue.enabled',
+                dlg.enabled,
+                true,
+                vt('dialogue.enabled'),
+                vt('dialogue.enabledHint'),
+              )}
+              {modelRef(
+                'voice.dialogue.modelRef',
+                dlg.modelRef,
+                '',
+                vt('dialogue.modelRef'),
+                vt('dialogue.modelRefHint'),
+              )}
+              {sel(
+                'voice.dialogue.style',
+                dlg.style,
+                'conversational',
+                vt('dialogue.style'),
+                DIALOGUE_STYLE_IDS.map((id) => opt(id, vt(`dialogue.styleOptions.${id}`))),
+                vt('dialogue.styleHint'),
+              )}
+            </div>
+          </AccordionItem>
+
+          <AccordionItem title={vt('groups.dialogueWriter')}>
+            <div className="space-y-4">
+              {tog(
+                'voice.dialogue.writer.enabled',
+                dlgWriter.enabled,
+                true,
+                vt('dialogue.writerEnabled'),
+                vt('dialogue.writerEnabledHint'),
+              )}
+              {modelRef(
+                'voice.dialogue.writer.modelRef',
+                dlgWriter.modelRef,
+                '',
+                vt('dialogue.writerModelRef'),
+                vt('dialogue.writerModelRefHint'),
+              )}
+            </div>
+          </AccordionItem>
+
+          <AccordionItem title={vt('groups.dialogueMicroAck')}>
+            <div className="space-y-4">
+              {tog(
+                'voice.dialogue.microAck.enabled',
+                dlgMicroAck.enabled,
+                true,
+                vt('dialogue.microAckEnabled'),
+                vt('dialogue.microAckEnabledHint'),
+              )}
+              {num(
+                'voice.dialogue.microAck.maxDelayMs',
+                dlgMicroAck.maxDelayMs,
+                400,
+                vt('dialogue.microAckMaxDelayMs'),
+                vt('dialogue.microAckMaxDelayMsHint'),
+              )}
+            </div>
+          </AccordionItem>
+
+          <AccordionItem title={vt('groups.dialogueNarration')}>
+            <div className="space-y-4">
+              {tog(
+                'voice.dialogue.narration.enabled',
+                dlgNarration.enabled,
+                true,
+                vt('dialogue.narrationEnabled'),
+                vt('dialogue.narrationEnabledHint'),
+              )}
+              {grid(
+                <>
+                  {num(
+                    'voice.dialogue.narration.minIntervalMs',
+                    dlgNarration.minIntervalMs,
+                    5000,
+                    vt('dialogue.narrationMinIntervalMs'),
+                    vt('dialogue.narrationMinIntervalMsHint'),
+                  )}
+                  {num(
+                    'voice.dialogue.narration.maxPerTurn',
+                    dlgNarration.maxPerTurn,
+                    6,
+                    vt('dialogue.narrationMaxPerTurn'),
+                    vt('dialogue.narrationMaxPerTurnHint'),
+                  )}
+                </>,
+              )}
+              {tog(
+                'voice.dialogue.narration.requireGrounding',
+                dlgNarration.requireGrounding,
+                true,
+                vt('dialogue.narrationRequireGrounding'),
+                vt('dialogue.narrationRequireGroundingHint'),
+              )}
+              {tog(
+                'voice.dialogue.narration.allowPrediction',
+                dlgNarration.allowPrediction,
+                false,
+                vt('dialogue.narrationAllowPrediction'),
+                vt('dialogue.narrationAllowPredictionHint'),
+              )}
+            </div>
+          </AccordionItem>
+
+          <AccordionItem title={vt('groups.dialogueDigest')}>
+            <div className="space-y-4">
+              {tog(
+                'voice.dialogue.digest.requireSpoken',
+                dlgDigest.requireSpoken,
+                true,
+                vt('dialogue.digestRequireSpoken'),
+                vt('dialogue.digestRequireSpokenHint'),
+              )}
+              {grid(
+                <>
+                  {num(
+                    'voice.dialogue.digest.maxSpeakChars',
+                    dlgDigest.maxSpeakChars,
+                    400,
+                    vt('dialogue.digestMaxSpeakChars'),
+                    vt('dialogue.digestMaxSpeakCharsHint'),
+                  )}
+                  {num(
+                    'voice.dialogue.digest.timeoutMs',
+                    dlgDigest.timeoutMs,
+                    10000,
+                    vt('dialogue.digestTimeoutMs'),
+                    vt('dialogue.digestTimeoutMsHint'),
+                  )}
+                </>,
+              )}
             </div>
           </AccordionItem>
         </div>

@@ -112,6 +112,36 @@ describe('/api/voice/voiceprint enrollment routes', () => {
     expect(deleted.json()).toEqual({ supported: true, enrolled: false });
   });
 
+  it('enrolls and clears a separate whisper voiceprint via ?kind=whisper', async () => {
+    const { app } = await makeServer();
+    const wav = validWav(3);
+    const enrolled = await app.inject({
+      method: 'POST',
+      url: '/api/voice/voiceprint/enroll',
+      payload: { audioBase64: wav.toString('base64'), format: 'wav', kind: 'whisper' },
+    });
+    expect(enrolled.statusCode).toBe(200);
+    expect(enrolled.json()).toMatchObject({
+      enrolled: true,
+      profile: { id: 'owner-whisper' },
+    });
+    expect(JSON.stringify(enrolled.json())).not.toContain('embedding');
+
+    // The normal owner slot stays empty.
+    const normal = await app.inject({ method: 'GET', url: '/api/voice/voiceprint' });
+    expect(normal.json()).toEqual({ supported: true, enrolled: false });
+    const whisper = await app.inject({ method: 'GET', url: '/api/voice/voiceprint?kind=whisper' });
+    expect(whisper.json()).toMatchObject({ enrolled: true, profile: { id: 'owner-whisper' } });
+
+    const deleted = await app.inject({
+      method: 'DELETE',
+      url: '/api/voice/voiceprint?kind=whisper',
+    });
+    expect(deleted.json()).toEqual({ supported: true, enrolled: false });
+    const normalAfter = await app.inject({ method: 'GET', url: '/api/voice/voiceprint' });
+    expect(normalAfter.json()).toEqual({ supported: true, enrolled: false });
+  });
+
   it('validates the payload and maps an embedding failure to 503', async () => {
     const { app, embedder } = await makeServer();
 

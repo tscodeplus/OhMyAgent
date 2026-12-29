@@ -17,9 +17,15 @@ export interface AudioIsolationSessionOptions {
   voiceprint?: string | Record<string, unknown>;
   /**
    * Target-speaker separation strength (0..1). Providers map this to their
-   * focus/denoise control; Alkove defaults to 0.5 when omitted.
+   * focus/denoise control; Alkove defaults to 1 when omitted.
    */
   strength?: number;
+  /**
+   * Let whispered speech through the isolation model (Alkove Focus `whispers`).
+   * Providers map this to their whisper-pass control; omitted keeps the
+   * provider default.
+   */
+  whispers?: boolean;
   /**
    * Forward clearly quiet/silent frames without running provider inference.
    * Conservative defaults are resolved by the provider when omitted.
@@ -50,6 +56,12 @@ export interface AudioIsolationSession {
   pushPcm(frame: Buffer): void | Promise<void>;
   close(): Promise<void>;
   getStats?(): AudioIsolationStats;
+  /**
+   * True while the provider is passing whispered speech through (Alkove
+   * Focus `speech.whisper`). Used to skip owner voiceprint rejection for
+   * utterances the user is deliberately whispering.
+   */
+  isWhispering?(): boolean;
 }
 
 export interface AudioIsolationStats {

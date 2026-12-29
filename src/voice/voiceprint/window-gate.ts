@@ -40,6 +40,8 @@ export interface VoiceprintGateWindow {
   endMs: number;
   same: boolean;
   score: number;
+  /** Which enrolled print accepted this window (when `same` is true). */
+  print?: 'normal' | 'whisper';
 }
 
 /**
@@ -70,8 +72,17 @@ export interface VoiceprintGateOptions {
     timeoutMs?: number;
     numSpeakers?: number;
   };
+  /**
+   * Optional second enrolled print recorded in the whisper domain. Quiet
+   * windows that fail the normal print are also verified against it; loud
+   * windows never use it (an interloper's normal speech stays gated).
+   */
+  whisperPrint?: VoiceprintJson;
   logger?: VoiceLogger;
 }
+
+/** Quiet windows eligible for the whisper-domain print (dBFS RMS). */
+const WHISPER_WINDOW_MAX_RMS_DBFS = -26;
 
 export interface PlannedWindow {
   startSample: number;
@@ -167,6 +178,17 @@ export function planSpanWindowsWithGaps(
     );
   }
   return windows.sort((a, b) => a.startSample - b.startSample);
+}
+
+function floatRmsDbfs(samples: Float32Array): number {
+  if (samples.length === 0) return -Infinity;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!;
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / samples.length);
+  return rms > 0 ? 20 * Math.log10(rms) : -Infinity;
 }
 
 function resampleTo16k(samples: Float32Array, sampleRate: number): Float32Array {
@@ -271,6 +293,19 @@ export async function evaluateVoiceprintGate(
       'voiceprint gate: enrolled print is incompatible with the loaded Timbre model; re-enroll the owner voice',
     );
   }
+  let enrolledWhisper: unknown;
+  if (opts.whisperPrint) {
+    if (isVoiceprintJson(opts.whisperPrint)) {
+      enrolledWhisper = mod.Voiceprint.fromJSON(opts.whisperPrint);
+      if (!enrolledWhisper) {
+        opts.logger?.warn?.(
+          'voiceprint gate: whisper print incompatible with Timbre model; re-enroll whisper voice',
+        );
+      }
+    } else {
+      opts.logger?.warn?.('voiceprint gate: ignoring invalid whisper print');
+    }
+  }
   const timbre = await mod.Timbre.create();
 
   const verdictPromises = windows.map(async (window): Promise<VoiceprintGateWindow> => {
@@ -280,21 +315,33 @@ export async function evaluateVoiceprintGate(
     if (chunk.length > MAX_VERIFY_SAMPLES) {
       chunk = chunk.subarray(chunk.length - MAX_VERIFY_SAMPLES);
     }
+    const startMs = Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000);
+    const endMs = Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000);
     try {
       const heard = await timbre.embed(chunk);
-      const { same, score } = timbre.verify(enrolled, heard, { level });
-      return {
-        startMs: Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000),
-        endMs: Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000),
-        same,
-        score,
-      };
+      const normal = timbre.verify(enrolled, heard, { level });
+      if (normal.same) {
+        return { startMs, endMs, same: true, score: normal.score, print: 'normal' };
+      }
+      if (enrolledWhisper && floatRmsDbfs(chunk) <= WHISPER_WINDOW_MAX_RMS_DBFS) {
+        const whisper = timbre.verify(enrolledWhisper, heard, { level });
+        if (whisper.same) {
+          return { startMs, endMs, same: true, score: whisper.score, print: 'whisper' };
+        }
+        return {
+          startMs,
+          endMs,
+          same: false,
+          score: Math.max(normal.score, whisper.score),
+        };
+      }
+      return { startMs, endMs, same: false, score: normal.score };
     } catch (err) {
       // A failed window fails open like a failed whole-utterance verify.
       opts.logger?.warn?.('voiceprint gate window verify failed; accepting window', err);
       return {
-        startMs: Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000),
-        endMs: Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000),
+        startMs,
+        endMs,
         same: true,
         score: 0,
       };
@@ -303,11 +350,13 @@ export async function evaluateVoiceprintGate(
   const verdicts = await Promise.all(verdictPromises);
 
   const sameCount = verdicts.filter((v) => v.same).length;
+  const whisperKept = verdicts.filter((v) => v.same && v.print === 'whisper').length;
   const scores = verdicts.map((v) => v.score).filter((s) => Number.isFinite(s));
   const meanScore = scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0;
   const logPayload = {
     windows: verdicts.length,
     same: sameCount,
+    ...(whisperKept > 0 ? { whisperKept } : {}),
     ...(viaDiarize ? { anchoring: 'diarize' } : {}),
   };
 
