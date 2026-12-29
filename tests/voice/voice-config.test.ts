@@ -20,7 +20,8 @@ describe('voice config schema', () => {
     expect(parsed.turnDetection.evalSamplesEnabled).toBe(false);
     expect(parsed.turnDetection.evalSampleLimit).toBe(200);
     expect(parsed.turnDetection.evalSampleMaxChars).toBe(240);
-    expect(parsed.isolation.strength).toBe(0.5);
+    // Alkove's own default (full separation); anything less leaks others.
+    expect(parsed.isolation.strength).toBe(1);
     // Quiet isolation bypass defaults are conservative: very low threshold and
     // a trailing hangover before inference is skipped.
     expect(parsed.isolation.quietBypass).toBe(true);

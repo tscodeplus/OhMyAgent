@@ -29,11 +29,17 @@ const DEFAULT_FOCUS_STRENGTH = 0.5;
 /** Bound the input queue to ~5 s of 16 kHz mono audio so stalled inference cannot grow memory unbounded. */
 const MAX_QUEUED_SAMPLES = SAMPLE_RATE * 5;
 /**
- * Degrade early once model output falls ~2 frames (80 ms) behind the input so
- * isolation latency stays bounded to the realtime path instead of waiting for
- * the 5 s memory guard. The missing tail is spliced raw in input order.
+ * Degrade once model output falls this far behind the input (missing tail is
+ * spliced raw in input order). The former 80 ms bound was tighter than the
+ * engine's own ~1-frame lookahead plus ordinary scheduler/GC jitter: on any
+ * hiccup the whole session degraded to raw passthrough and never isolated
+ * again. 320 ms still bounds worst-case latency while absorbing transient
+ * spikes (cold start, focus+print verification windows, CPU contention from
+ * TTS/ASR on the same device); sustained RTF > 1 still degrades at the bound.
  */
-const MAX_BACKLOG_SAMPLES = Math.round((SAMPLE_RATE * 80) / 1000);
+const DEFAULT_MAX_BACKLOG_MS = 320;
+const MIN_BACKLOG_MS = 80;
+const MAX_BACKLOG_MS = 1000;
 /** Bound `close()` when an SDK stream ignores input closure and never settles. */
 const CLOSE_TIMEOUT_MS = 1000;
 /** Released raw input placeholder once a segment's model output is complete or spliced. */
@@ -455,9 +461,27 @@ function float32ToPcm16(samples: Float32Array): Buffer {
   return out;
 }
 
+function resolveMaxBacklogSamples(options: AudioIsolationSessionOptions): number {
+  const raw = finiteNumber(options.backlogMs);
+  const ms = Math.max(MIN_BACKLOG_MS, Math.min(MAX_BACKLOG_MS, raw ?? DEFAULT_MAX_BACKLOG_MS));
+  return Math.round((SAMPLE_RATE * ms) / 1000);
+}
+
 class AlkoveIsolationSession implements AudioIsolationSession {
-  private readonly input = new PcmInputQueue(MAX_QUEUED_SAMPLES);
-  private readonly consumer: Promise<void>;
+  /**
+   * The SDK stream is recreated when a transient backlog hiccup would
+   * otherwise degrade the session to raw passthrough permanently (native
+   * cold-start / scheduler jitter measured well above the backlog bound on
+   * the first stream after model load). Frames pushed during a restart are
+   * emitted raw in order, so only ~1 frame loses isolation.
+   */
+  private static readonly MAX_STREAM_RESTARTS = 2;
+  private queues = new Map<number, PcmInputQueue>();
+  private inputEpoch = 0;
+  private restartCount = 0;
+  private readonly maxBacklogSamples: number;
+  private consumer: Promise<void>;
+  private readonly alkoveRef: AlkoveModule;
   private readonly quietBypass: QuietBypassConfig;
   /** Ordered frames awaiting emission; model output can arrive asynchronously. */
   private segments: OutputSegment[] = [];
@@ -484,11 +508,18 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     private readonly options: AudioIsolationSessionOptions,
     alkove: AlkoveModule,
   ) {
+    this.alkoveRef = alkove;
+    this.queues.set(this.inputEpoch, new PcmInputQueue(MAX_QUEUED_SAMPLES));
+    this.maxBacklogSamples = resolveMaxBacklogSamples(options);
     this.quietBypass = resolveQuietBypass(options);
-    this.consumer = this.consume(alkove);
+    this.consumer = this.consume(alkove, this.inputEpoch);
     this.consumer.catch(() => {
       /* consume() logs and flips degraded; avoid unhandled rejection */
     });
+  }
+
+  private get input(): PcmInputQueue {
+    return this.queues.get(this.inputEpoch)!;
   }
 
   private pendingProcessedSamples(): number {
@@ -528,14 +559,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
   }
 
   private degradeBacklogAndEmitRaw(frame: Buffer, pendingSamples: number): void {
-    const pendingFrames = this.processedOpenSegments.length;
-    this.splicePendingTail();
-    this.degrade('backlog', {
-      pendingFrames,
-      pendingSamples,
-      maxBacklogSamples: MAX_BACKLOG_SAMPLES,
-    });
-    this.emitRawOrdered(frame);
+    this.recoverBacklog(frame, pendingSamples);
   }
 
   private emitPcm(pcm: Buffer): void {
@@ -627,23 +651,59 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     this.drainSegments();
   }
 
-  private async consume(alkove: AlkoveModule): Promise<void> {
+  private async consume(alkove: AlkoveModule, epoch: number): Promise<void> {
+    const queue = this.queues.get(epoch)!;
     try {
-      const stream = alkove.Alkove.stream(this.input, buildAlkoveStreamOptions(this.options));
-      this.activeStream = stream;
+      const stream = alkove.Alkove.stream(queue, buildAlkoveStreamOptions(this.options));
+      if (epoch === this.inputEpoch) this.activeStream = stream;
       for await (const part of stream) {
-        if (this.degraded) break;
+        if (this.degraded || epoch !== this.inputEpoch) break;
         const audio = part.audio;
         if (!audio || audio.length === 0) continue;
         this.acceptModelAudio(audio);
       }
     } catch (err) {
-      if (!this.degraded) {
+      if (!this.degraded && epoch === this.inputEpoch) {
         this.degrade('stream', { error: err });
       }
     }
+    // A retired epoch's consumer must not touch the current epoch's state.
+    if (epoch !== this.inputEpoch) return;
     this.activeStream = undefined;
     this.drainSegments();
+  }
+
+  /**
+   * A backlog hiccup: splice the old stream's pending tail raw, emit this
+   * frame raw to preserve order, then restart the SDK stream on a fresh
+   * queue so later frames are isolated again. Permanent degrade only after
+   * `MAX_STREAM_RESTARTS` attempts or once the model is truly too slow.
+   */
+  private recoverBacklog(frame: Buffer, pendingSamples: number): void {
+    this.splicePendingTail();
+    this.emitRawOrdered(frame);
+    if (this.restartCount >= AlkoveIsolationSession.MAX_STREAM_RESTARTS) {
+      this.degrade('backlog', {
+        pendingFrames: 0,
+        pendingSamples,
+        restarts: this.restartCount,
+      });
+      return;
+    }
+    this.restartCount++;
+    const oldEpoch = this.inputEpoch;
+    this.inputEpoch++;
+    this.queues.set(this.inputEpoch, new PcmInputQueue(MAX_QUEUED_SAMPLES));
+    this.queues.get(oldEpoch)!.close();
+    const consumer = this.consume(this.alkoveRef, this.inputEpoch);
+    this.consumer = consumer;
+    consumer.catch(() => {
+      /* consume() logs and flips degraded; avoid unhandled rejection */
+    });
+    this.options.logger?.warn?.('Alkove isolation backlog; restarting the model stream', {
+      pendingSamples,
+      restart: this.restartCount,
+    });
   }
 
   private degrade(reason: AudioIsolationDegradeReason, details?: Record<string, unknown>): void {
@@ -732,7 +792,7 @@ class AlkoveIsolationSession implements AudioIsolationSession {
     }
     if (frame.length < 2) return;
     const pendingSamples = this.pendingProcessedSamples();
-    if (pendingSamples > MAX_BACKLOG_SAMPLES) {
+    if (pendingSamples > this.maxBacklogSamples) {
       this.degradeBacklogAndEmitRaw(frame, pendingSamples);
       return;
     }

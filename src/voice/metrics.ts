@@ -26,6 +26,12 @@ export interface VoiceMetricCounters {
   ttsRetries: number;
   ttsFallbacks: number;
   isolationBlocks: number;
+  /** Voiceprint gate windows kept as owner speech (window gate). */
+  voiceprintWindowsKept: number;
+  /** Voiceprint gate windows cut as non-owner speech (window gate). */
+  voiceprintWindowsCut: number;
+  /** Mixed utterances replayed to STT with only the owner spans. */
+  voiceprintReplays: number;
   providerErrors: number;
   dialogueDigests: number;
   dialogueDigestFallbacks: number;
@@ -209,6 +215,9 @@ function emptyCounters(): VoiceMetricCounters {
     ttsRetries: 0,
     ttsFallbacks: 0,
     isolationBlocks: 0,
+    voiceprintWindowsKept: 0,
+    voiceprintWindowsCut: 0,
+    voiceprintReplays: 0,
     providerErrors: 0,
     dialogueDigests: 0,
     dialogueDigestFallbacks: 0,

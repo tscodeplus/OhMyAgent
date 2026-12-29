@@ -25,6 +25,12 @@ export interface AudioIsolationSessionOptions {
    * Conservative defaults are resolved by the provider when omitted.
    */
   quietBypass?: boolean;
+  /**
+   * Degrade-to-raw bound (ms) for model output falling behind the input.
+   * Transient spikes below it are absorbed (with a bounded stream restart);
+   * sustained RTF > 1 degrades at the bound. Default 320.
+   */
+  backlogMs?: number;
   /** RMS/peak threshold in dBFS below which a frame is considered quiet. */
   quietBypassThresholdDbfs?: number;
   /** Quiet audio kept on the model after speech before bypass resumes. */

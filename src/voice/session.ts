@@ -55,7 +55,7 @@ import {
   type SpeculativeTurnConfig,
 } from './speculative-turn.js';
 import type { VoiceAudioHistoryWriter, VoiceAudioRole } from './audio-history.js';
-import type { VoiceprintJson } from './voiceprint/index.js';
+import type { VoiceprintGateVerdict, VoiceprintJson } from './voiceprint/index.js';
 import type {
   AudioFormat,
   VoiceCallState,
@@ -112,9 +112,11 @@ export interface VoiceCallSessionDeps {
   voiceprint?: VoiceprintJson;
   /**
    * Fallback gate: verify an utterance's captured PCM against the enrolled
-   * voiceprint before committing STT; non-owner speech is dropped.
+   * voiceprint before committing STT. Non-owner speech is dropped; a mixed
+   * verdict (`same: true` with `partial: true` + `keepPcm16le`) replays only
+   * the owner spans to STT.
    */
-  voiceprintGate?: (pcm: Buffer, sampleRate: number) => Promise<{ same: boolean; score: number }>;
+  voiceprintGate?: (pcm: Buffer, sampleRate: number) => Promise<VoiceprintGateVerdict>;
   /** Metrics collector; defaults to the process-wide collector. */
   metrics?: VoiceMetricsCollector;
   /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
@@ -1286,6 +1288,16 @@ export class VoiceCallSession {
               quietBypass: this.deps.config.isolation.quietBypass,
               quietBypassThresholdDbfs: this.deps.config.isolation.quietBypassThresholdDbfs,
               quietBypassHangoverMs: this.deps.config.isolation.quietBypassHangoverMs,
+              // Degrade bound may be tuned per device via isolation.options.
+              ...(Number.isFinite(
+                (this.deps.config.isolation.options as Record<string, unknown>).backlogMs,
+              )
+                ? {
+                    backlogMs: Number(
+                      (this.deps.config.isolation.options as Record<string, unknown>).backlogMs,
+                    ),
+                  }
+                : {}),
               ...(this.deps.voiceprint
                 ? { voiceprint: this.deps.voiceprint as unknown as Record<string, unknown> }
                 : {}),
@@ -2393,10 +2405,10 @@ export class VoiceCallSession {
     this.deferredVadSpeechStart = undefined;
     this.deferredVadSpeechEnd = undefined;
     const run = async (): Promise<void> => {
-      let decision: { same: boolean; score: number } = { same: true, score: 0 };
+      let decision: VoiceprintGateVerdict = { same: true, score: 0 };
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       try {
-        let verdict: Promise<{ same: boolean; score: number }>;
+        let verdict: Promise<VoiceprintGateVerdict>;
         try {
           verdict = Promise.resolve(gate(audio.pcm16le, audio.sampleRate || 16000));
         } catch (err) {
@@ -2409,7 +2421,7 @@ export class VoiceCallSession {
           this.logger?.warn?.('voice voiceprint verify failed; accepting utterance', err);
           return { same: true, score: 0 };
         });
-        const timeout = new Promise<{ same: boolean; score: number }>((resolve) => {
+        const timeout = new Promise<VoiceprintGateVerdict>((resolve) => {
           timeoutId = setTimeout(() => {
             this.logger?.warn?.('voice voiceprint verify timed out; accepting utterance');
             resolve({ same: true, score: 0 });
@@ -2423,12 +2435,24 @@ export class VoiceCallSession {
       if (this.disposed || token !== this.voiceprintGateToken) return;
       this.voiceprintGatePending = false;
       this.voiceprintGateAudio = undefined;
+      if (decision.windows && decision.windows.length > 0) {
+        for (const window of decision.windows) {
+          this.metrics.inc(window.same ? 'voiceprintWindowsKept' : 'voiceprintWindowsCut');
+        }
+      }
       try {
-        if (decision.same) {
+        if (!decision.same) {
+          this.rejectVoiceprintedUtterance(audio, decision.score, mode);
+        } else if (
+          decision.partial &&
+          decision.keepPcm16le &&
+          decision.keepPcm16le.length > 0 &&
+          decision.keepPcm16le.length < audio.pcm16le.length
+        ) {
+          this.replayVoiceprintFilteredUtterance(audio, decision, mode, reason);
+        } else {
           if (mode === 'server') this.commitServerUtterance(reason);
           else this.forceEndUtterance();
-        } else {
-          this.rejectVoiceprintedUtterance(audio, decision.score, mode);
         }
         this.resumeAfterVoiceprintGate();
       } catch (err) {
@@ -2478,6 +2502,75 @@ export class VoiceCallSession {
       this.setState('listening');
       this.armIdleTimer();
     }
+  }
+
+  /**
+   * Mixed-utterance verdict from the voiceprint gate: the isolated stream
+   * already carried interloper audio to STT in realtime, so the in-flight
+   * utterance is cancelled and only the verified owner spans are replayed as
+   * a fresh utterance (replay is faster than realtime, so the added latency
+   * is one STT decode, not the utterance length).
+   */
+  private replayVoiceprintFilteredUtterance(
+    audio: CapturedInputAudio,
+    decision: VoiceprintGateVerdict,
+    mode: 'server' | 'client',
+    reason: string,
+  ): void {
+    const keep = decision.keepPcm16le!;
+    try {
+      this.sttSession?.cancelUtterance();
+    } catch (err) {
+      this.logger?.warn?.('voice STT cancel before voiceprint replay failed', err);
+    }
+    this.clearAwaitingFinal();
+    this.suppressNextProviderFinal = false;
+    this.resetSpeculativePartialProgress();
+    const speculative = this.speculativeTurn;
+    if (speculative) {
+      this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
+    }
+    if (this.latestSttPartial) {
+      this.latestSttPartial = '';
+      this.sendJson({ type: 'asr.partial', text: '' });
+    }
+    this.lastPrefetchText = '';
+    this.cancelPendingBargeIn('voiceprint_replay');
+    const cutMs = Math.max(
+      0,
+      Math.round(((audio.pcm16le.length - keep.length) / 2 / (audio.sampleRate || 16000)) * 1000),
+    );
+    // The archive/history should carry what was actually transcribed.
+    audio.pcm16le = keep;
+
+    // Replay at the STT interface's expected ~100 ms frame granularity.
+    const frameBytes = Math.max(64, Math.round(((audio.sampleRate || 16000) * 2) / 10));
+    const frames: Buffer[] = [];
+    for (let offset = 0; offset < keep.length; offset += frameBytes) {
+      frames.push(keep.subarray(offset, Math.min(offset + frameBytes, keep.length)));
+    }
+    try {
+      for (const frame of frames) this.pushSttChunk(frame);
+      if (mode === 'server') {
+        this.serverSttOpen = false;
+        this.commitServerUtterance(reason);
+      } else {
+        this.forceEndUtterance();
+      }
+    } catch (err) {
+      this.logger?.warn?.('voice voiceprint replay failed', err);
+      this.metrics.recordError('asr_push_failed');
+    }
+    this.metrics.inc('voiceprintReplays');
+    const durationMs = Math.round((keep.length / 2 / (audio.sampleRate || 16000)) * 1000);
+    this.logger?.info?.('voice voiceprint gate replayed owner spans', {
+      score: Math.round(decision.score * 1000) / 1000,
+      keptMs: durationMs,
+      mode,
+      reason,
+      windows: decision.windows?.length ?? 0,
+      ...(cutMs ? { cutMs } : {}),
+    });
   }
 
   /** Resume an onset/PTT that arrived while the previous utterance was gated. */

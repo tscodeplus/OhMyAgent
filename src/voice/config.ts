@@ -161,13 +161,29 @@ const turnDetectionSectionSchema = z
  * below rather than silently falling back to raw PCM; when isolation is off,
  * the route reports `off`.
  */
+/** Optional speaker-diarization refinement for the voiceprint gate. */
+const diarizeSectionSchema = z
+  .object({
+    /** Post utterance PCM to the sherpa sidecar's POST /diarize and anchor
+     *  gate windows at speaker-change boundaries instead of a fixed grid. */
+    enabled: z.boolean().default(false),
+    /** sherpa-voice sidecar base URL (native/sherpa-voice/sherpa-voice-sidecar.c). */
+    baseUrl: z.string().min(1).default('http://127.0.0.1:8788'),
+    /** Per-request timeout; failures fall back to the fixed window grid. */
+    timeoutMs: z.coerce.number().int().min(200).max(15_000).default(2500),
+    /** Known speaker count (0 = threshold-based clustering). */
+    numSpeakers: z.coerce.number().int().min(0).max(12).default(0),
+  })
+  .default({});
+
 const isolationSectionSchema = z
   .object({
     enabled: z.boolean().default(false),
     provider: z.string().min(1).default('alkove'),
     /** Only `server` (gateway Alkove) is implemented; `client` is rejected. */
     location: z.enum(['client', 'server']).default('server'),
-    strength: z.coerce.number().min(0).max(1).default(0.5),
+    /** Alkove's own default is 1 (full separation); anything less leaks others. */
+    strength: z.coerce.number().min(0).max(1).default(1),
     /**
      * Owner voiceprint recognition (off by default). When enabled with an
      * enrolled profile, the gateway injects `focus.voiceprint` into Alkove
@@ -188,6 +204,15 @@ const isolationSectionSchema = z
     voiceprintVerify: z.boolean().default(true),
     /** Alkove Timbre verify threshold preset used by the fallback gate. */
     voiceprintVerifyLevel: z.enum(['lenient', 'balanced', 'strict']).default('balanced'),
+    /**
+     * Sliding-window verification for the fallback gate (ms; 0 verifies the
+     * whole utterance at once). Mixed utterances (owner + interloper) keep
+     * only the windows that match the owner print instead of being dropped
+     * or accepted whole.
+     */
+    voiceprintVerifyWindowMs: z.coerce.number().int().min(0).max(10_000).default(1000),
+    /** Optional diarization refinement of the gate window anchors. */
+    diarize: diarizeSectionSchema,
     /** Keep `any` so new SDK/voiceprint options can be passed through config. */
     options: z.record(z.string(), z.unknown()).default({}),
   })

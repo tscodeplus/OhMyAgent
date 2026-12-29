@@ -36,7 +36,7 @@ import {
 import { resolveVadAddonPath } from './vad/model-path.js';
 import { AlkoveIsolationProvider } from './isolation/index.js';
 import {
-  verifyVoiceprintAgainstAudio,
+  evaluateVoiceprintGate,
   type VoiceprintStore,
   type VoiceprintVerifyLevel,
 } from './voiceprint/index.js';
@@ -453,7 +453,20 @@ export class VoiceService {
       ...(voiceprint && voice.isolation.voiceprintVerify !== false
         ? {
             voiceprintGate: (pcm: Buffer, sampleRate: number) =>
-              verifyVoiceprintAgainstAudio(voiceprint.print, pcm, sampleRate, gateLevel),
+              evaluateVoiceprintGate(voiceprint.print, pcm, sampleRate, {
+                level: gateLevel,
+                windowMs: voice.isolation.voiceprintVerifyWindowMs,
+                ...(this.voiceLogger ? { logger: this.voiceLogger } : {}),
+                ...(voice.isolation.diarize.enabled
+                  ? {
+                      diarize: {
+                        baseUrl: voice.isolation.diarize.baseUrl,
+                        timeoutMs: voice.isolation.diarize.timeoutMs,
+                        numSpeakers: voice.isolation.diarize.numSpeakers,
+                      },
+                    }
+                  : {}),
+              }),
           }
         : {}),
       ...(this.deps.audioHistory ? { audioHistory: this.deps.audioHistory } : {}),

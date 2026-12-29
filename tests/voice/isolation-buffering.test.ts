@@ -29,7 +29,7 @@ describe('Alkove isolation non-bypass buffering bound', () => {
     alkoveMock.stream.mockReset();
   });
 
-  it('degrades early on model backlog when model consumes input but never yields output', async () => {
+  it('restarts on backlog, then degrades when the model consumes input but never yields output', async () => {
     const consumed: Float32Array[] = [];
     alkoveMock.stream.mockImplementation(async function* (source: AsyncIterable<Float32Array>) {
       for await (const frame of source) {
@@ -57,11 +57,15 @@ describe('Alkove isolation non-bypass buffering bound', () => {
       await yieldToEventLoop();
     }
 
-    // Only the small backlog window reached the model before degrading; the
-    // pending raw tail is spliced in order and every frame is preserved.
+    // The pending tail is spliced raw in order and every frame is preserved.
+    // A stalled model first gets two bounded stream restarts (~320 ms backlog
+    // each), then a permanent degrade to raw passthrough.
     expect(consumed.length).toBeGreaterThan(0);
-    expect(consumed.length).toBeLessThanOrEqual(3);
-    expect(warnings.some((message) => message.includes('backlog'))).toBe(true);
+    expect(consumed.length).toBeLessThanOrEqual(30);
+    expect(
+      warnings.filter((message) => message.includes('restarting the model stream')),
+    ).toHaveLength(2);
+    expect(warnings.some((message) => message.includes('backlog exceeded'))).toBe(true);
     expect(warnings.some((message) => message.includes('overflow'))).toBe(false);
     expect(outputs).toHaveLength(frames);
     expect(outputs.every((pcm) => pcm.equals(frame))).toBe(true);

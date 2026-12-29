@@ -12,7 +12,7 @@ import { loadAlkove } from '../isolation/alkove.js';
 import { float32ToPcm16le, pcm16leToFloat32, VOICEPRINT_SAMPLE_RATE } from './audio.js';
 import { isVoiceprintJson, type VoiceprintJson, type VoiceprintVerifyLevel } from './types.js';
 
-interface TimbreInstance {
+export interface TimbreInstance {
   embed(pcm: Float32Array, source?: string): Promise<{ toJSON(): unknown }>;
   verify(
     a: unknown,

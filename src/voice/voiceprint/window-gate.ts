@@ -1,0 +1,337 @@
+/**
+ * Sliding-window voiceprint gate.
+ *
+ * The fallback gate used to verify a whole VAD utterance against the enrolled
+ * owner print in one shot: a mixed utterance (owner plus an interloper) passed
+ * as a whole. This module instead verifies short windows (default 1 s) and
+ * reports which sample spans belong to the owner, so the call session can cut
+ * interloper spans before the utterance reaches STT and only drop the whole
+ * utterance when no window matches.
+ *
+ * Window anchoring follows the Alkove realtime pipeline's focus+print model
+ * (per-window Timbre verification) but runs on the cascade path's captured
+ * utterance after the endpoint, using the vendored `alkove-timbre-1.alk`
+ * model that is already loaded for isolation/enrollment.
+ *
+ * Optional speaker-diarization refinement: when
+ * `voice.isolation.diarize.enabled` and the sherpa sidecar exposes
+ * `POST /diarize`, windows are anchored at diarization speaker-change
+ * boundaries instead of a fixed grid; each window is still verified with
+ * Timbre (cluster labels alone cannot name the owner). Diarization failures
+ * fall back to the fixed grid.
+ */
+
+import { loadAlkove } from '../isolation/alkove.js';
+import type { VoiceLogger } from '../types.js';
+import { pcm16leToFloat32, VOICEPRINT_SAMPLE_RATE } from './audio.js';
+import type { TimbreInstance } from './alkove-timbre.js';
+import { diarizePcm16le, mergeDiarizeSpans } from './diarize.js';
+import { isVoiceprintJson, type VoiceprintJson, type VoiceprintVerifyLevel } from './types.js';
+
+/** Default verification window (the Alkove verify threshold tables start at 0.6 s). */
+export const DEFAULT_GATE_WINDOW_MS = 1000;
+/** Remainders shorter than this merge into the previous window before verification. */
+export const DEFAULT_GATE_MIN_REMAINDER_MS = 500;
+/** Long utterances verify in ≤6 s windows per span (matches the enrollment helper's cap). */
+const MAX_VERIFY_SAMPLES = 6 * VOICEPRINT_SAMPLE_RATE;
+
+export interface VoiceprintGateWindow {
+  startMs: number;
+  endMs: number;
+  same: boolean;
+  score: number;
+}
+
+/**
+ * Gate verdict consumed by `VoiceCallSession`:
+ * - `same: true` without `keepPcm16le` → the whole utterance is owner speech;
+ *   commit as before.
+ * - `same: true, partial: true` → mixed utterance; `keepPcm16le` holds only
+ *   the owner spans and must be replayed to STT before the turn commits.
+ * - `same: false` → no window matched; drop the utterance.
+ */
+export interface VoiceprintGateVerdict {
+  same: boolean;
+  score: number;
+  partial?: boolean;
+  keepPcm16le?: Buffer;
+  windows?: VoiceprintGateWindow[];
+}
+
+export interface VoiceprintGateOptions {
+  level?: VoiceprintVerifyLevel;
+  /** Verification window length in ms; 0 verifies the whole utterance at once. */
+  windowMs?: number;
+  /** Trailing remainders shorter than this merge into the previous window. */
+  minRemainderMs?: number;
+  /** Optional speaker-diarization refinement (sherpa sidecar `/diarize`). */
+  diarize?: {
+    baseUrl: string;
+    timeoutMs?: number;
+    numSpeakers?: number;
+  };
+  logger?: VoiceLogger;
+}
+
+export interface PlannedWindow {
+  startSample: number;
+  endSample: number;
+}
+
+/**
+ * Split [0, totalSamples) into non-overlapping verification windows. A
+ * trailing remainder shorter than `minRemainderSamples` is absorbed into the
+ * previous window so no un-verifiable stub window is created.
+ */
+export function planUtteranceWindows(
+  totalSamples: number,
+  windowSamples: number,
+  minRemainderSamples: number,
+): PlannedWindow[] {
+  if (totalSamples <= 0) return [];
+  if (windowSamples <= 0 || totalSamples <= windowSamples) {
+    return [{ startSample: 0, endSample: totalSamples }];
+  }
+  const windows: PlannedWindow[] = [];
+  let start = 0;
+  while (start < totalSamples) {
+    let end = Math.min(start + windowSamples, totalSamples);
+    const remainder = totalSamples - end;
+    if (remainder > 0 && remainder < minRemainderSamples) end = totalSamples;
+    windows.push({ startSample: start, endSample: end });
+    start = end;
+  }
+  return windows;
+}
+
+/** Windows anchored at diarization span boundaries (grid inside each span). */
+export function planSpanWindows(
+  spans: Array<{ startSample: number; endSample: number }>,
+  windowSamples: number,
+  minRemainderSamples: number,
+): PlannedWindow[] {
+  const windows: PlannedWindow[] = [];
+  for (const span of spans) {
+    const length = span.endSample - span.startSample;
+    if (length <= 0) continue;
+    if (windowSamples <= 0 || length <= windowSamples) {
+      windows.push({ startSample: span.startSample, endSample: span.endSample });
+      continue;
+    }
+    let start = span.startSample;
+    while (start < span.endSample) {
+      let end = Math.min(start + windowSamples, span.endSample);
+      const remainder = span.endSample - end;
+      if (remainder > 0 && remainder < minRemainderSamples) end = span.endSample;
+      windows.push({ startSample: start, endSample: end });
+      start = end;
+    }
+  }
+  return windows;
+}
+
+/**
+ * Span-anchored windows plus grid windows over the regions no diarization
+ * span covers (head/tail and between-span gaps). Diarizers occasionally miss
+ * a span entirely; without gap windows a missed owner region would be cut
+ * from the keep mask even though it would have verified. Each window is
+ * verified independently, so gap windows cannot reduce precision — they only
+ * restore recall for speech the diarizer dropped.
+ */
+export function planSpanWindowsWithGaps(
+  spans: Array<{ startSample: number; endSample: number }>,
+  totalSamples: number,
+  windowSamples: number,
+  minRemainderSamples: number,
+): PlannedWindow[] {
+  const windows = planSpanWindows(spans, windowSamples, minRemainderSamples);
+  const sorted = [...spans].sort((a, b) => a.startSample - b.startSample);
+  const gaps: Array<{ startSample: number; endSample: number }> = [];
+  let cursor = 0;
+  for (const span of sorted) {
+    if (span.startSample > cursor) gaps.push({ startSample: cursor, endSample: span.startSample });
+    cursor = Math.max(cursor, span.endSample);
+  }
+  if (cursor < totalSamples) gaps.push({ startSample: cursor, endSample: totalSamples });
+  for (const gap of gaps) {
+    if (gap.endSample - gap.startSample < minRemainderSamples) continue;
+    windows.push(
+      ...planUtteranceWindows(
+        gap.endSample - gap.startSample,
+        windowSamples,
+        minRemainderSamples,
+      ).map((w) => ({
+        startSample: gap.startSample + w.startSample,
+        endSample: gap.startSample + w.endSample,
+      })),
+    );
+  }
+  return windows.sort((a, b) => a.startSample - b.startSample);
+}
+
+function resampleTo16k(samples: Float32Array, sampleRate: number): Float32Array {
+  if (sampleRate === VOICEPRINT_SAMPLE_RATE || sampleRate <= 0 || samples.length === 0) {
+    return samples;
+  }
+  const ratio = sampleRate / VOICEPRINT_SAMPLE_RATE;
+  const length = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    const pos = i * ratio;
+    const lo = Math.floor(pos);
+    const hi = Math.min(samples.length - 1, lo + 1);
+    const frac = pos - lo;
+    const a = samples[lo] ?? 0;
+    const b = samples[hi] ?? a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
+}
+
+/** Concatenate the verified-owner windows back into one PCM16LE buffer. */
+export function assembleKeepPcm16le(
+  windows: PlannedWindow[],
+  verdicts: VoiceprintGateWindow[],
+  pcm16le: Buffer,
+): Buffer | undefined {
+  const kept = windows.filter((_, index) => verdicts[index]?.same === true);
+  if (kept.length === 0) return undefined;
+  const bytesPerSample = 2;
+  const pieces = kept.map((window) => {
+    const startByte = window.startSample * bytesPerSample;
+    const endByte = Math.min(window.endSample * bytesPerSample, pcm16le.length);
+    return pcm16le.subarray(startByte, endByte);
+  });
+  return Buffer.concat(pieces);
+}
+
+/**
+ * Verify one utterance's PCM against the enrolled owner print, window by
+ * window. Model errors propagate — the call session fails open on them.
+ */
+export async function evaluateVoiceprintGate(
+  print: VoiceprintJson,
+  pcm16le: Buffer,
+  sampleRate: number,
+  opts: VoiceprintGateOptions = {},
+): Promise<VoiceprintGateVerdict> {
+  if (!isVoiceprintJson(print)) throw new Error('voiceprint gate: invalid enrolled print');
+  const level = opts.level ?? 'balanced';
+  const windowMs = Math.max(0, opts.windowMs ?? DEFAULT_GATE_WINDOW_MS);
+  const minRemainderMs = Math.max(0, opts.minRemainderMs ?? DEFAULT_GATE_MIN_REMAINDER_MS);
+
+  const normalized = resampleTo16k(pcm16leToFloat32(pcm16le), sampleRate);
+  if (normalized.length === 0) return { same: false, score: 0 };
+
+  const windowSamples = windowMs > 0 ? Math.round((windowMs * VOICEPRINT_SAMPLE_RATE) / 1000) : 0;
+  const minRemainderSamples = Math.round((minRemainderMs * VOICEPRINT_SAMPLE_RATE) / 1000);
+
+  let windows: PlannedWindow[];
+  let viaDiarize = false;
+  if (opts.diarize && windowSamples > 0 && normalized.length > windowSamples) {
+    try {
+      const segments = await diarizePcm16le({
+        baseUrl: opts.diarize.baseUrl,
+        pcm16le,
+        sampleRate: VOICEPRINT_SAMPLE_RATE,
+        timeoutMs: opts.diarize.timeoutMs ?? 2500,
+        ...(opts.diarize.numSpeakers ? { numSpeakers: opts.diarize.numSpeakers } : {}),
+        logger: opts.logger,
+      });
+      const spans = mergeDiarizeSpans(segments, VOICEPRINT_SAMPLE_RATE);
+      if (spans.length > 0) {
+        windows = planSpanWindowsWithGaps(
+          spans,
+          normalized.length,
+          windowSamples,
+          minRemainderSamples,
+        );
+        viaDiarize = true;
+      } else {
+        windows = planUtteranceWindows(normalized.length, windowSamples, minRemainderSamples);
+      }
+    } catch {
+      windows = planUtteranceWindows(normalized.length, windowSamples, minRemainderSamples);
+    }
+  } else {
+    windows = planUtteranceWindows(normalized.length, windowSamples, minRemainderSamples);
+  }
+  if (windows.length === 0) return { same: false, score: 0 };
+
+  const mod = (await loadAlkove(opts.logger)) as {
+    Voiceprint?: { fromJSON(json: unknown): unknown };
+    Timbre?: { create(): Promise<TimbreInstance> };
+  };
+  if (!mod.Voiceprint?.fromJSON || !mod.Timbre?.create) {
+    throw new Error('voiceprint gate: Alkove Voiceprint/Timbre API unavailable');
+  }
+  const enrolled = mod.Voiceprint.fromJSON(print);
+  if (!enrolled) {
+    throw new Error(
+      'voiceprint gate: enrolled print is incompatible with the loaded Timbre model; re-enroll the owner voice',
+    );
+  }
+  const timbre = await mod.Timbre.create();
+
+  const verdictPromises = windows.map(async (window): Promise<VoiceprintGateWindow> => {
+    const start = window.startSample;
+    const end = Math.min(window.endSample, normalized.length);
+    let chunk = normalized.subarray(start, end);
+    if (chunk.length > MAX_VERIFY_SAMPLES) {
+      chunk = chunk.subarray(chunk.length - MAX_VERIFY_SAMPLES);
+    }
+    try {
+      const heard = await timbre.embed(chunk);
+      const { same, score } = timbre.verify(enrolled, heard, { level });
+      return {
+        startMs: Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000),
+        endMs: Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000),
+        same,
+        score,
+      };
+    } catch (err) {
+      // A failed window fails open like a failed whole-utterance verify.
+      opts.logger?.warn?.('voiceprint gate window verify failed; accepting window', err);
+      return {
+        startMs: Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000),
+        endMs: Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000),
+        same: true,
+        score: 0,
+      };
+    }
+  });
+  const verdicts = await Promise.all(verdictPromises);
+
+  const sameCount = verdicts.filter((v) => v.same).length;
+  const scores = verdicts.map((v) => v.score).filter((s) => Number.isFinite(s));
+  const meanScore = scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0;
+  const logPayload = {
+    windows: verdicts.length,
+    same: sameCount,
+    ...(viaDiarize ? { anchoring: 'diarize' } : {}),
+  };
+
+  if (sameCount === verdicts.length) {
+    opts.logger?.debug?.('voiceprint gate: all windows match owner', logPayload);
+    return { same: true, score: meanScore, windows: verdicts };
+  }
+  if (sameCount === 0) {
+    opts.logger?.debug?.('voiceprint gate: no window matches owner', logPayload);
+    return { same: false, score: meanScore, windows: verdicts };
+  }
+  const keepPcm16le = assembleKeepPcm16le(windows, verdicts, pcm16le);
+  opts.logger?.info?.('voiceprint gate: mixed utterance; replaying owner spans', {
+    ...logPayload,
+    ...(keepPcm16le ? { keepMs: Math.round((keepPcm16le.length / 2 / sampleRate) * 1000) } : {}),
+  });
+  if (!keepPcm16le || keepPcm16le.length === 0) {
+    return { same: false, score: meanScore, windows: verdicts };
+  }
+  return {
+    same: true,
+    partial: true,
+    score: meanScore,
+    keepPcm16le,
+    windows: verdicts,
+  };
+}

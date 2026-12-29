@@ -37,10 +37,25 @@
 //   SHERPA_STREAM_DIR      streaming transducer model dir (default
 //                          $SHERPA_HOME/models-dl/streaming/szh14m); the
 //                          /stt/stream endpoint is disabled if absent
+//   SHERPA_DIAR_SEGMENTATION_DIR  dir containing a pyannote speaker-segmentation
+//                          model.onnx (e.g. sherpa-onnx-pyannote-segmentation-3-0);
+//                          POST /diarize is disabled if either model is absent
+//   SHERPA_DIAR_EMBEDDING  path to a speaker-embedding .onnx (e.g.
+//                          3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)
+//   SHERPA_DIAR_THREADS    override threads for the diarization models
+//                          (default SHERPA_THREADS)
+//   SHERPA_DIAR_CLUSTERS   known speaker count; when unset/0 the clusterer uses
+//                          SHERPA_DIAR_THRESHOLD (default 0.5)
 //
 // Endpoints (one request per connection, no TLS — trusted device/LAN only):
 //   GET  /health
-//        -> 200 JSON {"ok":true,"tts":1,"asr":1,"stream":1,"tts_sr":44100,"tts_threads":4,"asr_threads":4,"stream_threads":4}
+//        -> 200 JSON {"ok":true,"tts":1,"asr":1,"stream":1,"diarize":0,"tts_sr":44100,"tts_threads":4,"asr_threads":4,"stream_threads":4}
+//
+//   POST /diarize?sr=16000[&speakers=N]   (only when the SHERPA_DIAR_* models
+//        body: raw mono PCM16LE at `sr` (default 16000),   are configured)
+//              OR a complete WAV file.
+//        -> 200 JSON {"segments":[{"start":s,"end":e,"speaker":k,"confidence":c},...]}
+//           times in seconds, confidence in [-1,1] (-2 when unavailable).
 //
 //   POST /stt?sr=16000
 //        body: raw mono PCM16LE at `sr` (default 16000), OR a complete WAV file
@@ -117,6 +132,15 @@ typedef struct {
   double last_used_ms;
 } StreamSession;
 static StreamSession g_streams[MAX_STREAM_SESSIONS];
+
+// Offline speaker diarization (optional: SHERPA_DIAR_SEGMENTATION_DIR +
+// SHERPA_DIAR_EMBEDDING must both be set). Serves POST /diarize so the gateway
+// can anchor its voiceprint-gate windows at speaker-change boundaries.
+static const SherpaOnnxOfflineSpeakerDiarization *g_diar = NULL;
+static int g_diar_threads = 4;
+static int g_diar_clusters = 0;
+static float g_diar_threshold = 0.5f;
+static pthread_mutex_t g_diar_mu = PTHREAD_MUTEX_INITIALIZER;
 
 #define MAX_BODY_BYTES (16 * 1024 * 1024)  // 16 MiB; generous for a VAD utterance
 #define HDR_CAP (64 * 1024)
@@ -526,6 +550,177 @@ static void handle_stt(int fd, const HttpRequest *req) {
 }
 
 // ---------------------------------------------------------------------------
+// Speaker diarization: raw PCM16 or WAV -> speaker-change segments.
+// ---------------------------------------------------------------------------
+static int load_diar(const char *seg_dir, const char *embedding_model, int threads) {
+  char seg_model[1200];
+  snprintf(seg_model, sizeof(seg_model), "%s/model.onnx", seg_dir);
+
+  SherpaOnnxOfflineSpeakerDiarizationConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.segmentation.pyannote.model = seg_model;
+  cfg.segmentation.num_threads = threads;
+  cfg.segmentation.debug = 0;
+  cfg.segmentation.provider = "cpu";
+  cfg.embedding.model = embedding_model;
+  cfg.embedding.num_threads = threads;
+  cfg.embedding.debug = 0;
+  cfg.embedding.provider = "cpu";
+  cfg.clustering.num_clusters = g_diar_clusters;
+  cfg.clustering.threshold = g_diar_threshold;
+  cfg.clustering.compute_confidence = 1;
+  cfg.min_duration_on = 0.30f;
+  cfg.min_duration_off = 0.40f;
+
+  double t0 = now_ms();
+  g_diar = SherpaOnnxCreateOfflineSpeakerDiarization(&cfg);
+  if (!g_diar) {
+    fprintf(stderr, "[diarize] SherpaOnnxCreateOfflineSpeakerDiarization failed "
+                    "(segmentation=%s embedding=%s)\n",
+            seg_model, embedding_model);
+    return -1;
+  }
+  printf("[diarize] diarization loaded in %.0f ms (threads=%d clusters=%d threshold=%.2f sr=%d)\n",
+         now_ms() - t0, threads, g_diar_clusters, g_diar_threshold,
+         SherpaOnnxOfflineSpeakerDiarizationGetSampleRate(g_diar));
+  return 0;
+}
+
+static void handle_diar(int fd, const HttpRequest *req) {
+  if (!g_diar) {
+    send_text(fd, 503, "Service Unavailable", "text/plain; charset=utf-8",
+              "diarize engine not loaded (set SHERPA_DIAR_SEGMENTATION_DIR and "
+              "SHERPA_DIAR_EMBEDDING)");
+    return;
+  }
+  const char *body = req->body;
+  int len = req->body_len;
+  if (!body || len < 2) {
+    send_text(fd, 400, "Bad Request", "text/plain; charset=utf-8",
+              "missing audio body (raw PCM16LE mono or WAV)");
+    return;
+  }
+
+  int is_wav = (len >= 12 && memcmp(body, "RIFF", 4) == 0 &&
+                memcmp(body + 8, "WAVE", 4) == 0);
+
+  const float *samples = NULL;
+  int n_samples = 0;
+  int sr = 16000;
+  SherpaOnnxWave *wave = NULL;
+  float *pcm = NULL;
+
+  if (is_wav) {
+    wave = (SherpaOnnxWave *)SherpaOnnxReadWaveFromBinaryData(body, len);
+    if (!wave || wave->num_samples <= 0) {
+      if (wave) SherpaOnnxFreeWave(wave);
+      send_text(fd, 400, "Bad Request", "text/plain; charset=utf-8",
+                "could not decode WAV body");
+      return;
+    }
+    samples = wave->samples;
+    n_samples = wave->num_samples;
+    sr = wave->sample_rate;
+  } else {
+    sr = qint(req->query, "sr", 16000);
+    if (sr <= 0) sr = 16000;
+    n_samples = len / 2;
+    pcm = (float *)malloc((size_t)n_samples * sizeof(float));
+    if (!pcm) {
+      send_text(fd, 500, "Internal Server Error", "text/plain; charset=utf-8",
+                "out of memory");
+      return;
+    }
+    for (int i = 0; i < n_samples; i++) {
+      unsigned char lo = (unsigned char)body[2 * i];
+      unsigned char hi = (unsigned char)body[2 * i + 1];
+      int16_t v = (int16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+      pcm[i] = (float)v / 32768.0f;
+    }
+    samples = pcm;
+  }
+
+  // Optional per-request speaker count override (?speakers=N), applied under
+  // the diarization mutex right before the process call.
+  int req_speakers = qint(req->query, "speakers", 0);
+
+  int diar_sr = SherpaOnnxOfflineSpeakerDiarizationGetSampleRate(g_diar);
+  float *resampled = NULL;
+  if (diar_sr > 0 && sr != diar_sr && n_samples > 0) {
+    const SherpaOnnxLinearResampler *rs =
+        SherpaOnnxCreateLinearResampler(sr, diar_sr, 0.0f, 0);
+    if (rs) {
+      const SherpaOnnxResampleOut *out =
+          SherpaOnnxLinearResamplerResample(rs, samples, n_samples, 1);
+      if (out && out->n > 0) {
+        resampled = (float *)malloc((size_t)out->n * sizeof(float));
+        if (resampled) {
+          memcpy(resampled, out->samples, (size_t)out->n * sizeof(float));
+          samples = resampled;
+          n_samples = out->n;
+          sr = diar_sr;
+        }
+        SherpaOnnxLinearResamplerResampleFree(out);
+      }
+      SherpaOnnxDestroyLinearResampler(rs);
+    }
+  }
+
+  pthread_mutex_lock(&g_diar_mu);
+  if (req_speakers > 0 && req_speakers != g_diar_clusters) {
+    SherpaOnnxOfflineSpeakerDiarizationConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.clustering.num_clusters = req_speakers;
+    cfg.clustering.threshold = g_diar_threshold;
+    SherpaOnnxOfflineSpeakerDiarizationSetConfig(g_diar, &cfg);
+  }
+  const SherpaOnnxOfflineSpeakerDiarizationResult *result =
+      SherpaOnnxOfflineSpeakerDiarizationProcess(g_diar, samples, n_samples);
+  pthread_mutex_unlock(&g_diar_mu);
+
+  free(resampled);
+  if (wave) SherpaOnnxFreeWave(wave);
+  free(pcm);
+
+  if (!result) {
+    send_text(fd, 500, "Internal Server Error", "text/plain; charset=utf-8",
+              "diarization failed");
+    return;
+  }
+
+  const SherpaOnnxOfflineSpeakerDiarizationSegment *segs =
+      SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result);
+  int n_seg = SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result);
+  if (!segs) n_seg = 0;
+
+  size_t cap = 128 + (size_t)(n_seg > 0 ? n_seg : 0) * 96;
+  char *out = (char *)malloc(cap);
+  if (!out) {
+    SherpaOnnxOfflineSpeakerDiarizationDestroySegment(segs);
+    SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result);
+    send_text(fd, 500, "Internal Server Error", "text/plain; charset=utf-8",
+              "out of memory");
+    return;
+  }
+  size_t o = 0;
+  o += (size_t)snprintf(out + o, cap - o, "{\"segments\":[");
+  for (int i = 0; i < n_seg; i++) {
+    const SherpaOnnxOfflineSpeakerDiarizationSegment *s = &segs[i];
+    o += (size_t)snprintf(out + o, cap - o,
+                          "%s{\"start\":%.3f,\"end\":%.3f,\"speaker\":%d,"
+                          "\"confidence\":%.3f}",
+                          i > 0 ? "," : "", s->start, s->end, s->speaker,
+                          s->confidence);
+  }
+  snprintf(out + o, cap - o, "]}");
+
+  SherpaOnnxOfflineSpeakerDiarizationDestroySegment(segs);
+  SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result);
+  send_text(fd, 200, "OK", "application/json; charset=utf-8", out);
+  free(out);
+}
+
+// ---------------------------------------------------------------------------
 // Streaming ASR: incremental online recognizer sessions keyed by utterance id.
 // ---------------------------------------------------------------------------
 
@@ -721,12 +916,13 @@ static void handle_stt_stream(int fd, const HttpRequest *req) {
 }
 
 static void handle_health(int fd) {
-  char body[320];
+  char body[400];
   int n = snprintf(body, sizeof(body),
-                   "{\"ok\":true,\"tts\":%s,\"asr\":%s,\"stream\":%s,\"tts_sr\":%d,"
+                   "{\"ok\":true,\"tts\":%s,\"asr\":%s,\"stream\":%s,\"diarize\":%s,\"tts_sr\":%d,"
                    "\"tts_threads\":%d,\"asr_threads\":%d,\"stream_threads\":%d}",
                    g_tts ? "true" : "false", g_asr ? "true" : "false",
-                   g_stream ? "true" : "false", g_tts_native_sr, g_tts_threads,
+                   g_stream ? "true" : "false", g_diar ? "true" : "false",
+                   g_tts_native_sr, g_tts_threads,
                    g_asr_threads, g_stream_threads);
   char hdr[512];
   int hlen = snprintf(
@@ -757,9 +953,13 @@ static void *conn_thread(void *arg) {
     } else if (strcmp(req.method, "POST") == 0 &&
                strcmp(req.path, "/tts") == 0) {
       handle_tts(fd, &req);
+    } else if (strcmp(req.method, "POST") == 0 &&
+               strcmp(req.path, "/diarize") == 0) {
+      handle_diar(fd, &req);
     } else {
       send_text(fd, 404, "Not Found", "text/plain; charset=utf-8",
-                "sherpa-voice-sidecar: use GET /health, POST /stt, POST /stt/stream, POST /tts");
+                "sherpa-voice-sidecar: use GET /health, POST /stt, POST /stt/stream, "
+                "POST /tts, POST /diarize");
     }
     free(req.body);
   }
@@ -931,9 +1131,16 @@ int main(int argc, char **argv) {
   }
 
   char melo_dir[1200], sv_dir[1200], stream_dir[1200];
+  char diar_seg_dir[1200], diar_embedding[1200];
+  diar_seg_dir[0] = '\0';
+  diar_embedding[0] = '\0';
   const char *env_melo = getenv("SHERPA_MELO_DIR");
   const char *env_sv = getenv("SHERPA_SENSEVOICE_DIR");
   const char *env_stream = getenv("SHERPA_STREAM_DIR");
+  const char *env_diar_seg = getenv("SHERPA_DIAR_SEGMENTATION_DIR");
+  const char *env_diar_emb = getenv("SHERPA_DIAR_EMBEDDING");
+  if (env_diar_seg && *env_diar_seg) snprintf(diar_seg_dir, sizeof(diar_seg_dir), "%s", env_diar_seg);
+  if (env_diar_emb && *env_diar_emb) snprintf(diar_embedding, sizeof(diar_embedding), "%s", env_diar_emb);
   if (env_melo && *env_melo) {
     snprintf(melo_dir, sizeof(melo_dir), "%s", env_melo);
   } else {
@@ -958,6 +1165,13 @@ int main(int argc, char **argv) {
   g_tts_threads = base_threads;
   g_asr_threads = base_threads;
   g_stream_threads = base_threads;
+  g_diar_threads = base_threads;
+  const char *env_diar_th = getenv("SHERPA_DIAR_THREADS");
+  if (env_diar_th && atoi(env_diar_th) > 0) g_diar_threads = atoi(env_diar_th);
+  const char *env_diar_cl = getenv("SHERPA_DIAR_CLUSTERS");
+  if (env_diar_cl && atoi(env_diar_cl) > 0) g_diar_clusters = atoi(env_diar_cl);
+  const char *env_diar_thd = getenv("SHERPA_DIAR_THRESHOLD");
+  if (env_diar_thd && atof(env_diar_thd) > 0.0f) g_diar_threshold = (float)atof(env_diar_thd);
   const char *env_tts_th = getenv("SHERPA_TTS_THREADS");
   if (env_tts_th && atoi(env_tts_th) > 0) g_tts_threads = atoi(env_tts_th);
   const char *env_asr_th = getenv("SHERPA_ASR_THREADS");
@@ -971,8 +1185,8 @@ int main(int argc, char **argv) {
   const char *bind_host = getenv("SHERPA_BIND");
   if (!bind_host || !*bind_host) bind_host = "0.0.0.0";
 
-  printf("sherpa-voice-sidecar starting (home=%s, tts_threads=%d asr_threads=%d stream_threads=%d)\n",
-         voice_home, g_tts_threads, g_asr_threads, g_stream_threads);
+  printf("sherpa-voice-sidecar starting (home=%s, tts_threads=%d asr_threads=%d stream_threads=%d diar_threads=%d)\n",
+         voice_home, g_tts_threads, g_asr_threads, g_stream_threads, g_diar_threads);
   if (dir_readable(melo_dir)) load_tts(melo_dir, g_tts_threads);
   else fprintf(stderr, "[tts] dir not readable: %s — TTS disabled\n", melo_dir);
   if (dir_readable(sv_dir)) load_asr(sv_dir, g_asr_threads);
@@ -980,9 +1194,17 @@ int main(int argc, char **argv) {
   if (dir_readable(stream_dir)) load_stream(stream_dir, g_stream_threads);
   else fprintf(stderr, "[stream-asr] dir not readable: %s — streaming ASR disabled\n",
                stream_dir);
+  if (diar_seg_dir[0] && diar_embedding[0] && dir_readable(diar_seg_dir)) {
+    load_diar(diar_seg_dir, diar_embedding, g_diar_threads);
+  } else if (diar_seg_dir[0] || diar_embedding[0]) {
+    fprintf(stderr,
+            "[diarize] diarization disabled: both SHERPA_DIAR_SEGMENTATION_DIR "
+            "(dir with model.onnx) and SHERPA_DIAR_EMBEDDING (path to the "
+            "speaker-embedding .onnx) must be set\n");
+  }
 
-  if (!g_tts && !g_asr && !g_stream) {
-    fprintf(stderr, "no TTS or ASR engine loaded; exiting\n");
+  if (!g_tts && !g_asr && !g_stream && !g_diar) {
+    fprintf(stderr, "no TTS, ASR or diarization engine loaded; exiting\n");
     return 1;
   }
 
@@ -1011,8 +1233,9 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  printf("sherpa-voice-sidecar listening on %s:%d (tts=%d asr=%d stream=%d)\n",
-         bind_host, port, g_tts ? 1 : 0, g_asr ? 1 : 0, g_stream ? 1 : 0);
+  printf("sherpa-voice-sidecar listening on %s:%d (tts=%d asr=%d stream=%d diarize=%d)\n",
+         bind_host, port, g_tts ? 1 : 0, g_asr ? 1 : 0, g_stream ? 1 : 0,
+         g_diar ? 1 : 0);
 
   for (;;) {
     struct sockaddr_in caddr;

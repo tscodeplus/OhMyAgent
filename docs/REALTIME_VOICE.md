@@ -530,14 +530,25 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
 - Isolation is push-based (`src/voice/isolation/alkove.ts`): raw PCM chunks go
   in, processed PCM16 chunks come out in order; `VoiceCallSession` feeds the
   isolated stream to both server VAD and STT and falls back to raw audio on
-  stream failure. When model output falls more than ~2 frames (80 ms) behind
-  input it degrades early to ordered raw passthrough (`degradeReason: backlog`,
-  splicing the pending tail raw instead of waiting for the 5 s memory guard),
-  and `close()` is bounded to ~1 s before forwarding any remaining tail. Termux test on the same 1.84 s clip produced 47 output chunks
-  with identical byte count in ~**331 ms** warm with the native addon
+  stream failure. The degradation bound is 320 ms of model-output backlog
+  (`isolation.options.backlogMs`, 80–1000): transient spikes (cold start,
+  focus+print verification windows, CPU contention) are absorbed and the
+  stream restarts itself (up to twice per session, emitting only ~1 frame raw
+  during a restart); a model that is sustained slower than realtime (RTF > 1)
+  still degrades at the bound to ordered raw passthrough
+  (`degradeReason: backlog`). The former 80 ms bound was tighter than the
+  engine's own lookahead plus scheduler jitter and degraded every
+  focus+print session to raw, which is why isolation previously never
+  actually isolated. `close()` is bounded to ~1 s before forwarding any
+  remaining tail. Termux test on the same 1.84 s clip produced 47 output
+  chunks with identical byte count in ~**331 ms** warm with the native addon
   (the pre-native WASM path took ~798 ms; Windows ~1.26 s including
   first-load) — usable for a single call but materially heavier than VAD, so
   it remains optional and PTT is the low-cost noisy-room fallback.
+  `isolation.strength` defaults to **1** — Alkove's own default (full
+  separation); the previous 0.5 default suppressed only half of the other
+  voices. Feed granularity matters: ≥1-frame (32 ms) input packets keep the
+  engine's lookahead inside the backlog bound.
 - **Owner voiceprint (off by default):** `voice.isolation.voiceprint` enables
   owner-only transcription using Alkove's already-vendored `Timbre` model
   (`alkove-timbre-1.alk`, 0.8 MB — no extra download or sherpa model on Termux).
@@ -549,11 +560,38 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   When enabled with a profile, `VoiceCallSession` passes the print through
   `focus.voiceprint` so Alkove Focus keeps that voice instead of the nearest/
   loudest, and a fallback gate (`voice.isolation.voiceprintVerify`, level
-  `voiceprintVerifyLevel`) verifies each ≥0.5 s VAD utterance before committing
-  STT (this also covers Focus falling back to raw PCM when overloaded or
-  unavailable); mismatches are dropped with `cancelUtterance()` and
-  `voiceprint_rejected` in metrics. Model errors fail open (the user's speech is
-  never dropped by a harness fault).
+  `voiceprintVerifyLevel`) verifies utterances before committing STT (this
+  also covers Focus falling back to raw PCM when overloaded or unavailable).
+  The gate is **window-level** (`src/voice/voiceprint/window-gate.ts`,
+  `voice.isolation.voiceprintVerifyWindowMs`, default 1000 ms; 0 = whole
+  utterance): short windows are verified in parallel against the enrolled
+  print, and a mixed utterance (owner + interloper) keeps only the
+  verified-owner spans — the in-flight STT utterance is cancelled and only
+  the owner spans are replayed as a fresh utterance (`voiceprintReplays`
+  metric; replay is faster than realtime, so the added latency is one STT
+  decode). Only an utterance with **no** matching window is dropped whole
+  (`cancelUtterance()`, `voiceprint_rejected`); window kept/cut counts are
+  `voiceprintWindowsKept`/`voiceprintWindowsCut`. A print embedded by a
+  different Timbre model version fails loudly now ("re-enroll the owner
+  voice") instead of silently running Focus without a print. Model errors
+  fail open (the user's speech is never dropped by a harness fault).
+- **Diarization-anchored gate windows (optional):**
+  `voice.isolation.diarize.{enabled,baseUrl,timeoutMs,numSpeakers}` posts each
+  gated utterance to the sherpa-voice sidecar's `POST /diarize` and anchors
+  the gate windows at speaker-change boundaries instead of a fixed grid (each
+  span is still verified with Timbre — cluster labels cannot name the owner).
+  The sidecar endpoint (`native/sherpa-voice/sherpa-voice-sidecar.c`) runs
+  sherpa-onnx offline speaker diarization (pyannote segmentation + speaker
+  embedding + fast clustering) when `SHERPA_DIAR_SEGMENTATION_DIR` (dir with
+  `model.onnx`) and `SHERPA_DIAR_EMBEDDING` (path to the embedding `.onnx`)
+  are set; `/health` reports `"diarize":true` and requests fail fast
+  otherwise, so the gate falls back to the fixed grid. Models (Termux):
+  `sherpa-onnx-pyannote-segmentation-3-0` +
+  `3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx` under
+  `$SHERPA_HOME/models-dl/`. Evaluate the whole stack on local recordings with
+  `pnpm exec tsx scripts/eval-voice-isolation.ts` (scenarios: owner-only,
+  alternating, overlap; variants: strength × print; reports ground-truth
+  retention/leakage, `--dump` writes WAVs for listening).
 - **PTT:** server protocol accepts `ptt.start`/`ptt.end`; the UI adds a
   hold-to-talk toggle and accessible hold button (pointer/touch + Space/Enter).
   While held, PTT is authoritative (not gated by local VAD/state), streams
