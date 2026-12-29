@@ -551,12 +551,17 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `focus.whispers`: a whisper of ≥0.5 s passes as raw microphone audio instead
   of being discarded as noise by Focus, until the user speaks aloud again.
   (`options.focus.whispers` still overrides the session setting.) Whispered
-  speech is unvoiced and cannot match an enrolled Timbre print, so while
-  `isolation.whispers` is on the fallback owner-voiceprint gate is skipped for
-  a quiet utterance (≤ −26 dBFS RMS) whose pre-emphasized pitch-periodicity
-  check confirms it is unvoiced. Alkove's `speech.whisper` diag is logged for
-  diagnostics but is not required: it can lag or stay active across other
-  voices. Loud or voiced distant speech stays gated and is rejected as before.
+  speech is unvoiced and cannot match an enrolled normal Timbre print. While
+  `isolation.whispers` is on, a quiet utterance (≤ −26 dBFS RMS) whose
+  pre-emphasized pitch-periodicity check confirms it is unvoiced is verified
+  against the enrolled whisper-domain print first when one exists: a pure
+  whisper is checked as one trimmed active-speech clip (internal pauses are
+  kept, so they never split or cut it), and a non-owner / non-matching whisper
+  is rejected; only when no whisper print is enrolled does the gate fall back
+  to the acoustic bypass that skips verification. Alkove's `speech.whisper`
+  diag is logged for diagnostics but is not required: it can lag or stay active
+  across other voices. Loud or voiced distant speech stays gated and rejected
+  as before.
   Feed granularity matters: ≥1-frame (32 ms) input packets keep the engine's
   lookahead inside the backlog bound.
 - **Owner voiceprint (off by default):** `voice.isolation.voiceprint` enables
@@ -569,9 +574,11 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   `GET /api/voice/voiceprint` returns metadata only and `DELETE` clears it.
   A separate whisper-domain print can be enrolled with `?kind=whisper` (stored
   under `owner-whisper`, Settings shows a second recording card); quiet windows
-  that fail the normal print are verified against the whisper print in the
-  fallback gate, while loud windows are never sent to it. This lets a mixed
-  utterance keep owner whisper spans and cut an interloper's normal speech.
+  are verified against the whisper print first (then the normal print), while
+  loud windows are never sent to it. Pure whisper utterances are verified as a
+  single trimmed clip against the whisper print only, and only deployments
+  without a whisper print keep the acoustic bypass. This lets a mixed utterance
+  keep owner whisper spans and cut an interloper's normal speech.
   When enabled with a profile, `VoiceCallSession` passes the print through
   `focus.voiceprint` so Alkove Focus keeps that voice instead of the nearest/
   loudest, and a fallback gate (`voice.isolation.voiceprintVerify`, level

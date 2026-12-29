@@ -12,6 +12,7 @@ const fakeAlkove = vi.hoisted(() => {
       if (i > 0 && v >= 0 !== samples[i - 1]! >= 0) crossings++;
     }
     const rms = Math.sqrt(sum / Math.max(1, samples.length));
+    if (rms < 0.002) return 'silence';
     if (rms < 0.035) return 'whisper';
     return crossings / Math.max(1, samples.length) > 0.03 ? 'normal-owner' : 'interloper';
   }
@@ -24,6 +25,9 @@ const fakeAlkove = vi.hoisted(() => {
             return { toJSON: () => ({}), kind: classify(samples) };
           },
           verify(enrolled: { model?: string }, heard: { kind?: string }) {
+            if (enrolled.model === 'normal-both-timbre') {
+              return { same: true, score: 0.7 };
+            }
             if (enrolled.model === 'normal-timbre') {
               return heard.kind === 'normal-owner'
                 ? { same: true, score: 0.9 }
@@ -107,5 +111,46 @@ describe('evaluateVoiceprintGate with a separate whisper print', () => {
     expect(withWhisper.same).toBe(true);
     expect(withWhisper.partial).toBe(true);
     expect(withWhisper.windows?.map((w) => w.same)).toEqual([false, true]);
+  });
+
+  it('prioritizes the whisper print for quiet windows', async () => {
+    const withWhisper = await evaluateVoiceprintGate(
+      print('normal-both-timbre'),
+      whisperNoise(1),
+      SR,
+      {
+        whisperPrint: print('whisper-timbre'),
+      },
+    );
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.windows?.[0]?.print).toBe('whisper');
+  });
+
+  it('accepts a pure whisper as one trimmed clip instead of cutting internal silence', async () => {
+    const pcm = Buffer.concat([
+      whisperNoise(1, 0.02),
+      Buffer.alloc(SR * 2 * 1), // 1 s pause inside the phrase
+      whisperNoise(1, 0.02),
+    ]);
+    const withWhisper = await evaluateVoiceprintGate(print('normal-timbre'), pcm, SR, {
+      whisperPrint: print('whisper-timbre'),
+      whisperUtterance: true,
+    });
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.partial).toBeUndefined();
+    expect(withWhisper.windows).toHaveLength(1);
+    expect(withWhisper.windows?.[0]?.print).toBe('whisper');
+  });
+
+  it('rejects a pure whisper when the whisper print fails instead of using the normal print', async () => {
+    const withWhisper = await evaluateVoiceprintGate(
+      print('normal-timbre'),
+      tone(1, 400, 0.1), // normal print would accept this, whisper print does not
+      SR,
+      { whisperPrint: print('whisper-timbre'), whisperUtterance: true },
+    );
+    expect(withWhisper.same).toBe(false);
+    expect(withWhisper.partial).toBeUndefined();
+    expect(withWhisper.windows?.[0]?.same).toBe(false);
   });
 });

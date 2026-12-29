@@ -452,12 +452,18 @@ export class VoiceService {
       ...(vadSessionFactory ? { vadSessionFactory } : {}),
       ...(isolationProvider ? { isolationProvider } : {}),
       ...(voiceprint ? { voiceprint: voiceprint.print } : {}),
+      voiceprintWhisperAvailable: Boolean(voiceprint && whisperVoiceprint),
       ...(voiceprint && voice.isolation.voiceprintVerify !== false
         ? {
-            voiceprintGate: (pcm: Buffer, sampleRate: number) =>
+            voiceprintGate: (
+              pcm: Buffer,
+              sampleRate: number,
+              gateOptions?: { whisper?: boolean },
+            ) =>
               evaluateVoiceprintGate(voiceprint.print, pcm, sampleRate, {
                 level: gateLevel,
                 windowMs: voice.isolation.voiceprintVerifyWindowMs,
+                ...(gateOptions?.whisper ? { whisperUtterance: true } : {}),
                 ...(whisperVoiceprint ? { whisperPrint: whisperVoiceprint.print } : {}),
                 ...(this.voiceLogger ? { logger: this.voiceLogger } : {}),
                 ...(voice.isolation.diarize.enabled

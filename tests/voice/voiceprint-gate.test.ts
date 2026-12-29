@@ -250,6 +250,78 @@ describe('VoiceCallSession voiceprint fallback gate', () => {
     expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
   });
 
+  it('routes pure whispers through the whisper gate when a whisper print is available', async () => {
+    const gate = vi.fn(
+      async (
+        _pcm: Buffer,
+        _sr: number,
+        _options?: { whisper?: boolean },
+      ): Promise<{
+        same: boolean;
+        score: number;
+        windows: Array<{
+          startMs: number;
+          endMs: number;
+          same: boolean;
+          score: number;
+          print?: 'whisper';
+        }>;
+      }> => ({
+        same: true,
+        score: 0.8,
+        windows: [{ startMs: 0, endMs: 1000, same: true, score: 0.8, print: 'whisper' }],
+      }),
+    );
+    const { session, sttProvider } = makeSession(
+      {},
+      {
+        voiceprintGate: gate,
+        voiceprintWhisperAvailable: true,
+        isolationProvider: passThroughIsolation(true),
+      },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 500)); // quiet unvoiced whisper
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(gate.mock.calls[0]?.[2]).toEqual({ whisper: true });
+    expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
+  });
+
+  it('rejects a quiet whisper when the whisper print gate fails', async () => {
+    const gate = vi.fn(
+      async (
+        _pcm: Buffer,
+        _sr: number,
+        _options?: { whisper?: boolean },
+      ): Promise<{ same: boolean; score: number }> => ({ same: false, score: 0.18 }),
+    );
+    const { session, sttProvider } = makeSession(
+      {},
+      {
+        voiceprintGate: gate,
+        voiceprintWhisperAvailable: true,
+        isolationProvider: passThroughIsolation(true),
+      },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 500));
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(gate.mock.calls[0]?.[2]).toEqual({ whisper: true });
+    expect(sttProvider.session.endUtterance).not.toHaveBeenCalled();
+  });
+
   it('rejects voiced distant speech even while isolation reports whisper', async () => {
     const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
     const { session, sttProvider } = makeSession(

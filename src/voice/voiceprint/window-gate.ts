@@ -74,10 +74,17 @@ export interface VoiceprintGateOptions {
   };
   /**
    * Optional second enrolled print recorded in the whisper domain. Quiet
-   * windows that fail the normal print are also verified against it; loud
+   * windows are verified against it first (then the normal print); loud
    * windows never use it (an interloper's normal speech stays gated).
    */
   whisperPrint?: VoiceprintJson;
+  /**
+   * The utterance was acoustically classified as a pure, quiet whisper.
+   * Verify it (trimmed to active speech, as one clip) against the whisper
+   * print only; no normal-print fallback and no window splitting. Ignored
+   * when `whisperPrint` is absent or invalid.
+   */
+  whisperUtterance?: boolean;
   logger?: VoiceLogger;
 }
 
@@ -178,6 +185,41 @@ export function planSpanWindowsWithGaps(
     );
   }
   return windows.sort((a, b) => a.startSample - b.startSample);
+}
+
+/** Active-speech frame floor used to trim pure-whisper clips before verify. */
+const ACTIVE_TRIM_RMS_DBFS = -55;
+const ACTIVE_TRIM_FRAME_MS = 32;
+const ACTIVE_TRIM_PAD_MS = 100;
+
+/**
+ * Trim leading/trailing silence so pauses around a pure whisper don't dilute
+ * its embedding. Internal gaps are deliberately kept: the utterance still
+ * reaches STT unchanged, and a whole-clip verify handles short pauses.
+ */
+function trimActiveSpeech(samples: Float32Array): Float32Array {
+  if (samples.length === 0) return samples;
+  const frame = Math.round((VOICEPRINT_SAMPLE_RATE * ACTIVE_TRIM_FRAME_MS) / 1000);
+  if (frame <= 0 || samples.length < frame) return samples;
+  const threshold = 10 ** (ACTIVE_TRIM_RMS_DBFS / 20);
+  let first = -1;
+  let last = -1;
+  for (let offset = 0; offset + frame <= samples.length; offset += frame) {
+    let energy = 0;
+    for (let i = offset; i < offset + frame; i += 1) {
+      const value = samples[i]!;
+      energy += value * value;
+    }
+    if (Math.sqrt(energy / frame) >= threshold) {
+      if (first < 0) first = offset;
+      last = offset;
+    }
+  }
+  if (first < 0) return samples;
+  const pad = Math.round((VOICEPRINT_SAMPLE_RATE * ACTIVE_TRIM_PAD_MS) / 1000);
+  const start = Math.max(0, first - pad);
+  const end = Math.min(samples.length, last + frame + pad);
+  return samples.subarray(start, end);
 }
 
 function floatRmsDbfs(samples: Float32Array): number {
@@ -307,6 +349,47 @@ export async function evaluateVoiceprintGate(
     }
   }
   const timbre = await mod.Timbre.create();
+  const durationMs = Math.round((normalized.length / VOICEPRINT_SAMPLE_RATE) * 1000);
+
+  if (opts.whisperUtterance && enrolledWhisper) {
+    try {
+      const active = trimActiveSpeech(normalized);
+      const clipped =
+        active.length > MAX_VERIFY_SAMPLES
+          ? active.subarray(active.length - MAX_VERIFY_SAMPLES)
+          : active;
+      const heard = await timbre.embed(clipped);
+      const whisper = timbre.verify(enrolledWhisper, heard, { level });
+      const activeMs = Math.round((clipped.length / VOICEPRINT_SAMPLE_RATE) * 1000);
+      opts.logger?.debug?.('voiceprint gate: pure whisper verified against whisper print', {
+        same: whisper.same,
+        score: Math.round(whisper.score * 1000) / 1000,
+        durationMs,
+        activeMs,
+      });
+      return {
+        same: whisper.same,
+        score: whisper.score,
+        windows: [
+          {
+            startMs: 0,
+            endMs: durationMs,
+            same: whisper.same,
+            score: whisper.score,
+            ...(whisper.same ? { print: 'whisper' as const } : {}),
+          },
+        ],
+      };
+    } catch (err) {
+      // Model faults fail open, matching the window-level path.
+      opts.logger?.warn?.('voiceprint gate whisper verify failed; accepting utterance', err);
+      return {
+        same: true,
+        score: 0,
+        windows: [{ startMs: 0, endMs: durationMs, same: true, score: 0 }],
+      };
+    }
+  }
 
   const verdictPromises = windows.map(async (window): Promise<VoiceprintGateWindow> => {
     const start = window.startSample;
@@ -319,14 +402,14 @@ export async function evaluateVoiceprintGate(
     const endMs = Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000);
     try {
       const heard = await timbre.embed(chunk);
-      const normal = timbre.verify(enrolled, heard, { level });
-      if (normal.same) {
-        return { startMs, endMs, same: true, score: normal.score, print: 'normal' };
-      }
       if (enrolledWhisper && floatRmsDbfs(chunk) <= WHISPER_WINDOW_MAX_RMS_DBFS) {
         const whisper = timbre.verify(enrolledWhisper, heard, { level });
         if (whisper.same) {
           return { startMs, endMs, same: true, score: whisper.score, print: 'whisper' };
+        }
+        const normal = timbre.verify(enrolled, heard, { level });
+        if (normal.same) {
+          return { startMs, endMs, same: true, score: normal.score, print: 'normal' };
         }
         return {
           startMs,
@@ -334,6 +417,10 @@ export async function evaluateVoiceprintGate(
           same: false,
           score: Math.max(normal.score, whisper.score),
         };
+      }
+      const normal = timbre.verify(enrolled, heard, { level });
+      if (normal.same) {
+        return { startMs, endMs, same: true, score: normal.score, print: 'normal' };
       }
       return { startMs, endMs, same: false, score: normal.score };
     } catch (err) {

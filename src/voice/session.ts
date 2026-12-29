@@ -82,6 +82,11 @@ import type {
 } from './dialogue/types.js';
 import type { WriteDigestResult } from './dialogue/writer.js';
 
+export interface VoiceprintGateCallOptions {
+  /** The utterance was classified as a quiet, unvoiced whisper. */
+  whisper?: boolean;
+}
+
 export interface VoiceCallSessionDeps {
   callId: string;
   projectId: string;
@@ -118,7 +123,18 @@ export interface VoiceCallSessionDeps {
    * verdict (`same: true` with `partial: true` + `keepPcm16le`) replays only
    * the owner spans to STT.
    */
-  voiceprintGate?: (pcm: Buffer, sampleRate: number) => Promise<VoiceprintGateVerdict>;
+  voiceprintGate?: (
+    pcm: Buffer,
+    sampleRate: number,
+    options?: VoiceprintGateCallOptions,
+  ) => Promise<VoiceprintGateVerdict>;
+  /**
+   * True when the gate is configured with an enrolled whisper-domain print.
+   * Quiet unvoiced utterances then go through whisper-print verification
+   * instead of the acoustic bypass; the bypass remains only as a fallback
+   * for deployments without a whisper print.
+   */
+  voiceprintWhisperAvailable?: boolean;
   /** Metrics collector; defaults to the process-wide collector. */
   metrics?: VoiceMetricsCollector;
   /** Optional eval-sample sink override (requires turnDetection.evalSamplesEnabled). */
@@ -2369,14 +2385,7 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     this.finishInputUtterance();
     const audio = this.latestCapturedInputAudio();
-    if (
-      this.deps.voiceprintGate &&
-      this.isVoiceprintGateEligible(audio) &&
-      !this.shouldBypassVoiceprintGateForWhisper(audio)
-    ) {
-      this.scheduleVoiceprintGate(audio, 'server', reason);
-      return;
-    }
+    if (this.routeUtteranceThroughVoiceprintGate(audio, 'server', reason)) return;
     this.commitServerUtterance(reason);
   }
 
@@ -2397,14 +2406,7 @@ export class VoiceCallSession {
     this.clearUtteranceTimer();
     this.finishInputUtterance();
     const audio = this.latestCapturedInputAudio();
-    if (
-      this.deps.voiceprintGate &&
-      this.isVoiceprintGateEligible(audio) &&
-      !this.shouldBypassVoiceprintGateForWhisper(audio)
-    ) {
-      this.scheduleVoiceprintGate(audio, 'client', 'client-vad');
-      return;
-    }
+    if (this.routeUtteranceThroughVoiceprintGate(audio, 'client', 'client-vad')) return;
     this.forceEndUtterance();
   }
 
@@ -2424,38 +2426,66 @@ export class VoiceCallSession {
   }
 
   /**
-   * Whispered speech is unvoiced and cannot match the enrolled Timbre print,
-   * so an owner-voiceprint gate would drop every whisper. When whispers are
-   * allowed, skip the gate only when the utterance is quiet and acoustically
-   * unvoiced (pre-emphasized pitch-periodicity check). Alkove's `speech.whisper`
-   * diag is logged for diagnostics but is not required: it can lag or stay
-   * active across other voices. Distant/other-speaker voiced speech stays gated
-   * and is rejected as before.
+   * Route an utterance either around or through the owner-voiceprint gate.
+   * Returns true when the gate was scheduled (caller must pause endpoint
+   * finalization), false when the utterance should commit directly.
+   *
+   * Whispered speech is unvoiced and cannot match the enrolled normal Timbre
+   * print. When the gate has a whisper-domain print, quiet unvoiced utterances
+   * go through the gate with `whisper: true` so the whisper print verifies
+   * them (non-owner whispers are rejected). Only when no whisper print is
+   * enrolled does the acoustic bypass remain, skipping the gate for quiet
+   * unvoiced utterances as before. Alkove's `speech.whisper` diag is logged
+   * for diagnostics but is not required: it can lag or stay active across
+   * other voices. Loud or voiced distant speech stays gated and rejected.
    */
-  private shouldBypassVoiceprintGateForWhisper(audio: CapturedInputAudio): boolean {
-    if (this.deps.config.isolation.whispers === false) return false;
-    if (!this.isolationSession) return false;
-    if (pcm16RmsDbfs(audio.pcm16le) > WHISPER_BYPASS_MAX_RMS_DBFS) return false;
-    const assessment = assessWhisperAudio(audio.pcm16le, audio.sampleRate);
-    if (!assessment.likelyWhisper) return false;
-    this.logger?.debug?.('voice voiceprint gate bypassed for whisper utterance', {
-      whisperRatio: Math.round(audio.whisperRatio * 100) / 100,
-      voicedFraction: Math.round(assessment.voicedFraction * 100) / 100,
-      rmsDb: Math.round(assessment.rmsDb * 10) / 10,
-    });
-    this.debugRecorder?.logEvent({
-      type: 'gate-bypass-whisper',
-      whisperRatio: Math.round(audio.whisperRatio * 100) / 100,
-      voicedFraction: Math.round(assessment.voicedFraction * 100) / 100,
-      rmsDb: Math.round(assessment.rmsDb * 10) / 10,
-    });
+  private routeUtteranceThroughVoiceprintGate(
+    audio: CapturedInputAudio | undefined,
+    mode: 'server' | 'client',
+    reason: string,
+  ): boolean {
+    const gate = this.deps.voiceprintGate;
+    if (!gate || !this.isVoiceprintGateEligible(audio)) return false;
+    const whisper = this.assessQuietWhisperForGate(audio);
+    if (whisper && !this.deps.voiceprintWhisperAvailable) {
+      this.logWhisperGateBypass(audio, whisper, 'no-whisper-print');
+      return false;
+    }
+    this.scheduleVoiceprintGate(audio, mode, reason, whisper ? { whisper: true } : undefined);
     return true;
+  }
+
+  /** Acoustic whisper assessment for quiet unvoiced utterances when whispers are allowed. */
+  private assessQuietWhisperForGate(
+    audio: CapturedInputAudio,
+  ): ReturnType<typeof assessWhisperAudio> | undefined {
+    if (this.deps.config.isolation.whispers === false) return undefined;
+    if (!this.isolationSession) return undefined;
+    if (pcm16RmsDbfs(audio.pcm16le) > WHISPER_BYPASS_MAX_RMS_DBFS) return undefined;
+    const assessment = assessWhisperAudio(audio.pcm16le, audio.sampleRate);
+    return assessment.likelyWhisper ? assessment : undefined;
+  }
+
+  private logWhisperGateBypass(
+    audio: CapturedInputAudio,
+    assessment: ReturnType<typeof assessWhisperAudio>,
+    reason: string,
+  ): void {
+    const payload = {
+      whisperRatio: Math.round(audio.whisperRatio * 100) / 100,
+      voicedFraction: Math.round(assessment.voicedFraction * 100) / 100,
+      rmsDb: Math.round(assessment.rmsDb * 10) / 10,
+      reason,
+    };
+    this.logger?.debug?.('voice voiceprint gate bypassed for whisper utterance', payload);
+    this.debugRecorder?.logEvent({ type: 'gate-bypass-whisper', ...payload });
   }
 
   private scheduleVoiceprintGate(
     audio: CapturedInputAudio,
     mode: 'server' | 'client',
     reason: string,
+    options?: VoiceprintGateCallOptions,
   ): void {
     const gate = this.deps.voiceprintGate;
     if (!gate) return;
@@ -2470,7 +2500,7 @@ export class VoiceCallSession {
       try {
         let verdict: Promise<VoiceprintGateVerdict>;
         try {
-          verdict = Promise.resolve(gate(audio.pcm16le, audio.sampleRate || 16000));
+          verdict = Promise.resolve(gate(audio.pcm16le, audio.sampleRate || 16000, options));
         } catch (err) {
           // Synchronous provider throws must fail open too.
           this.logger?.warn?.('voice voiceprint verify failed; accepting utterance', err);
