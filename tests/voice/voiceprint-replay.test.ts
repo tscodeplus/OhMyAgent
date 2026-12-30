@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { VoiceDebugAudioRecorder } from '../../src/voice/debug-audio.js';
 import { voiceSectionSchema } from '../../src/voice/config.js';
 import { FillerAudioCache } from '../../src/voice/filler-cache.js';
 import { VoiceCallSession, type VoiceCallSessionDeps } from '../../src/voice/session.js';
@@ -254,6 +255,74 @@ describe('VoiceCallSession voiceprint mixed-utterance replay', () => {
     sttProvider.session.emitFinal('只有机主的话');
     await vi.waitFor(() => expect(runner.startTurn).toHaveBeenCalledTimes(1));
     expect(runner.requests[0]?.transcript).toBe('只有机主的话');
+  });
+
+  it('keeps the next utterance capture intact when a replay final arrives late', async () => {
+    let resolveGate!: (verdict: VoiceprintGateVerdict) => void;
+    const gate = vi.fn(() => {
+      if (gate.mock.calls.length === 1) {
+        return new Promise<VoiceprintGateVerdict>((resolve) => {
+          resolveGate = resolve;
+        });
+      }
+      return Promise.resolve({ same: true, score: 0.9 });
+    });
+    const debugDir = mkdtempSync(path.join(tmpdir(), 'oma-voiceprint-late-final-'));
+    dirs.push(debugDir);
+    const debugRecorder = new VoiceDebugAudioRecorder('call-1', debugDir);
+    const vad = {
+      pushPcm: vi.fn(async () => [] as Array<Record<string, unknown>>),
+      reset: vi.fn(async () => {}),
+      setMode: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      inProcess: true,
+    };
+    const { session, sttProvider } = makeSession(
+      { vad: { location: 'server' }, isolation: { voiceprint: true } },
+      {
+        voiceprintGate: gate,
+        vadSession: vad as unknown as ServerVadSession,
+        debugRecorder,
+      },
+    );
+    await startCall(session);
+    const transition = (type: 'speech.start' | 'speech.end') => ({
+      type,
+      timeMs: 100,
+      probability: 0.9,
+      ...(type === 'speech.end' ? { reason: 'endpoint_silence' } : {}),
+    });
+
+    vad.pushPcm.mockImplementationOnce(async () => [transition('speech.start')]);
+    session.handleBinary(Buffer.alloc(32000, 1));
+    vad.pushPcm.mockImplementationOnce(async () => [transition('speech.end')]);
+    session.handleBinary(Buffer.alloc(32000, 1));
+    await vi.waitFor(() => expect(gate).toHaveBeenCalledTimes(1));
+
+    resolveGate(mixedVerdict());
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+
+    // The next utterance starts recording before the replay's STT final lands.
+    vad.pushPcm.mockImplementationOnce(async () => [transition('speech.start')]);
+    session.handleBinary(Buffer.alloc(32000, 5));
+    sttProvider.session.emitFinal('你好啊，能听到我说话。', 'replay-final');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    vad.pushPcm.mockImplementationOnce(async () => [transition('speech.end')]);
+    session.handleBinary(Buffer.alloc(32000, 6));
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(2));
+    sttProvider.session.emitFinal('今天星期几。', 'next-final');
+
+    const events = readFileSync(path.join(debugDir, 'call-1-events.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { type?: string; index?: number; durationMs?: number })
+      .filter((event) => event.type === 'utterance');
+    // The second utterance must keep its 320 ms pre-roll + 1 s live chunk
+    // (1320 ms), not just the 320 ms recorded before the late replay final
+    // called takeCapturedInputAudio().
+    expect(events[1]?.index).toBe(1);
+    expect(events[1]?.durationMs).toBeGreaterThan(1200);
   });
 
   it('keeps whole-utterance commit behavior for a non-partial verdict', async () => {

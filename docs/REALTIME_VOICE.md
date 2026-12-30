@@ -577,12 +577,20 @@ auto`) becomes the thinking policy for spoken turns (it wins over a session
   under `owner-whisper`, Settings shows a second recording card); active
   windows are verified against the whisper print first (then the normal print)
   without an absolute loudness ceiling, while silent windows (≤ −50 dBFS RMS)
-  are skipped instead of being counted as owner mismatches. Pure whisper
-  utterances are verified as a single trimmed clip against the whisper print
-  only, and only deployments without a whisper print keep the acoustic bypass.
-  This lets a mixed utterance keep owner whisper spans and cut an interloper's
-  normal speech without cutting high-gain microphone whispers or trailing
-  pauses.
+  are skipped instead of being counted as owner mismatches. Quiet windows
+  (≤ −32 dBFS RMS, which Bluetooth/ANC headsets routinely produce because
+  their mic DSP attenuates speech by 10–25 dB) fall back from `balanced` to
+  the model's own `lenient` threshold when `balanced` rejects them; loud
+  windows never relax, and an explicit `lenient`/`strict` config is respected
+  unchanged. Pure whisper utterances are verified as a single trimmed clip
+  against the whisper print; a quiet pure whisper may fall back to the normal
+  print at lenient (a headset mic response can resemble the enrollment device
+  better than the whisper print), while loud pure whispers stay
+  whisper-print-only. Only deployments without a whisper print keep the
+  acoustic bypass. The late replay final also never flushes/truncates the
+  next utterance's captured audio. This keeps a mixed utterance's owner spans
+  and cuts an interloper's normal speech without losing quiet headset speech,
+  high-gain microphone whispers or trailing pauses.
   When enabled with a profile, `VoiceCallSession` passes the print through
   `focus.voiceprint` so Alkove Focus keeps that voice instead of the nearest/
   loudest, and a fallback gate (`voice.isolation.voiceprintVerify`, level

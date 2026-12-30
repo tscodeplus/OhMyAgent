@@ -26,7 +26,11 @@ const fakeAlkove = vi.hoisted(() => {
           async embed(samples: Float32Array) {
             return { toJSON: () => ({}), kind: classify(samples) };
           },
-          verify(enrolled: { model?: string }, heard: { kind?: string }) {
+          verify(
+            enrolled: { model?: string },
+            heard: { kind?: string },
+            opts?: { level?: string },
+          ) {
             if (enrolled.model === 'normal-both-timbre') {
               return { same: true, score: 0.7 };
             }
@@ -35,6 +39,19 @@ const fakeAlkove = vi.hoisted(() => {
                 ? { same: true, score: 0.9 }
                 : { same: false, score: 0.2 };
             }
+            // Quiet-window fallback cases: balanced fails, lenient accepts.
+            if (enrolled.model === 'lenient-only') {
+              return opts?.level === 'lenient' && heard.kind === 'whisper'
+                ? { same: true, score: 0.35 }
+                : { same: false, score: 0.3 };
+            }
+            if (enrolled.model === 'normal-lenient') {
+              return opts?.level === 'lenient' &&
+                (heard.kind === 'whisper' || heard.kind === 'normal-owner')
+                ? { same: true, score: 0.36 }
+                : { same: false, score: 0.3 };
+            }
+            if (enrolled.model === 'never') return { same: false, score: 0.1 };
             return heard.kind === 'whisper'
               ? { same: true, score: 0.8 }
               : { same: false, score: 0.1 };
@@ -176,5 +193,46 @@ describe('evaluateVoiceprintGate with a separate whisper print', () => {
     expect(withWhisper.same).toBe(false);
     expect(withWhisper.partial).toBeUndefined();
     expect(withWhisper.windows?.[0]?.same).toBe(false);
+  });
+
+  it('relaxes quiet headset-like windows to the lenient threshold', async () => {
+    const quiet = await evaluateVoiceprintGate(
+      print('normal-timbre'),
+      whisperNoise(1, 0.02), // ~ -39 dBFS: Bluetooth/ANC headset whisper level
+      SR,
+      { whisperPrint: print('lenient-only') },
+    );
+    expect(quiet.same).toBe(true);
+    expect(quiet.partial).toBeUndefined();
+    expect(quiet.windows?.[0]?.print).toBe('whisper');
+
+    const loud = await evaluateVoiceprintGate(print('normal-timbre'), whisperNoise(1, 0.2), SR, {
+      whisperPrint: print('lenient-only'),
+    });
+    expect(loud.same).toBe(false);
+    expect(loud.windows?.[0]?.same).toBe(false);
+  });
+
+  it('lets a quiet whisper match the normal print at the lenient threshold', async () => {
+    const quiet = await evaluateVoiceprintGate(print('normal-lenient'), whisperNoise(1, 0.02), SR, {
+      whisperPrint: print('never'),
+    });
+    expect(quiet.same).toBe(true);
+    expect(quiet.windows?.[0]?.print).toBe('normal');
+  });
+
+  it('allows a quiet pure whisper to fall back to the normal print', async () => {
+    const quiet = await evaluateVoiceprintGate(print('normal-lenient'), whisperNoise(1, 0.02), SR, {
+      whisperPrint: print('never'),
+      whisperUtterance: true,
+    });
+    expect(quiet.same).toBe(true);
+    expect(quiet.windows?.[0]?.print).toBe('normal');
+
+    const loud = await evaluateVoiceprintGate(print('normal-lenient'), whisperNoise(1, 0.2), SR, {
+      whisperPrint: print('never'),
+      whisperUtterance: true,
+    });
+    expect(loud.same).toBe(false);
   });
 });

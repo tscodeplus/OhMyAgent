@@ -107,6 +107,8 @@ export interface VoiceCallSessionDeps {
   fillerCache?: FillerAudioCache;
   /** Optional archive writer for user/reply audio clips shown in WebUI history. */
   audioHistory?: VoiceAudioHistoryWriter;
+  /** Optional injected debug recorder (tests); defaults to OMA_VOICE_DEBUG_AUDIO. */
+  debugRecorder?: VoiceDebugAudioRecorder;
   /** Notified after a history clip is saved (drives live history refresh). */
   onAudioSaved?: (event: { sessionId: string; turnId: string; role: VoiceAudioRole }) => void;
   /** Server-side Silero VAD session; absent means client RMS VAD mode. */
@@ -766,7 +768,7 @@ export class VoiceCallSession {
     this.ws = deps.ws;
     this.vadSession = deps.vadSession;
     this.callStartedAt = Date.now();
-    this.debugRecorder = createVoiceDebugRecorder(deps.callId, this.logger);
+    this.debugRecorder = deps.debugRecorder ?? createVoiceDebugRecorder(deps.callId, this.logger);
     const turnDetection = deps.config.turnDetection;
     this.evalSamples =
       turnDetection.evalSamplesEnabled && turnDetection.evalSampleLimit > 0
@@ -4853,7 +4855,14 @@ export class VoiceCallSession {
   }
 
   private takeCapturedInputAudio(): CapturedInputAudio | undefined {
-    if (this.inputRecording) this.finishInputUtterance();
+    // A late STT final for an earlier utterance (notably a voiceprint replay)
+    // can arrive after the next VAD utterance already started recording. That
+    // final belongs to the older queued clip; never flush the active capture
+    // early, or the new utterance's history/debug clip is truncated. Flush
+    // the active recording only when no completed clip is waiting.
+    if (this.capturedInputAudios.length === 0 && this.inputRecording) {
+      this.finishInputUtterance();
+    }
     const audio = this.capturedInputAudios.shift();
     if (!audio) return undefined;
     if (Date.now() - audio.capturedAt > STALE_CAPTURED_AUDIO_MS) return undefined;
