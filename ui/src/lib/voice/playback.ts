@@ -93,6 +93,12 @@ function copyBytes(bytes: ArrayBuffer | ArrayBufferView): Uint8Array {
 
 export class VoicePlaybackQueue {
   private readonly context: AudioContext;
+  /** Master output gain used by the local speaker-mute toggle. */
+  private readonly masterGain: GainNode | null = null;
+  /** Output analyser driving the orb's speaking-level animation. */
+  private readonly analyser: AnalyserNode | null = null;
+  private analyserBuffer: Float32Array<ArrayBuffer> | null = null;
+  private outputMuted = false;
   private readonly sources: ScheduledSource[] = [];
   private readonly onBackpressure?: (paused: boolean, segmentId?: string) => void;
   private readonly onIdle?: (segmentId?: string) => void;
@@ -119,6 +125,88 @@ export class VoicePlaybackQueue {
     this.context = context;
     this.onBackpressure = options.onBackpressure;
     this.onIdle = options.onIdle;
+    const createGain = (context as { createGain?: () => GainNode }).createGain;
+    if (typeof createGain === 'function') {
+      try {
+        const master = createGain.call(context);
+        master.gain.value = 1;
+        this.masterGain = master;
+      } catch {
+        /* fall back to per-source gains connected directly to destination */
+      }
+    }
+    const createAnalyser = (context as { createAnalyser?: () => AnalyserNode }).createAnalyser;
+    if (this.masterGain && typeof createAnalyser === 'function') {
+      try {
+        const analyser = createAnalyser.call(context);
+        analyser.fftSize = 256;
+        if (typeof analyser.smoothingTimeConstant === 'number') {
+          analyser.smoothingTimeConstant = 0.3;
+        }
+        // Keep the analyser on the path to the destination so the audio graph
+        // actually pulls/render it, and read the post-master (muted) signal.
+        this.masterGain.connect(analyser);
+        analyser.connect(context.destination);
+        this.analyser = analyser;
+        this.analyserBuffer = new Float32Array(analyser.fftSize);
+        return;
+      } catch {
+        /* level animation degrades to no signal; connect master directly */
+      }
+    }
+    if (this.masterGain) {
+      try {
+        this.masterGain.connect(context.destination);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /**
+   * Mute or unmute audible output without pausing the queue: scheduled PCM
+   * keeps playing into the muted master gain, so `audio.end`, playback.idle
+   * and the server TTS pipeline advance exactly as if the user were listening.
+   */
+  setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
+    if (this.masterGain) {
+      try {
+        this.masterGain.gain.value = muted ? 0 : 1;
+      } catch {
+        /* keep the previous gain if the param is unavailable */
+      }
+      return;
+    }
+    for (const entry of this.sources) {
+      if (!entry.gain) continue;
+      try {
+        entry.gain.gain.value = muted ? 0 : 1;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Current audible output RMS normalised to 0..1, for the orb animation. */
+  getOutputLevel(): number {
+    if (!this.analyser || !this.analyserBuffer) return 0;
+    try {
+      if (typeof this.analyser.getFloatTimeDomainData === 'function') {
+        this.analyser.getFloatTimeDomainData(this.analyserBuffer);
+      } else {
+        return 0;
+      }
+    } catch {
+      return 0;
+    }
+    let sum = 0;
+    for (let i = 0; i < this.analyserBuffer.length; i++) {
+      const sample = this.analyserBuffer[i] ?? 0;
+      sum += sample * sample;
+    }
+    const rms = Math.sqrt(sum / this.analyserBuffer.length);
+    return Math.min(1, rms * 2.2);
   }
 
   beginSegment(info: SegmentStartInfo): void {
@@ -229,18 +317,26 @@ export class VoicePlaybackQueue {
     // Optional per-source gain so an interrupting/hold/flush can fade the old
     // audio out instead of cutting it with an audible click.
     let gain: GainNode | undefined;
+    const target = this.masterGain ?? this.context.destination;
     const createGain = (this.context as { createGain?: () => GainNode }).createGain;
     if (typeof createGain === 'function') {
       try {
         gain = createGain.call(this.context);
         node.connect(gain);
-        gain.connect(this.context.destination);
+        gain.connect(target);
       } catch {
         gain = undefined;
-        node.connect(this.context.destination);
+        node.connect(target);
       }
     } else {
-      node.connect(this.context.destination);
+      node.connect(target);
+    }
+    if (!this.masterGain && gain) {
+      try {
+        gain.gain.value = this.outputMuted ? 0 : 1;
+      } catch {
+        /* ignore */
+      }
     }
 
     const entry: ScheduledSource = {

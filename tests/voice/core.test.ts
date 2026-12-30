@@ -664,6 +664,47 @@ describe('VoiceCallSession routing', () => {
     }
   });
 
+  it('speaks a short not-heard notice for empty and too-short utterances without starting a turn', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    await session.handleJson({ type: 'speech.start' });
+    await settle(300);
+    sttProvider.session.emitFinal('   ', 'utt-empty');
+    await settle(20);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(ws.messagesOfType('caption').some((m) => /没听清/.test(String(m.text)))).toBe(true);
+    expect(ws.messagesOfType('state')).toContainEqual({ type: 'state', state: 'speaking' });
+
+    await session.handleJson({ type: 'speech.start' });
+    await settle(300);
+    sttProvider.session.emitFinal('这', 'utt-short');
+    await vi.waitFor(() => expect(ws.messagesOfType('asr.final')).toHaveLength(1));
+    await settle(20);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(
+      ws.messagesOfType('caption').filter((m) => /没听清/.test(String(m.text))).length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it('does not send the not-heard notice for short noise blips or backchannels', async () => {
+    const { session, ws, sttProvider, runner } = makeSession();
+    await startCall(session);
+    // Sub-250 ms noise blip: ignored silently as before.
+    await session.handleJson({ type: 'speech.start' });
+    await settle(40);
+    sttProvider.session.emitFinal('   ', 'utt-blip');
+
+    // A clear backchannel particle: still silent (not "I didn't catch that").
+    await session.handleJson({ type: 'speech.start' });
+    await settle(300);
+    sttProvider.session.emitFinal('嗯', 'utt-backchannel');
+    await settle(30);
+    expect(runner.startTurn).not.toHaveBeenCalled();
+    expect(ws.messagesOfType('caption').filter((m) => /没听清/.test(String(m.text)))).toHaveLength(
+      0,
+    );
+  });
+
   it('keeps utterance ids unique per call when a provider restarts numbering after reconnect', async () => {
     const { session, ws, sttProvider, runner } = makeSession();
     await startCall(session);

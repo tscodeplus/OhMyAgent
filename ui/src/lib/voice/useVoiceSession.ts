@@ -29,7 +29,7 @@ import {
   type ServerVoiceMessage,
   type VoiceServerState,
 } from './protocol';
-import { VoiceActivityDetector, type VadEvent } from './vad';
+import { VoiceActivityDetector, computeRms, type VadEvent } from './vad';
 import { DEFAULT_UPLINK_PREROLL_MS, VoiceUplinkGate, prerollFrameCount } from './uplink';
 
 /** Server VAD pre-ready replay keeps only the last ~2 s (50 frames). */
@@ -40,6 +40,46 @@ const MAX_PENDING_UTTERANCE_FRAMES = Math.max(1, Math.ceil(4_000 / VOICE_FRAME_M
 const PRE_READY_UTTERANCE_GAP_FRAMES = 8;
 /** Persisted push-to-talk preference (kept across teardown, restored on start). */
 const PUSH_TO_TALK_STORAGE_KEY = 'oma-voice-push-to-talk';
+/** Persisted playback output-device id (AudioContext.setSinkId). */
+const OUTPUT_DEVICE_STORAGE_KEY = 'oma-voice-output-device';
+/** Delay before silently reconnecting after an unexpected live-call drop. */
+const AUTO_RECONNECT_DELAY_MS = 800;
+/** Orb level update throttle and speaking-level poll cadence. */
+const LEVEL_UPDATE_INTERVAL_MS = 80;
+const PLAYBACK_LEVEL_POLL_MS = 60;
+
+interface AudioSessionNavigator extends Navigator {
+  audioSession?: { type?: string };
+}
+
+interface OutputSelectionMediaDevices extends MediaDevices {
+  selectAudioOutput?: (options?: { type?: string }) => Promise<{ deviceId?: string }>;
+}
+
+interface SinkSelectableAudioContext extends AudioContext {
+  setSinkId?: (sinkId: string) => Promise<void>;
+}
+
+function outputDeviceSelectionSupported(): boolean {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') return false;
+  const md = navigator.mediaDevices as OutputSelectionMediaDevices | undefined;
+  if (typeof md?.selectAudioOutput !== 'function') return false;
+  const Ctor =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const proto = Ctor?.prototype as { setSinkId?: unknown } | undefined;
+  return typeof proto?.setSinkId === 'function';
+}
+
+function vibrate(pattern: number): void {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    /* vibration unsupported or blocked */
+  }
+}
 
 interface PendingClientUtterance {
   frames: ArrayBuffer[];
@@ -108,7 +148,14 @@ function canUploadAudio(state: VoiceServerState | null): boolean {
 export interface VoiceSessionController {
   status: VoiceSessionStatus;
   voiceState: VoiceServerState | null;
+  /** Local output mute: silences playback while TTS and the reply keep running. */
   muted: boolean;
+  /** Unexpected drop is waiting for / trying an automatic reconnect. */
+  autoReconnecting: boolean;
+  /** Smoothed 0..1 mic/playback level for the orb animation. */
+  audioLevel: number;
+  /** Browser can prompt for a playback output device and route via setSinkId. */
+  outputDeviceSelectable: boolean;
   error: VoiceSessionError | null;
   /** Safari/iOS AudioContext was interrupted or suspended during a call. */
   audioInterrupted: boolean;
@@ -123,6 +170,7 @@ export interface VoiceSessionController {
   start: () => Promise<void>;
   hangup: () => void;
   toggleMute: () => void;
+  selectOutputDevice: () => Promise<void>;
   dismissError: () => void;
   resumeAudio: () => Promise<void>;
   reconnect: () => Promise<void>;
@@ -148,6 +196,8 @@ export function useVoiceSession({
   const [pushToTalk, setPushToTalkState] = useState(false);
   const [pttAvailable, setPttAvailable] = useState(true);
   const [pttActive, setPttActiveState] = useState(false);
+  const [autoReconnecting, setAutoReconnectingState] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
 
   const mountedRef = useRef(true);
   const statusRef = useRef<VoiceSessionStatus>('idle');
@@ -164,7 +214,10 @@ export function useVoiceSession({
   const uplinkGateRef = useRef<VoiceUplinkGate | null>(null);
   const readyRef = useRef(false);
   const serverStateRef = useRef<VoiceServerState | null>(null);
-  const mutedRef = useRef(false);
+  /** Server/PTT-side microphone mute (voice command or server notice). */
+  const inputMutedRef = useRef(false);
+  /** Local speaker mute toggle; persists through a socket drop of the same call. */
+  const outputMutedRef = useRef(false);
   const speechStartSentRef = useRef(false);
   const bargeInSentRef = useRef(false);
   /** Server acknowledged a two-phase barge-in hold (waits for cancel/flush). */
@@ -183,6 +236,13 @@ export function useVoiceSession({
   const errorRef = useRef<VoiceSessionError | null>(null);
   const callTargetRef = useRef<string | null>(null);
   const callIdRef = useRef<string | null>(null);
+  const autoReconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoReconnectAttemptRef = useRef(0);
+  const audioLevelRef = useRef(0);
+  const lastLevelUpdateRef = useRef(0);
+  const lastPublishedLevelRef = useRef(0);
+  const audioSessionRestoreRef = useRef<(() => void) | null>(null);
+  const startRef = useRef<() => Promise<void>>(async () => {});
   const teardownRef = useRef<(sendEnd: boolean, options?: TeardownOptions) => void>(() => {});
   const captureSamplesRef = useRef<(samples: Float32Array, sampleRate: number) => void>(() => {});
   const socketDataRef = useRef<(data: unknown) => void>(() => {});
@@ -208,10 +268,110 @@ export function useVoiceSession({
     if (mountedRef.current) setAudioInterrupted(interrupted);
   }, []);
 
+  const applyAutoReconnecting = useCallback((next: boolean) => {
+    if (mountedRef.current) setAutoReconnectingState(next);
+  }, []);
+
+  const clearAutoReconnectTimer = useCallback(() => {
+    const timer = autoReconnectTimerRef.current;
+    if (timer !== null) {
+      clearTimeout(timer);
+      autoReconnectTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoReconnect = useCallback(() => {
+    if (autoReconnectAttemptRef.current > 0) return;
+    autoReconnectAttemptRef.current = 1;
+    applyAutoReconnecting(true);
+    clearAutoReconnectTimer();
+    const timer = setTimeout(() => {
+      if (autoReconnectTimerRef.current !== timer) return;
+      autoReconnectTimerRef.current = null;
+      if (!mountedRef.current || statusRef.current !== 'idle') return;
+      void startRef.current().catch((err) => {
+        console.warn('[voice] auto reconnect failed', err);
+      });
+    }, AUTO_RECONNECT_DELAY_MS);
+    autoReconnectTimerRef.current = timer;
+  }, [applyAutoReconnecting, clearAutoReconnectTimer]);
+
+  const activateAudioSession = useCallback(() => {
+    if (audioSessionRestoreRef.current) return;
+    const nav = typeof navigator !== 'undefined' ? (navigator as AudioSessionNavigator) : undefined;
+    const session = nav?.audioSession;
+    if (!session) return;
+    const previous = session.type;
+    try {
+      session.type = 'play-and-record';
+    } catch {
+      return;
+    }
+    audioSessionRestoreRef.current = () => {
+      try {
+        session.type = previous ?? 'auto';
+      } catch {
+        /* session API already gone */
+      }
+    };
+  }, []);
+
+  const restoreAudioSession = useCallback(() => {
+    const restore = audioSessionRestoreRef.current;
+    audioSessionRestoreRef.current = null;
+    if (!restore) return;
+    try {
+      restore();
+    } catch {
+      /* best effort */
+    }
+  }, []);
+
+  const publishAudioLevel = useCallback((target: number) => {
+    if (!mountedRef.current) return;
+    const clamped = Math.max(0, Math.min(1, target));
+    const smoothed = audioLevelRef.current + (clamped - audioLevelRef.current) * 0.35;
+    audioLevelRef.current = smoothed;
+    const now = Date.now();
+    if (
+      now - lastLevelUpdateRef.current < LEVEL_UPDATE_INTERVAL_MS &&
+      Math.abs(smoothed - lastPublishedLevelRef.current) < 0.04
+    ) {
+      return;
+    }
+    lastLevelUpdateRef.current = now;
+    lastPublishedLevelRef.current = smoothed;
+    setAudioLevel(smoothed);
+  }, []);
+
+  const applyStoredOutputDevice = useCallback((ctx: AudioContext) => {
+    const sinkCtx = ctx as SinkSelectableAudioContext;
+    if (typeof sinkCtx.setSinkId !== 'function') return;
+    let stored: string | null = null;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        stored = localStorage.getItem(OUTPUT_DEVICE_STORAGE_KEY);
+      }
+    } catch {
+      stored = null;
+    }
+    if (!stored) return;
+    try {
+      Promise.resolve(sinkCtx.setSinkId(stored)).catch((err) => {
+        console.warn('[voice] restore output device failed', err);
+      });
+    } catch (err) {
+      console.warn('[voice] restore output device failed', err);
+    }
+  }, []);
+
   /** Stop every resource this call owns; safe to call when already idle. */
   const teardown = useCallback(
     (sendEnd: boolean, options: TeardownOptions = {}) => {
       const preserveAudio = options.preserveAudio === true;
+      clearAutoReconnectTimer();
+      applyAutoReconnecting(false);
+      restoreAudioSession();
       startSeqRef.current += 1;
       blobGenerationRef.current += 1;
       blobDecodeQueueRef.current = Promise.resolve();
@@ -242,6 +402,7 @@ export function useVoiceSession({
 
       readyRef.current = false;
       const playback = playbackRef.current;
+      playback?.setOutputMuted(false);
       playback?.flush();
       if (!preserveAudio) {
         playbackRef.current = null;
@@ -278,10 +439,13 @@ export function useVoiceSession({
       bargeInSentRef.current = false;
       serverHoldActiveRef.current = false;
       optimisticHoldRef.current = false;
-      mutedRef.current = false;
+      inputMutedRef.current = false;
+      outputMutedRef.current = false;
       serverVadRef.current = false;
       pttActiveRef.current = false;
       audioInterruptedRef.current = false;
+      audioLevelRef.current = 0;
+      lastPublishedLevelRef.current = 0;
       wakeLockSeqRef.current += 1;
       const wakeLock = wakeLockRef.current;
       wakeLockRef.current = null;
@@ -296,6 +460,7 @@ export function useVoiceSession({
 
       if (mountedRef.current) {
         setMuted(false);
+        setAudioLevel(0);
         setAudioInterrupted(false);
         setBackgroundInterrupted(false);
         // Keep the user's push-to-talk preference across reconnects; muted
@@ -306,7 +471,13 @@ export function useVoiceSession({
       applyVoiceState(null);
       applyStatus('idle');
     },
-    [applyStatus, applyVoiceState],
+    [
+      applyAutoReconnecting,
+      applyStatus,
+      applyVoiceState,
+      clearAutoReconnectTimer,
+      restoreAudioSession,
+    ],
   );
 
   const sendClientMessage = useCallback((message: ClientVoiceMessage) => {
@@ -333,7 +504,7 @@ export function useVoiceSession({
   const canSendAudioNow = useCallback((): boolean => {
     return (
       readyRef.current &&
-      !mutedRef.current &&
+      !inputMutedRef.current &&
       canUploadAudio(serverStateRef.current) &&
       !playbackRef.current?.isBusy()
     );
@@ -345,7 +516,7 @@ export function useVoiceSession({
    */
   const startUplink = useCallback(
     (allowWhileSpeaking = false) => {
-      if (mutedRef.current || speechStartSentRef.current) return;
+      if (inputMutedRef.current || speechStartSentRef.current) return;
       if (!readyRef.current) return;
       if (
         !allowWhileSpeaking &&
@@ -374,6 +545,7 @@ export function useVoiceSession({
     if (!pttActiveRef.current) return;
     pttActiveRef.current = false;
     if (mountedRef.current) setPttActiveState(false);
+    vibrate(8);
     uplinkGateRef.current?.endUtterance();
     sendClientMessage({ type: 'ptt.end' });
   }, [sendClientMessage]);
@@ -382,7 +554,7 @@ export function useVoiceSession({
     if (
       statusRef.current !== 'active' ||
       !readyRef.current ||
-      mutedRef.current ||
+      inputMutedRef.current ||
       !pushToTalkRef.current ||
       pttActiveRef.current
     ) {
@@ -390,6 +562,7 @@ export function useVoiceSession({
     }
     pttActiveRef.current = true;
     if (mountedRef.current) setPttActiveState(true);
+    vibrate(12);
     speechStartSentRef.current = false;
     bargeInSentRef.current = false;
     const gate = uplinkGateRef.current;
@@ -511,7 +684,7 @@ export function useVoiceSession({
         // the client must neither send a duplicate barge_in nor drop audio the
         // server may still resume. Only when the server already left `speaking`
         // does a local onset flush the remaining local lookahead/tail.
-        if (mutedRef.current) return;
+        if (inputMutedRef.current) return;
         if (event.type === 'speech.start') {
           if (!playbackRef.current?.isBusy()) return;
           if (serverStateRef.current === 'speaking') return;
@@ -521,7 +694,7 @@ export function useVoiceSession({
         }
         return;
       }
-      if (mutedRef.current) {
+      if (inputMutedRef.current) {
         if (event.type === 'speech.end' && speechStartSentRef.current) {
           stopUplink();
         }
@@ -617,13 +790,18 @@ export function useVoiceSession({
       const resampled = resampler.push(samples);
       if (resampled.length === 0) return;
 
+      if (statusRef.current === 'active' && serverStateRef.current !== 'speaking') {
+        const rms = computeRms(resampled);
+        publishAudioLevel(Math.min(1, Math.sqrt(rms) * 2.6));
+      }
+
       // VAD runs on every block (needed for barge-in detection even while
       // playback is busy), but event dispatch waits until this block's frames
       // are accounted for so an onset frame joins the pre-roll flush and an
       // endpoint frame is sent before `speech.end`.
       const events = vad.process(resampled, VOICE_INPUT_SAMPLE_RATE);
       const frames = assembler.push(resampled);
-      if (gate && !mutedRef.current) {
+      if (gate && !inputMutedRef.current) {
         if (!readyRef.current && frames.length > 0 && !pushToTalkRef.current) {
           // Pre-ready capture is replayed into server VAD or pending client
           // utterances; in PTT mode the server must not hear ambient audio
@@ -669,7 +847,7 @@ export function useVoiceSession({
         for (const event of events) handleVadEvent(event);
       }
     },
-    [canSendAudioNow, handleVadEvent, sendBinary],
+    [canSendAudioNow, handleVadEvent, publishAudioLevel, sendBinary],
   );
 
   const handleServerMessage = useCallback(
@@ -678,6 +856,8 @@ export function useVoiceSession({
         case 'ready':
           if (message.callId) callIdRef.current = message.callId;
           readyRef.current = true;
+          autoReconnectAttemptRef.current = 0;
+          applyAutoReconnecting(false);
           serverVadRef.current = message.vadLocation === 'server';
           applyStatus('active');
           applyVoiceState(message.state ?? 'listening');
@@ -776,8 +956,7 @@ export function useVoiceSession({
             muted: nextMuted,
             pttActive: pttActiveRef.current,
           });
-          mutedRef.current = nextMuted;
-          if (mountedRef.current) setMuted(nextMuted);
+          inputMutedRef.current = nextMuted;
           bargeInSentRef.current = false;
           if (nextMuted && speechStartSentRef.current) {
             speechStartSentRef.current = false;
@@ -846,6 +1025,7 @@ export function useVoiceSession({
       }
     },
     [
+      applyAutoReconnecting,
       applyError,
       applyStatus,
       applyVoiceState,
@@ -899,6 +1079,8 @@ export function useVoiceSession({
   const start = useCallback(async () => {
     const currentStatus = (): VoiceSessionStatus => statusRef.current;
     if (currentStatus() !== 'idle') return;
+    clearAutoReconnectTimer();
+    applyAutoReconnecting(false);
     const token = getToken();
     if (!projectId || !sessionId || !token) {
       applyError({ code: 'not_connected', recoverable: false });
@@ -918,10 +1100,14 @@ export function useVoiceSession({
 
     applyStatus('starting');
     applyError(null);
+    activateAudioSession();
     const startSeq = ++startSeqRef.current;
-    mutedRef.current = false;
+    inputMutedRef.current = false;
+    outputMutedRef.current = false;
     pttActiveRef.current = false;
     audioInterruptedRef.current = false;
+    audioLevelRef.current = 0;
+    lastPublishedLevelRef.current = 0;
     readyRef.current = false;
     speechStartSentRef.current = false;
     bargeInSentRef.current = false;
@@ -937,6 +1123,7 @@ export function useVoiceSession({
     const resumingCall = Boolean(resumeCallId);
     if (mountedRef.current) {
       setMuted(false);
+      setAudioLevel(0);
       setAudioInterrupted(false);
       setBackgroundInterrupted(false);
       setPttAvailable(true);
@@ -988,6 +1175,7 @@ export function useVoiceSession({
         const wasActive = statusRef.current === 'active';
         const wasLive = wasActive || statusRef.current === 'starting';
         const readyReached = readyRef.current;
+        const hadError = errorRef.current !== null;
         const mapped = voiceErrorForCloseCode((event as { code?: number } | undefined)?.code);
         // A dropped live call keeps its callId so the next start/reconnect
         // resumes the same server call without call.end. The microphone and
@@ -1008,8 +1196,21 @@ export function useVoiceSession({
           mapped: mapped?.code ?? null,
         });
         teardown(false, { preserveCallId: keepCallId, preserveAudio: false });
-        if (wasLive && !errorRef.current) {
+        if (wasLive && !hadError) {
           applyError(mapped ?? { code: 'connection_lost', recoverable: true });
+        }
+        const recoverable = mapped === null || mapped.recoverable === true;
+        if (
+          wasActive &&
+          readyReached &&
+          !hadError &&
+          recoverable &&
+          autoReconnectAttemptRef.current === 0
+        ) {
+          // A dropped established call gets one silent automatic resume inside
+          // the server reconnect grace; a failed attempt falls back to the
+          // visible Reconnect action.
+          scheduleAutoReconnect();
         }
       };
 
@@ -1051,6 +1252,7 @@ export function useVoiceSession({
       }
 
       const activeContext = context;
+      applyStoredOutputDevice(activeContext);
       if (!contextStateHandlerRef.current) {
         const handleContextState = () => {
           if (statusRef.current === 'idle') return;
@@ -1095,6 +1297,7 @@ export function useVoiceSession({
             ...(segmentId ? { segmentId } : {}),
           }),
       });
+      playbackRef.current?.setOutputMuted(outputMutedRef.current);
       resamplerRef.current = new StreamingResampler(context.sampleRate, VOICE_INPUT_SAMPLE_RATE);
       assemblerRef.current = new PcmFrameAssembler(VOICE_FRAME_SAMPLES);
       vadRef.current = new VoiceActivityDetector({
@@ -1174,40 +1377,85 @@ export function useVoiceSession({
     minSpeechMs,
     uplinkPrerollMs,
     vadLocation,
+    activateAudioSession,
     applyAudioInterrupted,
+    applyAutoReconnecting,
     applyError,
     applyStatus,
+    applyStoredOutputDevice,
+    clearAutoReconnectTimer,
     requestContextResume,
+    scheduleAutoReconnect,
     sendClientMessage,
     teardown,
   ]);
+  startRef.current = start;
 
   const reconnect = useCallback(async () => {
     if (statusRef.current !== 'idle') return;
+    clearAutoReconnectTimer();
+    applyAutoReconnecting(false);
+    autoReconnectAttemptRef.current = 0;
     applyError(null);
     await start();
-  }, [applyError, start]);
+  }, [applyAutoReconnecting, applyError, clearAutoReconnectTimer, start]);
 
   const hangup = useCallback(() => {
+    autoReconnectAttemptRef.current = 0;
     teardown(true);
     applyError(null);
   }, [teardown, applyError]);
 
   const toggleMute = useCallback(() => {
-    const next = !mutedRef.current;
-    mutedRef.current = next;
+    const next = !outputMutedRef.current;
+    outputMutedRef.current = next;
     if (mountedRef.current) setMuted(next);
-    if (next && speechStartSentRef.current) {
-      stopUplink();
+    playbackRef.current?.setOutputMuted(next);
+  }, []);
+
+  const selectOutputDevice = useCallback(async () => {
+    if (typeof navigator === 'undefined') return;
+    const md = navigator.mediaDevices as OutputSelectionMediaDevices | undefined;
+    const context = contextRef.current as SinkSelectableAudioContext | null;
+    if (typeof md?.selectAudioOutput !== 'function' || !context) return;
+    if (typeof context.setSinkId !== 'function') return;
+    try {
+      const device = await md.selectAudioOutput({ type: 'audiooutput' });
+      const id = typeof device?.deviceId === 'string' ? device.deviceId : '';
+      if (!id) return;
+      await context.setSinkId(id);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(OUTPUT_DEVICE_STORAGE_KEY, id);
+        }
+      } catch {
+        /* storage unavailable */
+      }
+    } catch (err) {
+      console.warn('[voice] select output device failed', err);
     }
-    if (next) pttEnd();
-    bargeInSentRef.current = false;
-    uplinkGateRef.current?.reset();
-    vadRef.current?.reset();
-    sendClientMessage({ type: 'mute', muted: next });
-  }, [pttEnd, sendClientMessage, stopUplink]);
+  }, []);
+
+  // Poll the output analyser while the assistant is speaking so the orb
+  // follows the actual audible level (and drops to 0 when output is muted).
+  useEffect(() => {
+    if (status !== 'active' || voiceState !== 'speaking') return;
+    const timer = setInterval(() => {
+      const level = playbackRef.current?.getOutputLevel?.() ?? 0;
+      publishAudioLevel(level);
+    }, PLAYBACK_LEVEL_POLL_MS);
+    return () => {
+      clearInterval(timer);
+      audioLevelRef.current = 0;
+      lastPublishedLevelRef.current = 0;
+      if (mountedRef.current) setAudioLevel(0);
+    };
+  }, [publishAudioLevel, status, voiceState]);
 
   const dismissError = useCallback(() => {
+    clearAutoReconnectTimer();
+    applyAutoReconnecting(false);
+    autoReconnectAttemptRef.current = 0;
     applyError(null);
     if (statusRef.current !== 'idle') return;
     const hasAudioGraph = captureRef.current !== null || contextRef.current !== null;
@@ -1217,7 +1465,7 @@ export function useVoiceSession({
       // Start/Reconnect on a call the server already expired.
       teardownRef.current(false, { preserveCallId: false });
     }
-  }, [applyError]);
+  }, [applyAutoReconnecting, applyError, clearAutoReconnectTimer]);
 
   // Safari/PWA lifecycle: backgrounded pages may suspend AudioContext/WS, so
   // surface the foreground requirement, resume audio on return and re-request
@@ -1285,6 +1533,9 @@ export function useVoiceSession({
     status,
     voiceState,
     muted,
+    autoReconnecting,
+    audioLevel,
+    outputDeviceSelectable: outputDeviceSelectionSupported(),
     error,
     audioInterrupted,
     backgroundInterrupted,
@@ -1294,6 +1545,7 @@ export function useVoiceSession({
     start,
     hangup,
     toggleMute,
+    selectOutputDevice,
     dismissError,
     resumeAudio,
     reconnect,

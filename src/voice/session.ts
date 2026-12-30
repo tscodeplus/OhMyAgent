@@ -36,6 +36,7 @@ import type {
 import { voiceMetrics, type VoiceMetricsCollector } from './metrics.js';
 import {
   assessInterruption,
+  countSpokenChars,
   evaluateEndpoint,
   isBackchannel,
   isSummonUtterance,
@@ -346,6 +347,9 @@ export function matchQuestionAnswer(
   return { status: 'unmatched' };
 }
 
+/** Ignore sub-quarter-second noise blips when deciding to say "I didn't catch that". */
+const NOT_HEARD_MIN_UTTERANCE_MS = 250;
+
 // ---------------------------------------------------------------------------
 // UI copy for session-level speech (zh-CN / en)
 // ---------------------------------------------------------------------------
@@ -364,6 +368,7 @@ interface SessionCopy {
   ttsError: string;
   agentError: string;
   retryStillTrying: string;
+  notHeardNotice: string;
 }
 
 function sessionCopy(language?: string): SessionCopy {
@@ -382,7 +387,7 @@ function sessionCopy(language?: string): SessionCopy {
         options.length > 0
           ? "I didn't catch that. Please say the option letter, or choose it on the screen."
           : 'Please say that again, or enter your answer on the screen.',
-      mutedNotice: 'Microphone muted. Tap the microphone button to unmute.',
+      mutedNotice: 'Microphone muted. Say "unmute" to restore it.',
       unmutedNotice: 'Microphone unmuted.',
       busyNotice:
         'Another task is already running in this conversation. Please try again when it finishes, or type instead.',
@@ -390,6 +395,7 @@ function sessionCopy(language?: string): SessionCopy {
       ttsError: 'Audio playback failed; the reply is on the screen.',
       agentError: 'The assistant could not complete this turn.',
       retryStillTrying: "The model ran into an issue — I'm still trying.",
+      notHeardNotice: "I didn't catch that. Please say it again.",
     };
   }
   return {
@@ -406,13 +412,14 @@ function sessionCopy(language?: string): SessionCopy {
       options.length > 0
         ? '我没听清，请说选项字母，或者直接在屏幕上点选。'
         : '请再说一次，或者在屏幕上输入回答。',
-    mutedNotice: '已静音，点击麦克风按钮可以恢复。',
+    mutedNotice: '麦克风已静音，说“取消静音”可以恢复。',
     unmutedNotice: '麦克风已恢复。',
     busyNotice: '当前有其他任务正在进行，请等它完成后再试，或者直接打字。',
     asrError: '语音识别暂时不可用，稍后可以重试，或者直接打字。',
     ttsError: '语音播放失败了，回复已经放在屏幕上。',
     agentError: '助手没能完成这一轮处理，详情在屏幕上。',
     retryStillTrying: '模型调用遇到点问题，我还在试',
+    notHeardNotice: '我没听清，请再说一次。',
   };
 }
 
@@ -1931,6 +1938,29 @@ export class VoiceCallSession {
     return id;
   }
 
+  /**
+   * A user turn ended with nothing intelligible or too little speech: say a
+   * short notice instead of silently going back to listening. Never fires for
+   * backchannels, control/stop phrases, summons, barge-in windows, pending
+   * cards, or short noise blips.
+   */
+  private canPromptNotHeard(finalText: string, durationMs: number | undefined): boolean {
+    if (this.disposed || !this.started || this.muted) return false;
+    if (this.activeOrPendingBargeIn()) return false;
+    if (this.pendingApproval || this.pendingQuestion) return false;
+    if (this.currentTurn || this.speculativeTurn) return false;
+    if (this.state !== 'listening') return false;
+    if (typeof durationMs !== 'number' || durationMs < NOT_HEARD_MIN_UTTERANCE_MS) return false;
+    const language = this.deps.config.language;
+    const trimmed = finalText.trim();
+    if (trimmed) {
+      if (isBackchannel(trimmed, language) || isSummonUtterance(trimmed, language)) return false;
+      if (STOP_INTENT_RE.test(trimmed)) return false;
+      if (classifyVoiceControlIntent(trimmed) !== null) return false;
+    }
+    return true;
+  }
+
   private onSttFinal(text: string, meta?: { utteranceId?: string }): void {
     if (this.disposed || !this.started) return;
     if (this.suppressNextProviderFinal) {
@@ -1993,12 +2023,14 @@ export class VoiceCallSession {
     const normalizedFinal = normalizeSpeculativeText(finalText);
     const speculative = this.speculativeTurn;
     if (!finalText) {
+      const promptNotHeard = this.canPromptNotHeard(finalText, durationMs);
       this.cancelPendingBargeIn('empty_final');
       this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
       }
+      if (promptNotHeard) this.speakSystemNotice(this.copy.notHeardNotice);
       return;
     }
     // Interjection/particle/punctuation-only finals ("嗯", "。！？") normalize
@@ -2010,12 +2042,14 @@ export class VoiceCallSession {
       !this.pendingApproval &&
       !this.pendingQuestion
     ) {
+      const promptNotHeard = this.canPromptNotHeard(finalText, durationMs);
       this.cancelPendingBargeIn('particle_final');
       this.suppressTurnSpeech = false;
       if (this.serverVadActive) this.metrics.inc('vadFalseStarts');
       if (speculative) {
         this.trackRoute(this.enqueueSpeculativeDiscard(speculative));
       }
+      if (promptNotHeard) this.speakSystemNotice(this.copy.notHeardNotice);
       return;
     }
     this.asrFinalTs = Date.now();
@@ -3217,6 +3251,14 @@ export class VoiceCallSession {
     const trimmed = text.trim();
     if (!trimmed) {
       this.cancelPendingBargeIn('empty_route');
+      return;
+    }
+    if (
+      meta.source === 'stt' &&
+      countSpokenChars(trimmed) < Math.max(1, this.deps.config.turnDetection.minSpeechChars ?? 2) &&
+      this.canPromptNotHeard(trimmed, meta.durationMs)
+    ) {
+      this.speakSystemNotice(this.copy.notHeardNotice);
       return;
     }
     if (discardedSpeculative) {

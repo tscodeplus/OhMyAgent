@@ -191,7 +191,7 @@
     "hangup": "Hang up",
     "mute": "Mute",
     "unmute": "Unmute",
-    "muted": "Muted",
+    "muted": "Playback muted",
     "play": "Play voice message",
     "pause": "Pause voice message",
     "seek": "Seek voice message",
@@ -205,7 +205,8 @@
       "listening": "Listening",
       "thinking": "Thinking",
       "speaking": "Speaking",
-      "waiting_user": "Waiting for you"
+      "waiting_user": "Waiting for you",
+      "reconnecting": "Reconnecting…"
     },
     "errors": {
       "unknown": "Voice service error",
@@ -238,7 +239,9 @@
     "audioInterrupted": "Audio paused — tap to resume",
     "resumeAudio": "Resume audio",
     "reconnect": "Reconnect",
-    "retry": "Try again"
+    "retry": "Try again",
+    "reconnecting": "Connection lost — reconnecting…",
+    "outputDevice": "Choose output device"
   },
   "project": {
     "defaultName": "Default Space",

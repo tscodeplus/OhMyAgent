@@ -4,14 +4,14 @@ import VoiceOrb, { resolveVoiceOrbState } from './VoiceOrb';
 
 describe('VoiceOrb', () => {
   it('maps session status, server state and mute to the orb animation state', () => {
-    expect(resolveVoiceOrbState('idle', null, false)).toBe('idle');
-    expect(resolveVoiceOrbState('idle', 'speaking', true)).toBe('idle');
-    expect(resolveVoiceOrbState('starting', 'listening', false)).toBe('connecting');
-    expect(resolveVoiceOrbState('active', 'listening', false)).toBe('listening');
-    expect(resolveVoiceOrbState('active', 'thinking', false)).toBe('thinking');
-    expect(resolveVoiceOrbState('active', 'speaking', false)).toBe('speaking');
-    expect(resolveVoiceOrbState('active', 'waiting_user', false)).toBe('waiting_user');
-    expect(resolveVoiceOrbState('active', 'speaking', true)).toBe('muted');
+    expect(resolveVoiceOrbState('idle', null)).toBe('idle');
+    expect(resolveVoiceOrbState('idle', 'speaking')).toBe('idle');
+    expect(resolveVoiceOrbState('starting', 'listening')).toBe('connecting');
+    expect(resolveVoiceOrbState('active', 'listening')).toBe('listening');
+    expect(resolveVoiceOrbState('active', 'thinking')).toBe('thinking');
+    expect(resolveVoiceOrbState('active', 'speaking')).toBe('speaking');
+    expect(resolveVoiceOrbState('active', 'waiting_user')).toBe('waiting_user');
+    expect(resolveVoiceOrbState('idle', null, true)).toBe('connecting');
   });
 
   it('renders a static idle orb state when no call is connected', () => {
@@ -54,5 +54,66 @@ describe('VoiceOrb', () => {
       <VoiceOrb compact status="active" voiceState="listening" muted={false} label="Listening" />,
     );
     expect(getByRole('img', { name: 'Listening' }).className).toContain('voice-orb--compact');
+  });
+
+  it('shows a microphone while listening and a speaker while speaking', () => {
+    const { rerender, getByRole } = render(
+      <VoiceOrb status="active" voiceState="listening" muted={false} label="Listening" />,
+    );
+    expect(
+      getByRole('img', { name: 'Listening' }).querySelector('[data-orb-icon="mic"]'),
+    ).not.toBeNull();
+    rerender(<VoiceOrb status="active" voiceState="speaking" muted={false} label="Speaking" />);
+    expect(
+      getByRole('img', { name: 'Speaking' }).querySelector('[data-orb-icon="speaker"]'),
+    ).not.toBeNull();
+    rerender(<VoiceOrb status="active" voiceState="speaking" muted label="Speaking" />);
+    expect(
+      getByRole('img', { name: 'Speaking' }).querySelector('[data-orb-icon="speaker-muted"]'),
+    ).not.toBeNull();
+  });
+
+  it('shows a connecting indicator while connecting or auto-reconnecting, and no glyph while thinking or waiting', () => {
+    const { rerender, getByRole, container } = render(
+      <VoiceOrb status="starting" voiceState={null} muted={false} label="Connecting…" />,
+    );
+    expect(
+      getByRole('img', { name: 'Connecting…' }).querySelector('[data-orb-icon="connecting"]'),
+    ).not.toBeNull();
+    rerender(
+      <VoiceOrb
+        status="idle"
+        voiceState={null}
+        muted={false}
+        autoReconnecting
+        label="Reconnecting…"
+      />,
+    );
+    expect(
+      getByRole('img', { name: 'Reconnecting…' }).querySelector('[data-orb-icon="connecting"]'),
+    ).not.toBeNull();
+    for (const voiceState of ['thinking', 'waiting_user'] as const) {
+      rerender(
+        <VoiceOrb status="active" voiceState={voiceState} muted={false} label={voiceState} />,
+      );
+      expect(container.querySelector('.voice-orb-icon')).toBeNull();
+    }
+  });
+
+  it('exposes the smoothed audio level for the listening/speaking motion only', () => {
+    const { rerender, getByRole } = render(
+      <VoiceOrb
+        status="active"
+        voiceState="listening"
+        muted={false}
+        level={0.6}
+        label="Listening"
+      />,
+    );
+    expect(getByRole('img', { name: 'Listening' }).getAttribute('data-level')).toBe('0.600');
+    rerender(
+      <VoiceOrb status="active" voiceState="thinking" muted={false} level={0.6} label="Thinking" />,
+    );
+    expect(getByRole('img', { name: 'Thinking' }).getAttribute('data-level')).toBe('0.000');
   });
 });

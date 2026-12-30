@@ -1,11 +1,25 @@
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, Hand, MessageSquare, Mic, MicOff, PhoneOff, RotateCw, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Hand,
+  MessageSquare,
+  PhoneOff,
+  RotateCw,
+  Speaker,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import type { VoiceSessionStatus } from '../../lib/voice/useVoiceSession';
 import type { VoiceServerState } from '../../lib/voice/protocol';
 import VoiceOrb, { resolveVoiceOrbState } from './VoiceOrb';
 import { useVoiceCallController, useVoiceCallUi } from './VoiceCallProvider';
 
-function statusLabelKey(status: VoiceSessionStatus, voiceState: VoiceServerState | null): string {
+function statusLabelKey(
+  status: VoiceSessionStatus,
+  voiceState: VoiceServerState | null,
+  autoReconnecting = false,
+): string {
+  if (autoReconnecting) return 'voice.status.reconnecting';
   if (status === 'starting') return 'voice.status.connecting';
   if (status === 'active') return `voice.status.${voiceState ?? 'connecting'}`;
   return 'voice.status.idle';
@@ -14,9 +28,9 @@ function statusLabelKey(status: VoiceSessionStatus, voiceState: VoiceServerState
 const DOT_TONE: Record<string, string> = {
   idle: 'bg-neutral-300 dark:bg-neutral-600',
   connecting: 'bg-neutral-400 dark:bg-neutral-500',
-  listening: 'bg-sky-500 dark:bg-sky-400',
+  listening: 'bg-emerald-500 dark:bg-emerald-400',
   thinking: 'bg-violet-500 dark:bg-violet-400',
-  speaking: 'bg-emerald-500 dark:bg-emerald-400',
+  speaking: 'bg-sky-500 dark:bg-sky-400',
   waiting_user: 'bg-amber-500 dark:bg-amber-400',
   muted: 'bg-neutral-400 dark:bg-neutral-500',
 };
@@ -82,6 +96,13 @@ interface VoiceCallSurfaceProps {
   onBackToChat: () => void;
   audioInterrupted?: boolean;
   backgroundInterrupted?: boolean;
+  /** Automatic reconnect attempt after an unexpected socket drop. */
+  autoReconnecting?: boolean;
+  /** Smoothed 0..1 level for the orb animation. */
+  audioLevel?: number;
+  /** Browser can prompt for an output device (AudioContext.setSinkId). */
+  outputDeviceSelectable?: boolean;
+  onSelectOutputDevice?: () => void;
   pushToTalk?: boolean;
   /** Server `ready.ptt` capability; hides the mode toggle when disabled. */
   pttAvailable?: boolean;
@@ -121,6 +142,10 @@ export default function VoiceCallSurface({
   onBackToChat,
   audioInterrupted = false,
   backgroundInterrupted = false,
+  autoReconnecting = false,
+  audioLevel = 0,
+  outputDeviceSelectable = false,
+  onSelectOutputDevice,
   pushToTalk = false,
   pttAvailable = true,
   pttActive = false,
@@ -133,19 +158,23 @@ export default function VoiceCallSurface({
 }: VoiceCallSurfaceProps) {
   const { t } = useTranslation('common');
   const active = status !== 'idle';
-  const orbState = resolveVoiceOrbState(status, voiceState, muted);
-  const labelKey = statusLabelKey(status, voiceState);
+  const orbState = resolveVoiceOrbState(status, voiceState, autoReconnecting);
+  const labelKey = statusLabelKey(status, voiceState, autoReconnecting);
   const statusLabel = t(labelKey);
-  const errorText = error
-    ? t(`voice.errors.${error.code}`, {
-        defaultValue: error.message || t('voice.errors.unknown'),
-      })
-    : '';
+  const errorText = autoReconnecting
+    ? t('voice.reconnecting')
+    : error
+      ? t(`voice.errors.${error.code}`, {
+          defaultValue: error.message || t('voice.errors.unknown'),
+        })
+      : '';
   const canReconnect =
+    !autoReconnecting &&
     Boolean(error) &&
     Boolean(onReconnect) &&
     (error?.code === 'connection_lost' || error?.code === 'connection_failed');
   const canStart =
+    !autoReconnecting &&
     error !== null &&
     onStart !== undefined &&
     !canReconnect &&
@@ -153,7 +182,7 @@ export default function VoiceCallSurface({
   // Only a recoverable connection loss can still own a server-side call in
   // its reconnect grace; offering Hang up lets the user abandon it explicitly
   // (and clears any preserved callId) before starting a fresh call.
-  const canHangUpIdle = Boolean(error) && !active && canReconnect;
+  const canHangUpIdle = !autoReconnecting && Boolean(error) && !active && canReconnect;
   const reconnectLabel = t('voice.reconnect');
   const retryLabel = t('voice.retry');
 
@@ -171,7 +200,7 @@ export default function VoiceCallSurface({
           : 'bg-neutral-100 text-neutral-600 hover:bg-neutral-200 dark:bg-white/10 dark:text-neutral-200 dark:hover:bg-white/20'
       }`}
     >
-      {muted ? <MicOff size={17} /> : <Mic size={17} />}
+      <VolumeX size={17} aria-hidden="true" />
     </button>
   );
   const hangupButton = (
@@ -204,6 +233,17 @@ export default function VoiceCallSurface({
           </span>
         </span>
         <div className="pointer-events-auto flex min-w-0 items-center gap-1">
+          {active && outputDeviceSelectable && onSelectOutputDevice ? (
+            <button
+              type="button"
+              onClick={onSelectOutputDevice}
+              aria-label={t('voice.outputDevice')}
+              title={t('voice.outputDevice')}
+              className="no-min-tap inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-neutral-200 bg-neutral-50 text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700 dark:hover:text-neutral-100"
+            >
+              <Speaker size={12} className="shrink-0" aria-hidden="true" />
+            </button>
+          ) : null}
           {active && pttAvailable && onTogglePttMode ? (
             <button
               type="button"
@@ -271,6 +311,8 @@ export default function VoiceCallSurface({
               status={status}
               voiceState={voiceState}
               muted={muted}
+              autoReconnecting={autoReconnecting}
+              level={audioLevel}
               label={statusLabel}
             />
             <div className="flex min-w-0 max-w-[20rem] flex-1 flex-col gap-2">
@@ -293,6 +335,8 @@ export default function VoiceCallSurface({
               status={status}
               voiceState={voiceState}
               muted={muted}
+              autoReconnecting={autoReconnecting}
+              level={audioLevel}
               label={statusLabel}
             />
             <div className="flex min-w-0 max-w-[20rem] flex-1 flex-col gap-2">
@@ -379,6 +423,8 @@ export default function VoiceCallSurface({
                 status={status}
                 voiceState={voiceState}
                 muted={muted}
+                autoReconnecting={autoReconnecting}
+                level={audioLevel}
                 label={pttActive ? t('voice.releaseToSend') : t('voice.holdToTalk')}
               />
             </button>
@@ -388,6 +434,8 @@ export default function VoiceCallSurface({
               status={status}
               voiceState={voiceState}
               muted={muted}
+              autoReconnecting={autoReconnecting}
+              level={audioLevel}
               label={statusLabel}
             />
           )}
@@ -415,6 +463,14 @@ export function VoiceCallSurfaceHost() {
       onBackToChat={ui.backToChat}
       audioInterrupted={voice.audioInterrupted}
       backgroundInterrupted={voice.backgroundInterrupted}
+      autoReconnecting={voice.autoReconnecting}
+      audioLevel={voice.audioLevel}
+      outputDeviceSelectable={voice.outputDeviceSelectable}
+      onSelectOutputDevice={() => {
+        voice.selectOutputDevice().catch((err) => {
+          console.warn('[voice] output device selection failed', err);
+        });
+      }}
       pushToTalk={voice.pushToTalk}
       pttAvailable={voice.pttAvailable}
       pttActive={voice.pttActive}

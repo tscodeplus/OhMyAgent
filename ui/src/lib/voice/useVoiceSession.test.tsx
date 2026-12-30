@@ -23,6 +23,8 @@ const mockState = vi.hoisted(() => ({
   playbackBegin: vi.fn(),
   playbackEnd: vi.fn(),
   playbackPush: vi.fn(),
+  playbackSetOutputMuted: vi.fn(),
+  playbackLevel: 0,
 }));
 
 vi.mock('../../utils/api', () => ({ getToken: () => 'test-token' }));
@@ -90,6 +92,12 @@ vi.mock('./playback', () => ({
     pushChunk(chunk: unknown): void {
       mockState.playbackPush(chunk);
     }
+    setOutputMuted(muted: boolean): void {
+      mockState.playbackSetOutputMuted(muted);
+    }
+    getOutputLevel(): number {
+      return mockState.playbackLevel;
+    }
     flush(segmentId?: string): void {
       mockState.playbackFlush(segmentId);
     }
@@ -109,6 +117,15 @@ vi.mock('./playback', () => ({
 }));
 
 vi.mock('./vad', () => ({
+  computeRms: (samples: Float32Array) => {
+    if (samples.length === 0) return 0;
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const sample = samples[i] ?? 0;
+      sum += sample * sample;
+    }
+    return Math.sqrt(sum / samples.length);
+  },
   VoiceActivityDetector: class {
     get isSpeaking(): boolean {
       return mockState.vadSpeaking;
@@ -240,6 +257,8 @@ afterEach(() => {
   mockState.playbackBegin.mockClear();
   mockState.playbackEnd.mockClear();
   mockState.playbackPush.mockClear();
+  mockState.playbackSetOutputMuted.mockClear();
+  mockState.playbackLevel = 0;
 });
 
 describe('useVoiceSession pre-ready client-VAD buffering', () => {
@@ -432,6 +451,47 @@ describe('useVoiceSession reconnect', () => {
     });
     const third = FakeWebSocket.instances[2]!;
     expect(third.url).not.toContain('callId=');
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('automatically retries the dropped call once and resumes the same callId', async () => {
+    const { result, unmount, first } = await startActive();
+    vi.useFakeTimers();
+    act(() => {
+      first.serverClose();
+    });
+    expect(result.current.status).toBe('idle');
+    expect(result.current.error).toEqual({ code: 'connection_lost', recoverable: true });
+    expect(result.current.autoReconnecting).toBe(true);
+
+    await act(async () => {
+      vi.advanceTimersByTime(800);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const second = FakeWebSocket.instances[1]!;
+    expect(second.url).toContain('callId=call-1');
+    expect(result.current.status).toBe('starting');
+
+    await act(async () => {
+      second.open();
+      second.serverSend(
+        JSON.stringify({
+          type: 'ready',
+          callId: 'call-1',
+          state: 'thinking',
+          vadLocation: 'client',
+          uplinkMode: 'gated',
+          resumed: true,
+        }),
+      );
+    });
+    expect(result.current.status).toBe('active');
+    expect(result.current.error).toBeNull();
+    expect(result.current.autoReconnecting).toBe(false);
     await act(async () => {
       unmount();
     });
@@ -765,21 +825,20 @@ describe('useVoiceSession server-VAD and push-to-talk', () => {
     });
   });
 
-  it('sends ptt.end when muting during a push-to-talk hold', async () => {
+  it('releases a push-to-talk hold when the server reports microphone mute', async () => {
     const { result, unmount, socket } = await startSession();
     await sendReady(socket);
     act(() => result.current.setPushToTalk(true));
     act(() => result.current.pttStart());
     expect(sentTypes(socket)).toContain('ptt.start');
-    act(() => result.current.toggleMute());
-    expect(result.current.muted).toBe(true);
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'mute', muted: true }));
+    });
     expect(result.current.pttActive).toBe(false);
     expect(sentTypes(socket)).toContain('ptt.end');
-    expect(socket.messages().find((message) => message.type === 'mute')).toEqual({
-      type: 'mute',
-      muted: true,
-    });
     expect(mockState.vadReset).toHaveBeenCalled();
+    // Server microphone mute is independent of the local output mute button.
+    expect(result.current.muted).toBe(false);
     await act(async () => {
       unmount();
     });
@@ -1030,29 +1089,23 @@ describe('useVoiceSession client-VAD flows', () => {
     });
   });
 
-  it('mutes the uplink locally and forwards the mute state to the server', async () => {
+  it('toggles local output mute without touching uplink or server state', async () => {
     const { result, unmount, socket } = await startSession();
     await sendReady(socket);
     act(() => result.current.toggleMute());
     expect(result.current.muted).toBe(true);
-    expect(sentTypes(socket)).toContain('mute');
-    expect(mockState.vadReset).toHaveBeenCalledTimes(1);
+    expect(mockState.playbackSetOutputMuted).toHaveBeenLastCalledWith(true);
+    expect(sentTypes(socket)).not.toContain('mute');
+    expect(mockState.vadReset).not.toHaveBeenCalled();
 
     mockState.assemblerFrames.push(frame(1));
+    mockState.vadEvents.push({ type: 'speech.start', timeMs: 10 });
     act(() => sample(mockState.onSamples!));
-    expect(sentBinaries(socket)).toHaveLength(0);
+    expect(sentBinaries(socket)).toHaveLength(1);
 
     act(() => result.current.toggleMute());
     expect(result.current.muted).toBe(false);
-    expect(
-      socket
-        .messages()
-        .filter((message) => message.type === 'mute')
-        .at(-1),
-    ).toEqual({
-      type: 'mute',
-      muted: false,
-    });
+    expect(mockState.playbackSetOutputMuted).toHaveBeenLastCalledWith(false);
     await act(async () => {
       unmount();
     });
@@ -1155,6 +1208,128 @@ describe('useVoiceSession playback and high-rate messages', () => {
     await act(async () => {
       unmount();
     });
+  });
+});
+
+describe('useVoiceSession feedback and audio routing', () => {
+  it('vibrates on push-to-talk hold start and release', async () => {
+    const vibrate = vi.fn();
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+    try {
+      const { result, unmount, socket } = await startSession();
+      await sendReady(socket);
+      act(() => result.current.setPushToTalk(true));
+      act(() => result.current.pttStart());
+      expect(vibrate).toHaveBeenCalledWith(12);
+      act(() => result.current.pttEnd());
+      expect(vibrate).toHaveBeenCalledWith(8);
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(navigator, 'vibrate', descriptor);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).vibrate;
+      }
+    }
+  });
+
+  it('exposes smoothed microphone and playback levels for the orb', async () => {
+    const { result, unmount, socket } = await startSession();
+    await sendReady(socket);
+    mockState.assemblerFrames.push(frame(1));
+    act(() => {
+      mockState.onSamples!(new Float32Array(640).fill(0.05), 48_000);
+    });
+    expect(result.current.audioLevel).toBeGreaterThan(0.05);
+
+    // Playback level comes from the output analyser while speaking.
+    vi.useFakeTimers();
+    await act(async () => {
+      socket.serverSend(JSON.stringify({ type: 'state', state: 'speaking' }));
+    });
+    const before = result.current.audioLevel;
+    mockState.playbackLevel = 0.9;
+    await act(async () => {
+      vi.advanceTimersByTime(120);
+    });
+    expect(result.current.audioLevel).toBeGreaterThan(before);
+    await act(async () => {
+      unmount();
+    });
+  });
+
+  it('selects and persists an output device through selectAudioOutput + AudioContext.setSinkId', async () => {
+    const mediaDevicesDescriptor = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const prototype = FakeAudioContext.prototype as unknown as {
+      setSinkId?: ReturnType<typeof vi.fn>;
+    };
+    const hadSinkId = Object.prototype.hasOwnProperty.call(FakeAudioContext.prototype, 'setSinkId');
+    const previousSinkId = prototype.setSinkId;
+    const setSinkId = vi.fn(async () => {});
+    const selectAudioOutput = vi.fn(async () => ({ deviceId: 'speaker-1' }));
+    Object.defineProperty(FakeAudioContext.prototype, 'setSinkId', {
+      configurable: true,
+      value: setSinkId,
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { selectAudioOutput },
+    });
+    try {
+      const { result, unmount, socket } = await startSession();
+      await sendReady(socket);
+      expect(result.current.outputDeviceSelectable).toBe(true);
+      await act(async () => {
+        await result.current.selectOutputDevice();
+      });
+      expect(selectAudioOutput).toHaveBeenCalledWith({ type: 'audiooutput' });
+      expect(setSinkId).toHaveBeenCalledWith('speaker-1');
+      expect(localStorage.getItem('oma-voice-output-device')).toBe('speaker-1');
+      localStorage.removeItem('oma-voice-output-device');
+      await act(async () => {
+        unmount();
+      });
+    } finally {
+      if (hadSinkId) {
+        Object.defineProperty(FakeAudioContext.prototype, 'setSinkId', {
+          configurable: true,
+          value: previousSinkId,
+        });
+      } else {
+        delete prototype.setSinkId;
+      }
+      if (mediaDevicesDescriptor) {
+        Object.defineProperty(navigator, 'mediaDevices', mediaDevicesDescriptor);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).mediaDevices;
+      }
+    }
+  });
+
+  it('sets play-and-record audioSession during a call and restores the previous type on hangup', async () => {
+    const session = { type: 'ambient' };
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'audioSession');
+    Object.defineProperty(navigator, 'audioSession', { configurable: true, value: session });
+    try {
+      const { result, unmount, socket } = await startSession();
+      await sendReady(socket);
+      expect(session.type).toBe('play-and-record');
+      act(() => result.current.hangup());
+      expect(session.type).toBe('ambient');
+      await act(async () => {
+        await Promise.resolve();
+        unmount();
+      });
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(navigator, 'audioSession', descriptor);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).audioSession;
+      }
+    }
   });
 });
 

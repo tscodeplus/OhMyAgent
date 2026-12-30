@@ -49,10 +49,61 @@ describe('VoiceCallSurface', () => {
     expect(props.onHangup).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the muted state and swaps the mute control label', () => {
+  it('shows a microphone glyph while listening, a speaker while speaking and a connecting indicator while connecting', () => {
+    const { rerender, props } = renderSurface({ voiceState: 'listening' });
+    expect(
+      screen.getByRole('img', { name: 'Listening' }).querySelector('[data-orb-icon="mic"]'),
+    ).not.toBeNull();
+    rerender(<VoiceCallSurface {...props} voiceState="speaking" />);
+    expect(
+      screen.getByRole('img', { name: 'Speaking' }).querySelector('[data-orb-icon="speaker"]'),
+    ).not.toBeNull();
+    rerender(<VoiceCallSurface {...props} status="starting" voiceState="listening" />);
+    expect(
+      screen
+        .getByRole('img', { name: 'Connecting…' })
+        .querySelector('[data-orb-icon="connecting"]'),
+    ).not.toBeNull();
+  });
+
+  it('uses the mute button for output mute and exposes the output-device picker when supported', () => {
+    const onSelectOutputDevice = vi.fn();
+    const { props } = renderSurface({
+      muted: false,
+      outputDeviceSelectable: true,
+      onSelectOutputDevice,
+      audioLevel: 0.5,
+    });
+    expect(screen.getByRole('img', { name: 'Listening' }).getAttribute('data-level')).toBe('0.500');
+    const deviceButton = screen.getByRole('button', { name: 'Choose output device' });
+    fireEvent.click(deviceButton);
+    expect(onSelectOutputDevice).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Mute' }));
+    expect(props.onToggleMute).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the auto-reconnect state without offering a duplicate manual reconnect action', () => {
+    const onReconnect = vi.fn();
+    renderSurface({
+      status: 'idle',
+      voiceState: null,
+      error: { code: 'connection_lost' },
+      autoReconnecting: true,
+      onReconnect,
+    });
+    const orb = screen.getByRole('img', { name: 'Reconnecting…' });
+    expect(orb.getAttribute('data-state')).toBe('connecting');
+    expect(screen.getAllByText(/Connection lost — reconnecting/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).toBeNull();
+  });
+
+  it('keeps the speaking orb blue while output-muted and swaps to a muted speaker glyph', () => {
     const { props } = renderSurface({ muted: true, voiceState: 'speaking' });
-    expect(screen.getByRole('img', { name: 'Speaking' }).getAttribute('data-state')).toBe('muted');
-    expect(screen.getAllByText(/Muted/).length).toBeGreaterThan(0);
+    const orb = screen.getByRole('img', { name: 'Speaking' });
+    expect(orb.getAttribute('data-state')).toBe('speaking');
+    expect(orb.className).toContain('voice-orb--speaking');
+    expect(orb.querySelector('[data-orb-icon="speaker-muted"]')).not.toBeNull();
+    expect(screen.getAllByText(/Playback muted/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole('button', { name: 'Unmute' }));
     expect(props.onToggleMute).toHaveBeenCalledTimes(1);
   });

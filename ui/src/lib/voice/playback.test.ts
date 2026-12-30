@@ -27,6 +27,15 @@ class FakeAudioContext {
       getChannelData: () => ({ set: (values: Float32Array) => data.set(values) }),
     };
   });
+  analyserData = new Float32Array(256);
+  createAnalyser = vi.fn(() => ({
+    fftSize: 256,
+    smoothingTimeConstant: 0,
+    connect: vi.fn(),
+    getFloatTimeDomainData: (buffer: Float32Array) => {
+      buffer.set(this.analyserData);
+    },
+  }));
   createBufferSource = vi.fn(() => {
     const source: FakeSource = {
       buffer: null,
@@ -244,7 +253,7 @@ it('interrupts the previous reply with a short fade when a new answer segment st
   queue.pushChunk(oneSecond);
   const sounding = context.sources[0]!;
   const unstarted = context.sources[1]!;
-  const soundingGain = context.gains[0]!;
+  const soundingGain = context.gains[1]!;
   expect(context.sources).toHaveLength(2);
 
   // New reply starts while a1 is still audible (t=0.5 of a 0.99 s second chunk
@@ -526,6 +535,40 @@ describe('selective audio.flush(segmentId)', () => {
   });
 });
 
+it('mutes output through a master gain while playback and idle keep advancing', () => {
+  vi.useFakeTimers();
+  const context = new FakeAudioContext();
+  context.analyserData.fill(0.1);
+  const idles: Array<string | undefined> = [];
+  const queue = new VoicePlaybackQueue(context as unknown as AudioContext, {
+    onIdle: (segmentId) => idles.push(segmentId),
+  });
+  expect(queue.getOutputLevel()).toBeCloseTo(0.22, 2);
+  const oneSecond = new Uint8Array(48_000);
+
+  queue.beginSegment({ segmentId: 'a1', kind: 'answer', sampleRate: 24_000 });
+  queue.pushChunk(oneSecond);
+
+  queue.setOutputMuted(true);
+  expect(context.gains[0]!.gain.value).toBe(0);
+  // The queue stays busy/audible for scheduling and the server sees the same
+  // playback.idle transition as an unmuted reply.
+  expect(queue.isBusy()).toBe(true);
+  queue.pushChunk(oneSecond);
+  queue.endSegment('a1');
+  expect(context.createBufferSource).toHaveBeenCalledTimes(2);
+
+  context.currentTime = 1;
+  context.sources[0]!.onended?.();
+  expect(idles).toEqual([]);
+  context.currentTime = 2;
+  context.sources[1]!.onended?.();
+  expect(idles).toEqual(['a1']);
+
+  queue.setOutputMuted(false);
+  expect(context.gains[0]!.gain.value).toBe(1);
+});
+
 it('fades sounding sources out before stopping on flush and drops unstarted ones immediately', () => {
   const context = new FakeAudioContext();
   const queue = new VoicePlaybackQueue(context as unknown as AudioContext);
@@ -535,7 +578,7 @@ it('fades sounding sources out before stopping on flush and drops unstarted ones
   queue.pushChunk(oneSecond);
   const sounding = context.sources[0]!;
   const unstarted = context.sources[1]!;
-  const gain = context.gains[0]!;
+  const gain = context.gains[1]!;
   context.currentTime = 0.5;
 
   queue.flush();

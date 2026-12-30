@@ -191,7 +191,7 @@
     "hangup": "挂断",
     "mute": "静音",
     "unmute": "取消静音",
-    "muted": "已静音",
+    "muted": "朗读已静音",
     "play": "播放语音",
     "pause": "暂停播放",
     "seek": "拖动语音进度",
@@ -205,7 +205,8 @@
       "listening": "聆听中",
       "thinking": "思考中",
       "speaking": "说话中",
-      "waiting_user": "等待确认"
+      "waiting_user": "等待确认",
+      "reconnecting": "重连中…"
     },
     "errors": {
       "unknown": "语音服务出错",
@@ -238,7 +239,9 @@
     "audioInterrupted": "音频已暂停，点击恢复",
     "resumeAudio": "恢复音频",
     "reconnect": "重新连接",
-    "retry": "重试"
+    "retry": "重试",
+    "reconnecting": "连接已断开，正在重连…",
+    "outputDevice": "选择输出设备"
   },
   "project": {
     "defaultName": "默认空间",
