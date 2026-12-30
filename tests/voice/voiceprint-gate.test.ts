@@ -339,7 +339,33 @@ describe('VoiceCallSession voiceprint fallback gate', () => {
     expect(gate).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects loud whisper-like audio even while isolation reports whisper', async () => {
+  it('routes high-gain unvoiced whispers through the whisper gate regardless of loudness', async () => {
+    const gate = vi.fn(async (_pcm: Buffer, _sr: number, options?: { whisper?: boolean }) => {
+      expect(options).toEqual({ whisper: true });
+      return { same: true, score: 0.8 };
+    });
+    const { session, sttProvider } = makeSession(
+      {},
+      {
+        voiceprintGate: gate,
+        voiceprintWhisperAvailable: true,
+        isolationProvider: passThroughIsolation(true),
+      },
+    );
+    await startCall(session);
+    await flushAsync();
+
+    await session.handleJson({ type: 'speech.start' });
+    session.handleBinary(noisePcm(16000, 6000)); // ~ -20 dBFS local-mic whisper level
+    await session.handleJson({ type: 'speech.end' });
+
+    await vi.waitFor(() => expect(sttProvider.session.endUtterance).toHaveBeenCalledTimes(1));
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(gate.mock.calls[0]?.[2]).toEqual({ whisper: true });
+    expect(sttProvider.session.cancelUtterance).not.toHaveBeenCalled();
+  });
+
+  it('still verifies loud unvoiced audio when no whisper print is enrolled', async () => {
     const gate = vi.fn(async (_pcm: Buffer, _sr: number) => ({ same: false, score: 0.1 }));
     const { session, sttProvider } = makeSession(
       {},
@@ -349,7 +375,7 @@ describe('VoiceCallSession voiceprint fallback gate', () => {
     await flushAsync();
 
     await session.handleJson({ type: 'speech.start' });
-    session.handleBinary(noisePcm(16000, 3000)); // ~ -25 dBFS, above whisper range
+    session.handleBinary(noisePcm(16000, 3000)); // ~ -25 dBFS, above acoustic bypass range
     await session.handleJson({ type: 'speech.end' });
 
     await vi.waitFor(() => expect(sttProvider.session.cancelUtterance).toHaveBeenCalledTimes(1));

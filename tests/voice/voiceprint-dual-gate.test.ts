@@ -12,9 +12,11 @@ const fakeAlkove = vi.hoisted(() => {
       if (i > 0 && v >= 0 !== samples[i - 1]! >= 0) crossings++;
     }
     const rms = Math.sqrt(sum / Math.max(1, samples.length));
+    const crossingRate = crossings / Math.max(1, samples.length);
     if (rms < 0.002) return 'silence';
-    if (rms < 0.035) return 'whisper';
-    return crossings / Math.max(1, samples.length) > 0.03 ? 'normal-owner' : 'interloper';
+    // Unvoiced noise stays whisper-like at any microphone gain.
+    if (crossingRate > 0.25 || rms < 0.035) return 'whisper';
+    return crossingRate > 0.03 ? 'normal-owner' : 'interloper';
   }
   const mod = {
     Voiceprint: { fromJSON: (json: unknown) => json },
@@ -101,16 +103,38 @@ describe('evaluateVoiceprintGate with a separate whisper print', () => {
     expect(withWhisper.windows?.[2]?.print).toBe('normal');
   });
 
-  it('does not route loud windows through the whisper print', async () => {
+  it('cuts a loud interloper that matches neither print', async () => {
     const pcm = Buffer.concat([tone(1, 120, 0.1), whisperNoise(1)]);
     const withWhisper = await evaluateVoiceprintGate(print('normal-timbre'), pcm, SR, {
       whisperPrint: print('whisper-timbre'),
     });
-    // Window 0 is loud interloper → normal + no whisper check; window 1 is
-    // quiet owner whisper → whisper print matches.
     expect(withWhisper.same).toBe(true);
     expect(withWhisper.partial).toBe(true);
     expect(withWhisper.windows?.map((w) => w.same)).toEqual([false, true]);
+  });
+
+  it('verifies loud high-gain owner whispers against the whisper print', async () => {
+    // ~ -20 dBFS: far above the old fixed -26 dBFS whisper ceiling.
+    const withWhisper = await evaluateVoiceprintGate(
+      print('normal-timbre'),
+      whisperNoise(1, 0.2),
+      SR,
+      { whisperPrint: print('whisper-timbre') },
+    );
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.partial).toBeUndefined();
+    expect(withWhisper.windows?.[0]?.print).toBe('whisper');
+  });
+
+  it('ignores silent windows so a trailing pause does not reject or cut speech', async () => {
+    const pcm = Buffer.concat([whisperNoise(1, 0.2), Buffer.alloc(SR * 2 * 1)]);
+    const withWhisper = await evaluateVoiceprintGate(print('normal-timbre'), pcm, SR, {
+      whisperPrint: print('whisper-timbre'),
+    });
+    expect(withWhisper.same).toBe(true);
+    expect(withWhisper.partial).toBeUndefined();
+    expect(withWhisper.keepPcm16le).toBeUndefined();
+    expect(withWhisper.windows?.map((w) => w.same)).toEqual([true, true]);
   });
 
   it('prioritizes the whisper print for quiet windows', async () => {

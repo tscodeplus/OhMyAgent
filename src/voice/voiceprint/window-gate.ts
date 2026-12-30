@@ -73,13 +73,13 @@ export interface VoiceprintGateOptions {
     numSpeakers?: number;
   };
   /**
-   * Optional second enrolled print recorded in the whisper domain. Quiet
-   * windows are verified against it first (then the normal print); loud
-   * windows never use it (an interloper's normal speech stays gated).
+   * Optional second enrolled print recorded in the whisper domain. Active
+   * windows are verified against it first (then the normal print); silent
+   * windows are skipped so pauses never count as non-owner evidence.
    */
   whisperPrint?: VoiceprintJson;
   /**
-   * The utterance was acoustically classified as a pure, quiet whisper.
+   * The utterance was acoustically classified as a pure whisper.
    * Verify it (trimmed to active speech, as one clip) against the whisper
    * print only; no normal-print fallback and no window splitting. Ignored
    * when `whisperPrint` is absent or invalid.
@@ -88,8 +88,11 @@ export interface VoiceprintGateOptions {
   logger?: VoiceLogger;
 }
 
-/** Quiet windows eligible for the whisper-domain print (dBFS RMS). */
-const WHISPER_WINDOW_MAX_RMS_DBFS = -26;
+/**
+ * Windows at or below this RMS are pauses/silence, not speaker mismatches.
+ * Keeps trailing silence from rejecting an utterance or cutting owner speech.
+ */
+const SILENT_WINDOW_RMS_DBFS = -50;
 
 export interface PlannedWindow {
   startSample: number;
@@ -401,8 +404,11 @@ export async function evaluateVoiceprintGate(
     const startMs = Math.round((window.startSample / VOICEPRINT_SAMPLE_RATE) * 1000);
     const endMs = Math.round((window.endSample / VOICEPRINT_SAMPLE_RATE) * 1000);
     try {
+      if (floatRmsDbfs(chunk) <= SILENT_WINDOW_RMS_DBFS) {
+        return { startMs, endMs, same: true, score: 0 };
+      }
       const heard = await timbre.embed(chunk);
-      if (enrolledWhisper && floatRmsDbfs(chunk) <= WHISPER_WINDOW_MAX_RMS_DBFS) {
+      if (enrolledWhisper) {
         const whisper = timbre.verify(enrolledWhisper, heard, { level });
         if (whisper.same) {
           return { startMs, endMs, same: true, score: whisper.score, print: 'whisper' };

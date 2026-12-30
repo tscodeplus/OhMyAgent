@@ -560,7 +560,7 @@ const MAX_SPECULATIVE_BUFFERED_EVENTS = 4096;
 const INPUT_PREROLL_MS = 350;
 /** Chunk RMS above this level counts as active audio for the whisper ratio. */
 const WHISPER_ACTIVE_RMS_DBFS = -60;
-/** Loud utterances are never whisper-bypassed (whispers sit well below this). */
+/** Acoustic-bypass ceiling when no whisper print is enrolled (device-relative). */
 const WHISPER_BYPASS_MAX_RMS_DBFS = -26;
 
 /** Fail-open timeout for the per-utterance voiceprint verification gate. */
@@ -2431,13 +2431,14 @@ export class VoiceCallSession {
    * finalization), false when the utterance should commit directly.
    *
    * Whispered speech is unvoiced and cannot match the enrolled normal Timbre
-   * print. When the gate has a whisper-domain print, quiet unvoiced utterances
-   * go through the gate with `whisper: true` so the whisper print verifies
-   * them (non-owner whispers are rejected). Only when no whisper print is
-   * enrolled does the acoustic bypass remain, skipping the gate for quiet
-   * unvoiced utterances as before. Alkove's `speech.whisper` diag is logged
-   * for diagnostics but is not required: it can lag or stay active across
-   * other voices. Loud or voiced distant speech stays gated and rejected.
+   * print. When the gate has a whisper-domain print, unvoiced whispers go
+   * through the gate with `whisper: true` regardless of microphone gain so
+   * the whisper print verifies them (non-owner whispers are rejected). Only
+   * when no whisper print is enrolled does the acoustic bypass remain, and
+   * only for quiet unvoiced utterances (<= -26 dBFS) as before; louder
+   * unvoiced audio still goes through the normal gate. Alkove's
+   * `speech.whisper` diag is logged for diagnostics but is not required: it
+   * can lag or stay active across other voices.
    */
   private routeUtteranceThroughVoiceprintGate(
     audio: CapturedInputAudio | undefined,
@@ -2446,22 +2447,25 @@ export class VoiceCallSession {
   ): boolean {
     const gate = this.deps.voiceprintGate;
     if (!gate || !this.isVoiceprintGateEligible(audio)) return false;
-    const whisper = this.assessQuietWhisperForGate(audio);
+    const whisper = this.assessWhisperUtteranceForGate(audio);
     if (whisper && !this.deps.voiceprintWhisperAvailable) {
-      this.logWhisperGateBypass(audio, whisper, 'no-whisper-print');
-      return false;
+      if (pcm16RmsDbfs(audio.pcm16le) <= WHISPER_BYPASS_MAX_RMS_DBFS) {
+        this.logWhisperGateBypass(audio, whisper, 'no-whisper-print');
+        return false;
+      }
+      this.scheduleVoiceprintGate(audio, mode, reason);
+      return true;
     }
     this.scheduleVoiceprintGate(audio, mode, reason, whisper ? { whisper: true } : undefined);
     return true;
   }
 
-  /** Acoustic whisper assessment for quiet unvoiced utterances when whispers are allowed. */
-  private assessQuietWhisperForGate(
+  /** Acoustic whisper assessment for unvoiced utterances when whispers are allowed. */
+  private assessWhisperUtteranceForGate(
     audio: CapturedInputAudio,
   ): ReturnType<typeof assessWhisperAudio> | undefined {
     if (this.deps.config.isolation.whispers === false) return undefined;
     if (!this.isolationSession) return undefined;
-    if (pcm16RmsDbfs(audio.pcm16le) > WHISPER_BYPASS_MAX_RMS_DBFS) return undefined;
     const assessment = assessWhisperAudio(audio.pcm16le, audio.sampleRate);
     return assessment.likelyWhisper ? assessment : undefined;
   }
